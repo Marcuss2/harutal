@@ -333,7 +333,7 @@ Metadata from crates.io API (accessed 2026-12-21) and crate source.
 | **async-openai** | 0.43.0 (2026-11-01) | MIT, Rust 1.75 | 12.9M, ~2,050 GH stars, active (pushed 2026-12-16) | Full OpenAI API: Responses (+ Conversations, websocket events, compaction), Chat Completions, Models, Audio, Images, Realtime, Batch, Files, Admin, etc. Feature-gated; `byot` raw-type escape hatch; tower middleware; WASM; retries on rate limit | Most complete and maintained Rust OpenAI client. Good reference; usable with caveats below. |
 | **openai-api-rs** | 10.0.2 (2026-10-03) | MIT | 876k, ~484 stars | Chat, Completions, Images, Embeddings, Audio, Files, Assistants, Batch, Realtime, Responses | Smaller, older design; fewer typed features; less suitable for a harness needing lossless provider variance. |
 | **genai** | 0.8.0-alpha.2 (2026-12-11; stable 0.7.x) | MIT OR Apache-2.0 | 822k | Multi-provider abstraction: native adapters for OpenAI, OpenAI Responses (`openai_resp`), DeepSeek, Together, Fireworks, OpenRouter, Ollama, custom `genai_{n}` endpoints | Opinionated multi-provider layer; 0.8 still alpha; brings many adapters Harutal does not need (and Anthropic support Harutal must exclude). |
-| **rig-core** | 0.48.0-rc.3 (2026-12-21) | MIT, Rust 1.97.1 | 5.7M | Full agent harness framework (providers, agents, tools, RAG, plugins) | Overlaps Harutal's own scope; very high MSRV; not a wire-layer dependency. Useful as design reference only. |
+| **rig-core** | 0.47.2 (2026-12-02; main 0.48.0-rc.3) | MIT, Rust 1.97.1 | 5.7M | Provider/wire layer plus full agent framework (agents, tools, RAG, plugins) | **Adopted behind `harutal-llm` as the wire layer ([ADR 0010](../adr/0010-rig-as-llm-wire-layer.md))**; see [rig-evaluation.md](rig-evaluation.md). Use `rig-core` only; do not use `rig-agent`/`rig-harness`. |
 | **openai_dive** | 1.5.1 (2026-11-18) | MIT | 149k | Async OpenAI client | Smaller community; not evaluated as primary. |
 | **openai-rust2** | 2.0.0 (2026-11-02) | MIT | 9k | OpenAI-compatible endpoints, streaming chat, Responses, images | Tiny adoption. |
 | **openai-protocol** | 4.0.0 (2026-12-17) | Apache-2.0 | 2.6M (transitive via smg) | OpenAI-compatible API protocol definitions and types | Types-only, from an inference gateway project; not a client. |
@@ -347,16 +347,16 @@ Metadata from crates.io API (accessed 2026-12-21) and crate source.
 - **Chat types** have no `reasoning_content` field on `ChatCompletionStreamResponseDelta` (only `content`, `function_call`, `tool_calls`, `role`, `refusal`, `audio`, plus chunk-level `obfuscation`). Serde silently drops unknown fields, so **DeepSeek/Together `reasoning_content` would be lost** unless using `byot` or custom types ([chat_.rs](https://github.com/64bit/async-openai/blob/main/async-openai/src/types/chat/chat_.rs)).
 - **Customization:** `Config` for base URL/headers/query, per-request path/header/query overrides, `byot` for arbitrary request/response types, dynamic dispatch via `Box<dyn Config>`.
 
-### Recommendation: hand-roll the wire layer
+### Recommendation: wrap `rig-core` behind `harutal-llm` (updated 2026-12-21)
 
-For Harutal, **do not take async-openai as the core transport/types dependency**. Build a small wire layer in `harutal-llm` using `reqwest` (or the project's chosen HTTP client) + `serde_json` + a small SSE parser (or `eventsource-stream`), and define Harutal-owned canonical types. Reasons:
+**Update:** this section originally recommended hand-rolling the wire layer. [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md) and [rig-evaluation.md](rig-evaluation.md) supersede that: `rig-core` 0.47.2 covers the wire layer, and `harutal-llm` wraps it behind Harutal's canonical types and a recording HTTP transport. The cautions below remain the reasons for that wrapper boundary. Do not take `async-openai` as the core transport/types dependency. Reasons:
 
 1. **Lossless session log.** Harutal's session log is append-only and must preserve provider items (opaque `encrypted_content`, compaction items, `phase`, `reasoning_content`, unknown fields) for exact replay. Typed crates that drop unknown fields or fail on unknown event variants work against that invariant. Preserve raw JSON alongside canonical projections.
 2. **Provider variance is the norm, not the exception.** DeepSeek returns `reasoning_content` and silently ignores unsupported Responses fields; Together varies field names and usage shape; OpenRouter reduces error codes; Fireworks truncates `max_tokens`. A strict OpenAI-typed client fights all of this.
 3. **Dependency surface.** The project rule is to keep dependencies small and justify them. A thin client over `reqwest` + `serde_json` (with `eventsource-stream` optional) is smaller than async-openai's full feature tree, and avoids pulling Admin/Realtime/Webhook/etc. types. If a type crate is wanted, async-openai's `response-types` / `chat-completion-types` can be studied (or `openai-types` considered) but the wire layer should own its canonical model.
 4. **Capability negotiation and error mapping** are Harutal-specific (see §13) and need custom logic anyway.
 
-Use async-openai as a **reference implementation and schema cross-check** (e.g., dev-dependency tests comparing serialized fixtures), not as the runtime dependency. If the team prefers a crate, async-openai with `byot` + selective features is the only credible option; `genai` pulls in provider sprawl (including Anthropic adapters that violate the license/scope constraint), and `rig-core` is a competing harness.
+Use `async-openai` only as a **reference implementation and schema cross-check** (e.g., dev-dependency tests comparing serialized fixtures), not as the runtime dependency. `rig-core` 0.47.x is the wire-layer crate behind `harutal-llm` (ADR 0010): pin it exactly, wrap its types, record raw traffic through a custom HTTP transport, and never construct or expose its non-OpenAI providers. `genai` is still avoided (provider sprawl, Anthropic adapters). If rig becomes insufficient, publish Harutal's own wire crate as described in ADR 0010.
 
 ---
 
@@ -371,12 +371,14 @@ harutal-core        canonical Message/ContentBlock/ToolSpec/Usage, ModelCapabili
 harutal-llm
   ├─ canonical request/response/stream-event types (lossless: keep raw provider JSON alongside)
   ├─ ProviderClient trait  (send(request) -> stream of canonical events)
-  ├─ ChatCompletionsAdapter  (wire: messages[], tools[].function, response_format, data: [DONE])
-  ├─ ResponsesAdapter        (wire: input items, tools[], text.format, typed SSE events)
+  ├─ ChatCompletionsAdapter  (rig-core Chat wire; messages[], tools[].function, data: [DONE])
+  ├─ ResponsesAdapter        (rig-core Responses wire; input items, tools[], typed SSE events)
   ├─ capability resolver     (preset < /models discovery < user override; provenance)
   ├─ error normalizer        (status + body -> typed ProviderError)
   └─ model discovery         (GET /models; provider-specific enrichment)
 ```
+
+The two adapters wrap `rig-core` (ADR 0010); `harutal-llm` owns the canonical types, recording transport, error mapping, and capability resolver.
 
 - One **canonical request** (model, system/developer instructions, item history, tool specs, structured-output schema, reasoning policy, output cap, modalities, stream flag).
 - Two **wire adapters** implement it. The route picks `ApiProtocol` (`chat_completions` | `responses`), with `auto` resolution: prefer Responses when the capability record says the provider/model supports it and the features needed are available; otherwise Chat Completions. The user can override the protocol per provider/model (architecture already specifies `auto | chat_completions | responses`).
@@ -456,7 +458,7 @@ Extending the capability record already proposed in the model-discovery note:
 ## 14. Concrete recommendations for ADR 0004
 
 1. **Two wire adapters, one canonical model.** Implement `ChatCompletionsAdapter` and `ResponsesAdapter` behind a single provider trait in `harutal-llm`. Canonical request/response/stream types live in `harutal-core`; adapters are the only code that knows wire field names.
-2. **Hand-roll the wire layer.** Use `reqwest` + `serde_json` + a small SSE parser (or `eventsource-stream`); keep raw provider JSON for the session log. Do not depend on async-openai at runtime; use it as a schema reference and fixture oracle. Avoid `genai` (provider sprawl, Anthropic adapters) and `rig-core` (competing harness, MSRV 1.97.1).
+2. **Use `rig-core` 0.47.x as the wire layer behind `harutal-llm` (ADR 0010).** Pin exactly (`=0.47.2`), wrap rig's Chat/Responses model surface, keep canonical types and raw capture in Harutal, and do not use `rig-agent`/`rig-harness`. `async-openai` remains a schema/fixture reference; `genai` is avoided.
 3. **Stateless by default.** Always send projected history; `store: false`; no `previous_response_id`/Conversations in v1. Keep provider-side state and background mode as explicitly configured future options.
 4. **Protocol selection.** Default `auto`: use Responses when the capability record says the route supports it and the request needs Responses-only features (reasoning items/effort beyond Chat limits, strict tool normalization, reasoning summaries, server compaction); otherwise Chat Completions. Expose per-provider/per-model override. Do not blind-fallback on generic 400s.
 5. **Capability negotiation is a first-class record** (preset < `/models` discovery < user override, with provenance) and must cover at least: protocol, statefulness, compaction, reasoning levels/wire mapping/replay requirements, tools (`tool_choice`, parallel, strict), structured outputs (json_object/json_schema per protocol), modalities (url/base64/file_id, audio in/out, video defer), streaming usage, developer-role handling, and error shape.
@@ -508,3 +510,4 @@ Extending the capability record already proposed in the model-discovery note:
 - crates.io metadata via `https://crates.io/api/v1/crates`: [async-openai](https://crates.io/crates/async-openai), [openai-api-rs](https://crates.io/crates/openai-api-rs), [genai](https://crates.io/crates/genai), [rig-core](https://crates.io/crates/rig-core), [openai_dive](https://crates.io/crates/openai_dive), [openai-rust2](https://crates.io/crates/openai-rust2), [openai-protocol](https://crates.io/crates/openai-protocol), [openai-types](https://crates.io/crates/openai-types).
 - async-openai source: [README](https://github.com/64bit/async-openai), [Cargo.toml](https://github.com/64bit/async-openai/blob/main/async-openai/Cargo.toml), [responses_.rs](https://github.com/64bit/async-openai/blob/main/async-openai/src/responses/responses_.rs), [types/responses/stream.rs](https://github.com/64bit/async-openai/blob/main/async-openai/src/types/responses/stream.rs), [types/responses/response.rs](https://github.com/64bit/async-openai/blob/main/async-openai/src/types/responses/response.rs), [client.rs](https://github.com/64bit/async-openai/blob/main/async-openai/src/client.rs), [types/chat/chat_.rs](https://github.com/64bit/async-openai/blob/main/async-openai/src/types/chat/chat_.rs).
 - openai-api-rs source: [README](https://github.com/dongri/openai-api-rs), [Cargo.toml](https://github.com/dongri/openai-api-rs/blob/main/Cargo.toml); genai: [README](https://github.com/jeremychone/rust-genai); rig: [README](https://github.com/0xPlaygrounds/rig).
+- rig-core 0.47.2 evaluation: [rig-evaluation.md](rig-evaluation.md).

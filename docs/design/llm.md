@@ -1,6 +1,6 @@
 # LLM wire layer
 
-Implements [ADR 0004](../adr/0004-openai-wire-protocol.md). Research: [openai-api.md](../research/openai-api.md), [model-discovery-capabilities-settings.md](../research/model-discovery-capabilities-settings.md).
+Implements [ADR 0004](../adr/0004-openai-wire-protocol.md); wire-layer implementation in [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md). Research: [openai-api.md](../research/openai-api.md), [rig-evaluation.md](../research/rig-evaluation.md), [model-discovery-capabilities-settings.md](../research/model-discovery-capabilities-settings.md).
 
 ## Canonical types
 
@@ -38,6 +38,18 @@ pub enum StreamEvent {
 ```
 
 `ProviderItem` is an opaque JSON value tagged with `provider`, `model`, `protocol`, and `prefix_digest`. It stores Responses reasoning items (including `encrypted_content`), assistant `phase`, compaction items, and Chat `reasoning_content`/provider extensions. The canonical `HistoryItem` also carries a `provider_items: Vec<ProviderItem>` field so the adapter can replay them in order.
+
+## Implementation: rig-core boundary
+
+`harutal-llm` uses `rig-core` 0.47.x (pinned exactly; features `reqwest`, `rustls`, `derive`) as the wire implementation behind Harutal's canonical types (ADR 0010). Rig types never leave `harutal-llm`.
+
+- **Client construction.** Build `OpenAIConfig` with the resolved base URL and credential (`with_base_url`), then `client()` or `connect(recording_transport)`. Pick the route explicitly: `client.chat(model)` for Chat Completions, `client.responses(model)` for Responses, or `OpenAIConfig::with_route` when the capability resolver chose one. Construct only OpenAI-shaped clients; never construct or re-export rig's Anthropic, ChatGPT, or Copilot providers.
+- **Request mapping.** Map the canonical request to `CompletionRequest`: `chat_history` (`Message`), `preamble`, `tools: Vec<Arc<ToolDefinition>>` (raw JSON Schema), `tool_choice`, `max_tokens`, `options: GenerationOptions` (reasoning, cache, parallel tool calls, top_p, seed, stop, cache key, `on_unsupported`), and `provider_options`. Set `OpenAiOptions::new().store(false)` on both routes. Pass opaque Responses items through `OpenAiResponsesOptions::input(items)` and reasoning summary/context through the same options object. Use `additional_params` only for explicit user-provided raw parameters.
+- **History and replay.** Harutal projects its append-only log into rig `Message`s; rig's `Origin` and `AssistantContent::Opaque` carry provider/model/response metadata and opaque items. Harutal decides what is replayed and emits invalidation events; rig's `completion::history::adapt` is a reference for same-producer replay, not the authority.
+- **Streaming.** Consume `Model::stream` and map `StreamEvent::{Start, Text, Reasoning, Arguments, End}` to the canonical `StreamEvent`. Log unmodeled payloads as opaque. Dropping the stream cancels the request. The recording transport captures raw SSE frames before decoding; `CompletionResponse.raw` captures the terminal provider document.
+- **Errors.** Map `ProviderError` / `ErrorReport` (`kind`, `retryable`, `code`, `http_status`, `refusal`, `request_id`, `provider_response`, rate-limit `retry_after`) to Harutal's taxonomy. Context-overflow and capability-mismatch classification stays in `harutal-llm`; retry and compaction decisions stay in the agent loop.
+- **Capabilities.** Rig's bundled catalog (`Catalog::facts`, `ModelSpec`) supplies defaults for limits, reasoning options, modalities, interleaved reasoning field, and tool/structured-output support, with provenance. `/models` discovery and user overrides still take precedence. Map `OnUnsupported` to a visible warning/error; never silently drop a user-set option.
+- **Guardrails.** `rig-agent`, `rig-harness`, `rig-ecs`, `rig-rmcp`, and vector-store crates are not dependencies. Rig's providers compile unconditionally (rig#2237); if binary-level exclusion becomes required, publish Harutal's own wire crate (ADR 0010 contingency). Workspace MSRV is 1.97.1.
 
 ## Protocol selection
 

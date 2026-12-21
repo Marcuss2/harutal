@@ -13,7 +13,7 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 5 | Team mode default for a new root session: off or on? RLM depth default? | **Team mode off; RLM depth 2** | Team tools add context; RLM depth 2 matches Prime Agent. Both are GUI-editable. |
 | 6 | Host network tools default: ask or deny? Sandbox network default? | **Host tools ask; worker/shell/stdio MCP off** | Ask is usable; the sandbox still prevents direct exfiltration. |
 | 7 | Web search provider in v1: none, or one configured provider (Brave/Tavily/etc.)? | **None by default; `web.fetch` only** | Avoids adding a search API dependency; users can configure one. |
-| 8 | Model catalog: ship a bundled preset snapshot, or live discovery only? | **Small built-in presets + explicit discovery** | Presets help first run; live discovery can be metered/offline. |
+| 8 | Model catalog: ship a bundled preset snapshot, or live discovery only? | **Small built-in presets (optionally seeded from the rig catalog) + explicit discovery** | Presets help first run; live discovery can be metered/offline. |
 | 9 | Credential fallback when no OS keychain is available: explicit weak file or env-only? | **Env-only by default; weak file only with explicit consent** | Avoids silently storing plaintext secrets on Linux without Secret Service. |
 | 10 | Platform priority and minimum OS: Linux first? Windows 11 24H2+ for MXC? macOS minimum? | **Linux first; Windows 11 24H2+ for full sandbox; macOS best-effort with fail-closed** | Windows/macOS sandboxing is materially harder; be explicit about the boundary. |
 | 11 | Is video input/output in v1? | **Defer** | No GUI framework has first-class video; FFmpeg/libmpv adds weight and codec licensing questions. |
@@ -21,6 +21,7 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 13 | Self-authored skills: default `ask` or auto-approve project skills in trusted workspaces? | **`ask`** | Skills persist into future sessions; review is cheap. |
 | 14 | License review: is bundling `python-build-standalone` (MPL-2.0) acceptable, or should CPython be user-provided / PSF-2.0 built? | **User-provided or PSF-2.0 build first** | MPL-2.0 file-level copyleft needs review against MITNC-1.0 distribution plans. |
 | 15 | Protocol policy: `auto` prefers Responses when supported; stateless only (`store:false`, no `previous_response_id`) in v1? | **Yes** | Responses is recommended for new work and required for some models; stateless keeps Harutal in control of history, privacy, and compaction. |
+| 16 | LLM wire layer: adopt `rig-core` 0.47.x behind `harutal-llm`, or publish our own wire crate? | **Adopt `rig-core` 0.47.x behind `harutal-llm`; own crate is the contingency** | rig covers Responses/Chat, caller-built input, opaque replay, lenient streaming, errors, and a model catalog; caveats: MSRV 1.97.1, all providers compiled incl. Anthropic (rig#2237), fast 0.x churn. |
 
 ## Deferred research / later decisions
 
@@ -44,3 +45,4 @@ These are the decisions that still need the user (or a later eval). Proposed def
 - **Opaque provider items:** retention/export/redaction rules for encrypted reasoning, compaction items, and `reasoning_content`; how long to keep invalidated items after a model-family switch.
 - **Provider-side state/compaction:** whether `store:true`/`previous_response_id`/Conversations or `/responses/compact` should ever be offered as an opt-in, given retention and portability tradeoffs.
 - **Provider OAuth/device flows** beyond API keys, if a gateway requires them.
+- **rig-core lifecycle:** exact-version upgrade cadence, binary-level exclusion of rig's non-OpenAI providers (rig#2237), and the trigger for publishing Harutal's own wire crate (ADR 0010).

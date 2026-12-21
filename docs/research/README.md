@@ -12,6 +12,7 @@ Each note is source-cited, dated 2026-12-21, and ends with open questions. Prima
 | [rlm-teams-compaction.md](rlm-teams-compaction.md) | How should RLM, teammates, and compaction work? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
 | [model-discovery-capabilities-settings.md](model-discovery-capabilities-settings.md) | How should models be discovered and every capability overridden? | [ADR 0004](../adr/0004-openai-wire-protocol.md), [ADR 0005](../adr/0005-config-and-home-layout.md) |
 | [security-sandboxing.md](security-sandboxing.md) | What is the threat model, permission model, and sandbox design? | [ADR 0008](../adr/0008-security-and-sandboxing.md) |
+| [rig-evaluation.md](rig-evaluation.md) | Is `rig-core` sufficient as the LLM wire layer, or should we publish our own? | [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md) |
 
 ## Additional research points
 
@@ -28,7 +29,8 @@ The user asked for additional research points beyond the initial list. These wer
 - **Web search providers**: optional; provider selection is an open question.
 - **Model catalog**: bundled presets vs. live discovery; staleness and provenance.
 - **Cross-platform sandbox maturity**: Windows MXC, macOS sandbox-exec deprecation, Linux user namespaces/AppArmor.
-- **License compatibility**: MITNC-1.0 and third-party dependencies (e.g., python-build-standalone MPL-2.0, Slint royalty-free terms).
+- **License compatibility**: MITNC-1.0 and third-party dependencies (e.g., python-build-standalone MPL-2.0, Slint royalty-free terms, rig-core MIT).
+- **LLM wire crate lifecycle**: rig-core pinning/upgrades, binary-level exclusion of its non-OpenAI providers (rig#2237), and the trigger for publishing Harutal's own wire crate — see [rig-evaluation.md](rig-evaluation.md).
 - **Interoperability**: A2A vocabulary for future export, .agents skill sharing, AGENTS.md, MCP.
 
 ## Method

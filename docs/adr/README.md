@@ -13,5 +13,6 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Proposed |
 | [0008](0008-security-and-sandboxing.md) | Security, permissions, and sandboxing | Proposed |
 | [0009](0009-no-headless-mode.md) | Headless mode dropped in favor of `pi` | Accepted |
+| [0010](0010-rig-as-llm-wire-layer.md) | `rig-core` as the LLM wire layer behind `harutal-llm` | Accepted |
 
 Use [TEMPLATE.md](TEMPLATE.md) for new records.

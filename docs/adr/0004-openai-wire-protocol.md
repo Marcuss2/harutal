@@ -1,9 +1,10 @@
 # ADR-0004: OpenAI Chat Completions and Responses layer
 
-- **Status:** Proposed
+- **Status:** Proposed (wire-layer implementation superseded in part by [ADR 0010](0010-rig-as-llm-wire-layer.md))
 - **Date:** 2026-12-21
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
+- **Amended by:** [ADR 0010](0010-rig-as-llm-wire-layer.md) — uses `rig-core` behind `harutal-llm` instead of a hand-rolled wire layer
 
 ## Context
 
@@ -12,7 +13,7 @@ Harutal supports only OpenAI-compatible Chat Completions and Responses APIs. The
 ## Decision
 
 - **One canonical model, two wire adapters.** `harutal-core` owns canonical messages, content blocks, tool specs, usage, capabilities, and stream events. `harutal-llm` implements `ChatCompletionsAdapter` and `ResponsesAdapter` behind one provider trait. Adapters are the only code that knows wire field names.
-- **Hand-roll the wire layer.** Use `reqwest` 0.13 with rustls, `serde_json`, and a small in-house SSE parser. Keep raw provider JSON in the session log. Do not depend on `async-openai` at runtime (its typed event stream errors on unknown provider events and its Chat types drop `reasoning_content`); use it only as a schema/fixture reference. Avoid `genai` and `rig-core` (provider sprawl/Anthropic adapters or overlapping scope).
+- **Wire layer: `rig-core` behind `harutal-llm` ([ADR 0010](0010-rig-as-llm-wire-layer.md)).** `harutal-llm` wraps `rig-core` 0.47.x pinned exactly, using only its OpenAI-compatible Chat/Responses model surface, and keeps the canonical types and raw capture in Harutal's hands via a recording HTTP transport. `harutal-core` and `harutal-agent` never see rig types. Do not depend on `async-openai` at runtime (its typed event stream errors on unknown provider events and its Chat types drop `reasoning_content`); use it only as a schema/fixture reference. Do not use `rig-agent`, `rig-harness`, or `rig-ecs`. Do not add `genai` (provider sprawl and Anthropic adapters).
 - **Protocol selection.** Default `auto`: prefer **Responses** when the route/model capability record says it is supported (OpenAI preset; models that require Responses for tool calling), otherwise **Chat Completions**. Expose per-provider and per-model overrides. Do not blind-fallback on generic 400s; only fall back from Responses to Chat when the provider advertises Chat only, the user configured it, or a structured "unsupported endpoint/parameter" error occurs and the request is losslessly expressible in Chat (no reasoning items, hosted tools, or state). Record the fallback as evidence.
 - **Stateless by default.** Harutal owns conversation state: send the projected history every request, set `store: false` on Responses, and do not use `previous_response_id` or Conversations in v1. Provider-side state, background mode, and provider compaction are explicitly configured future options.
 - **Opaque provider items.** Store Responses reasoning items (including `encrypted_content`), assistant `phase`, compaction items, and Chat `reasoning_content` as opaque records tagged with provider, model, protocol, and prefix digest. Replay them verbatim in order when the same provider/model/prefix continues. On model-family/protocol switch or history edit (compaction/pruning/instruction change), drop or invalidate them and emit a new event shadowing the old one; never mutate historical events.
@@ -32,7 +33,7 @@ Harutal supports only OpenAI-compatible Chat Completions and Responses APIs. The
 - Provider quirks are isolated in adapters and capability wire mappings; the agent loop sees one canonical event stream.
 - Harutal is portable across Chat-only gateways and Responses-capable providers; switching providers may drop opaque reasoning items and is logged.
 - The session log stores raw provider JSON and opaque items; export/redaction must treat them as sensitive user-derived data.
-- The wire layer has no dependency on a fast-moving SDK; more code is ours to test, but fixture tests and raw capture make it debuggable.
+- The wire layer pins a fast-moving 0.x crate (`rig-core`) behind `harutal-llm`; rig upgrades are explicit work with fixture tests, and its unconditional provider modules (including Anthropic) are never constructed or exposed (rig#2237).
 - Hosted OpenAI tools are intentionally unavailable; MCP and host tools go through code mode and Harutal's policy.
 
 ## Alternatives considered
@@ -40,7 +41,9 @@ Harutal supports only OpenAI-compatible Chat Completions and Responses APIs. The
 | Alternative | Why not chosen |
 |---|---|
 | `async-openai` at runtime | Typed stream errors on unknown provider events; drops `reasoning_content`; provider variance is high. |
-| `genai` / `rig-core` | Provider sprawl or overlapping harness scope; some include Anthropic adapters (license/scope conflict). |
+| `genai` | Provider sprawl including Anthropic adapters (license/scope conflict). |
+| Hand-rolled wire layer | Replaced by ADR 0010: `rig-core` already covers lenient decoding, replay, errors, and the model catalog; keeping our own duplicates the most provider-variance-prone code. |
+| `rig-agent` / `rig-harness` | Overlap Harutal's agent loop, policy, sessions, and UI; only `rig-core` is used. |
 | Responses only | Many OpenAI-compatible gateways are Chat-only; newer models may require Responses, so both are needed. |
 | Chat Completions only | Responses is recommended for new work; reasoning items/effort, hosted features, and newer model tool calling require it. |
 | Stateful `previous_response_id` | Provider retention (30-day default), portability, compaction control, and privacy; Harutal owns state. |
@@ -56,3 +59,5 @@ Harutal supports only OpenAI-compatible Chat Completions and Responses APIs. The
 - [Streaming API responses](https://developers.openai.com/api/docs/guides/streaming-responses) — accessed 2026-12-21
 - [Conversation state](https://developers.openai.com/api/docs/guides/conversation-state) — accessed 2026-12-21
 - [Model discovery research](../research/model-discovery-capabilities-settings.md)
+- [rig evaluation research](../research/rig-evaluation.md) — accessed 2026-12-21
+- [ADR 0010: rig-core as the LLM wire layer](0010-rig-as-llm-wire-layer.md)

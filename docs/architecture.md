@@ -45,7 +45,7 @@ Harutal is a single desktop process. It does not run a web server or expose a ne
 | `harutal-config` | Typed config, defaults, precedence, validation, migrations, credential references, format-preserving writes | Secret storage, skill parsing |
 | `harutal-store` | Session JSONL framing, projections, crash recovery, attachments, rebuildable search index | Agent logic, model calls |
 | `harutal-skills` | Skill discovery/validation, `AGENTS.md` chain, file watching, skill rendering | Tool execution |
-| `harutal-llm` | Provider trait, Chat Completions and Responses clients, streaming normalization, model discovery, retries | Session history, policy |
+| `harutal-llm` | Provider trait, `rig-core` boundary, Chat Completions and Responses clients, streaming normalization, model discovery, retries | Session history, policy |
 | `harutal-runtime` | Code runtime trait, SDK generation, worker lifecycle, IPC protocol, limits, sandbox launch | Tool implementations, approvals |
 | `harutal-mcp` | MCP client lifecycle, transports, tool/resource discovery, reconnection, descriptors | Policy, credential storage |
 | `harutal-agent` | Session actor, agent loop, tool pipeline, policy, named agents, RLM, teammates, compaction | Wire protocols, UI rendering |
@@ -123,7 +123,7 @@ See [design/tools.md](design/tools.md).
 - **Chat Completions** — `/chat/completions`, SSE chunks, `tools`/`tool_calls`.
 - **Responses** — `/responses`, typed SSE events, `function` tools, reasoning items.
 
-Both are driven statelessly: Harutal sends the projected history and does not depend on provider-side conversation state. The provider route chooses a protocol (`auto`, `chat_completions`, `responses`); `auto` prefers Responses when the route/model supports it and falls back to Chat Completions for Chat-only gateways or explicit user choice. Responses-only models (newer OpenAI models that require it for tool calling) route to Responses. The wire layer is hand-rolled (`reqwest` + `serde_json` + a small SSE parser) with one canonical event stream; only function tools are exposed, and OpenAI-hosted tools are disabled because they bypass Harutal's policy. **ADR 0004** ([0004](adr/0004-openai-wire-protocol.md)).
+Both are driven statelessly: Harutal sends the projected history and does not depend on provider-side conversation state. The provider route chooses a protocol (`auto`, `chat_completions`, `responses`); `auto` prefers Responses when the route/model supports it and falls back to Chat Completions for Chat-only gateways or explicit user choice. Responses-only models (newer OpenAI models that require it for tool calling) route to Responses. The wire layer wraps `rig-core` behind `harutal-llm`'s canonical event stream, with raw traffic recorded through a custom HTTP transport; only function tools are exposed, and OpenAI-hosted tools are disabled because they bypass Harutal's policy. **ADR 0004** ([0004](adr/0004-openai-wire-protocol.md)), **ADR 0010** ([0010](adr/0010-rig-as-llm-wire-layer.md)).
 
 The normalized stream event set is: text delta, reasoning delta, tool-call start/arguments/end, item done, usage, finish reason, incomplete/failed, and error. Raw provider JSON is retained for the session log. Provider-specific fields (for example Responses reasoning items with `encrypted_content`, assistant `phase`, or Chat `reasoning_content`) are stored as opaque records tagged with provider/model/protocol/prefix and replayed in order; they are invalidated on model-family/protocol switch or history edit.
 

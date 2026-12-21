@@ -7,8 +7,9 @@ version = "0.0.0"
 edition = "2024"
 license-file = "LICENSE"
 repository = "https://github.com/Marcuss2/harutal"
-rust-version = "1.88"
+rust-version = "1.97.1"
 
 [workspace.dependencies]
 # Shared dependencies are added only when the owning ADR is accepted.
 # Keep this table small and intentional.
+rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest", "rustls", "derive"] }

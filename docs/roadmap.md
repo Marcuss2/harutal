@@ -16,7 +16,8 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - `harutal-config`: schema, defaults, TOML load/merge/validate, `toml_edit` writes, migrations, provenance.
 - `harutal-store`: JSONL framing, crash recovery, projections, blobs.
 - `harutal-skills`: Agent Skills discovery/validation, AGENTS.md chain, watcher, staging.
-- `harutal-llm`: provider trait, model capability merge, one wire protocol (Chat Completions or Responses), streaming normalization, model discovery.
+- `harutal-llm`: provider trait, `rig-core` 0.47.x boundary, model capability merge, one wire protocol (Chat Completions or Responses), streaming normalization, recording HTTP transport, model discovery.
+- `rig-core` integration spike: wrap `OpenAIConfig` / `CompletionRequest` / stream events, record raw SSE through a custom transport, pin the exact version, and map `ErrorReport` to Harutal's taxonomy.
 - `harutal-runtime`: `CodeRuntime` trait, SDK generator, Monty worker integration, limits/cancellation.
 - `harutal-mcp`: `rmcp` wrapper, server supervisor skeleton, descriptor types.
 
@@ -27,7 +28,7 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 **Goal:** a user can open the GUI, configure a provider, send a message, and watch an agent run Python against files.
 
 - egui shell: workspace/session sidebar, conversation, composer, streaming text, approval card, settings.
-- Provider setup: base URL, API key (keychain), model discovery, capability editor, one protocol working end-to-end.
+- Provider setup: base URL, API key (keychain), model discovery, capability editor, rig-core Chat/Responses route working end-to-end.
 - Agent loop: turn/step, `run_code` only, Monty runtime with fs tools (read/write/edit/list/glob/grep), session log, cancel.
 - Permission engine v1: `read-only`/`workspace-write`/`danger-full-access`, ask/deny/allow, path policy.
 - Session persistence and crash recovery; basic export.
