@@ -1,0 +1,14 @@
+# Design specifications
+
+Concrete behavior and schemas. If a behavior is not specified here (or in an accepted ADR), it is not ready to implement.
+
+| Spec | Covers |
+|---|---|
+| [sessions.md](sessions.md) | Event envelope, event types, append-only log, projections, compaction shadowing, recovery |
+| [tools.md](tools.md) | Tool descriptors, generated SDK, code-mode bindings, limits, policy, built-in tools |
+| [llm.md](llm.md) | Canonical LLM types, Chat Completions/Responses adapters, streaming, replay, discovery |
+| [skills-and-config.md](skills-and-config.md) | `~/.harutal`, config schema, precedence, credentials, skills, `AGENTS.md` |
+| [agent-runtime.md](agent-runtime.md) | Agent loop, named agents, RLM, teammates, task board, compaction |
+| [mcp.md](mcp.md) | MCP transports, lifecycle, tool projection, security |
+| [gui.md](gui.md) | Views, settings forms, approvals, streaming, accessibility |
+| [security.md](security.md) | Threat model, permission modes, sandbox, secrets, audit |

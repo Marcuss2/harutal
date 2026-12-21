@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Local runtime data (never commit credentials, sessions, or caches)
+.harutal/
+*.local.toml
+.env
+.env.*
+
+# Local test/output artifacts
+/tmp/
+/out/

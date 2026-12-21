@@ -1,0 +1,38 @@
+# Research index
+
+Each note is source-cited, dated 2026-12-21, and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
+
+| Note | Question | Decision |
+|---|---|---|
+| [rust-gui-frameworks.md](rust-gui-frameworks.md) | Which native Rust GUI framework fits a streaming agent harness? | [ADR 0002](../adr/0002-gui-framework.md) |
+| [code-mode-runtime.md](code-mode-runtime.md) | Python or JavaScript, and which Rust-hosted runtime? | [ADR 0003](../adr/0003-code-mode-runtime.md) |
+| [openai-api.md](openai-api.md) | How should Harutal speak Chat Completions and Responses? | [ADR 0004](../adr/0004-openai-wire-protocol.md) |
+| [skills-agents-config.md](skills-agents-config.md) | What is the skill format, home layout, config precedence, and trust model? | [ADR 0005](../adr/0005-config-and-home-layout.md) |
+| [mcp-integration.md](mcp-integration.md) | How should MCP be integrated and projected into code mode? | [ADR 0006](../adr/0006-mcp-and-code-mode.md) |
+| [rlm-teams-compaction.md](rlm-teams-compaction.md) | How should RLM, teammates, and compaction work? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
+| [model-discovery-capabilities-settings.md](model-discovery-capabilities-settings.md) | How should models be discovered and every capability overridden? | [ADR 0004](../adr/0004-openai-wire-protocol.md), [ADR 0005](../adr/0005-config-and-home-layout.md) |
+| [security-sandboxing.md](security-sandboxing.md) | What is the threat model, permission model, and sandbox design? | [ADR 0008](../adr/0008-security-and-sandboxing.md) |
+
+## Additional research points
+
+The user asked for additional research points beyond the initial list. These were identified during the work and are tracked in [roadmap.md](../roadmap.md) and [open-questions.md](../open-questions.md):
+
+- **Token counting and cost accounting**: provider usage anchors vs. heuristics, context-window budgeting, cache-hit economics, per-tree cost rollups.
+- **Packaging and distribution**: per-platform runtime bundles (Monty worker, optional CPython), code signing/notarization, auto-update, installer size, crash reporting.
+- **Testing strategy**: deterministic recorded-LLM fixtures, replay tests, sandbox escape/canary tests, GUI snapshot tests.
+- **Accessibility and i18n**: screen readers on Linux AT-SPI, CJK/IME matrix, keyboard-first navigation.
+- **Data lifecycle**: session export/import, backups, retention, rebuildable indexes, search.
+- **Self-improving/continual harness**: self-authored skills, persistent goals, schedules, memory — only the skill-authoring part is in v1 scope; the rest is future research.
+- **Extension model**: MCP + skills + named agents cover extensibility for v1; a plugin API is deferred.
+- **Provider compatibility probes**: optional active capability probing and safe mismatch handling.
+- **Web search providers**: optional; provider selection is an open question.
+- **Model catalog**: bundled presets vs. live discovery; staleness and provenance.
+- **Cross-platform sandbox maturity**: Windows MXC, macOS sandbox-exec deprecation, Linux user namespaces/AppArmor.
+- **License compatibility**: MITNC-1.0 and third-party dependencies (e.g., python-build-standalone MPL-2.0, Slint royalty-free terms).
+- **Interoperability**: A2A vocabulary for future export, .agents skill sharing, AGENTS.md, MCP.
+
+## Method
+
+- Each note records its accessed date and source links.
+- Local DeepSeek Harness 0.2.2-rc.5 packages under `/usr/lib/node_modules/@deepseek-ai/dsh` were inspected as a reference implementation, not as a mandate.
+- Conclusions are recommendations; unresolved product choices are in [open-questions.md](../open-questions.md).

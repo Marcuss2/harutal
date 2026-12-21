@@ -1,0 +1,46 @@
+# Open questions
+
+These are the decisions that still need the user (or a later eval). Proposed defaults are in the ADRs; "recommended" is the maintainers' current choice, not a silent decision.
+
+## Decisions needed before or during Phase 2
+
+| # | Question | Recommended | Why it matters |
+|---|---|---|---|
+| 1 | GUI framework: egui/eframe 0.38 or GPUI 0.3? | **egui** with GPUI as fallback | egui has the lowest risk, AccessKit, IME/CJK work, and headless tests; GPUI has better native text/editor polish but is pre-1.0. |
+| 2 | Code-mode language/runtime: Python/Monty default, CPython fallback, QuickJS optional? | **Yes** | Monty is fast and a language-level sandbox; CPython covers full stdlib/packages; JS is optional. |
+| 3 | Should the code runtime be persistent per agent or fresh per call? | **Persistent per agent** (idle-evicted), fresh per call as an option | Persistent enables context-as-variable RLM; fresh is the safest for one-shot untrusted work. |
+| 4 | Support trust-gated project `.harutal/` (config, agents, MCP, skills) or only user `~/.harutal` + project `.agents/skills`? | **Trust-gated project `.harutal/`** | Team-shareable agents/MCP; never loads from a cloned repo until trusted. |
+| 5 | Team mode default for a new root session: off or on? RLM depth default? | **Team mode off; RLM depth 2** | Team tools add context; RLM depth 2 matches Prime Agent. Both are GUI-editable. |
+| 6 | Host network tools default: ask or deny? Sandbox network default? | **Host tools ask; worker/shell/stdio MCP off** | Ask is usable; the sandbox still prevents direct exfiltration. |
+| 7 | Web search provider in v1: none, or one configured provider (Brave/Tavily/etc.)? | **None by default; `web.fetch` only** | Avoids adding a search API dependency; users can configure one. |
+| 8 | Model catalog: ship a bundled preset snapshot, or live discovery only? | **Small built-in presets + explicit discovery** | Presets help first run; live discovery can be metered/offline. |
+| 9 | Credential fallback when no OS keychain is available: explicit weak file or env-only? | **Env-only by default; weak file only with explicit consent** | Avoids silently storing plaintext secrets on Linux without Secret Service. |
+| 10 | Platform priority and minimum OS: Linux first? Windows 11 24H2+ for MXC? macOS minimum? | **Linux first; Windows 11 24H2+ for full sandbox; macOS best-effort with fail-closed** | Windows/macOS sandboxing is materially harder; be explicit about the boundary. |
+| 11 | Is video input/output in v1? | **Defer** | No GUI framework has first-class video; FFmpeg/libmpv adds weight and codec licensing questions. |
+| 12 | Telemetry and update checks: off by default? | **Telemetry off; update check opt-in** | Privacy and local-first defaults. |
+| 13 | Self-authored skills: default `ask` or auto-approve project skills in trusted workspaces? | **`ask`** | Skills persist into future sessions; review is cheap. |
+| 14 | License review: is bundling `python-build-standalone` (MPL-2.0) acceptable, or should CPython be user-provided / PSF-2.0 built? | **User-provided or PSF-2.0 build first** | MPL-2.0 file-level copyleft needs review against MITNC-1.0 distribution plans. |
+| 15 | Protocol policy: `auto` prefers Responses when supported; stateless only (`store:false`, no `previous_response_id`) in v1? | **Yes** | Responses is recommended for new work and required for some models; stateless keeps Harutal in control of history, privacy, and compaction. |
+
+## Deferred research / later decisions
+
+- **Token accounting accuracy:** provider usage anchors vs. heuristics for CJK/JSON; cost/cache economics; per-tree rollups.
+- **Monty maturity:** pin version, track issues, measure unsupported-feature failure rate vs. CPython; run Python-vs-JS code-mode evals.
+- **Windows sandbox:** MXC availability, legacy elevated helper, WSL2/VM fallback, minimum build.
+- **macOS deprecation:** fallback if `sandbox-exec` is removed; signed App Sandbox helper vs. VM.
+- **Linux user namespaces:** require them and document Ubuntu AppArmor profile, or offer Landlock fallback.
+- **Network proxy:** embedded HTTP/SOCKS5 proxy, TLS interception/credential masking, certificate handling.
+- **Audit:** separate hash-chained stream vs. session log; retention; support-bundle export.
+- **Supply chain strength:** `cargo deny`/`audit` + SBOM first; `cargo vet` and signed provenance later.
+- **MCP trust model:** server-level trust vs. per-tool grants; how definition changes are surfaced; MCP Tasks/elicitation scope.
+- **Monorepo skills:** ancestor scanning default and bounds; flat `<name>.md` compatibility; `CLAUDE.md` fallback; AGENTS.md watcher.
+- **Config versioning:** per-file version vs. one shared schema version; frontmatter aliases (`when_to_use` vs. `whenToUse`).
+- **Self-authored approval ledger:** per-machine vs. exportable; auto-approval policy.
+- **Agent/team semantics:** child sandbox inheritance (recommend inherit/narrow), task lease TTL, wake-on-assignment opt-in.
+- **Continual harness:** persistent goals, schedules, heartbeats, memory, rollback — future research; not v1.
+- **Extension model:** plugin API vs. MCP/skills/agents only; A2A export/interop.
+- **GUI:** binary/RSS budgets, Linux AT-SPI coverage, GPUI switch trigger, terminal/diff/PDF components.
+- **Model probing:** opt-in active capability tests; when to run them; cache identity.
+- **Opaque provider items:** retention/export/redaction rules for encrypted reasoning, compaction items, and `reasoning_content`; how long to keep invalidated items after a model-family switch.
+- **Provider-side state/compaction:** whether `store:true`/`previous_response_id`/Conversations or `/responses/compact` should ever be offered as an opt-in, given retention and portability tradeoffs.
+- **Provider OAuth/device flows** beyond API keys, if a gateway requires them.

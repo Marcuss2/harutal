@@ -1,0 +1,245 @@
+# Architecture
+
+This document describes the shape of Harutal before implementation. Decisions are recorded in [docs/adr](adr/README.md); choices that still need the user are tracked in [docs/open-questions.md](open-questions.md).
+
+## System context
+
+```text
+┌──────────────────────────── Harutal desktop process ────────────────────────────┐
+│                                                                                 │
+│  GUI thread(s)  ──commands──▶  Session actors / Agent runtime  ──▶  LLM client   │
+│       ▲                               │                            │             │
+│       └─────────events────────────────┤                            ▼             │
+│                                       ├──▶  Tool pipeline ──▶  policy/approval   │
+│                                       │          │                               │
+│                                       │          ▼                               │
+│                                       │     Code runtime worker (child process)  │
+│                                       │          │  bindings over control channel │
+│                                       │          └───────────────────────────────┤
+│                                       ├──▶  MCP manager ──▶ MCP server processes │
+│                                       │                     or Streamable HTTP  │
+│                                       └──▶  Session store (JSONL + search index) │
+└─────────────────────────────────────────────────────────────────────────────────┘
+        │                                       │
+        ▼                                       ▼
+  ~/.harutal/ (config, skills, sessions)    OpenAI-compatible provider
+  project/ (AGENTS.md, .agents/skills,      MCP servers (stdio / HTTP)
+            trusted .harutal/)
+```
+
+Harutal is a single desktop process. It does not run a web server or expose a network API for its own UI. The GUI and the core communicate in-process through typed commands and events. The only child processes are the code runtime worker and stdio MCP servers.
+
+## Design rules
+
+1. **The event log is the authority.** The GUI, model history, search index, and agent tree are projections.
+2. **The host process owns trust.** Credentials, policy decisions, and session writes live in the host. The code runtime and MCP servers are untrusted peers.
+3. **One tool surface.** Host tools and MCP tools are functions in the generated SDK. The model sees one top-level tool, `run_code`.
+4. **Settings are data.** Every user-facing setting is described by the config schema and rendered from it. Code does not keep a second list of settings.
+5. **Bound everything.** Every request, program, tool call, agent, and message has a limit and a cancellation path.
+
+## Crates and ownership
+
+| Crate | Owns | Does not own |
+|---|---|---|
+| `harutal-core` | IDs, messages, content blocks, session events, tool schemas, capability records, permission types, errors | I/O, policy, UI |
+| `harutal-config` | Typed config, defaults, precedence, validation, migrations, credential references, format-preserving writes | Secret storage, skill parsing |
+| `harutal-store` | Session JSONL framing, projections, crash recovery, attachments, rebuildable search index | Agent logic, model calls |
+| `harutal-skills` | Skill discovery/validation, `AGENTS.md` chain, file watching, skill rendering | Tool execution |
+| `harutal-llm` | Provider trait, Chat Completions and Responses clients, streaming normalization, model discovery, retries | Session history, policy |
+| `harutal-runtime` | Code runtime trait, SDK generation, worker lifecycle, IPC protocol, limits, sandbox launch | Tool implementations, approvals |
+| `harutal-mcp` | MCP client lifecycle, transports, tool/resource discovery, reconnection, descriptors | Policy, credential storage |
+| `harutal-agent` | Session actor, agent loop, tool pipeline, policy, named agents, RLM, teammates, compaction | Wire protocols, UI rendering |
+| `harutal-app` | Native GUI, view models, settings forms, approval UI, command dispatch | Domain logic, persistence |
+
+Dependency direction is acyclic: `core` at the bottom, `app` at the top, and `agent` orchestrating the middle crates. See [agent-handbook.md](agent-handbook.md#dependency-direction).
+
+## Session event flow
+
+A **turn** opens when the session accepts input and closes when no more work is owed. A **step** is one model request plus the program it produces.
+
+```text
+user sends message
+  → append user/message, turn/start
+  → compaction check (reminder, model-driven compact, or fallback)
+  → build request: agent prompt + AGENTS.md + skills catalog + SDK + projected history
+  → append request/header (model, agent, capabilities)
+  → stream model response (assistant/message with a run_code call)
+  → append tool/call (run_code)
+  → launch code runtime worker with generated bindings
+      → nested binding call: policy → approval? → tool → tool/result
+      → worker returns value/logs/error
+  → append tool/result, program/end
+  → if the model has more work: next step
+  → else: turn/end
+```
+
+Streaming text, reasoning deltas, and program output are live UI events. Durable facts are appended once at their boundary (completed message, completed call, completed result). The UI can show in-flight progress without writing a partial event for every token.
+
+### Event categories
+
+| Category | Examples |
+|---|---|
+| Session | `session/created`, `session/title`, `session/model-selected`, `session/agent-selected` |
+| Turn | `turn/start`, `turn/end` |
+| Message | `user/message`, `assistant/message`, `system/message`, `runtime/reminder`, `compaction/summary` |
+| Request | `request/header`, `request/context` |
+| Tool | `tool/call`, `tool/result`, `approval/requested`, `approval/decided` |
+| Program | `program/start`, `program/output`, `program/end` |
+| Compaction | `compaction/reminder`, `compaction/start`, `compaction/prune`, `compaction/end` |
+| Team | `team/member`, `team/message`, `team/task` |
+| Diagnostic | `error`, `warning`, `usage` |
+
+Exact shapes and replay rules are in [design/sessions.md](design/sessions.md).
+
+## Agent loop
+
+The session actor owns one live agent run. It serializes commands (send, cancel, change model, approve), builds requests from the projection, and executes tool calls through the pipeline.
+
+- **Model request.** The LLM client receives a stateless history (Harutal owns conversation state), the agent's system prompt, a compact skill catalog, and the generated SDK for the active tool set. The only function tool advertised to the provider is `run_code`.
+- **Program execution.** A model `run_code` call starts a worker, runs the program with host bindings, and returns a lossless JSON value, captured logs, or a structured error. Nested calls are logged with the parent program id.
+- **Continuation.** After a program result, the loop appends the result and starts the next step. It stops when the model answers without a call, a limit is reached, or the user cancels.
+- **Parallelism.** Nested tool calls may run concurrently when their tools declare parallel safety, up to a configurable cap. Top-level programs run serially per session.
+
+See [design/agent-runtime.md](design/agent-runtime.md).
+
+## Code mode
+
+The runtime is a language-agnostic seam: a program, named async bindings, a deadline, output/memory limits, and a sandbox policy. The runtime knows nothing about tools or policy; it sends binding calls to the host and returns results.
+
+- **Language and runtime.** Python is the default; Pydantic Monty is the default runtime (language-level sandbox, crash-isolated worker), with a CPython subprocess fallback for full Python and optional QuickJS for JavaScript. See [ADR 0003](adr/0003-code-mode-runtime.md).
+- **SDK.** The host generates typed declarations from tool schemas for the active language. The SDK is the model's source of truth for names, arguments, required fields, and result shapes; native tool schemas are not sent for host tools.
+- **Bindings.** Every binding call carries a call id, tool name, and JSON arguments. The host applies policy, approval, timeouts, logging, and result normalization before returning.
+- **Worker isolation.** The worker runs in a child process under the configured sandbox. User stdout/stderr are captured as logs; Monty uses its `TurnEvent` suspend/resume protocol, and CPython/QuickJS use a dedicated control channel so program output cannot corrupt it.
+- **State.** A persistent worker per agent is the default so variables and RLM context survive across steps; it is discarded on cancellation, sandbox change, tool-set change, worker failure, or session end. A per-call fresh worker is an option.
+- **Limits.** Wall-clock deadline (including nested tool waits), output bytes, heap/address-space limit, tool-call count, parallel-call cap, and message size. Cancellation kills the process tree and settles active bindings as cancelled.
+- **Attachments.** A tool may return an attachment reference (image, file). The host decides whether to surface it to the model based on the model's capability record and the session's attachment policy.
+
+See [design/tools.md](design/tools.md).
+
+## LLM layer
+
+`harutal-llm` exposes one normalized interface over two wire protocols:
+
+- **Chat Completions** — `/chat/completions`, SSE chunks, `tools`/`tool_calls`.
+- **Responses** — `/responses`, typed SSE events, `function` tools, reasoning items.
+
+Both are driven statelessly: Harutal sends the projected history and does not depend on provider-side conversation state. The provider route chooses a protocol (`auto`, `chat_completions`, `responses`); `auto` prefers Responses when the route/model supports it and falls back to Chat Completions for Chat-only gateways or explicit user choice. Responses-only models (newer OpenAI models that require it for tool calling) route to Responses. The wire layer is hand-rolled (`reqwest` + `serde_json` + a small SSE parser) with one canonical event stream; only function tools are exposed, and OpenAI-hosted tools are disabled because they bypass Harutal's policy. **ADR 0004** ([0004](adr/0004-openai-wire-protocol.md)).
+
+The normalized stream event set is: text delta, reasoning delta, tool-call start/arguments/end, item done, usage, finish reason, incomplete/failed, and error. Raw provider JSON is retained for the session log. Provider-specific fields (for example Responses reasoning items with `encrypted_content`, assistant `phase`, or Chat `reasoning_content`) are stored as opaque records tagged with provider/model/protocol/prefix and replayed in order; they are invalidated on model-family/protocol switch or history edit.
+
+### Model capabilities
+
+A model record is a merge of built-in preset, discovered metadata, and user override:
+
+```text
+built-in preset  <  provider /models discovery  <  user override in config
+```
+
+Fields: context window, max output tokens, API protocol, reasoning support and levels, input/output modalities, tool calling, structured outputs, tokenizer/estimation, and provider compatibility switches. Provenance is stored with each resolved value so the GUI can show where it came from. See [ADR 0004](adr/0004-openai-wire-protocol.md) and [ADR 0005](adr/0005-config-and-home-layout.md).
+
+## Skills and instructions
+
+- **Skills** are discovered from project `.agents/skills` and user roots (`~/.harutal/skills`, `~/.agents/skills`, bundled skills), with deterministic precedence. Discovery reads frontmatter only; the body loads on demand through a skill tool. Changes are watched and republished as a catalog update.
+- **`AGENTS.md`** is loaded as a chain from the user home and the project root down to the working directory. It is injected as durable context with a byte budget; deeper files become relevant when the working directory or file operations reach them.
+- **Self-authored skills** are a supported workflow, not an automatic trust grant. Model-created skills are validated, written under an approved root, attributed, and visible in the GUI; the system prompt encourages writing one when a reusable procedure was discovered.
+
+See [design/skills-and-config.md](design/skills-and-config.md).
+
+## MCP
+
+The MCP manager owns connections and discovery. Each server is configured with a transport (stdio or Streamable HTTP), auth, timeout, reconnect policy, and tool allow/deny rules. The protocol baseline is the stateless `2026-07-28` revision with dual-era fallback to `2025-11-25`; the official `rmcp` crate is the client implementation behind `harutal-mcp`'s own types. Discovered tools become descriptors with canonical names `mcp__<server>__<tool>`.
+
+- **Hybrid projection.** The generic broker (`mcp.servers/search/describe/call`) is the authority and always works; typed stubs and an index are advisory ergonomics. The host re-validates and re-authorizes every call against the live descriptor.
+- Server instructions, tool descriptions, schemas, and annotations are **untrusted external text**. They are available to the model as data, never as system instructions. Annotations never auto-approve; a changed tool definition requires re-approval.
+- Large catalogs are disclosed lazily: list server summaries, search tools, fetch one schema, then call. Server instructions are not injected into the system prompt.
+- stdio servers do not inherit the host environment; only configured values and credential references are passed. The code runtime has no network; it talks only to the host broker.
+- Sampling, Roots, Logging, and Dynamic Client Registration are not implemented (deprecated in the target revision). Form/URL elicitation and resources/prompts are supported through host-mediated UI; URL elicitation opens the system browser.
+
+See [design/mcp.md](design/mcp.md).
+
+## Named agents, RLM, and teammates
+
+- **Agent definition.** A named agent is a config record: model route, reasoning effort, prompt (inline or file), tools, skills, MCP servers, permission mode, runtime overrides, and limits.
+- **Root agent.** Each session selects one agent. Changing it mid-session is a logged selection change.
+- **Teammates.** Persistent child agents with names. They can message their parent and siblings, wait on their inbox, and claim tasks from a shared, revisioned task board. The tree is rooted in the session that created it.
+- **RLM.** A persistent code environment can hold large context as variables behind a symbolic handle; the model writes code to inspect and chunk it, then calls `agents.rlm` for bounded, fresh-context recursive calls. A recursive child returns only a final answer and usage; it cannot chat with siblings. Depth, agent count, token/cost, and wall-clock budgets are enforced by the host. This is the RLM pattern from the paper and Prime Agent, not merely a "sub-LLM" tool over in-window context.
+- **Compaction.** The host measures context pressure before each request and emits a reminder when a threshold is crossed. The model can call a compaction tool to choose what to shadow and supply a summary; a deterministic fallback summarizes or prunes if the model does not act. Originals stay in the log.
+
+See [design/agent-runtime.md](design/agent-runtime.md).
+
+## GUI
+
+The GUI is a projection of session and app state. It sends commands and renders events; it holds no authority over policy or session history.
+
+- **Main window.** Workspace/session sidebar, conversation timeline, composer, right inspector (files, previews, changes, agent tree, task board, terminal).
+- **Settings.** Generated from the config schema: providers and credentials, models and capability overrides, agents, MCP servers, skills, runtime, permissions, compaction, appearance, data. Every value shows its provenance and can be reset.
+- **Approvals.** A modal card shows the tool, program, arguments, path/command, sandbox mode, and risk; choices are allow once, allow for session, always, or deny. A denied call returns a binding error.
+- **Streaming.** Virtualized timeline; incremental Markdown and syntax highlighting; in-flight reasoning and program output.
+- **Accessibility and i18n.** Keyboard-first navigation, screen-reader labels where the framework supports them, IME/CJK input, high-DPI, and theme tokens.
+
+[ADR 0002](adr/0002-gui-framework.md) selects the framework (proposed). The view-model boundary is framework-independent so the UI can be replaced without moving domain logic.
+
+See [design/gui.md](design/gui.md).
+
+## Security architecture
+
+Trust boundaries:
+
+```text
+trusted:      host process (config, credentials, policy, session store, LLM client)
+untrusted:    code runtime worker, stdio MCP servers, remote MCP servers, model output,
+              workspace files, web content, skill bodies, MCP tool metadata
+external:     model provider API
+```
+
+Enforcement points:
+
+1. **Runtime launch** — OS sandbox, working directory, environment, memory/time limits.
+2. **Binding call** — policy, approval, path/command validation, timeout, logging.
+3. **MCP launch/connect** — restricted environment, network policy, auth, reconnect limits.
+4. **Credential resolution** — only the host resolves secrets; values are redacted from diagnostics.
+5. **Model context** — untrusted tool output is labeled and never treated as instructions; approvals show raw content.
+
+See [ADR 0008](adr/0008-security-and-sandboxing.md) and [design/security.md](design/security.md).
+
+## Persistence layout
+
+```text
+~/.harutal/
+├── config.toml              # user configuration (TOML, versioned)
+├── AGENTS.md                # user-global instructions
+├── skills/                  # user skills, Agent Skills format
+├── agents/<name>.toml       # named agent records
+├── prompts/                 # prompt files referenced by agents
+├── mcp.toml                 # MCP server definitions
+├── sessions/
+│   └── <session-id>/
+│       ├── meta.json        # title, workspace, agent, parent, timestamps
+│       ├── events.jsonl     # append-only event log
+│       └── blobs/           # content-addressed attachments/prompts
+├── cache/                   # models.json, search.sqlite, temp files (rebuildable)
+├── state/                   # gui.toml, trusted-workspaces.toml, skill-approvals.jsonl
+├── secrets/                 # explicit weak fallback when OS keychain unavailable
+├── logs/                    # local diagnostics (redacted)
+└── backups/                 # pre-migration and manual config backups
+
+project/
+├── AGENTS.md                # project instructions
+├── AGENTS.local.md          # optional local overlay
+├── .agents/skills/          # cross-client project skills
+└── .harutal/                # optional; trusted workspaces only
+    ├── config.toml
+    ├── agents/<name>.toml
+    ├── mcp.toml
+    └── skills/<name>/SKILL.md
+```
+
+Secrets live in the OS keychain where available, referenced from config as `credential:<name>` or `env:<VAR>`. The search index, model cache, and blobs index are rebuildable; JSONL, TOML, and Markdown are the sources of truth. Project config, agents, MCP, and skills are trust-gated until the user marks the workspace trusted.
+
+## Related documents
+
+- [Vision and vocabulary](vision.md)
+- [Agent handbook](agent-handbook.md)
+- [ADR index](adr/README.md)
+- [Research index](research/README.md)
+- [Design specs](design/README.md)

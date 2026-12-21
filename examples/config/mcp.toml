@@ -1,0 +1,20 @@
+version = 1
+
+[servers.github]
+display_name = "GitHub"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_TOKEN = "credential:github-token" }
+enabled = false
+timeout_ms = 60000
+tools = { allow = ["*"], deny = [] }
+
+[servers.docs]
+display_name = "Docs (Streamable HTTP)"
+transport = "streamable_http"
+url = "https://example.com/mcp"
+headers = { Authorization = "Bearer ${credential:docs-token}" }
+enabled = false
+timeout_ms = 60000
+tools = { allow = ["*"], deny = [] }

@@ -1,0 +1,159 @@
+# Session and event log
+
+A session is an append-only event log plus a small metadata file. Everything the model sees and everything the GUI shows is a projection of that log.
+
+## On-disk layout
+
+```text
+~/.harutal/sessions/<session-id>/
+├── meta.json       # session metadata; atomically replaced
+├── events.jsonl    # header line + one event per line, append-only
+├── blobs/          # content-addressed payloads (attachments, large prompts/results)
+└── session.lock    # advisory writer lock (pid + host)
+```
+
+- Session ids are time-sortable UUIDv7 strings.
+- `events.jsonl` starts with a header record, then event records. Each line is a complete JSON object terminated by `\n`.
+- A record is appended with a single write; the log is flushed at event boundaries. Crash recovery truncates to the longest valid, gap-free prefix. A malformed line after a valid prefix is recoverable; a malformed line before a later valid event is a hard error.
+- Payloads above 256 KiB (attachments, rendered prompts, large tool results) are stored as blobs named by SHA-256. Events carry `{ "blob": "<sha256>", "bytes": N, "preview": "..." }` and the store resolves the full value on read. Blobs are immutable and garbage-collected only when no session references them.
+
+### Header
+
+```json
+{
+  "kind": "header",
+  "format": 1,
+  "session_id": "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11",
+  "created_at": "2026-12-21T22:00:00Z",
+  "workspace": "/home/user/project",
+  "parent": null,
+  "app_version": "0.0.0"
+}
+```
+
+`parent` links a teammate or RLM child session to its creator. Root sessions have `null`.
+
+### Event envelope
+
+```json
+{
+  "kind": "event",
+  "seq": 42,
+  "ts": "2026-12-21T22:00:03.120Z",
+  "type": "tool/result",
+  "data": { }
+}
+```
+
+- `seq` is a per-session monotonic integer starting at 1. Gaps are invalid.
+- `ts` is UTC RFC 3339 with milliseconds.
+- Unknown event types are preserved and skipped by projections that do not understand them. A session with a newer `format` than the app supports is read-only until upgraded.
+
+### Metadata
+
+`meta.json` holds the session title, workspace, selected agent/model, parent session, child sessions, last-updated timestamp, and event count. It is a cache of derivable facts for the sidebar; the log remains authoritative.
+
+## Event types
+
+The initial vocabulary is below. Data fields are illustrative but names are stable once implemented.
+
+### Session and turn
+
+| Type | Data |
+|---|---|
+| `session/title` | `{ title, source: "user" \| "model" }` |
+| `session/agent-selected` | `{ agent, model, reasoning? }` |
+| `session/workspace-changed` | `{ workspace }` |
+| `turn/start` | `{ turn_id }` |
+| `turn/end` | `{ turn_id, reason: "complete" \| "cancelled" \| "limit" \| "error" }` |
+
+### Messages and requests
+
+| Type | Data |
+|---|---|
+| `user/message` | `{ turn_id, content: ContentBlock[], source?: "user" \| "system" \| "team" }` |
+| `assistant/message` | `{ turn_id, step_id, content: ContentBlock[], finish_reason?, usage? }` |
+| `system/message` | `{ content: ContentBlock[], digest: string }` (logged when the rendered system prompt changes) |
+| `runtime/reminder` | `{ kind: "context-pressure" \| "skill" \| "team" \| "other", content: ContentBlock[] }` |
+| `request/header` | `{ turn_id, step_id, provider, model, reasoning?, api, agent, tool_sdk_digest, prompt_digest, context_tokens }` |
+| `usage` | `{ turn_id, step_id, provider, model, input_tokens, output_tokens, reasoning_tokens?, cost? }` |
+
+`ContentBlock` is a tagged union: `text`, `reasoning`, `tool_call`, `tool_result`, `image`, `audio`, `video`, `file`, `attachment_ref`, `summary`. Images and files are normally `attachment_ref` blocks pointing to blobs; text may be inline or a blob reference.
+
+### Tools, programs, approvals
+
+| Type | Data |
+|---|---|
+| `tool/call` | `{ call_id, turn_id, step_id, name, args, parent_call_id?, source: "model" \| "program" \| "mcp" }` |
+| `tool/result` | `{ call_id, name, content: ContentBlock[], value?: JsonValue, is_error, error_code?, duration_ms, attachments? }` |
+| `program/start` | `{ call_id, language, code, timeout_ms, sandbox }` |
+| `program/output` | `{ call_id, stream: "stdout" \| "stderr", text }` (coalesced chunks) |
+| `program/end` | `{ call_id, outcome: "ok" \| "error" \| "timeout" \| "abort" \| "output-limit" \| "sandbox-unavailable", duration_ms, value?, error? }` |
+| `approval/requested` | `{ approval_id, call_id, tool, args, risk, sandbox, justification? }` |
+| `approval/decided` | `{ approval_id, decision: "once" \| "session" \| "always" \| "deny", decided_by: "user" \| "policy" \| "timeout" }` |
+
+A top-level `run_code` call is a `tool/call` whose program emits nested `tool/call` events with `parent_call_id` set to the top-level call id. Nested calls are not visible to the LLM as separate tool messages; only the program's final result is.
+
+### Compaction
+
+| Type | Data |
+|---|---|
+| `compaction/reminder` | `{ pressure, estimated_tokens, context_window, threshold, message, index: [{ seq, role, summary, protected? }] }` |
+| `compaction/start` | `{ compaction_id, trigger: "auto" \| "model" \| "manual" \| "overflow", model? }` |
+| `compaction/summary` | `{ compaction_id, anchor_seq, shadowed_seqs: [u64], content: ContentBlock[], model?, usage?, tokens_freed?, truncated? }` |
+| `compaction/prune` | `{ compaction_id, target_seq, replacement: ContentBlock[], reason: "tool-output" \| "image" \| "manual" }` |
+| `compaction/end` | `{ compaction_id, status: "ok" \| "failed" \| "cancelled", tokens_freed?, error? }` |
+
+### Team
+
+| Type | Data |
+|---|---|
+| `team/member` | `{ agent_id, name, parent_agent_id?, agent_def, session_id, status }` |
+| `team/message` | `{ message_id, from, to, content: ContentBlock[], delivered_seq? }` |
+| `team/task` | `{ task_id, revision, title, description, status, owner?, blocked_by, write_scopes, lease_expires_at? }` |
+| `rlm/call` | `{ call_id, parent_agent_id, child_agent_id, depth, agent, model, usage?, stop_reason, duration_ms }` |
+
+### Diagnostics
+
+`error` and `warning` carry `{ code, message, details? }`. Diagnostics never contain resolved secret values.
+
+## Projections
+
+### Model history
+
+`derive_model_history(events, options)` walks events in `seq` order and yields the messages sent to the model.
+
+1. Compute the active shadow map. A `compaction/summary` shadows its `shadowed_seqs`; a `compaction/prune` shadows its `target_seq` with replacement content. Later compactions may shadow an earlier summary event; the newest active replacement wins.
+2. Walk events in order. If an event is shadowed:
+   - If it is the `anchor_seq` of an active summary, emit that summary's content once at this position.
+   - If it is the `target_seq` of an active prune, emit the replacement content at this position.
+   - Otherwise skip it.
+3. Emit user, assistant, system, and runtime-reminder messages in order. Tool calls/results become the protocol's native assistant/tool messages (Chat Completions) or function-call items (Responses). Nested program calls are not emitted; only the outer `run_code` result is.
+4. The newest `system/message` is emitted as the system prompt; an older system message is replaced only when a new one is logged. The model provider receives one system prompt at the start of the request.
+
+The projection is deterministic: same events and same format version produce the same history. The GUI can ask for a different view (for example, "show shadowed events") without changing the model projection. Opaque provider items (Responses reasoning/encrypted content, assistant `phase`, Chat `reasoning_content`) are carried with the message that produced them and are replayed only while the provider/model/protocol/prefix digest is unchanged; compaction or pruning invalidates them and logs a warning.
+
+### UI projection
+
+The UI receives live events and maintains derived views: conversation items, tool/program cards, approval queue, compaction markers, agent tree, task board, usage totals. It can rebuild these views from a session snapshot on open. UI-only state (scroll position, collapsed cards, drafts) is not part of the session log.
+
+### Search index
+
+A rebuildable SQLite FTS5 database indexes message text, tool results, and summaries. It is derived data: deleting `cache/search.sqlite` loses nothing and the index rebuilds from session logs. Search results link to `session_id` and `seq`.
+
+## Compaction semantics
+
+- **Trigger.** Before a request, the token meter compares estimated input tokens against the model's context window and output reservation. Above `threshold_ratio`, the host appends `compaction/reminder` and gives the model a chance to compact.
+- **Model-driven.** The model calls `context.compact` from code mode with a summary and a selection of model-visible items to shadow. The host validates that the selection is a contiguous span of the current projection, that required items (system prompt, active user request) are retained, and that the summary fits the budget. It appends `compaction/start`, `compaction/summary`, `compaction/end`.
+- **Fallback.** If pressure remains above threshold and the model does not compact, a designated summarization model (or the current model) produces a summary of the oldest eligible span. If summarization fails, the turn fails with a clear error rather than silently truncating.
+- **Pruning.** Oversized tool results are replaced in the projection with head + marker + tail; originals remain in the log. Images may be offloaded to placeholders when the model's image budget is exceeded.
+- **Retention.** The most recent span (configured by ratio or tokens) is always retained verbatim. The active user message and system prompt are never shadowed.
+- **Bracketing.** `compaction/start` and `compaction/end` bracket every operation. A crash between them leaves an unmatched start; on recovery the operation is treated as failed and the log remains readable.
+
+Exact trigger thresholds and the compaction tool schema are in [agent-runtime.md](agent-runtime.md).
+
+## Cancellation and crash recovery
+
+- Cancellation is a session command. It aborts the in-flight model stream, kills the active runtime process tree, cancels pending tool calls and approvals, and appends a `turn/end` with reason `cancelled`. Completed effects remain logged.
+- On startup, the store scans unfinished sessions, verifies the valid prefix, and marks unmatched starts (turns, programs, compactions) as interrupted in the UI. It never rewrites history.
+- Only one writer may own a session at a time. A second app instance opens the session read-only or refuses to write until the lock is released.

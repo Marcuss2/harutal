@@ -1,0 +1,13 @@
+version = 1
+display_name = "Reviewer"
+description = "Reviews changes for correctness, security, and missing tests."
+model = "openai/gpt-5.2"
+reasoning = "high"
+prompt = "Review the requested changes. Report concrete defects with file paths and line numbers. Do not edit files unless asked."
+tools = ["fs.*", "shell.exec", "skills.*", "tasks.*", "agents.*"]
+skills = ["*"]
+mcp = []
+permission_mode = "read-only"
+max_steps = 40
+max_depth = 0
+max_children = 0

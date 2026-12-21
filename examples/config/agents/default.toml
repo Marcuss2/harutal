@@ -1,0 +1,15 @@
+version = 1
+display_name = "Default"
+description = "General coding and research agent."
+model = "openai/gpt-5.2"
+reasoning = "medium"
+prompt = "You are Harutal, a careful coding and research agent. Work through code. Read before editing, verify your changes, and keep the user informed."
+tools = ["*"]
+skills = ["*"]
+mcp = ["*"]
+permission_mode = "inherit"
+max_steps = 100
+max_depth = 2
+max_children = 8
+output_limit = 32000
+context_budget = 200000
