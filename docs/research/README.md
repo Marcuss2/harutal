@@ -1,6 +1,6 @@
 # Research index
 
-Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, pure-Rust SQLite alternatives, skill handling, web search providers, and media support: 2026-12-22), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
+Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, pure-Rust SQLite alternatives, skill handling, Agent Plugins and hooks, web search providers, and media support: 2026-12-22), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
 
 | Note | Question | Decision |
 |---|---|---|
@@ -8,6 +8,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [code-mode-runtime.md](code-mode-runtime.md) | Which code-mode language and Rust runtime? (Python/Monty chosen) | [ADR 0003](../adr/0003-code-mode-runtime.md) |
 | [openai-api.md](openai-api.md) | How should Harutal speak Chat Completions and Responses? | [ADR 0004](../adr/0004-openai-wire-protocol.md) |
 | [skills-agents-config.md](skills-agents-config.md) | What is the skill format, home layout, config precedence, and trust model? | [ADR 0005](../adr/0005-config-and-home-layout.md) |
+| [agent-plugins-and-hooks.md](agent-plugins-and-hooks.md) | What does the `.agents` ecosystem specify, and can Harutal support portable hooks? | [ADR 0005](../adr/0005-config-and-home-layout.md), [ADR 0008](../adr/0008-security-and-sandboxing.md) |
 | [mcp-integration.md](mcp-integration.md) | How should MCP be integrated and projected into code mode? | [ADR 0006](../adr/0006-mcp-and-code-mode.md) |
 | [rlm-teams-compaction.md](rlm-teams-compaction.md) | How should RLM, teammates, and compaction work? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
 | [model-discovery-capabilities-settings.md](model-discovery-capabilities-settings.md) | How should models be discovered and every capability overridden? | [ADR 0004](../adr/0004-openai-wire-protocol.md), [ADR 0005](../adr/0005-config-and-home-layout.md) |

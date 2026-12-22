@@ -199,6 +199,23 @@ Local `tools.web.fetch`:
    - Do **not** implement Google Custom Search JSON API (closed/sunset 2027-01-01), Bing Web Search API (retired 2025-08-11), DuckDuckGo HTML scraping (unsupported/no rights), or public SearXNG instances as defaults.
 5. **Local fetch first; vendor extract opt-in.** Use the local extractor for `tools.web.fetch` by default. Vendor extract (Tavily Extract, Exa Contents, You.com Extract, Perplexity Context, Firecrawl Scrape, Jina Reader, DeepSeek Fetch, Kagi Extract) is an optional provider capability for JavaScript-heavy/blocked pages or when users prefer vendor extraction, with an explicit warning that the URL and possibly page content leave the device.
 
+### 5.6 Provider-hosted search tools and unified APIs
+
+Checked 2026-12-22 because vendors now offer search as a hosted model tool. There is **no single standard across model providers** for a search tool, and no provider-independent search-results API offered by the model vendors themselves.
+
+| Provider / gateway | What it exposes | Interop and Harutal relevance |
+|---|---|---|
+| OpenAI | Responses API `tools: [{type: "web_search"}]` (recommended for new integrations); earlier `web_search_preview` legacy; Chat Completions retains a search-model path (`gpt-5-search-api` with `web_search_options`) | Provider-hosted; tool schema/controls (filters, context size, external access, token budget) are OpenAI-specific. Not usable under ADR 0004's function-tools-only rule. |
+| Anthropic | Messages API server tool `web_search` in versioned forms: `web_search_20250305` (basic), `web_search_20260209` (dynamic filtering), `web_search_20260318` (response inclusion) | Anthropic Messages API; not OpenAI-compatible and excluded by ADR 0001. Hosted execution bypasses Harutal policy. |
+| xAI | Responses-compatible `web_search` server tool (X search is a separate tool); Live Search `search_parameters` was removed in favor of server tools | Surface resembles OpenAI Responses, but execution and pricing remain xAI-hosted; hosted tool still bypasses host-side approval/audit. |
+| Google Gemini / Vertex | Grounding with Google Search via the provider's `google_search` tool / grounding API | Gemini/Vertex API, not one of Harutal's allowed wire protocols; no standalone normalized results API. |
+| OpenRouter | Server tools `openrouter:web_search` and `openrouter:web_fetch` (beta): one tool schema across tool-calling models; engines Auto (native if available, else Exa), Native, Exa, Parallel; older `web` plugin and `:online` | Closest thing to a unified cross-provider interface, but it is a model gateway running search/fetch server-side inside a completion. It selects engines, charges per request/results, and bypasses Harutal's approval, SSRF, and logging controls. |
+| LiteLLM / SDK gateways | A unified client parameter/abstraction over the providers' own search backends | Wrappers, not a cross-vendor protocol; provider-specific behavior and hosted execution remain. |
+
+**Conclusion for Harutal:** do not switch to provider-hosted search. Keep `tools.web.fetch` mandatory and host-side; keep `tools.web.search` as an optional host-side normalizer over configured search providers (SearXNG, Tavily, etc.) with identical policy/audit. OpenRouter's server tools are a useful reference for a unified tool schema, but adopting them would be a hosted tool (ADR 0004 forbids it), a single-vendor gateway dependency, and a policy bypass. Provider search tool results/citations also come back in provider-specific response items, so they do not remove the need for a canonical host result shape.
+
+**Unified API status:** none. The closest current offering is OpenRouter's single schema over multiple engines; that is an aggregator, not a standard adopted by OpenAI, Anthropic, Google, or xAI. Provider-native search remains separately specified and separately billed.
+
 ## 6. Open questions
 
 1. **Session-log compatibility:** confirm how Harutal reconciles its append-only log with providers that prohibit storing search results (Brave, Kagi, Microsoft Web IQ, Grounding with Bing). Options: exclude those providers, add a session-level "no persistent result bodies" exception, or require explicit user acknowledgment at configuration time. Recommendation: exclude them from default support until this is decided.
@@ -311,6 +328,17 @@ All URLs accessed **2026-12-22**. Where live pages were blocked/JS-only, alterna
 - [Jina API index/llms.txt](https://docs.jina.ai/llms.txt) — hosted MCP tools, keyless vs keyed tools, 10M free tokens, Reader/Search behavior.
 - [Jina Legal Information](https://jina.ai/legal/) — no training on customer request data, storage only as required, Elastic acquisition/DPA.
 - [Jina Reader](https://jina.ai/reader/) — Reader params, keyless 20 RPM, DNT/cache controls.
+
+**Provider-hosted search tools (unified-API check)**
+- [OpenAI web search guide](https://developers.openai.com/api/docs/guides/tools-web-search) — Responses `web_search`, legacy `web_search_preview`, Chat Completions search models; hosted tool controls.
+- [Anthropic web search tool](https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool) — Messages server tool; `web_search_20250305`, `web_search_20260209`, `web_search_20260318`; dynamic filtering.
+- [xAI Web Search](https://docs.x.ai/developers/tools/web-search) — server-side `web_search` tool on the Responses-compatible API; migration from Live Search.
+- [Google Cloud: Grounding with Google Search](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/grounding/grounding-with-google-search) — Gemini grounding using Google Search.
+- [OpenRouter Web Search plugin](https://openrouter.ai/docs/guides/features/plugins/web-search) — `web` plugin / `:online`, native vs Exa engines, pricing.
+- [OpenRouter Web Search server tool](https://openrouter.ai/docs/guides/features/server-tools/web-search) — unified tool schema, engines, beta.
+- [OpenRouter Web Fetch server tool](https://openrouter.ai/docs/guides/features/server-tools/web-fetch) — beta; server-side URL fetch with Auto/Native/Exa engines.
+- [OpenRouter: Consistent Web Search and Fetch Across Every Model](https://openrouter.ai/blog/announcements/agentic-web-tools) — vendor description of `openrouter:web_search` / `openrouter:web_fetch` and engine behavior.
+- [LiteLLM Web Search](https://docs.litellm.ai/docs/completion/web_search) — gateway table mapping providers to their own search backends.
 
 **Secondary providers**
 - [SerpApi pricing](https://serpapi.com/pricing) — free 250/mo, Starter $25/1k, throughput, ZeroTrace, legal shield.
