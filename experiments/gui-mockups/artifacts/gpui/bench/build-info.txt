@@ -1,0 +1,10 @@
+2026-12-22T16:41:58+00:00
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+binary: 69130520 bytes, sha256 a1c2070db1bee0ae24e8aa99019bff3fc539ef9fc31819111d5a5eec6d2132c6
+git HEAD: 06642b89c7c0068c9d49d12c6d77e6a349385a2f
+cpu: AMD Ryzen 9 9950X3D 16-Core Processor (32 logical)
+apiVersion         = 1.4.363
+deviceName         = AMD Radeon RX 9070 XT (RADV GFX1201)
+driverName         = radv
+driverInfo         = Mesa 26.3.2-arch1.2

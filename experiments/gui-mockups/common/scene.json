@@ -1,0 +1,379 @@
+{
+  "canvas": {
+    "width": 1600,
+    "height": 1000,
+    "scale": 1
+  },
+  "brand": "harutal",
+  "session_title": "Rust AI harness architecture",
+  "topbar": {
+    "workspace": "harutal",
+    "mode": "Productivity Mode",
+    "badges": [
+      "Advisor"
+    ],
+    "subagents": "Subagents 0/9"
+  },
+  "sidebar": {
+    "new_session": "New Session",
+    "primary_nav": [
+      {
+        "label": "Context Insights",
+        "icon": "insights"
+      },
+      {
+        "label": "Code review",
+        "icon": "code"
+      },
+      {
+        "label": "Task Board",
+        "icon": "tasks"
+      },
+      {
+        "label": "Workboard",
+        "icon": "workboard"
+      }
+    ],
+    "secondary_nav": [
+      {
+        "label": "Free Search",
+        "icon": "search"
+      },
+      {
+        "label": "MCP Connector",
+        "icon": "mcp"
+      },
+      {
+        "label": "More",
+        "icon": "more"
+      }
+    ],
+    "workspaces_heading": "Workspaces",
+    "workspaces": [
+      {
+        "name": "harutal",
+        "open": true,
+        "sessions": [
+          {
+            "title": "Rust AI harness architecture",
+            "age": "3min",
+            "active": true
+          }
+        ]
+      },
+      {
+        "name": "czechoslovakia_to_save",
+        "open": true,
+        "sessions": [
+          {
+            "title": "UI",
+            "age": "6h"
+          },
+          {
+            "title": "Economy",
+            "age": "4d"
+          },
+          {
+            "title": "Code Quality",
+            "age": "5d"
+          },
+          {
+            "title": "Politics",
+            "age": "5d"
+          }
+        ]
+      },
+      {
+        "name": "springtimeOfEurope",
+        "open": true,
+        "sessions": [
+          {
+            "title": "Coalition fixes, policy paths, s...",
+            "age": "17d"
+          },
+          {
+            "title": "Advisor actions: UI, and playt...",
+            "age": "17d"
+          },
+          {
+            "title": "Europe 2022 social democra...",
+            "age": "18d"
+          }
+        ]
+      },
+      {
+        "name": "Geoplanetical",
+        "open": true,
+        "sessions": [
+          {
+            "title": "bell_machine",
+            "age": ""
+          },
+          {
+            "title": "vtbkapages",
+            "age": ""
+          },
+          {
+            "title": "Longshot",
+            "age": ""
+          }
+        ]
+      },
+      {
+        "name": "m2-dsh-plugins",
+        "open": true,
+        "sessions": [
+          {
+            "title": "Refining block compaction pro...",
+            "age": "7d"
+          },
+          {
+            "title": "Find DSH AppImage desktop ...",
+            "age": "9d"
+          },
+          {
+            "title": "Record updated plugins and ...",
+            "age": "17d"
+          },
+          {
+            "title": "Streamlining DeepSeek Harn...",
+            "age": "23d"
+          },
+          {
+            "title": "Uninstall HarnessMM plugin ...",
+            "age": "25d"
+          }
+        ]
+      }
+    ],
+    "more_sessions": "Show 32 more sessions",
+    "bottom_workspaces": [
+      {
+        "name": "test_prompts",
+        "sessions": []
+      },
+      {
+        "name": "confidential",
+        "sessions": [
+          {
+            "title": "confidential3",
+            "age": "10d"
+          }
+        ]
+      }
+    ],
+    "bottom_nav": "More"
+  },
+  "user": {
+    "text": "Let's go one ADR by one, list out the options for each one. We will explore the different options and make the decisions there.",
+    "time": "16:54"
+  },
+  "assistant": {
+    "elapsed": "Completed in 1m 36s",
+    "markdown": "**Starting with ADR 0002 — Native GUI framework.** Details are in `ADR 0002` and `rust-gui-frameworks.md`.\n\nHard constraints: native rendering (no WebView), Linux/macOS/Windows, long virtualized transcript, streaming Markdown and code, IME/CJK, accessibility, theming, headless UI tests, and MITNC-1.0-compatible licensing.\n\n## 1. Primary framework\n\n| Option | Upside | Downside | Fit |\n|---|---|---|---|\n| **egui / eframe 0.38.x** | Lowest risk; AccessKit always on; good IME/CJK progress through 0.38; MIT/Apache; `egui_extras`, `egui_commonmark`, `egui_kittest`; active releases | Still 0.x; complex chrome/docking assembled from primitives; Linux AT-SPI needs validation; visual polish takes work; code editor is modest | **Recommended primary** |\n| **GPUI 0.3.x** (+ `gpui-component`) | Best native text/editor performance and polish; retained entities; AccessKit first-class; production-proven in Zed/Delta | Pre-1.0 API churn; Zed-centric ecosystem; Markdown/editor/widgets lean on community `gpui-component`; younger docs | Credible primary if editor/polish matters more than ecosystem risk; **natural fallback** |\n| **Iced 0.14** | MIT; pleasant Elm architecture; built-in Markdown; native wgpu | README calls it experimental; no AccessKit integration; slow release cadence; thin editor ecosystem | Not recommended — accessibility is a hard requirement |\n| **Slint 1.19** | Stable 1.x API; native; AccessKit opt-in; declarative UI | License is royalty-free/GPL/commercial, needs legal review against MITNC-1.0; no built-in Markdown/code editor; DSL duplicates schema-driven settings | Blocked pending license review; poor fit without major custom widgets |\n\n**Ruled out:** Dioxus desktop (default `wry` WebView violates native rule); Dioxus native/Blitz (alpha/beta); Freya (small ecosystem, IME/accessibility unverified); Makepad (stale); GTK/Qt bindings (weight/licensing/cross-platform fit); Electron/Tauri (web-based).\n\n**My read:** egui is still the right default. GPUI is the only serious alternative, and the view-model boundary makes it a viable fallback.\n\n## 2. Fallback posture\n\nOptions:\n\n- **A. egui primary, GPUI fallback with an explicit trigger** — what ADR 0002 currently says.\n- **B. GPUI primary, egui fallback** — choose polish/editor performance first.\n- **C. Single framework, no fallback commitment** — less architectural overhead; accept being locked in.\n- **D. Decide by spike** — build a small transcript + editor + settings slice in both, then pick.\n\nThe fallback is an explicit ADR change, not an automatic mid-project switch. `egui_commonmark` caches per-message layout; only the streaming tail re-renders. Linux AT-SPI and IME/CJK are release gates, and binary/RSS budgets wait for the mockup numbers."
+  },
+  "composer": {
+    "placeholder": "Message or run a task, / commands, @ files or sessions",
+    "permission": "Full access",
+    "meter": "0% / 0%",
+    "speed": "0.28x",
+    "model": "DeepSeek V4.1 Flash 1214 high"
+  },
+  "inspector": {
+    "tabs": [
+      {
+        "label": "Tasks",
+        "active": true
+      },
+      {
+        "label": "selfcompact",
+        "active": false
+      },
+      {
+        "label": "Research memory",
+        "active": false
+      },
+      {
+        "label": "Context settings",
+        "active": false
+      }
+    ],
+    "title": "Tasks · Rust AI harness architecture",
+    "meta": "Team task board  10 members · 0 tasks",
+    "subagents": "9 subagents",
+    "filters": [
+      "All",
+      "lead",
+      "gui-research",
+      "code-runtime",
+      "openai-api",
+      "skills-config",
+      "mcp-research",
+      "model-settings",
+      "security-sandbox",
+      "memory-research",
+      "rlm-teams-compaction"
+    ],
+    "empty": "No shared tasks yet",
+    "new_task": "+ New task",
+    "main_agent": {
+      "role": "Main agent",
+      "title": "Rust AI harness architecture",
+      "subtitle": "deepseek-v4_1-flash (high)",
+      "state": "Run code"
+    },
+    "waiting": {
+      "count": "9 waiting",
+      "title": "Rust non-web GUI framework check"
+    },
+    "expand": "Expand"
+  },
+  "themes": {
+    "dsh": {
+      "id": "dsh",
+      "label": "DeepSeek Harness",
+      "mode": "dark",
+      "font_sans": "Noto Sans",
+      "font_brand": "Montserrat",
+      "font_mono": "IBM Plex Mono",
+      "border_width": 1,
+      "hard_shadow": false,
+      "radii": {
+        "xs": 4,
+        "sm": 8,
+        "md": 12,
+        "lg": 16,
+        "xl": 20,
+        "pill": 999
+      },
+      "palette": {
+        "bg": "#151517",
+        "bg_sidebar": "#1b1b1c",
+        "bg_surface": "#232324",
+        "bg_surface2": "#2c2c2e",
+        "bg_surface3": "#353638",
+        "bg_composer": "#2b2b2d",
+        "bg_user_bubble": "#2c2c2e",
+        "bg_code": "#1b1b1c",
+        "bg_code_header": "#232324",
+        "bg_active": "#2c2c2e",
+        "bg_hover": "#232324",
+        "border_subtle": "#ffffff0f",
+        "border": "#ffffff1f",
+        "border_strong": "#ffffff33",
+        "text": "#f9fafb",
+        "text_secondary": "#cfd3d6",
+        "text_muted": "#adb2b8",
+        "text_faint": "#81858c",
+        "accent": "#5686fe",
+        "accent_hover": "#7aaaff",
+        "accent_soft": "#5686fe3d",
+        "on_accent": "#ffffff",
+        "success": "#22c55e",
+        "warning": "#f59e0b",
+        "danger": "#f25a5a",
+        "done": "#a78bfa",
+        "shadow": "#00000080",
+        "focus": "#5686fe"
+      }
+    },
+    "wagecage-dark": {
+      "id": "wagecage-dark",
+      "label": "WAGECAGE.WTF · Dark",
+      "mode": "dark",
+      "font_sans": "Roboto",
+      "font_brand": "Roboto",
+      "font_label": "Roboto Condensed",
+      "font_mono": "IBM Plex Mono",
+      "border_width": 2,
+      "hard_shadow": true,
+      "radii": {
+        "xs": 0,
+        "sm": 0,
+        "md": 0,
+        "lg": 0,
+        "xl": 0,
+        "pill": 0
+      },
+      "palette": {
+        "bg": "#111015",
+        "bg_sidebar": "#111015",
+        "bg_surface": "#17161d",
+        "bg_surface2": "#141319",
+        "bg_surface3": "#201f27",
+        "bg_composer": "#17161d",
+        "bg_user_bubble": "#17161d",
+        "bg_code": "#141319",
+        "bg_code_header": "#201f27",
+        "bg_active": "#1f1e28",
+        "bg_hover": "#1f1e28",
+        "border_subtle": "#3a383e",
+        "border": "#ebe8e9",
+        "border_strong": "#ebe8e9",
+        "text": "#ebe8e9",
+        "text_secondary": "#ddd9dc",
+        "text_muted": "#969396",
+        "text_faint": "#929094",
+        "accent": "#2d4be4",
+        "accent_hover": "#3c5bf0",
+        "accent_soft": "#2d4be4",
+        "on_accent": "#ebe8e9",
+        "success": "#54b394",
+        "warning": "#cf8282",
+        "danger": "#cf8282",
+        "done": "#9293c2",
+        "shadow": "#2d4be4",
+        "focus": "#2d4be4"
+      }
+    },
+    "wagecage-light": {
+      "id": "wagecage-light",
+      "label": "WAGECAGE.WTF · Light",
+      "mode": "light",
+      "font_sans": "Roboto",
+      "font_brand": "Roboto",
+      "font_label": "Roboto Condensed",
+      "font_mono": "IBM Plex Mono",
+      "border_width": 2,
+      "hard_shadow": true,
+      "radii": {
+        "xs": 0,
+        "sm": 0,
+        "md": 0,
+        "lg": 0,
+        "xl": 0,
+        "pill": 0
+      },
+      "palette": {
+        "bg": "#e3e0dc",
+        "bg_sidebar": "#e3e0dc",
+        "bg_surface": "#ddd9d4",
+        "bg_surface2": "#ded9d5",
+        "bg_surface3": "#dedbd5",
+        "bg_composer": "#ddd9d4",
+        "bg_user_bubble": "#ddd9d4",
+        "bg_code": "#ded9d5",
+        "bg_code_header": "#dedbd5",
+        "bg_active": "#d4cfc8",
+        "bg_hover": "#d4cfc8",
+        "border_subtle": "#afaca7",
+        "border": "#272623",
+        "border_strong": "#272623",
+        "text": "#272623",
+        "text_secondary": "#333333",
+        "text_muted": "#5f5b56",
+        "text_faint": "#5f5b56",
+        "accent": "#2d4be4",
+        "accent_hover": "#2038b0",
+        "accent_soft": "#2d4be4",
+        "on_accent": "#ebe8e9",
+        "success": "#228b6a",
+        "warning": "#ae4246",
+        "danger": "#ae4246",
+        "done": "#2d4be4",
+        "shadow": "#272623",
+        "focus": "#2d4be4"
+      }
+    }
+  }
+}

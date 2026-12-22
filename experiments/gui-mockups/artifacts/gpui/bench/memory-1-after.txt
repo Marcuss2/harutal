@@ -1,0 +1,86 @@
+# /proc/733985/status + smaps_rollup, t=+8.0s after launch (switched to wagecage-dark at ~+5..6s)
+Name:	gpui-mockup
+Umask:	0022
+State:	S (sleeping)
+Tgid:	733985
+Ngid:	0
+Pid:	733985
+PPid:	733427
+TracerPid:	0
+Uid:	1000	1000	1000	1000
+Gid:	1000	1000	1000	1000
+FDSize:	64
+Groups:	150 956 998 1000 1001 
+NStgid:	733985
+NSpid:	733985
+NSpgid:	733425
+NSsid:	733418
+Kthread:	0
+VmPeak:	 2589392 kB
+VmSize:	 2580092 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	  117644 kB
+VmRSS:	  117644 kB
+RssAnon:	   26920 kB
+RssFile:	   90708 kB
+RssShmem:	      16 kB
+VmData:	  190368 kB
+VmStk:	     232 kB
+VmExe:	   31536 kB
+VmLib:	  130864 kB
+VmPTE:	     912 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffffff
+Threads:	52
+SigQ:	5/255239
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001000
+SigCgt:	0000000100000440
+CapInh:	0000000800000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	vulnerable
+SpeculationIndirectBranch:	always enabled
+Cpus_allowed:	ffffffff
+Cpus_allowed_list:	0-31
+Mems_allowed:	1
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	10110
+nonvoluntary_ctxt_switches:	205
+x86_Thread_features:	
+x86_Thread_features_locked:	
+
+5611990a6000-7fff2f250000 ---p 00000000 00:00 0                          [rollup]
+Rss:              117644 kB
+Pss:               71728 kB
+Pss_Dirty:         26920 kB
+Pss_Anon:          26920 kB
+Pss_File:          44807 kB
+Pss_Shmem:             0 kB
+Shared_Clean:      52884 kB
+Shared_Dirty:         16 kB
+Private_Clean:     37824 kB
+Private_Dirty:     26920 kB
+Referenced:       117644 kB
+Anonymous:         26920 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB

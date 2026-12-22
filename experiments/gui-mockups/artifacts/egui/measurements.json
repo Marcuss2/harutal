@@ -1,0 +1,524 @@
+{
+  "project": "egui-mockup (egui/eframe)",
+  "generated_utc": "2026-12-22T17:00:10.411662+00:00",
+  "binary": {
+    "path": "/home/vrbkam/Projects/harutal/experiments/gui-mockups/egui/target/release/egui-mockup",
+    "bytes": 22997512,
+    "human": "21.93 MiB",
+    "sha256": "b7ded70ea5f10b03ad81d6d815df15a8b11e22be635de980a10d4923f53c33a9",
+    "build_command": "cargo build --release",
+    "profile": "opt-level=3, lto=thin, codegen-units=1, strip=symbols, panic=abort"
+  },
+  "environment": {
+    "os": "\"Arch Linux\"",
+    "kernel": "7.3.6-arch1-1",
+    "cpu": "AMD Ryzen 9 9950X3D 16-Core Processor",
+    "gpu": "03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070/9070 XT/9070 GRE] [1002:7550] (rev c0)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "compositor": "Hyprland 0.57.2 built from branch v0.57.2 at commit 11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947 clean (VERSION: bump to 0.57.2).",
+    "wayland_display": "wayland-1",
+    "display": ":1",
+    "monitor": "DP-1 3840 x 2160 @ 1.5",
+    "scale": 1.5,
+    "desktop_resolution": "3840x2160 @ 1.5 -> 2560x1440 logical",
+    "framework": "egui/eframe 0.38.1 + egui-wgpu 0.38.1 + wgpu 30.0.2",
+    "gpu_note": "Single Vulkan adapter: AMD Radeon RX 9070 XT (RADV GFX1201), DiscreteGpu. No CPU Vulkan adapter (no lavapipe/llvmpipe) installed."
+  },
+  "screenshots": [
+    {
+      "file": "dsh-dark.png",
+      "theme": "dsh",
+      "width_px": 1600,
+      "height_px": 1000,
+      "bytes": 493063,
+      "sha256": "2797c2b8bd02a0dd579e1018b263c146b7e98c0e1450342c93249011690ef681",
+      "validated": true,
+      "visually_inspected": true,
+      "method": "egui_kittest 0.38.1 headless wgpu offscreen render into a 1600x1000 Rgba8Unorm texture (ppp 1.0), read back and encoded to PNG; deterministic, no window/compositor"
+    },
+    {
+      "file": "wagecage-dark.png",
+      "theme": "wagecage-dark",
+      "width_px": 1600,
+      "height_px": 1000,
+      "bytes": 444762,
+      "sha256": "e8b5964123bd9681eb5a56c4e49f03d023ac0727acb365c01c30013a45408983",
+      "validated": true,
+      "visually_inspected": true,
+      "method": "egui_kittest 0.38.1 headless wgpu offscreen render into a 1600x1000 Rgba8Unorm texture (ppp 1.0), read back and encoded to PNG; deterministic, no window/compositor"
+    },
+    {
+      "file": "wagecage-light.png",
+      "theme": "wagecage-light",
+      "width_px": 1600,
+      "height_px": 1000,
+      "bytes": 448918,
+      "sha256": "e44f1dcffb615f990a6e43050c2b49261da1ff6496982d937e624f42b646c27f",
+      "validated": true,
+      "visually_inspected": true,
+      "method": "egui_kittest 0.38.1 headless wgpu offscreen render into a 1600x1000 Rgba8Unorm texture (ppp 1.0), read back and encoded to PNG; deterministic, no window/compositor"
+    }
+  ],
+  "memory": {
+    "protocol": "SPEC.md measurement protocol 1: native windowed app idle memory. Launch --theme dsh, wait for first frame + settle, read /proc/<pid>/status and /proc/<pid>/smaps_rollup. 3 launches, report median. Then switch to wagecage-dark in-process and sample ~1.3 s after the switch.",
+    "excluded_memory": "GPU/driver memory (VRAM, GEM, Vulkan device allocations, shared GPU buffers) is not included in VmRSS/PSS. PSS is the better cross-process estimate of proportional resident memory.",
+    "sampling": "python3 scripts/measure_memory.py --runs 3 --settle 2.5 (launches release binary natively on Hyprland/Wayland, waits for window to map via hyprctl and for memory to settle, then reads /proc/<pid>/status and /proc/<pid>/smaps_rollup)",
+    "idle_dsh": {
+      "median": {
+        "vm_rss_kb": 90484,
+        "vm_hwm_kb": 92440,
+        "vm_size_kb": 1334716,
+        "rss_anon_kb": 21824,
+        "rss_file_kb": 68644,
+        "smaps_pss_kb": 51509,
+        "smaps_rss_kb": 90484,
+        "window_visible_after_s": 0.048
+      },
+      "runs": [
+        {
+          "run": 1,
+          "pid": 754047,
+          "vm_rss_kb": 90484,
+          "vm_hwm_kb": 92440,
+          "vm_size_kb": 1334716,
+          "rss_anon_kb": 21824,
+          "rss_file_kb": 68644,
+          "smaps_pss_kb": 51509,
+          "smaps_rss_kb": 90484,
+          "window_visible_after_s": 0.047,
+          "settle_s": 2.5,
+          "switch_after_s": null
+        },
+        {
+          "run": 2,
+          "pid": 754064,
+          "vm_rss_kb": 90564,
+          "vm_hwm_kb": 92596,
+          "vm_size_kb": 1334712,
+          "rss_anon_kb": 21772,
+          "rss_file_kb": 68776,
+          "smaps_pss_kb": 51593,
+          "smaps_rss_kb": 90564,
+          "window_visible_after_s": 0.048,
+          "settle_s": 2.5,
+          "switch_after_s": null
+        },
+        {
+          "run": 3,
+          "pid": 754084,
+          "vm_rss_kb": 90240,
+          "vm_hwm_kb": 91672,
+          "vm_size_kb": 1334836,
+          "rss_anon_kb": 21860,
+          "rss_file_kb": 68364,
+          "smaps_pss_kb": 51316,
+          "smaps_rss_kb": 90240,
+          "window_visible_after_s": 0.048,
+          "settle_s": 2.5,
+          "switch_after_s": null
+        }
+      ],
+      "stderr_logs": [
+        "logs/memory-dsh-run1.stderr.log",
+        "logs/memory-dsh-run2.stderr.log",
+        "logs/memory-dsh-run3.stderr.log"
+      ]
+    },
+    "after_switch_to_wagecage_dark": {
+      "median": {
+        "vm_rss_kb": 90216,
+        "vm_hwm_kb": 92068,
+        "smaps_pss_kb": 51363,
+        "smaps_rss_kb": 90216,
+        "vm_size_kb": 1334884,
+        "rss_anon_kb": 21872,
+        "rss_file_kb": 68420
+      },
+      "runs": [
+        {
+          "run": 1,
+          "pid": 754101,
+          "vm_rss_kb": 90188,
+          "vm_hwm_kb": 91384,
+          "vm_size_kb": 1334888,
+          "rss_anon_kb": 21872,
+          "rss_file_kb": 68300,
+          "smaps_pss_kb": 51363,
+          "smaps_rss_kb": 90188,
+          "window_visible_after_s": 0.048,
+          "settle_s": null,
+          "switch_after_s": 2.0
+        },
+        {
+          "run": 2,
+          "pid": 754120,
+          "vm_rss_kb": 90388,
+          "vm_hwm_kb": 92068,
+          "vm_size_kb": 1334884,
+          "rss_anon_kb": 21884,
+          "rss_file_kb": 68488,
+          "smaps_pss_kb": 51479,
+          "smaps_rss_kb": 90388,
+          "window_visible_after_s": 0.048,
+          "settle_s": null,
+          "switch_after_s": 2.0
+        },
+        {
+          "run": 3,
+          "pid": 754137,
+          "vm_rss_kb": 90216,
+          "vm_hwm_kb": 92124,
+          "vm_size_kb": 1334708,
+          "rss_anon_kb": 21780,
+          "rss_file_kb": 68420,
+          "smaps_pss_kb": 51291,
+          "smaps_rss_kb": 90216,
+          "window_visible_after_s": 0.049,
+          "settle_s": null,
+          "switch_after_s": 2.0
+        }
+      ],
+      "stderr_logs": [
+        "logs/memory-dsh-wagecage-dark-run1.stderr.log",
+        "logs/memory-dsh-wagecage-dark-run2.stderr.log",
+        "logs/memory-dsh-wagecage-dark-run3.stderr.log"
+      ],
+      "note": "Same process: launch --theme dsh, in-process switch to wagecage-dark 2.0 s after window visible, sample ~1.3 s after the switch; no meaningful growth vs idle (within run-to-run noise)."
+    },
+    "window_visible_after_s_median": 0.048,
+    "window_visible_after_s_note": "Wall time from process spawn until hyprctl lists the app window (polled); includes exec, eframe/wgpu init and first surface map. Window-mapped startup proxy, not an in-app first-frame timestamp.",
+    "raw_file": "measurements/memory-raw.json"
+  },
+  "render_benchmark_offscreen": {
+    "raw_files": [
+      "bench/bench-dsh-hardware-run1.json",
+      "bench/bench-dsh-hardware-run2.json",
+      "bench/bench-dsh-hardware-run3.json"
+    ],
+    "command": "./target/release/egui-mockup --bench --theme dsh --warmup 30 --frames 240 --out ../artifacts/egui/bench/bench-dsh-hardware-runN.json",
+    "mode": "offscreen wgpu render into a 1600x1000 texture; no swapchain, no present, no vsync, no readback",
+    "canvas": [
+      1600,
+      1000
+    ],
+    "warmup_frames": 30,
+    "measured_frames": 240,
+    "frame_definition": "Instant::now() around: egui Context::run_ui (full scene UI, layout, tessellation) + texture delta upload + update_buffers + render pass on GPU + queue.submit + device.poll(Wait) for GPU completion",
+    "per_frame_work": "Full 1600x1000 scene (sidebar, top bar, tab strip, virtualized transcript, composer, inspector) re-laid-out and repainted every frame with animated status dots, so no frame can be skipped. Font atlas is uploaded on the first warm-up frame only.",
+    "renderer": "egui 0.38.1 / egui-wgpu 0.38.1 / wgpu 30.0.2 (Vulkan+GL), egui_wgpu::Renderer dithering=true",
+    "adapter_name": "AMD Radeon RX 9070 XT (RADV GFX1201)",
+    "backend": "Vulkan",
+    "driver": "radv",
+    "adapter_device_type": "DiscreteGpu",
+    "target_format": "Rgba8Unorm",
+    "includes_vsync": false,
+    "includes_present": false,
+    "includes_readback": false,
+    "waits_for_gpu_each_frame": true,
+    "hardware_runs": [
+      {
+        "mean_ms": 0.2789439500000001,
+        "p50_ms": 0.2665195,
+        "p95_ms": 0.3217169999999998,
+        "p99_ms": 0.42696769999999973,
+        "min_ms": 0.261004,
+        "max_ms": 0.499455,
+        "stdev_ms": 0.031441130331899644,
+        "implied_fps_mean": 3584.9495929200098,
+        "implied_fps_p50": 3752.070674003215,
+        "implied_fps_p95": 3108.321910250315,
+        "ui_and_tessellate_mean_ms": 0.13417546249999998,
+        "render_and_wait_mean_ms": 0.14476848749999996
+      },
+      {
+        "mean_ms": 0.27361601249999995,
+        "p50_ms": 0.268473,
+        "p95_ms": 0.29641605000000004,
+        "p99_ms": 0.3024215599999999,
+        "min_ms": 0.260784,
+        "max_ms": 0.306891,
+        "stdev_ms": 0.010641795302987042,
+        "implied_fps_mean": 3654.7568647869252,
+        "implied_fps_p50": 3724.7693436583936,
+        "implied_fps_p95": 3373.636481560293,
+        "ui_and_tessellate_mean_ms": 0.13118682916666666,
+        "render_and_wait_mean_ms": 0.14242918333333338
+      },
+      {
+        "mean_ms": 0.2724065541666667,
+        "p50_ms": 0.267181,
+        "p95_ms": 0.293084,
+        "p99_ms": 0.29782432,
+        "min_ms": 0.262517,
+        "max_ms": 0.314285,
+        "stdev_ms": 0.010217758555430148,
+        "implied_fps_mean": 3670.9836261434784,
+        "implied_fps_p50": 3742.7811109322893,
+        "implied_fps_p95": 3411.991101527207,
+        "ui_and_tessellate_mean_ms": 0.1303876875,
+        "render_and_wait_mean_ms": 0.14201886666666666
+      }
+    ],
+    "hardware_median_of_3_runs": {
+      "mean_ms": 0.27361601249999995,
+      "p50_ms": 0.267181,
+      "p95_ms": 0.29641605000000004,
+      "p99_ms": 0.3024215599999999,
+      "min_ms": 0.261004,
+      "max_ms": 0.314285,
+      "stdev_ms": 0.010641795302987042,
+      "implied_fps_mean": 3654.7568647869252,
+      "implied_fps_p50": 3742.7811109322893,
+      "implied_fps_p95": 3373.636481560293,
+      "ui_and_tessellate_mean_ms": 0.13118682916666666,
+      "render_and_wait_mean_ms": 0.14242918333333338
+    },
+    "software_requested": {
+      "raw_file": "bench/bench-dsh-software-requested-run1.json",
+      "command": "./target/release/egui-mockup --bench --theme dsh --warmup 30 --frames 240 --bench-backend software --out ../artifacts/egui/bench/bench-dsh-software-requested-run1.json",
+      "requested": "--bench-backend software -> egui_kittest::wgpu::default_wgpu_setup() (CPU power preference)",
+      "actual_adapter_name": "AMD Radeon RX 9070 XT (RADV GFX1201)",
+      "actual_backend": "Vulkan",
+      "actual_driver": "radv",
+      "actual_adapter_device_type": "DiscreteGpu",
+      "result": {
+        "mean_ms": 0.27370417500000027,
+        "p50_ms": 0.26760649999999997,
+        "p95_ms": 0.29293355,
+        "p99_ms": 0.33185461999999954,
+        "min_ms": 0.262477,
+        "max_ms": 0.413473,
+        "stdev_ms": 0.015172030023567765,
+        "implied_fps_mean": 3653.5796357508943,
+        "implied_fps_p50": 3736.8300097344427,
+        "implied_fps_p95": 3413.743492338109,
+        "ui_and_tessellate_mean_ms": 0.13243025416666657,
+        "render_and_wait_mean_ms": 0.14127392083333337
+      },
+      "caveat": "No CPU Vulkan adapter on this machine, so wgpu fell back to the same AMD RX 9070 XT (RADV) hardware adapter. These are NOT software-rendering numbers; an independent hardware repeat. File renamed *software-requested* for honesty."
+    }
+  },
+  "render_benchmark_onscreen": {
+    "raw_files": [
+      "bench/onscreen-dsh-run1.json",
+      "bench/onscreen-dsh-run2.json",
+      "bench/onscreen-dsh-run3.json"
+    ],
+    "command": "./target/release/egui-mockup --theme dsh --onscreen-bench 240 --out ../artifacts/egui/bench/onscreen-dsh-runN.json",
+    "mode": "on-screen eframe/eframe-wgpu window (1600x1000 logical @ Wayland scale 1.5, compositor frame callbacks); intervals measured between consecutive App::ui calls with continuous repaint",
+    "vsync_note": "Hyprland Wayland frame callbacks throttle repaints to the compositor refresh; this is a paced FPS sample, not raw renderer throughput",
+    "includes_vsync": true,
+    "warmup_frames": 30,
+    "measured_frames": 240,
+    "runs": [
+      {
+        "mean_ms": 8.333534116666666,
+        "p50_ms": 8.3323225,
+        "p95_ms": 8.4382861,
+        "min_ms": 7.991593999999999,
+        "max_ms": 8.767573,
+        "implied_fps_mean": 119.99710878966083,
+        "p99_ms": 8.663825,
+        "raw_file": "bench/onscreen-dsh-run1.json"
+      },
+      {
+        "mean_ms": 8.33416657916667,
+        "p50_ms": 8.333991000000001,
+        "p95_ms": 8.5019814,
+        "min_ms": 7.983708000000001,
+        "max_ms": 8.701677,
+        "implied_fps_mean": 119.98800245962802,
+        "p99_ms": 8.599371999999999,
+        "raw_file": "bench/onscreen-dsh-run2.json"
+      },
+      {
+        "mean_ms": 8.333644554166673,
+        "p50_ms": 8.328585,
+        "p95_ms": 8.488525350000002,
+        "min_ms": 7.970523,
+        "max_ms": 8.688321,
+        "implied_fps_mean": 119.99551858736498,
+        "p99_ms": 8.615001000000001,
+        "raw_file": "bench/onscreen-dsh-run3.json"
+      }
+    ],
+    "median_of_3_runs": {
+      "mean_ms": 8.333644554166673,
+      "p50_ms": 8.3323225,
+      "p95_ms": 8.488525350000002,
+      "min_ms": 7.983708000000001,
+      "max_ms": 8.701677,
+      "implied_fps_mean": 119.99551858736498,
+      "p99_ms": 8.615001000000001
+    },
+    "caveat": "Native eframe/wgpu window on Hyprland (120 Hz). Frame intervals are paced by compositor vsync (~8.33 ms); measures on-screen presentation cadence, not raw render throughput. Earlier runs under load had one noisy run (mean 10.66 ms / p95 16.76 ms); these three were quiet and stable."
+  },
+  "resize_verification": {
+    "bug_report": "Native window did not scale when resized: main.rs pinned min inner size 1600x1000 and AppState::draw laid out into a fixed 1600x1000 Rect.",
+    "fix": [
+      "main.rs: min_inner_size relaxed to 720x480; initial inner size defaults to 1600x1000 and accepts --size WxH; window stays resizable.",
+      "app.rs: AppState::draw uses ui.max_rect() and layout_regions(root); sidebar = clamp(0.18*w, 170, 255), inspector = clamp(0.27*w, 260, 390), center flexes; at 1600x1000 this is exactly 255/390/955.",
+      "center.rs: column_width(center_w) = min(760, center_w - 32); transcript plan, markdown/table measure key, user bubble, WC answer panel and composer card take the computed col_w so resizing re-measures/reflows. Topbar lays out the right-side theme control first and drops workspace crumb -> Subagents -> badges -> Productivity Mode until items fit. Composer drops right-cluster items (model, speed, meter) before they cross the permission chip.",
+      "inspector.rs: tab strip has three width tiers (>=389 full; >=290 compact 8.4/8.0 px type, panel controls hidden; else 7.2/7.0 px) so all four tabs + plus fit at 1100 px window (297 px rail). Main agent card height is computed from the wrapped description galley (divider/footer offsets follow); child card width = clamp(main_w - 66, 120, 276); title ellipsizes (max_rows=1); meta row hides the member/task detail before it can collide with the right-aligned subagent count; panel controls hidden when compact."
+    ],
+    "layout_at_widths": [
+      {
+        "window": "900x600",
+        "sidebar": 170,
+        "inspector": 260,
+        "center": 470,
+        "column": 438
+      },
+      {
+        "window": "1100x700",
+        "sidebar": 198,
+        "inspector": 297,
+        "center": 605,
+        "column": 573
+      },
+      {
+        "window": "1600x1000",
+        "sidebar": 255,
+        "inspector": 390,
+        "center": 955,
+        "column": 760
+      },
+      {
+        "window": "2000x1250",
+        "sidebar": 255,
+        "inspector": 390,
+        "center": 1355,
+        "column": 760
+      }
+    ],
+    "method": "Launched release binary --theme <t>; made it floating and resized/moved with Hyprland 0.57.2 Lua dispatchers (hl.dsp.window.float / hl.dsp.window.resize {x,y} / hl.dsp.window.move) after hyprctl showed the requested size; captured app content only with grim -g \"100,100 WxH\" at 1.5 scale and inspected captures visually.",
+    "captures": [
+      {
+        "file": "resize/native-900x600-dsh.png",
+        "logical_size": [
+          900,
+          600
+        ],
+        "theme": "dsh",
+        "physical_px": [
+          1350,
+          900
+        ],
+        "capture_scale": 1.5,
+        "validated": true,
+        "bytes": 287360
+      },
+      {
+        "file": "resize/native-1100x700-dsh.png",
+        "logical_size": [
+          1100,
+          700
+        ],
+        "theme": "dsh",
+        "physical_px": [
+          1650,
+          1050
+        ],
+        "capture_scale": 1.5,
+        "validated": true,
+        "bytes": 381985
+      },
+      {
+        "file": "resize/native-1100x700-wagecage-dark.png",
+        "logical_size": [
+          1100,
+          700
+        ],
+        "theme": "wagecage-dark",
+        "physical_px": [
+          1650,
+          1050
+        ],
+        "capture_scale": 1.5,
+        "validated": true,
+        "bytes": 334672
+      },
+      {
+        "file": "resize/native-1100x700-wagecage-light.png",
+        "logical_size": [
+          1100,
+          700
+        ],
+        "theme": "wagecage-light",
+        "physical_px": [
+          1650,
+          1050
+        ],
+        "capture_scale": 1.5,
+        "validated": true,
+        "bytes": 434730
+      },
+      {
+        "file": "resize/native-1600x1000-dsh.png",
+        "logical_size": [
+          1600,
+          1000
+        ],
+        "theme": "dsh",
+        "physical_px": [
+          2400,
+          1500
+        ],
+        "capture_scale": 1.5,
+        "validated": true,
+        "bytes": 665690
+      },
+      {
+        "file": "resize/native-2000x1250-dsh.png",
+        "logical_size": [
+          2000,
+          1250
+        ],
+        "theme": "dsh",
+        "physical_px": [
+          3000,
+          1875
+        ],
+        "capture_scale": 1.5,
+        "validated": true,
+        "bytes": 785734
+      }
+    ],
+    "visual_checks": [
+      "1100x700 dsh: sidebar 198 + inspector 297 + center 605; topbar keeps title + Productivity Mode + Advisor + theme toggle (drops workspace crumb and Subagents); composer keeps speed + model but drops meter; all four inspector tabs + plus fit in compact tier; meta row shows Team task board + 9 subagents without overlap; main card description wraps 3 lines with divider/footer fitting; table and markdown reflow at 573 px.",
+      "1100x700 wagecage-dark / wagecage-light: same responsive behaviour with WAGECAGE chrome; all four tabs (TASKS, SELFCOMPACT, RESEARCH MEMORY, CONTEXT SETTINGS) + plus fit; hard borders and shadows intact.",
+      "2000x1250 dsh: rails clamp at 255/390, center grows to 1355 with the 760 px reading column centered; all topbar items including crumb and Subagents 0/9 visible; full inspector; all composer controls visible; no stretching artefacts.",
+      "900x600 dsh (near the 720x480 minimum): inspector title ellipsizes, meta detail dropped, composer drops model (keeps meter + speed + send), sidebar workspaces list scrolls in a short viewport; no overlapping regions observed.",
+      "1600x1000 dsh native capture matches the offscreen screenshot layout; offscreen screenshots/benchmarks still render exactly 1600x1000 via explicit kittest screen rect / wgpu texture."
+    ],
+    "offscreen_still_1600x1000": "kittest screenshot and --bench use an explicit 1600x1000 screen/texture; they do not go through the native window size."
+  },
+  "caveats": [
+    "Offscreen render benchmark excludes present, vsync and readback; it measures full-scene egui layout + tessellation + texture delta upload + render pass + submit + device.poll(Wait) into a 1600x1000 Rgba8Unorm texture. Raw throughput figure; not comparable to the on-screen vsync-paced interval.",
+    "On-screen benchmark measures frame-to-frame presentation intervals of the native eframe window on Hyprland at 120 Hz, capped near 8.33 ms / 120 fps by vsync; it does not isolate render cost.",
+    "No software Vulkan adapter (lavapipe/llvmpipe) is available; --bench-backend software fell back to the AMD RADV hardware adapter and is reported as a hardware repeat, not software rendering.",
+    "Memory excludes GPU/driver memory (VRAM, GEM, Vulkan allocations, wgpu staging buffers). VmRSS includes shared file-backed pages (fonts, libs, binary); PSS is the proportional estimate. Idle numbers are the native window after 2.5 s settle; switch numbers are same-process after switching to wagecage-dark.",
+    "window_visible_after_s (~0.048 s median) is time from spawn until Hyprland lists the window; a startup proxy, not a first-paint timestamp. No separate in-app cold-start metric was implemented.",
+    "egui_commonmark renders strong only as a brighter color (egui has no synthetic bold); headings and table inline bold are custom-painted with real bold font faces. The GFM table is custom-painted because egui_commonmark 0.27 table overflowed horizontally at 1600 px.",
+    "Native resize verification used Hyprland Lua dispatchers because Hyprland 0.57.2 no longer accepts classic hyprctl dispatch resizewindowpixel. At 1.5 scale raw captures are 1.5x logical pixels.",
+    "RADV prints a non-conformant-Vulkan warning on stderr for every run; it is the only Vulkan driver on this machine.",
+    "cargo clippy --release --all-targets reports 18 style warnings (13 identical if blocks, 3 too_many_arguments, 2 minor); rustc release build has zero warnings."
+  ],
+  "raw_files": {
+    "memory": "measurements/memory-raw.json",
+    "offscreen_bench": [
+      "bench/bench-dsh-hardware-run1.json",
+      "bench/bench-dsh-hardware-run2.json",
+      "bench/bench-dsh-hardware-run3.json",
+      "bench/bench-dsh-software-requested-run1.json"
+    ],
+    "onscreen_bench": [
+      "bench/onscreen-dsh-run1.json",
+      "bench/onscreen-dsh-run2.json",
+      "bench/onscreen-dsh-run3.json"
+    ],
+    "logs": "logs/ and bench/*.log (stdout/stderr)",
+    "resize_captures": "resize/*.png"
+  }
+}

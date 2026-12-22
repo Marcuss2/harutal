@@ -7,7 +7,7 @@
 
 ## Context
 
-The GUI must be native (no web engine), cross-platform (Linux, macOS, Windows), and capable of a long streaming chat transcript, Markdown, syntax-highlighted code, images/video, virtualized lists, a settings form generated from config schema, CJK/IME input, accessibility, theming, and headless UI tests. The framework must be license-compatible with MITNC-1.0. The research is in [rust-gui-frameworks.md](../research/rust-gui-frameworks.md).
+The GUI must be native (no web engine), cross-platform (Linux, macOS, Windows), and capable of a long streaming chat transcript, Markdown, syntax-highlighted code, images/video, virtualized lists, a settings form generated from config schema, CJK/IME input, accessibility, theming, and headless UI tests. The framework must be license-compatible with MITNC-1.0. The research is in [rust-gui-frameworks.md](../research/rust-gui-frameworks.md). Mockup comparison and measurements (2026-12-22): [experiments/gui-mockups/README.md](../../experiments/gui-mockups/README.md).
 
 ## Decision
 

@@ -1,0 +1,86 @@
+# /proc/733985/status + smaps_rollup, t=+4.0s after launch, after 1600x1000 resize
+Name:	gpui-mockup
+Umask:	0022
+State:	R (running)
+Tgid:	733985
+Ngid:	0
+Pid:	733985
+PPid:	733427
+TracerPid:	0
+Uid:	1000	1000	1000	1000
+Gid:	1000	1000	1000	1000
+FDSize:	64
+Groups:	150 956 998 1000 1001 
+NStgid:	733985
+NSpid:	733985
+NSpgid:	733425
+NSsid:	733418
+Kthread:	0
+VmPeak:	 2578920 kB
+VmSize:	 2578912 kB
+VmLck:	       0 kB
+VmPin:	       0 kB
+VmHWM:	  116748 kB
+VmRSS:	  116748 kB
+RssAnon:	   26152 kB
+RssFile:	   90580 kB
+RssShmem:	      16 kB
+VmData:	  189556 kB
+VmStk:	     232 kB
+VmExe:	   31536 kB
+VmLib:	  130864 kB
+VmPTE:	     912 kB
+VmSwap:	       0 kB
+HugetlbPages:	       0 kB
+CoreDumping:	0
+THP_enabled:	1
+untag_mask:	0xffffffffffffffff
+Threads:	52
+SigQ:	5/255239
+SigPnd:	0000000000000000
+ShdPnd:	0000000000000000
+SigBlk:	0000000000000000
+SigIgn:	0000000000001000
+SigCgt:	0000000100000440
+CapInh:	0000000800000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	vulnerable
+SpeculationIndirectBranch:	always enabled
+Cpus_allowed:	ffffffff
+Cpus_allowed_list:	0-31
+Mems_allowed:	1
+Mems_allowed_list:	0
+voluntary_ctxt_switches:	1810
+nonvoluntary_ctxt_switches:	52
+x86_Thread_features:	
+x86_Thread_features_locked:	
+
+5611990a6000-7fff2f250000 ---p 00000000 00:00 0                          [rollup]
+Rss:              116748 kB
+Pss:               70832 kB
+Pss_Dirty:         26152 kB
+Pss_Anon:          26152 kB
+Pss_File:          44679 kB
+Pss_Shmem:             0 kB
+Shared_Clean:      52884 kB
+Shared_Dirty:         16 kB
+Private_Clean:     37696 kB
+Private_Dirty:     26152 kB
+Referenced:       116748 kB
+Anonymous:         26152 kB
+KSM:                   0 kB
+LazyFree:              0 kB
+AnonHugePages:         0 kB
+ShmemPmdMapped:        0 kB
+FilePmdMapped:         0 kB
+Shared_Hugetlb:        0 kB
+Private_Hugetlb:       0 kB
+Swap:                  0 kB
+SwapPss:               0 kB
+Locked:                0 kB
