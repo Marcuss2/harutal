@@ -76,7 +76,7 @@ For Harutal, the useful borrowings are the progressive-disclosure registry, skil
 The user proposed a different authoring flow on 2026-12-22, recorded in [ADR 0013](../adr/0013-skill-suggestions-and-browser.md):
 
 - Keep catalog + on-demand load. Bundle only a few high-value skills.
-- Replace direct agent skill writes with **suggestions**: the agent calls `tools.skills.suggest` at any point during a turn; the suggestion is staged as an inert artifact; the composer bottom bar shows a notification ("Skill suggested: <name>").
+- Replace direct agent skill writes with **suggestions**: the agent calls `tools.skills.suggest` at any point during a turn; the suggestion is staged as an inert artifact; the composer bottom bar shows a notification ("A skill is available") whose click reveals the name and basic description.
 - Clicking the notification opens a review card with name, description, target scope, full `SKILL.md`/diff, supporting files, rationale, provenance, and scan/lint findings; the user approves, edits, rejects, or defers. Approving targets the user store by default; promoting to the trusted project needs an explicit choice.
 - A pending suggestion **defers automatic compaction reminders for the remainder of the current turn**, bounded so it cannot disable the host's overflow guard or be used by a model to stall compaction. The suggestion artifact survives independently of the transcript, so review can happen later even after compaction.
 - Add a **skill browser** like a plugin manager: Global, Project, Discover, Trash; provider filter (Git repos, ClawHub, skills.sh), status filter, search; pending suggestions surfaced there and in the bottom bar; Trash recoverable.

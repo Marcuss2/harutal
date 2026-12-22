@@ -374,7 +374,7 @@ In v1 the agent proposes; the user approves. The agent never writes a live skill
 
 ### Notification and review card
 
-- During a turn, a valid suggestion places a non-modal chip in the composer bottom bar: **“Skill suggested: <name>”** (or “2 skills suggested” when several are pending). The chip is co-located with permission mode, context pressure, model/agent, and send/stop; it does not steal focus or open a modal.
+- During a turn, a valid suggestion places a non-modal chip in the composer bottom bar: **“A skill is available”** (or “2 skills are available” when several are pending); the name and basic description are revealed on click, not in the bar. The chip is co-located with permission mode, context pressure, model/agent, and send/stop; it does not steal focus or open a modal.
 - Clicking the chip opens the review card (or the pending queue). It shows: name, short description, action (create/patch), target scope, rationale, provenance (agent/session/turn/step), full `SKILL.md` preview or unified diff for patches, supporting-file manifest, scan findings, and advisory lint. Pending state is visible in the skill browser as `Suggested`; the chip remains until resolved. `Later` leaves it pending.
 - The notification is announced via an accessible live region, with a keyboard shortcut to open the pending queue. Native OS notifications are opt-in. A suggestion from a teammate or RLM child appears in the root session's bottom bar with provenance naming the child.
 
