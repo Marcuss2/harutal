@@ -141,9 +141,10 @@ Fields: context window, max output tokens, API protocol, reasoning support and l
 
 ## Skills and instructions
 
-- **Skills** are discovered from project `.agents/skills` and user roots (`~/.harutal/skills`, `~/.agents/skills`, bundled skills), with deterministic precedence. Discovery reads frontmatter only; the body loads on demand through a skill tool. Changes are watched and republished as a catalog update.
+- **Skills** are discovered from project `.agents/skills` and user roots (`~/.harutal/skills`, `~/.agents/skills`, bundled skills), with deterministic precedence. Discovery reads frontmatter only; the body loads on demand through a skill tool. Changes are watched and announced as a catalog delta; the full catalog updates at the next turn or compaction.
 - **`AGENTS.md`** is loaded as a chain from the user home and the project root down to the working directory. It is injected as durable context with a byte budget; deeper files become relevant when the working directory or file operations reach them.
-- **Self-authored skills** are a supported workflow, not an automatic trust grant. Model-created skills are validated, written under an approved root, attributed, and visible in the GUI; the system prompt encourages writing one when a reusable procedure was discovered.
+- **Agent-suggested skills** replace direct agent writes. The agent calls `tools.skills.suggest`; validated proposals are staged as inert artifacts under `~/.harutal/pending/skills/` and announced in the composer bottom bar. The user reviews (name, description, full preview/diff, provenance, scan/lint findings) and approves, edits, rejects, or defers in the GUI; approval promotes to the user store by default (project only in a trusted workspace, explicit choice). A pending suggestion defers automatic compaction reminders for the rest of the turn while host overflow/complete-compaction backstops stay active. A skill browser covers global, project, Discover, Trash, and pending suggestions. See [ADR 0013](adr/0013-skill-suggestions-and-browser.md).
+- **Bundled skills** are a small read-only embedded set (initial: `writing-for-agents`, `agent-swarming`, `harutal-guide`, `memory-usage`) at the lowest precedence; agents cannot modify them.
 
 See [design/skills-and-config.md](design/skills-and-config.md).
 
@@ -214,13 +215,14 @@ See [ADR 0008](adr/0008-security-and-sandboxing.md) and [design/security.md](des
 ├── agents/<name>.toml       # named agent records
 ├── prompts/                 # prompt files referenced by agents
 ├── mcp.toml                 # MCP server definitions
+├── pending/skills/          # staged skill suggestions awaiting GUI review
 ├── sessions/
 │   └── <session-id>/
 │       ├── meta.json        # title, workspace, agent, parent, timestamps
 │       ├── events.jsonl     # append-only event log
 │       └── blobs/           # content-addressed attachments/prompts
 ├── cache/                   # models.json, search.sqlite, temp files (rebuildable)
-├── state/                   # gui.toml, trusted-workspaces.toml, skill-approvals.jsonl
+├── state/                   # gui.toml, trusted-workspaces.toml, skill-approvals.jsonl, skill-installs.jsonl
 ├── secrets/                 # explicit weak fallback when OS keychain unavailable
 ├── logs/                    # local diagnostics (redacted)
 └── backups/                 # pre-migration and manual config backups

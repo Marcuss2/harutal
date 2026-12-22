@@ -193,7 +193,8 @@ Policy runs in the host before a tool executes. It sees the tool descriptor, can
 - `shell.exec`: execute; requires approval by default; commands matching a user allowlist may be pre-approved. The sandbox limits the process even after approval.
 - `web.fetch`: network; requires approval by default, subject to host allowlist.
 - MCP tools: annotations are untrusted hints. Default to approval-required. Only a server the user has marked trusted, or a specific tool grant, can lower the default; `readOnlyHint` alone never auto-approves. `destructiveHint` and unknown annotations require approval; `openWorldHint` counts as network. A changed tool definition (hash mismatch) requires re-approval.
-- `skills.create`, `agents.*`, `tasks.*`: metadata operations; allowed inside the current session subject to the agent's tool allowlist; writing outside the workspace or to global skill roots requires approval.
+- `skills.suggest`, `agents.*`, `tasks.*`: metadata/proposal operations; allowed inside the current session subject to the agent's tool allowlist and suggestion caps. `skills.suggest` only stages an inert suggestion under `~/.harutal/pending/skills/`; it writes no live skill root.
+- **Live skill roots are protected from agent tools.** Direct writes to `~/.harutal/skills`, `~/.agents/skills`, `<project>/.harutal/skills`, `<project>/.agents/skills`, bundled resources, and any discovered external skill root through `fs.*`, `shell.exec`, or MCP tools fail with a typed `use_skills_suggest` error (never auto-approved and not bypassed by standing grants). Agents propose with `skills.suggest`; users edit or approve in the GUI. Ordinary files under `pending/` are host-owned and not writable by workers.
 
 ## Built-in tools (initial set)
 
@@ -204,7 +205,7 @@ The exact names may be refined in the tool spec, but the initial surface is:
 | `fs` | `read`, `write`, `edit`, `list`, `glob`, `grep`, `stat` |
 | `shell` | `exec`; background jobs via `jobs.list/get/kill` |
 | `web` | `fetch`; `search` when a search provider is configured |
-| `skills` | `list`, `load`, `validate`, `create` |
+| `skills` | `list`, `load`, `validate`, `suggest` |
 | `agents` | `spawn`, `list`, `message`, `wait`, `interrupt`, `rlm` |
 | `tasks` | `create`, `list`, `get`, `claim`, `complete`, `release`, `reopen`, `reassign` |
 | `context` | `stats`, `compact` (per-block actions; complete compaction is host/user-triggered) |

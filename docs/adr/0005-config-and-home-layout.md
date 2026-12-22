@@ -1,6 +1,6 @@
 # ADR-0005: Configuration, `~/.harutal`, skills, and instructions
 
-- **Status:** Proposed
+- **Status:** Proposed (self-authored skills and skill-flow details amended by [ADR 0013](0013-skill-suggestions-and-browser.md))
 - **Date:** 2026-12-21
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
@@ -11,13 +11,13 @@ Harutal needs a predictable home for configuration, skills, agents, MCP servers,
 
 ## Decision
 
-- **Home:** `~/.harutal` (or `$HARUTAL_HOME`, or an explicit override). Layout: `config.toml`, `AGENTS.md`, `skills/`, `agents/<name>.toml`, `prompts/`, `mcp.toml`, `sessions/`, `cache/`, `state/`, `secrets/`, `logs/`, `backups/`.
+- **Home:** `~/.harutal` (or `$HARUTAL_HOME`, or an explicit override). Layout: `config.toml`, `AGENTS.md`, `skills/`, `agents/<name>.toml`, `prompts/`, `mcp.toml`, `pending/skills/` (added by ADR 0013), `sessions/`, `cache/`, `state/`, `secrets/`, `logs/`, `backups/`.
 - **Config format:** TOML with a mandatory `version` per file kind. GUI writes use `toml_edit` with atomic writes, content-hash conflict detection, unknown-key preservation, and no default materialization. Migrations run on read, back up the original, and are lossless; future versions open read-only.
 - **Precedence:** built-in default < user config < project config (trusted workspace only) < named agent record < session override. Every resolved value carries provenance. Environment variables are limited to `HARUTAL_HOME` and explicit `env:<VAR>` credential references.
 - **Project side:** `AGENTS.md`, `AGENTS.local.md`, `.agents/skills`, and optional `.harutal/` (`config.toml`, `agents/`, `mcp.toml`, `skills/`). Project config, agents, MCP, and skills are trust-gated until the user marks the workspace trusted; project MCP servers still require per-server approval.
 - **Skills:** Agent Skills specification; directory bundles with `SKILL.md`; required `name` and `description`; optional `license`, `compatibility`, `metadata`, `allowed-tools`, `disable-model-invocation`, `user-invocable`. Roots ranked project native > project shared > custom > user native > user shared > bundled; project wins over user. Monorepo ancestor scanning is enabled by default (bounded). Flat `<name>.md` is not part of v1.
 - **`AGENTS.md`:** user-global `~/.harutal/AGENTS.md` then `~/.agents/AGENTS.md`; project root to cwd, `AGENTS.md` then `AGENTS.local.md`; 64 KiB per chain; touch-driven refresh plus session resume and a GUI reload action. Fallback names such as `CLAUDE.md` are opt-in and off by default.
-- **Self-authored skills:** staged, validated, provenance-tagged, and approved in the GUI before promotion; approval bound to a bundle hash; default `skills.agent_authoring = "ask"`; default target is project native.
+- **Self-authored skills:** staged, validated, provenance-tagged, and approved in the GUI before promotion; approval bound to a bundle hash. **Amended by ADR 0013:** the agent calls `tools.skills.suggest` during a turn; validated suggestions are staged under `pending/skills/` and announced in the composer bottom bar; the user approves, edits, rejects, or defers in the GUI. Approval defaults to the user store (`~/.harutal/skills`); the project store is an explicit choice in a trusted workspace. `skills.agent_authoring` is `suggest` (default) or `off`; the earlier `ask`/`project`/`user` modes and project-native default are superseded. Direct agent writes to live skill roots are rejected. Pending suggestions defer automatic compaction reminders for the rest of the turn; complete-compaction and overflow backstops stay active.
 - **Credentials:** OS keychain primary; `~/.harutal/secrets/` is an explicit, labelled weak fallback (0700/0600); `credential:<name>` and `env:<VAR>` pin the source; omitted defaults to keychain then environment; the effective source is shown in the GUI.
 
 ## Consequences

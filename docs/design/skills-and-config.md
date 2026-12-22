@@ -19,13 +19,16 @@ This spec implements ADR 0005. Research: [skills-agents-config.md](../research/s
 ├── prompts/                 # prompt files referenced by agents
 │   └── <agent-name>.md
 ├── mcp.toml                 # MCP server definitions; credential references only
+├── pending/                 # staged agent suggestions awaiting review
+│   └── skills/<suggestion-id>/{suggestion.json,bundle/}
 ├── sessions/                # append-only source of truth
 │   └── <session-id>/{meta.json,events.jsonl,blobs/}
 ├── cache/                   # rebuildable: models.json, search.sqlite, temp files
 ├── state/                   # GUI/trust state; not session authority
 │   ├── gui.toml
 │   ├── trusted-workspaces.toml
-│   └── skill-approvals.jsonl
+│   ├── skill-approvals.jsonl
+│   └── skill-installs.jsonl  # Discover/install provenance and hashes
 ├── secrets/                 # fallback credential store (OS keychain is primary)
 ├── logs/                    # redacted local diagnostics
 └── backups/                 # pre-migration and manual config backups
@@ -147,6 +150,7 @@ tool_result_threshold_chars = 8192
 tool_result_head_chars = 4096
 tool_result_tail_chars = 1024
 max_summary_tokens = 8192
+defer_on_skill_suggestion = true  # pause automatic reminders for the current turn
 compaction_retries = 1
 max_overflow_retries = 1
 image_offload = true
@@ -163,9 +167,13 @@ shared_scopes = []             # user config only; names available to shared mod
 [skills]
 extra_paths = []
 scan_ancestors = true
-agent_authoring = "ask"      # off | ask | project | user
+agent_authoring = "suggest"  # off | suggest
 description_max_chars = 500
 max_skill_bytes = 1048576
+max_suggestions_per_turn = 3  # pending suggestions a turn may create
+max_pending_suggestions = 20  # global pending-suggestion cap
+skill_repos = []              # user-added git repositories of skills
+discover_network = false      # opt-in network catalogs for the Discover tab
 
 [instructions]
 max_bytes = 65536
@@ -344,23 +352,58 @@ Required frontmatter: `name` (1–64 chars, lowercase letters/digits/hyphens, ma
 | Instructions | Full `SKILL.md` body + base directory | On `skills.load` or explicit user invocation |
 | Resources | Individual files under `references/`, `scripts/`, `assets/` | When the body references them |
 
-- The catalog is a durable user-role message. Changes append a replacement catalog; removing all skills appends an empty catalog.
+- The catalog is a durable user-role message scanned at session start (or rebuilt at the next turn/compaction). Mid-turn catalog changes append a short delta note naming added/removed skills instead of rewriting the active turn's cached prefix; removing all skills appends an empty catalog.
 - The model loads a skill through `tools.skills.load({ name })`. The result is wrapped in a canonical `<skill_content name="...">` block with the skill's base directory so relative resource paths resolve.
 - Skill content is protected from compaction/pruning while active, unless the user explicitly compacts it.
 - `allowed-tools` is informational; every tool call still passes policy and approval.
 
-### Self-authored skills
+### Agent-suggested skills
 
-Agent-authored skills are a supported workflow, but they are staged and reviewed:
+In v1 the agent proposes; the user approves. The agent never writes a live skill root directly. This implements [ADR 0013](../adr/0013-skill-suggestions-and-browser.md).
 
-1. The model calls `tools.skills.create` / `tools.skills.update` (or writes into a skill root). The host intercepts writes to skill roots.
-2. Validation rejects unparseable frontmatter, missing/empty `name` or `description`, invalid names, name/directory mismatch, invalid invocation booleans, path traversal/symlink escape, oversized bundles, and unsupported file types. Warnings cover long descriptions, large `SKILL.md`, unknown fields, and long names.
-3. The bundle is written to `.staging/<name>/` outside active discovery roots and recorded with provenance: `metadata.harutal.origin = agent`, `created-by`, `session`, `created-at`.
-4. The GUI shows the full `SKILL.md`, the file manifest (scripts highlighted), and the authoring agent/session. The user chooses project native (`.harutal/skills`) or user native (`~/.harutal/skills`), may edit, then approves or rejects.
-5. On approval the bundle is atomically promoted into the active root. The watcher invalidates the catalog and the next step sees the replacement.
-6. The approval ledger (`state/skill-approvals.jsonl`) records path, bundle hash, scope, approver, and timestamp. Any later change by an agent changes the hash and returns the skill to pending until re-approved.
+- **Tool:** `tools.skills.suggest({...})`, callable in code mode at any point during a turn. It returns `{ suggestion_id, status: "pending" }` immediately and does not block the turn. The older `skills.create` / `skills.update` authoring actions are replaced. `skills.agent_authoring` is `suggest` (default) or `off`; there is no auto-approval in v1.
+- **Inputs:** `mode` (`create` or `patch`), `name`, `description`, full `SKILL.md` content (create) or `old_string`/`new_string` (patch), optional supporting files under `references/`, `scripts/`, and `assets/`, a short rationale, and a scope hint (`user` default; `project` only as a hint). A patch names the existing skill and its base revision, taken from the agent's `skills.load` result. Read-before-write is enforced for patches: the host rejects a patch whose base bundle hash does not match the currently loaded skill.
+- **Validation:** the same rules as all skills — parseable frontmatter, required non-empty `name` and `description`, valid name, name/directory match, valid invocation booleans, path/symlink safety, size limits, supported file types — plus advisory lint (see below) and secret scanning. Scripts and other files are highlighted in the preview; no suggested script runs automatically.
+- **Staging:** accepted suggestions are written to `~/.harutal/pending/skills/<suggestion-id>/suggestion.json` plus `bundle/` (the complete `SKILL.md` and supporting files), outside every discovery root and watched root. Provenance records the suggesting agent, session id, turn, step, model, timestamp, rationale, base hash (patch), bundle hash, scan results, and lint findings. Pending suggestions survive restarts and do not depend on the transcript.
+- **Limits:** default maximum 3 suggestions per turn and 20 pending suggestions overall (`skills.max_suggestions_per_turn`, `skills.max_pending_suggestions`); exceeding either returns a typed `suggestion_limit` error. Duplicate suggestions of the same name/content collapse to the existing pending item.
+- **Approval:** the review card has **Approve**, **Edit & Approve**, **Reject**, and **Later**. Approval defaults to the user store (`~/.harutal/skills`); the user may choose the project store (`.harutal/skills`) only in a trusted workspace. Approval never targets bundled, `.agents/skills`, external, locked, pinned, or read-only roots. Promotion is atomic; the approval ledger (`state/skill-approvals.jsonl`) records suggestion id, path, scope, bundle hash, editor if any, approver, and timestamp. If the base skill changed after the suggestion was staged, promotion is refused as stale and the user can re-review against the current content.
+- **Catalog effect:** after approval the host invalidates the catalog. The active turn keeps its prefix; the change is announced with a short delta note and becomes part of the full catalog at the next turn or compaction. The approved skill is loadable immediately by name.
+- **Lint rules (advisory, never blocking in the suggestion path):** incident-log shape (body dense in PR/issue numbers or narration instead of generalizable rules), oversized body (>~24k chars), references sprawl (>60 reference files), near-duplicate/overlap with an existing skill, and missing "when to use" context. Patch-first and class-level naming guidance is in the prompt and `writing-for-agents`.
+- **After a change:** the ledger binds the approved hash. If a user later edits the installed skill, that is a user action and allowed; if an agent later proposes another change, it goes through a new suggestion.
+- **Bundled scripts** never run automatically; they execute through the normal code-mode tool pipeline and policy.
 
-`skills.agent_authoring`: `off` (reject), `ask` (default; stage + approve), `project` (auto-approve project-scope skills in a trusted workspace), `user` (allow user-scope staging, still approved). Agents cannot silently overwrite user or bundled skills. Bundled scripts never run automatically; they execute through the normal code-mode tool pipeline.
+### Notification and review card
+
+- During a turn, a valid suggestion places a non-modal chip in the composer bottom bar: **“Skill suggested: <name>”** (or “2 skills suggested” when several are pending). The chip is co-located with permission mode, context pressure, model/agent, and send/stop; it does not steal focus or open a modal.
+- Clicking the chip opens the review card (or the pending queue). It shows: name, short description, action (create/patch), target scope, rationale, provenance (agent/session/turn/step), full `SKILL.md` preview or unified diff for patches, supporting-file manifest, scan findings, and advisory lint. Pending state is visible in the skill browser as `Suggested`; the chip remains until resolved. `Later` leaves it pending.
+- The notification is announced via an accessible live region, with a keyboard shortcut to open the pending queue. Native OS notifications are opt-in. A suggestion from a teammate or RLM child appears in the root session's bottom bar with provenance naming the child.
+
+### Compaction deferral
+
+- Creating a suggestion defers automatic SelfCompact reminders and hard-push enforcement for the suggesting session for the remainder of the turn (`compaction.defer_on_skill_suggestion = true`, default; GUI-editable). The deferral ends at the earlier of the next user turn or the suggestion being resolved with no other pending suggestion from this turn. It is one deferral per turn; subsequent suggestions do not extend it.
+- The host logs `compaction/deferred` (log-only) with the suggestion id and suppressed reminder point instead of the reminder. The GUI shows **“Compaction paused — skill suggestion pending”** beside the context meter, with actions to review the suggestion or **Resume compaction** (ends deferral early and resumes the normal schedule from the current occupancy).
+- **Safety:** deferral never disables the effective-input overflow guard, complete compaction at `complete_compact_tokens`, complete compaction forced by a context-overflow error, or manual `/compact` / "Full compaction". If the next request would exceed the model window minus the output reservation and headroom, compaction proceeds or the turn ends with a typed error. The suggestion artifact is durable, so if compaction runs before review, the name, description, full content, and provenance remain in `pending/skills/`.
+
+### Skill browser and discovery
+
+- A dedicated **Skills** page (not only a Settings subsection) is opened from the sidebar and Settings:
+  - **Global skills** — user native `~/.harutal/skills`, user shared `~/.agents/skills`, custom `extra_paths`, and bundled skills. Each row shows name, description, source root, scope, status, and provenance; bundled rows carry a **Bundled** badge.
+  - **Project skills** — trusted workspace roots (`.harutal/skills`, `.agents/skills`, ancestors when enabled). In an untrusted workspace the page explains why they are not loaded and offers trust.
+  - **Discover Skills** — remote provider browser with provider tabs **Git Repos**, **ClawHub**, and **skills.sh**; search and refresh are explicit and only work when `skills.discover_network` is enabled (plus configured `skills.skill_repos`). Every install is scanned before activation, pinned to a bundle hash, and recorded in `state/skill-installs.jsonl`; refresh checks for updates without overwriting local edits, and old copies go to Trash/backups.
+  - **Trash** — archived/deleted skills (from the app, user, or optional curator) with restore and permanently-delete (confirmation required). Bundled skills are restored from the app; user/project skills move here on delete.
+- **Pending suggestions** are reachable from the bottom-bar chip and from a visible **Pending** count/badge on the Skills page; `Suggested` is a value in the status filter. The status filter covers enabled, disabled, suggested/pending, stale, locked, and archived; search matches names/descriptions/tags.
+- Actions: enable/disable, reload, open folder, reveal in file manager, export, copy to user skills (for bundled/read-only), lock/pin, delete to Trash, restore, change invocation policy, and review pending suggestions. Hooks/plugin-provided skills can appear as read-only rows with provenance.
+- Network discovery is off by default; no background fetch at startup. Provider responses are untrusted data. Install/quarantine records and content scans are mandatory.
+- The UI mirrors the plugin manager layout: title, subtitle, top tabs, provider chips, status filter, search box, list, and a note that refresh/update checks do not replace local files and that backups/Trash use extra disk space.
+
+### Bundled skills
+
+- Ship a small, curated, read-only, versioned set embedded with the app at rank 600: `writing-for-agents`, `agent-swarming` (teams/RLM and task board), `harutal-guide`, and `memory-usage` as the initial set. Keep the catalog small; avoid a large bundled library.
+- Bundled skills are always available, lowest precedence, never modified by agents or the curator, and can be disabled, overridden by a same-named user/project skill, or copied to the user store with "Copy to user skills" for editing. They update with the app; local copies are not overwritten.
+
+### Future self-improvement loops
+
+- A background post-turn review (Hermes-style) and a curator (usage tracking, stale/archive, optional consolidation) are deferred. If added, they only create `skills.suggest` artifacts through the same pending queue and never write skill roots directly or auto-approve. Curator archival is recoverable via Trash; no automatic deletion. No background review or LLM consolidation runs by default.
 
 ## AGENTS.md
 

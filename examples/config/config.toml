@@ -66,6 +66,7 @@ tool_result_threshold_chars = 8192
 tool_result_head_chars = 4096
 tool_result_tail_chars = 1024
 max_summary_tokens = 8192
+defer_on_skill_suggestion = true   # pause automatic reminders for the current turn
 compaction_retries = 1
 max_overflow_retries = 1
 image_offload = true
@@ -82,9 +83,13 @@ shared_scopes = []              # user config only; names available to shared mo
 [skills]
 extra_paths = []
 scan_ancestors = true
-agent_authoring = "ask"
+agent_authoring = "suggest"   # off | suggest
+max_suggestions_per_turn = 3    # pending suggestions a turn may create
+max_pending_suggestions = 20    # global pending-suggestion cap
 description_max_chars = 500
 max_skill_bytes = 1048576
+skill_repos = []                # user-added git repositories of skills
+discover_network = false        # opt-in network catalogs for the Discover tab
 
 [instructions]
 max_bytes = 65536

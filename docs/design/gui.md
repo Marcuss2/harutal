@@ -33,13 +33,14 @@ The GUI is a native desktop window. It renders projections of app state and sess
 - **Program cards** show the language, code, stdout/stderr, result/error, duration, and nested tool calls. They can be expanded/collapsed. A failed program shows the error kind and stack/log excerpt.
 - **Tool cards** show tool name, arguments (pretty JSON), result summary, diff for edits, and duration. Nested calls are grouped under their parent program.
 - **Approval cards** are pinned at the bottom of the timeline and also raise a notification. They show the tool, program context, exact arguments/command/path/URL, sandbox mode, risk, and justification. Actions: **Allow once**, **Allow for session**, **Always allow** (with scope), **Deny**. Keyboard: Enter allow once, Escape deny. The card remains until answered or cancelled; an unanswered approval eventually times out and denies.
-- **Compaction markers** show reminders (soft/hard push), per-block actions (tool results/images dropped, block replaced with summary), and complete compactions, with tokens freed and a summary preview. Clicking opens the shadowed events in a read-only history view. The active context remains visually distinct.
+- **Compaction markers** show reminders (soft/hard push), deferred reminders (skill suggestion pending), per-block actions (tool results/images dropped, block replaced with summary), and complete compactions, with tokens freed and a summary preview. Clicking opens the shadowed events in a read-only history view. The active context remains visually distinct.
+- **Skill suggestion markers** show when the agent proposed a skill (name, create/patch, scope hint) and when the user approved or rejected it. Selecting one opens the suggestion card; a suggestion survives compaction and restarts via `pending/skills/` rather than the timeline.
 
 ## Trajectory and audit view
 
 A dedicated Trajectory tab shows the session's append-only event stream in order, with lanes for input, model, tools, and compaction (analogous to a timeline with duration bars) and a searchable list of event rows.
 
-- Every event appears: turn/step boundaries, model requests, tool calls and nested subtool calls, reminders, enforcement violations, per-block `compaction/prune` and `compaction/summary` events, placeholders, complete compactions, shadowed seqs, token counts, durations, and usage.
+- Every event appears: turn/step boundaries, model requests, tool calls and nested subtool calls, reminders, deferred-reminder events, enforcement violations, per-block `compaction/prune` and `compaction/summary` events, placeholders, complete compactions, skill suggestions and resolutions, shadowed seqs, token counts, durations, and usage.
 - Selecting a row shows its full JSON payload, related seqs, and shadowed events. Compaction rows link to the affected blocks and summary.
 - The view is read-only and exportable; filters by event type, turn, block, or model. No compaction action is hidden from the trajectory.
 - **Errors** are typed and actionable: provider auth, rate limit, context overflow, sandbox unavailable, runtime crash, MCP disconnected, etc. A retry action appears only when it is safe.
@@ -50,8 +51,33 @@ A dedicated Trajectory tab shows the session's append-only event stream in order
 - Multi-line text input with Markdown, file drop/paste, image/video/audio attachments, and @-mentions for files and skills.
 - Agent selector (named agents), model selector (route/model), reasoning effort selector, permission mode selector, and runtime language indicator.
 - Send/Stop: Enter sends, Shift+Enter newline; while a turn is running, the primary button becomes Stop, with a secondary "Send next" queue action.
-- A context-pressure meter shows estimated tokens vs the model window and opens compaction controls.
+- **Bottom bar (composer status row):** a persistent row along the bottom of the composer, in the style of DeepSeek Harness's composer bar. It holds attachment add, permission mode (e.g. `Full access`), the context-pressure meter, pending skill-suggestion chips, the agent/model and reasoning selector, the runtime indicator, and Send/Stop. At narrow widths secondary controls collapse into a menu; the suggestion chip and context meter are never hidden.
+- **Skill suggestion chip.** While a turn is running, a valid suggestion from the agent appears here without stealing focus or blocking the turn: `Skill suggested: <name>`, or `2 skills suggested` when several are pending. Clicking opens the suggestion review card. The chip remains until the suggestion is approved or rejected; a small dot on the sidebar/session row indicates another session has pending suggestions. An assistive live region announces new suggestions.
+- **Compaction-paused indicator.** While a pending suggestion defers automatic compaction, the context meter shows a paused badge and text (`Compaction paused — skill suggestion pending`) with **Review** and **Resume compaction** actions. The token count stays visible. Manual compact controls still work.
+- **Context-pressure meter** shows estimated tokens vs the model window and opens compaction controls (Compact, Full compaction, trajectory).
 - Drafts are per session and preserved across navigation.
+
+## Skill browser and review
+
+The Skills page mirrors the plugin-manager layout: a title and subtitle, a tab row, provider chips on Discover, a status filter, a search field, and the list. It is reachable from the sidebar and from Settings → Skills.
+
+- **Tabs:** **Global skills**, **Project skills**, **Discover Skills**, **Trash**. A **Pending** count badge appears beside the page title and in the tab row when suggestions await review (the bottom-bar chip deep-links to the same queue).
+- **Global skills:** user native `~/.harutal/skills`, user shared `~/.agents/skills`, custom paths, and bundled skills. Rows show name, description, root, scope, status, and provenance; bundled rows carry a **Bundled** badge and are read-only.
+- **Project skills:** trust-gated workspace roots (`.harutal/skills`, `.agents/skills`, ancestor directories when enabled). Untrusted workspaces show a trust explanation and do not list project skills as active.
+- **Discover Skills:** provider chips **Git Repos**, **ClawHub**, and **skills.sh**; refresh/search runs only after network discovery is enabled and the user acts. Installing scans the bundle before it becomes active, pins the installed revision/hash, records provenance, and never overwrites local files.
+- **Trash:** archived/deleted skills from user/project stores with restore and permanently delete (confirmation required). Bundled skills are restored from the app; deleting a user/project skill moves it here first.
+- **Status filter and search:** statuses include Enabled, Disabled, Suggested (pending), Stale, Locked, and Archived; search matches name, description, and tags. The filter row also covers provider/source on Discover.
+- **Row actions:** enable/disable, review (pending suggestions), open folder, export, copy to user skills (bundled/read-only rows), lock/pin, change invocation policy, delete to Trash, restore. Inline validation/lint warnings and scan results are viewable before enabling.
+- **Pending suggestions:** visible in the queue and, when the target store is known, marked Suggested. Selecting one opens the review card.
+- Footer note mirrors the plugin manager: refresh checks repositories and updates without replacing local files; historical backups/Trash use extra disk space and are not cleaned automatically.
+
+### Suggestion review card
+
+- Opens from the bottom-bar chip, a timeline marker, or the Pending queue. It is a non-modal side panel (right inspector) on wide windows or a bottom sheet on narrow windows, so the conversation stays visible and usable.
+- Shows: skill name, short description, Create vs Patch, suggested target scope, rationale, provenance (agent, session, turn/step, model, timestamp), full `SKILL.md` preview or unified diff, supporting-file manifest with scripts highlighted, scan results, and advisory lint warnings.
+- Actions: **Approve** (target defaults to user store; project store is selectable only in a trusted workspace), **Edit & Approve** (opens the staged `SKILL.md` in the built-in editor; approval binds to the edited bundle hash), **Reject**, **Later**. If the base skill changed for a patch, a stale-conflict banner offers re-review against current content.
+- Approve/Reject update the browser list, pending badge, and timeline immediately; the approved skill's catalog delta is announced on the next model boundary. The panel is keyboard operable and focus returns to the composer when closed.
+- Empty/error cases: expired/stale suggestion (re-review or reject), scan finding (blocked approval until resolved or explicitly overridden where policy allows), store locked or read-only (target choice disabled with explanation), and pending cap reached (suggestion tool returns a typed error, no partial stage).
 
 ## Settings
 
@@ -64,10 +90,10 @@ Sections:
 3. **Models** — per-provider model list with discovered models and user overrides. Each model editor exposes: context window, max output tokens, API protocol, reasoning support/default/levels, input and output modalities, tool calling, structured outputs, pricing, tokenizer/estimation, and compatibility switches. Overridden fields show a badge and a reset button. A custom model can be added manually.
 4. **Agents** — list and editor for named agents (model, reasoning, prompt or prompt file, tools, skills, MCP servers, permission mode, limits). Project agents appear only in trusted workspaces and are marked as project-scoped.
 5. **MCP servers** — list, add, edit, enable/disable, test connection, show discovered tools/resources and their annotations, allow/deny lists, timeout/reconnect, credential references. A server's tools can be inspected before enabling.
-6. **Skills** — discovered skills (name, description, root, scope, invocation policy), validation warnings, enable/disable, "reload", and a pending-review queue for agent-authored skills with diff and approve/reject.
+6. **Skills** — opens the full Skills browser (Global / Project / Discover / Trash, pending suggestions, provider and status filters, search) plus authoring settings: suggestions on/off (`skills.agent_authoring`), per-turn and pending caps, network discovery opt-in. Row actions and pending reviews are described under [Skill browser and review](#skill-browser-and-review).
 7. **Runtime** — language (Python/JavaScript), per-call vs persistent, timeouts, memory/output/tool-call limits, parallel calls.
 8. **Permissions & sandbox** — default mode, network policy, shell/MCP approval rules, command allowlist, workspace trust list, standing grants (revocable), sandbox diagnostics ("available", "partial", "unavailable" with reason).
-9. **Compaction** — auto, reminder start/step, soft-until and hard-push thresholds and templates, hard-push enforcement toggle (default off), complete-compact threshold, output reservation, retention, headroom, agent-driven toggle, per-block action defaults, pruner limits, summarizer model, "Compact" (enforced per-block compaction), "Full compaction" (complete override).
+9. **Compaction** — auto, reminder start/step, soft-until and hard-push thresholds and templates, hard-push enforcement toggle (default off), suggestion-deferral toggle (default on), complete-compact threshold, output reservation, retention, headroom, agent-driven toggle, per-block action defaults, pruner limits, summarizer model, "Compact" (enforced per-block compaction), "Full compaction" (complete override).
 10. **Memory** — built-in memory server mode (`off` / `session` / `project` / `shared`), scope descriptions and storage locations, memory browser (search, inspect, edit, delete, export), provenance and scope badges, and clear-store actions. Each session header has a memory mode selector that overrides the default for that session and logs `session/memory-mode`.
 11. **Web search** — optional provider and credential.
 12. **Appearance** — theme, density, font size, reasoning visibility, code font.
@@ -81,7 +107,7 @@ Settings changes apply live where marked; restart-required fields show a banner.
 - **Approval queue:** if multiple approvals are pending, show the oldest first with a count. A program with parallel calls may generate several; each is independent.
 - **Risk display:** path outside workspace, network host, shell command, destructive MCP tool, write to global config/skills, or credential use are highlighted.
 - **Standing grants:** "Always allow" writes a scoped rule (tool + pattern, e.g. command prefix or path) to the user config; it is listed in Settings and revocable. "Allow for session" is a session-scoped grant logged in the session.
-- **Notifications:** background teammate completion, approval needed, runtime failure, MCP disconnect, and update available. Native OS notifications are opt-in.
+- **Notifications:** background teammate completion, approval needed, runtime failure, MCP disconnect, skill suggestion available, and update available. Skill suggestions use the persistent bottom-bar chip (not a modal or toast); native OS notifications are opt-in and, when enabled, are never the only record of a suggestion.
 - **No silent fallback:** if the sandbox is unavailable or a permission rule cannot be evaluated, the run fails with a visible error; it never runs unconfined or auto-approves.
 
 ## Agent tree and task board

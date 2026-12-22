@@ -53,6 +53,8 @@ The approval card shows the tool, canonical name, parent program, exact argument
 
 Auto-approval is opt-in and limited to read-only tools inside the workspace and sandboxed commands inside the boundary. Destructive, outside-workspace, network, MCP-install, credential, or config/skill writes never auto-approve.
 
+**Skill roots are not agent-writable.** Discovery roots (`~/.harutal/skills`, `~/.agents/skills`, trusted project `.harutal/skills` and `.agents/skills`, custom/external paths, and bundled resources) are protected from agent-originated `fs.*`, `shell.exec`, and MCP writes. Such calls return a typed `use_skills_suggest` error and cannot be allowed by a standing grant. Agents propose skills through `skills.suggest`; the host writes only after the user approves in the GUI. Sandbox protection and policy both enforce this. Pending-suggestion storage (`~/.harutal/pending/skills/`) is host-only.
+
 ## Sandbox policy
 
 ```rust

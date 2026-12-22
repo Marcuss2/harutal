@@ -15,7 +15,7 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - `harutal-core`: IDs, messages, content blocks, session events, tool descriptors, capability records, errors.
 - `harutal-config`: schema, defaults, TOML load/merge/validate, `toml_edit` writes, migrations, provenance.
 - `harutal-store`: JSONL framing, crash recovery, projections, blobs.
-- `harutal-skills`: Agent Skills discovery/validation, AGENTS.md chain, watcher, staging.
+- `harutal-skills`: Agent Skills discovery/validation, AGENTS.md chain, watcher, suggestion staging/validation (no live-root agent writes).
 - `harutal-llm`: provider trait, `rig-core` 0.47.x boundary, model capability merge, one wire protocol (Chat Completions or Responses), streaming normalization, recording HTTP transport, model discovery.
 - `rig-core` integration spike: wrap `OpenAIConfig` / `CompletionRequest` / stream events, record raw SSE through a custom transport, pin the exact version, and map `ErrorReport` to Harutal's taxonomy.
 - `harutal-runtime`: `CodeRuntime` trait, SDK generator, Monty worker integration, limits/cancellation.
@@ -44,8 +44,8 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - Shell tool with process supervision, background jobs, output limits, sandbox launch (Linux bubblewrap+seccomp first).
 - Web fetch/search (optional provider); attachments/images with capability gating.
 - MCP hybrid projection: stdio + Streamable HTTP, server supervisor, tool search/describe/call, definition pinning, approvals.
-- Skills catalog/load, AGENTS.md injection, self-authored skill staging/review.
-- Compaction v1: pruner/image offload, per-block `context.compact`, 350k/50k reminders with soft/hard messages, complete-compaction threshold, fallback summarizer, trajectory audit view.
+- Skills catalog/load, AGENTS.md injection, agent skill suggestions (`skills.suggest`, bottom-bar notification, review card, approval ledger), skill browser (Global / Project / Discover / Trash, pending suggestions), bundled skills (ADR 0013).
+- Compaction v1: pruner/image offload, per-block `context.compact`, 350k/50k reminders with soft/hard messages, suggestion deferral with safety backstops, complete-compaction threshold, fallback summarizer, trajectory audit view.
 - Memory server v1: Turso/FTS store, `off`/`session`/`project`/`shared` modes, session override, `mcp__memory__*` tools, pinned untrusted injection, memory notes in compaction reminders, memory writes allowed under hard enforcement.
 - Model capability editor with provenance; per-agent overrides; credential redaction.
 

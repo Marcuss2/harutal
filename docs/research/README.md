@@ -1,6 +1,6 @@
 # Research index
 
-Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, and pure-Rust SQLite alternatives: 2026-12-22), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
+Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, pure-Rust SQLite alternatives, and skill handling: 2026-12-22), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
 
 | Note | Question | Decision |
 |---|---|---|
@@ -16,6 +16,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [compaction-methods.md](compaction-methods.md) | What modern compaction methods exist and how do they compare? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
 | [memory-server.md](memory-server.md) | Which memory server design should Harutal's built-in memory be inspired by? | [ADR 0011](../adr/0011-builtin-memory-server.md) |
 | [pure-rust-sqlite-alternatives.md](pure-rust-sqlite-alternatives.md) | Is there a SQLite-like database written completely in Rust, and should the memory server use it? | [ADR 0012](../adr/0012-memory-storage-engine.md), [ADR 0011](../adr/0011-builtin-memory-server.md) |
+| [skill-handling.md](skill-handling.md) | How do harnesses auto-load skills and push agents to author their own? | [ADR 0013](../adr/0013-skill-suggestions-and-browser.md) |
 
 ## Additional research points
 
@@ -26,7 +27,7 @@ The user asked for additional research points beyond the initial list. These wer
 - **Testing strategy**: deterministic recorded-LLM fixtures, replay tests, sandbox escape/canary tests, GUI snapshot tests.
 - **Accessibility and i18n**: screen readers on Linux AT-SPI, CJK/IME matrix, keyboard-first navigation.
 - **Data lifecycle**: session export/import, backups, retention, rebuildable indexes, search.
-- **Self-improving/continual harness**: self-authored skills, persistent goals, schedules, memory — only the skill-authoring part is in v1 scope; the rest is future research.
+- **Self-improving/continual harness**: agent-suggested skills (v1), persistent goals, schedules, memory — only skill suggestions are in v1 scope; the rest is future research.
 - **Extension model**: MCP + skills + named agents cover extensibility for v1; a plugin API is deferred.
 - **Provider compatibility probes**: optional active capability probing and safe mismatch handling.
 - **Web search providers**: optional; provider selection is an open question.

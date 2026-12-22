@@ -18,7 +18,7 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 10 | Platform priority and minimum OS: Linux first? Windows 11 24H2+ for MXC? macOS minimum? | **Linux first; Windows 11 24H2+ for full sandbox; macOS best-effort with fail-closed** | Windows/macOS sandboxing is materially harder; be explicit about the boundary. |
 | 11 | Is video input/output in v1? | **Defer** | No GUI framework has first-class video; FFmpeg/libmpv adds weight and codec licensing questions. |
 | 12 | Telemetry and update checks: off by default? | **Telemetry off; update check opt-in** | Privacy and local-first defaults. |
-| 13 | Self-authored skills: default `ask` or auto-approve project skills in trusted workspaces? | **`ask`** | Skills persist into future sessions; review is cheap. |
+| 13 | Agent-authored skills: suggestions with user approval, or direct writes/auto-approve? | **Suggestions with approval; never direct writes** ([ADR 0013](adr/0013-skill-suggestions-and-browser.md)) | Skills persist into future sessions and can change agent behavior; user review is cheap and preserves agency. |
 | 14 | License review: is bundling `python-build-standalone` (MPL-2.0) acceptable, or should CPython be user-provided / PSF-2.0 built? | **User-provided or PSF-2.0 build first** | MPL-2.0 file-level copyleft needs review against MITNC-1.0 distribution plans. |
 | 15 | Protocol policy: `auto` prefers Responses when supported; stateless only (`store:false`, no `previous_response_id`) in v1? | **Yes** | Responses is recommended for new work and required for some models; stateless keeps Harutal in control of history, privacy, and compaction. |
 | 16 | LLM wire layer: adopt `rig-core` 0.47.x behind `harutal-llm`, or publish our own wire crate? | **Adopt `rig-core` 0.47.x behind `harutal-llm`; own crate is the contingency** | rig covers Responses/Chat, caller-built input, opaque replay, lenient streaming, errors, and a model catalog; caveats: MSRV 1.97.1, all providers compiled incl. Anthropic (rig#2237), fast 0.x churn. |
@@ -36,6 +36,11 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 28 | Shared-memory writes: per-write approval or first-write approval plus a standing grant? | **First write approval, then standing grant with revocation/audit** | Avoids repeated prompts without granting silent cross-project writes. |
 | 29 | Before complete compaction, should the host run a bounded model turn to flush memory? | **No in v1** | Soft/hard reminders give the model its window; measure whether that is enough before adding a call. |
 | 30 | Untrusted workspace: force memory `off` or allow a fresh `session` scope? | **Allow session scope only; no project/shared** | Keeps memory useful without exposing persisted project or shared data. |
+| 31 | Compaction deferral for a pending skill suggestion: end at the next user turn, at review resolution, or hold until resolved? What safety backstops remain? | **End at the earlier of next turn or all resolved; never defer overflow/complete-compaction/manual backstops; one deferral per turn and suggestion caps** | Preserves context for review without letting the model stall compaction indefinitely. |
+| 32 | Approved suggestions: default into the user store or the project store? | **User store (`~/.harutal/skills`); project store only by explicit user choice in a trusted workspace** | Avoids silently persisting behavior in a repository; user approval is still required either way. |
+| 33 | Discover Skills providers in v1 and network policy? | **Git repos, ClawHub, and skills.sh behind opt-in `discover_network`; scan and pin every install; no background fetch** | Mirrors the desired browser while keeping network and third-party supply-chain risk explicit. |
+| 34 | Initial bundled skills and packaging? | **Small read-only embedded set: `writing-for-agents`, `agent-swarming`, `harutal-guide`, `memory-usage`; copy-to-user to edit** | Gives an immediate core without the catalog bloat of a large bundled library. |
+| 35 | Background review and curator: v1 or deferred; if added, do they only produce suggestions? | **Deferred; future versions produce only `skills.suggest` artifacts, never direct writes or auto-approval** | Same benefit with user agency; avoids default background model calls and silent drift. |
 
 ## Deferred research / later decisions
 
@@ -50,7 +55,7 @@ These are the decisions that still need the user (or a later eval). Proposed def
 - **MCP trust model:** server-level trust vs. per-tool grants; how definition changes are surfaced; MCP Tasks/elicitation scope.
 - **Monorepo skills:** ancestor scanning default and bounds; flat `<name>.md` compatibility; `CLAUDE.md` fallback; AGENTS.md watcher.
 - **Config versioning:** per-file version vs. one shared schema version; frontmatter aliases (`when_to_use` vs. `whenToUse`).
-- **Self-authored approval ledger:** per-machine vs. exportable; auto-approval policy.
+- **Suggestion/approval ledger:** per-machine vs. exportable; whether any future auto-approval policy is ever wanted.
 - **Agent/team semantics:** child sandbox inheritance (recommend inherit/narrow), task lease TTL, wake-on-assignment opt-in.
 - **Continual harness:** persistent goals, schedules, heartbeats, memory, rollback — future research; not v1.
 - **Extension model:** plugin API vs. MCP/skills/agents only; A2A export/interop.
