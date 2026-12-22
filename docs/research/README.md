@@ -35,7 +35,7 @@ The user asked for additional research points beyond the initial list. These wer
 - **Provider compatibility probes**: optional active capability probing and safe mismatch handling.
 - **Web search providers**: researched in [web-search-providers.md](web-search-providers.md); `web.fetch` is required, Exa is the first host-side `SearchProvider` adapter, and provider-hosted/server-side search stays disabled (ADR 0016).
 - **Audio/video support**: researched in [media-support.md](media-support.md); audio input, microphone capture, Chat audio output playback, and video frame sampling are in scope (ADR 0015); capability fields default off until user-enabled.
-- **Model catalog**: bundled presets vs. live discovery; staleness and provenance.
+- **Model catalog**: resolved as live discovery only — no bundled presets or rig catalog lookup; provider metadata prefills, the user fills missing details, and overrides win (ADR 0004).
 - **Cross-platform sandbox maturity**: Windows MXC, macOS sandbox-exec deprecation, Linux user namespaces/AppArmor.
 - **License compatibility**: MITNC-1.0 and third-party dependencies (e.g., Monty MIT, Slint royalty-free terms, rig-core MIT).
 - **LLM wire crate lifecycle**: rig-core pinning/upgrades, binary-level exclusion of its non-OpenAI providers (rig#2237), and the trigger for publishing Harutal's own wire crate — see [rig-evaluation.md](rig-evaluation.md).

@@ -125,7 +125,7 @@ max_retries = 10                # retries after the initial attempt; quadratic 2
 default_model = "gpt-5.2"
 discovery = "manual"
 
-# Only overrides are stored. Omitted fields resolve from catalog/discovery/defaults.
+# Only overrides are stored. Omitted fields resolve from live discovery, other user entries, or conservative fallbacks; no bundled catalog.
 [providers.openai.models."gpt-5.2"]
 alias = "GPT-5.2"              # local display name only; never sent on the wire
 context_window = 400000

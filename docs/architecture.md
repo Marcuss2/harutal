@@ -135,13 +135,13 @@ The normalized stream event set is: text delta, reasoning delta, audio delta/don
 
 ### Model capabilities
 
-A model record is a merge of built-in preset, fetched provider metadata, and user override:
+A model record is built from **live discovery metadata and user entries only**. Harutal ships no bundled model presets/catalog and does not use `rig-core`'s bundled catalog:
 
 ```text
-built-in preset  <  fetched provider metadata  <  user override in config
+provider-reported metadata (when discovered)  <  user override in config
 ```
 
-Fields: context window, max output tokens, API protocol, reasoning support and levels, input/output modalities, tool calling, structured outputs, tokenizer/estimation, pricing/cost metadata, and provider compatibility switches. Metadata fetch adapters (for example llama.cpp, LiteLLM, LM Studio, Ollama, OpenRouter, and DeepSeek) supply defaults with provenance and never overwrite user overrides. Every field is user-editable; images default on; audio/video model capabilities default off until enabled, while harness support exists for audio input/output and video frame sampling (ADR 0015). Each model can carry a local display alias that is independent of the wire model ID. Provenance is stored with each resolved value so the GUI can show where it came from. See [ADR 0004](adr/0004-openai-wire-protocol.md) and [ADR 0005](adr/0005-config-and-home-layout.md).
+Provider-reported metadata only prefills fields the endpoint actually reports; the user fills missing details such as context window, maximum output tokens, and reasoning levels. Unset fields stay unknown and use only clearly labelled conservative resolver fallbacks for budgeting. Fields: context window, max output tokens, API protocol, reasoning support and levels, input/output modalities, tool calling, structured outputs, tokenizer/estimation, pricing/cost metadata, and provider compatibility switches. Live fetch adapters (for example llama.cpp, LiteLLM, LM Studio, Ollama, OpenRouter, and DeepSeek) prefill capabilities with provenance and never overwrite user overrides. Every field is user-editable; harness-level modality defaults remain images on, audio/video off until enabled, while harness support exists for audio input/output and video frame sampling (ADR 0015). Each model can carry a local display alias that is independent of the wire model ID. Provenance is stored with each resolved value so the GUI can show where it came from. See [ADR 0004](adr/0004-openai-wire-protocol.md) and [ADR 0005](adr/0005-config-and-home-layout.md).
 
 ## Skills and instructions
 

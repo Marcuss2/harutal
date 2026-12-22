@@ -73,7 +73,7 @@ There is **no project config layer** and no project-scoped named agents: project
 - Each resolved value carries provenance: `default`, `user`, `agent`, or `session`. "Reset to default" removes the key from the writable layer; defaults are never materialized into the file.
 - Unknown keys are preserved on write and surfaced as diagnostics, not silently dropped.
 - Every file has a mandatory `version` field. A file from a newer version is opened read-only; migrations run on read, back up the original under Data `backups/`, and are lossless.
-- Model capability resolution is field-level: `default < catalog < discovered < user < agent < session`, plus non-layered `probed`/`observed` evidence. Only overrides are stored in TOML; discovery lives in the rebuildable cache file `models.json` under the Cache root. Unknown models default conservatively: 128,000 context, 16,384 output, text-only input, reasoning off, tool calling on (code mode requires it), structured output off. Every resolved field carries provenance in the GUI.
+- Model capability resolution is field-level: `conservative assumed fallback < live discovered metadata < user < agent < session`, plus non-layered `probed`/`observed` evidence. There is no bundled model catalog/preset layer and rig's catalog is not used; live discovery is the only automatic source, cached in the rebuildable `models.json` under the Cache root. Provider-reported metadata prefills only fields the endpoint reports; the user fills missing details such as reasoning levels, context window, and maximum output tokens. Only overrides are stored in TOML. Unknown models use conservative fallback assumptions: 128,000 context, 16,384 output, text-only input, reasoning off, tool calling on (code mode requires it), structured output off. Every resolved field carries provenance in the GUI (unknown/assumed, discovered, user, agent, or session).
 
 ### `config.toml` (initial schema)
 
@@ -210,7 +210,7 @@ default_model = "gpt-5.2"
 discovery = "manual"            # manual | startup | 24h
 
 [providers.openai.models."gpt-5.2"]
-# User overrides only; omitted fields come from catalog/discovery/defaults.
+# User overrides only; omitted fields come from live discovery, other user entries, or conservative fallbacks. No bundled catalog.
 alias = "GPT-5.2"               # local display name only; never sent on the wire
 context_window = 400000
 max_output_tokens = 128000

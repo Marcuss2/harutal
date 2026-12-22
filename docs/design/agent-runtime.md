@@ -132,7 +132,7 @@ When a budget is exhausted, the affected agent stops with a typed reason. The pa
 
 ### Measurement
 
-Before each request, the token meter estimates input tokens from the projected history, system prompt, SDK, and skill catalog. The model's `context_window` and advertised maximum output capability are known from discovery or user override; otherwise conservative defaults apply.
+Before each request, the token meter estimates input tokens from the projected history, system prompt, SDK, and skill catalog. The model's `context_window` and advertised maximum output capability are known from live discovery or user override; the user fills unknown details, otherwise conservative fallbacks apply.
 
 ```text
 W     = context_window

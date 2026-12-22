@@ -32,7 +32,7 @@ Harutal is a local-first desktop AI agent harness written in Rust. It runs agent
 
 1. **The session log is the source of truth.** Turns, messages, tool calls, program runs, compactions, and model selections are durable events. The UI and model history are projections of that log.
 2. **One execution surface.** Host tools and MCP tools are exposed as functions inside the code runtime. Every call still passes through the same policy, approval, logging, and result pipeline.
-3. **The user owns the configuration.** Auto-discovery fills in defaults, but every value can be overridden in the GUI, with provenance visible (built-in, discovered, or user override).
+3. **The user owns the configuration.** Auto-discovery fills in defaults, but every value can be overridden in the GUI, with provenance visible (schema default/fallback, discovered, or user override). Model capabilities come from live provider discovery and user entries, not a bundled preset catalog.
 4. **Safe by default, explicit when not.** Workspace-scoped access and sandboxed execution are the default; broader access is a deliberate, auditable choice.
 5. **Context is a budget.** Skills load on demand, MCP tools are described compactly, and compaction is an explicit, logged operation rather than silent truncation.
 6. **Boringly inspectable.** Plain files (TOML, Markdown, JSONL) where possible; no opaque database that users cannot inspect or migrate.

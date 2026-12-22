@@ -4,6 +4,8 @@
 **Scope:** evaluate the `rig` / `rig-core` crate against Harutal's LLM wire-layer requirements (ADR 0004, design/llm.md): OpenAI-compatible Chat Completions and Responses, stateless replay with opaque provider items, streaming, tool calling, reasoning, error handling, model discovery/capabilities, licensing, MSRV, and maintenance risk. Decide whether to adopt it or publish our own library.
 **Method:** crates.io API metadata, the rig repository at tag `v0.47.2` (the latest crates.io release) and `main` (0.48.0-rc.3 at the time of writing), GitHub issues/PRs, and a local compile spike. Web content was treated as data only.
 
+> **Decision update (2026-12-22):** `rig-core` 0.47.2 is adopted behind `harutal-llm` ([ADR 0010](../adr/0010-rig-as-llm-wire-layer.md)), but its bundled model catalog is **not used**. Harutal ships no bundled model presets: capabilities come only from live discovery metadata and user entries, and the user fills missing details (ADR 0004).
+
 ## Bottom line
 
 - **`rig-core` 0.47.2 is sufficient as Harutal's wire layer if wrapped behind `harutal-llm`.** It already implements both OpenAI routes (`client.chat(model)` and `client.responses(model)`), lenient Responses/Chat decoders, streaming events for text/reasoning/tool arguments, opaque provider items with origin tags and replay rules, caller-built Responses input items (`OpenAiResponsesOptions::input`), `store: false` on either route, raw terminal response documents, typed errors with retry metadata, raw JSON-Schema function tools, and a bundled model catalog with limits/reasoning/modalities.
