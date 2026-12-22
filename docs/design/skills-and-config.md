@@ -137,10 +137,12 @@ reminder_step_tokens = 50000
 soft_until_tokens = 500000
 reminder_soft_template = ""    # empty = built-in soft reminder
 reminder_hard_template = ""    # empty = built-in hard-push message
+hard_push_enforcement = false  # require a block action on hard push
 complete_compact_tokens = 0     # 0 = derive from the model window
 threshold_ratio = 0.8          # used when complete_compact_tokens = 0
 retain_ratio = 0.16
 headroom_tokens = 8192
+output_reserve_tokens = 16384  # requested output reservation; not the model's advertised max
 tool_result_threshold_chars = 8192
 tool_result_head_chars = 4096
 tool_result_tail_chars = 1024

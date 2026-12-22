@@ -33,7 +33,15 @@ The GUI is a native desktop window. It renders projections of app state and sess
 - **Program cards** show the language, code, stdout/stderr, result/error, duration, and nested tool calls. They can be expanded/collapsed. A failed program shows the error kind and stack/log excerpt.
 - **Tool cards** show tool name, arguments (pretty JSON), result summary, diff for edits, and duration. Nested calls are grouped under their parent program.
 - **Approval cards** are pinned at the bottom of the timeline and also raise a notification. They show the tool, program context, exact arguments/command/path/URL, sandbox mode, risk, and justification. Actions: **Allow once**, **Allow for session**, **Always allow** (with scope), **Deny**. Keyboard: Enter allow once, Escape deny. The card remains until answered or cancelled; an unanswered approval eventually times out and denies.
-- **Compaction markers** show "Context compacted" with tokens freed and a summary preview. Clicking opens the shadowed events in a read-only history view. The active context remains visually distinct.
+- **Compaction markers** show reminders (soft/hard push), per-block actions (tool results/images dropped, block replaced with summary), and complete compactions, with tokens freed and a summary preview. Clicking opens the shadowed events in a read-only history view. The active context remains visually distinct.
+
+## Trajectory and audit view
+
+A dedicated Trajectory tab shows the session's append-only event stream in order, with lanes for input, model, tools, and compaction (analogous to a timeline with duration bars) and a searchable list of event rows.
+
+- Every event appears: turn/step boundaries, model requests, tool calls and nested subtool calls, reminders, enforcement violations, per-block `compaction/prune` and `compaction/summary` events, placeholders, complete compactions, shadowed seqs, token counts, durations, and usage.
+- Selecting a row shows its full JSON payload, related seqs, and shadowed events. Compaction rows link to the affected blocks and summary.
+- The view is read-only and exportable; filters by event type, turn, block, or model. No compaction action is hidden from the trajectory.
 - **Errors** are typed and actionable: provider auth, rate limit, context overflow, sandbox unavailable, runtime crash, MCP disconnected, etc. A retry action appears only when it is safe.
 - **Virtualization:** only visible items are rendered; streaming updates affect only the active item. Markdown re-parses on block boundaries, not on every token.
 
@@ -59,7 +67,7 @@ Sections:
 6. **Skills** — discovered skills (name, description, root, scope, invocation policy), validation warnings, enable/disable, "reload", and a pending-review queue for agent-authored skills with diff and approve/reject.
 7. **Runtime** — language (Python/JavaScript), per-call vs persistent, timeouts, memory/output/tool-call limits, parallel calls.
 8. **Permissions & sandbox** — default mode, network policy, shell/MCP approval rules, command allowlist, workspace trust list, standing grants (revocable), sandbox diagnostics ("available", "partial", "unavailable" with reason).
-9. **Compaction** — auto, reminder start/step, soft-until and hard-push thresholds and templates, complete-compact threshold, retention, headroom, agent-driven toggle, per-block action defaults, pruner limits, summarizer model, "Compact now" (complete compaction).
+9. **Compaction** — auto, reminder start/step, soft-until and hard-push thresholds and templates, hard-push enforcement toggle (default off), complete-compact threshold, output reservation, retention, headroom, agent-driven toggle, per-block action defaults, pruner limits, summarizer model, "Compact" (enforced per-block compaction), "Full compaction" (complete override).
 10. **Web search** — optional provider and credential.
 11. **Appearance** — theme, density, font size, reasoning visibility, code font.
 12. **Data** — home path, session storage, export/import, clear cache, rebuild search index, backups, open logs.

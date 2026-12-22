@@ -25,7 +25,7 @@ repeat
     endif
   else (no)
     if (Reminder due?\n(tokens >= next_reminder_at)\nAND tokens >= reminder_start_tokens) then (yes)
-      :Append log-only compaction/reminder\n+ injected runtime message\nsoft (< soft_until) or hard (>= soft_until)\ninclude token counts, next point, block index;
+      :Append log-only compaction/reminder\n+ injected runtime message\nsoft (< soft_until) or hard (>= soft_until)\ninclude token counts, next point, block index\nhard + enforcement restricts next program\nto context.compact / context.stats;
       :Model's next program may call\ncontext.compact({ blocks: [...] });
       if (Model calls context.compact?) then (yes)
         :Validate each block action:\nid exists, not protected\nremove_block true => non-empty summary\nremove_block false => no summary\nat least one boolean; atomic batch;
@@ -37,7 +37,7 @@ repeat
           :Reject with typed error; no changes;
         endif
       else (no)
-        :No block action; continue;
+        :No block action: continue;\n(hard + enforcement: log compaction/violation,\nreturn typed error, allow one retry;\nthen complete compaction fallback)
       endif
     else (no)
     endif
@@ -51,8 +51,12 @@ legend right
   soft until 500k; hard push from 500k onward
   complete_compact_tokens: user-set
   (default derived from the model window)
-  /compact and GUI "Compact now" trigger
-  complete compaction immediately
+  /compact = enforced block compaction
+  /compact override (alias /compact-hard)
+  and GUI "Full compaction" = complete compaction
+  hard_push_enforcement (default off):
+  next program restricted to context.compact/context.stats;
+  violation -> one retry -> complete compaction fallback
   Per-block booleans:
   drop_tool_results | drop_images | remove_block
   summary required iff remove_block = true

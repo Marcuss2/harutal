@@ -130,24 +130,28 @@ When a budget is exhausted, the affected agent stops with a typed reason. The pa
 
 ### Measurement
 
-Before each request, the token meter estimates input tokens from the projected history, system prompt, SDK, and skill catalog. The model's `context_window` and `max_output_tokens` are used when known; otherwise conservative defaults apply and the user can override them in the model editor.
+Before each request, the token meter estimates input tokens from the projected history, system prompt, SDK, and skill catalog. The model's `context_window` and advertised maximum output capability are known from discovery or user override; otherwise conservative defaults apply.
 
 ```text
-W = context_window
-O = max_output_tokens
-B = headroom_tokens
-effective_input = W - O - B
-trigger = min(floor(W * threshold_ratio), effective_input)
-retain = retain_tokens, or floor((W - O) * retain_ratio)
+W     = context_window
+O_cap = advertised max output capability (a ceiling, not a reservation)
+O_req = max_output_tokens requested for this call
+        (or the configured output_reserve_tokens default), bounded by O_cap
+B     = headroom_tokens
+effective_input = W - O_req - B
+complete_compact_tokens = min(floor(W * threshold_ratio), effective_input)
+retain = retain_tokens, or floor((W - O_req) * retain_ratio)
 ```
 
-Defaults: `threshold_ratio = 0.8`, `retain_ratio = 0.16`, `headroom_tokens = 8192`. Invalid combinations (retain ≥ trigger, non-positive effective input) fail validation with a clear message.
+Do not subtract the advertised output capability directly. A model with a 1,000,000-token window and a 512,000-token advertised output maximum still has roughly 976,000 tokens of effective input when the call requests 16,000 output tokens; the 350k/500k reminders and the derived complete-compact threshold remain valid. If a call genuinely requests 512,000 output tokens, effective input is about 480,000 tokens, and the resolver warns and clamps reminder and complete-compact thresholds to the effective input. The model editor shows both the output capability and the output reservation separately.
+
+Defaults: `threshold_ratio = 0.8`, `retain_ratio = 0.16`, `headroom_tokens = 8192`, `output_reserve_tokens = 16384`. Invalid combinations (retain ≥ complete threshold, non-positive effective input, reminder thresholds above effective input without an override) fail validation or warn with a clear message.
 
 ### Triggers and schedule
 
 - **Reminders (SelfCompact).** After each tool-call step, the token meter measures the projected context. A reminder is due at `reminder_start_tokens` (default 350,000), then at each multiple of `reminder_step_tokens` (default 50,000). `tokens < soft_until_tokens` (default 500,000) uses the soft template; `tokens >= soft_until_tokens` uses the hard-push template. Reminder thresholds are absolute token counts, configurable per agent and per model, and validated against the model's effective input budget. The reminder is log-only (`compaction/reminder`) and injected into the next request's projection; it is not stored as a user message.
 - **Model-driven per-block compaction.** In its next program the model may call `context.compact({ blocks: [...] })`. Each entry selects a named block and booleans: `drop_tool_results`, `drop_images`, `remove_block`; `summary` is required if and only if `remove_block` is true. Host validation and effects are in SelfCompact below. The model may also call this tool without a reminder.
-- **Complete compaction (last resort).** At `complete_compact_tokens` (user-set; default derived from the model window as `min(floor(W * threshold_ratio), W - O - B)`), or on `/compact` / GUI "Compact now", or after a context-overflow error, the host runs complete compaction without waiting for the model: it summarizes the oldest eligible balanced span with the configured summarizer (default current model), keeping the retained tail, using the fixed summary template; it retries once on truncation and fails with a typed error rather than truncating silently. Overflow recovery allows one compaction and retry. Complete compaction may run cheap pruning/offload first.
+- **Complete compaction (last resort).** At `complete_compact_tokens` (user-set; default derived as `min(floor(W * threshold_ratio), W - O_req - B)`), on `/compact override` (alias `/compact-hard`) or GUI "Full compaction", or after a context-overflow error, the host runs complete compaction without waiting for the model: it summarizes the oldest eligible balanced span with the configured summarizer (default current model), keeping the retained tail, using the fixed summary template; it retries once on truncation and fails with a typed error rather than truncating silently. Overflow recovery allows one compaction and retry. Complete compaction may run cheap pruning/offload first.
 - **Cheap-first cascade.** For complete compaction and oversized outputs, stages run in order: cache-disciplined request shape → tool-result clearing/pruning → offload → image offload → optional archive tier → optional progressive section summaries → summary. Per-block drop actions are the model's cheap path; complete compaction is the host's backstop.
 - **Cache discipline.** Keep a stable prefix, append-only history, and volatile content at the end. Mask tools instead of removing them from the tool list. Before a cache-invalidating edit, require a minimum number of tokens freed (a `clear_at_least`-style check) so the edit is worth the cache write; a summary call reuses the warm prefix.
 - **Tool-result clearing.** Above a configurable threshold, clear the oldest tool results, keep the last N tool uses (default 3), exclude configured tools (memory, read), optionally clear tool inputs, and never clear a running async call. Record a `compaction/prune` event with shadowed seqs; originals stay in the log.
@@ -200,7 +204,9 @@ context.compact({
 - Check at each tool-call boundary after results are appended. Token occupancy is the projected context size; it is not reset by tool calls.
 - First reminder at `reminder_start_tokens` (default 350,000), then every `reminder_step_tokens` (default 50,000). If a single step jumps across several boundaries, emit one reminder at the current occupancy and schedule the next boundary above it.
 - Message class by current occupancy: **soft** while `tokens < soft_until_tokens` (default 500,000); **hard push** from `soft_until_tokens` onward. Templates are configurable and include current tokens, the next reminder point, the complete-compact threshold, and a block index (id, token estimate, tool-result count, image count).
-- Soft reminder: advisory; it lists the per-block options. Hard push: an explicit instruction to compact at least one block now and names the complete-compact threshold that will fire if ignored. The host does not block a turn for ignoring a hard push; it keeps reminding and complete compaction at the threshold is the enforcement.
+- Soft reminder: advisory; it lists the per-block options. Hard push: an explicit instruction to compact at least one block now and names the complete-compact threshold that will fire if ignored. With `hard_push_enforcement = false` (default), the host does not block a turn for ignoring a hard push; it keeps reminding and complete compaction at the threshold is the enforcement.
+- **Hard enforcement (`hard_push_enforcement`, default off).** When enabled, a hard push puts the next program in compaction-required mode: nested tool calls other than `context.compact` and read-only `context.stats` are denied with a typed `compaction_required` error, and the program must commit at least one valid block action. If the program ends without one, the host appends `compaction/violation`, returns a typed error to the model, and allows one retry; if the next program still has no valid block action, the host runs complete compaction (or ends the turn with a typed error if complete compaction is disabled or fails). Every violation is in the append-only trajectory.
+- **User commands.** `/compact` appends a hard-push reminder with enforcement for the next step (even when `hard_push_enforcement` is off globally), so the model performs per-block compaction. `/compact override` (alias `/compact-hard`) bypasses the model and runs complete compaction immediately. The GUI "Compact" action mirrors `/compact`; "Full compaction" mirrors `/compact override`.
 - After any successful block compaction, recompute tokens. If below `reminder_start_tokens`, reset the schedule; otherwise schedule the next 50k boundary above the new occupancy.
 - The reminder is a log-only `compaction/reminder` event plus an injected runtime message in the next request projection; it never becomes a user message.
 
@@ -208,7 +214,7 @@ context.compact({
 
 | | Per-block (SelfCompact) | Complete compaction |
 |---|---|---|
-| Trigger | Reminder or model calls `context.compact` | `complete_compact_tokens`, `/compact`, GUI "Compact now", overflow |
+| Trigger | Reminder, `/compact`, or model calls `context.compact` | `complete_compact_tokens`, `/compact override` (alias `/compact-hard`), GUI "Full compaction", overflow |
 | Who acts | Model chooses blocks and options | Host summarizer over the oldest eligible span |
 | Summary | Only for `remove_block`, written by the model | Fixed template, written by the summarizer model |
 | Granularity | Named block; tool results/images can be dropped without a summary | Oldest balanced span; retained tail kept verbatim |
@@ -216,7 +222,7 @@ context.compact({
 
 #### Settings
 
-`selfcompact_enabled`, `reminder_start_tokens`, `reminder_step_tokens`, `soft_until_tokens`, `reminder_soft_template`, `reminder_hard_template`, `complete_compact_tokens` (0 = derive from the model window), `threshold_ratio`, `retain_ratio`, `headroom_tokens`, `max_summary_tokens`, `summarizer_provider`, `summarizer_model`, plus the prune/offload settings. All are schema-defined, GUI-editable, and provenance-tagged. Per-model overrides are supported; if `reminder_start_tokens` is at or above the model's effective input budget, the host warns and either clamps it or falls back to the derived complete-compact threshold.
+`selfcompact_enabled`, `reminder_start_tokens`, `reminder_step_tokens`, `soft_until_tokens`, `reminder_soft_template`, `reminder_hard_template`, `hard_push_enforcement` (default false), `complete_compact_tokens` (0 = derive from the model window), `threshold_ratio`, `retain_ratio`, `headroom_tokens`, `output_reserve_tokens`, `max_summary_tokens`, `summarizer_provider`, `summarizer_model`, plus the prune/offload settings. All are schema-defined, GUI-editable, and provenance-tagged. Per-model overrides are supported; if `reminder_start_tokens` is at or above the model's effective input budget, the host warns and either clamps it or falls back to the derived complete-compact threshold.
 
 ### Invariants
 
@@ -226,5 +232,6 @@ context.compact({
 - Compaction never runs concurrently with another compaction on the same session.
 - A compaction failure leaves the log readable and the session usable.
 - The GUI shows compaction markers; clicking one reveals the shadowed events and summary. The model sees only the summary and retained tail.
+- Every reminder, enforcement violation, block action, placeholder, summary, and complete compaction is part of the append-only trajectory and audit log (see [gui.md](gui.md#trajectory-and-audit-view) and [sessions.md](sessions.md#compaction)).
 
 Exact event shapes are in [sessions.md](sessions.md#compaction).
