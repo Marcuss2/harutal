@@ -142,7 +142,7 @@ complete_compact_tokens = 0     # 0 = derive from the model window
 threshold_ratio = 0.8          # used when complete_compact_tokens = 0
 retain_ratio = 0.16
 headroom_tokens = 8192
-output_reserve_tokens = 16384  # requested output reservation; not the model's advertised max
+output_reserve_tokens = 65536  # requested output reservation; not the model's advertised max
 tool_result_threshold_chars = 8192
 tool_result_head_chars = 4096
 tool_result_tail_chars = 1024
@@ -152,6 +152,13 @@ max_overflow_retries = 1
 image_offload = true
 summarizer_provider = ""
 summarizer_model = ""
+
+[memory]
+mode = "session"              # off | session | project | shared
+pinned_budget_tokens = 2000
+default_write_scope = "session"  # session | project
+audit_retention_days = 30
+shared_scopes = []             # user config only; names available to shared mode
 
 [skills]
 extra_paths = []

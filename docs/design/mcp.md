@@ -40,6 +40,10 @@ disabled → starting → discovering → ready → backoff → failed
 - Streamable HTTP: handle 401 (OAuth), 403 `insufficient_scope`, 400 `HeaderMismatch` (refresh tools), 400 `UnsupportedProtocolVersion` (switch version), 404 with JSON-RPC `-32601`, 429/5xx (bounded backoff honoring `Retry-After`). Per-server concurrency cap (4–8 default).
 - Subscriptions: one `subscriptions/listen` per server with the relevant filter; verify the acknowledged filter; demultiplex on `io.modelcontextprotocol/subscriptionId`; on notification invalidate cache, refresh the list, recompute definition hashes, and re-prompt on changed definitions. Ignore SSE keep-alives.
 
+## Built-in memory server
+
+The built-in `memory` server is an in-process MCP server adapter over `harutal-memory` ([memory.md](memory.md), [ADR 0011](../adr/0011-builtin-memory-server.md)). It has no child process, stdio/HTTP transport, or network. Canonical ids are `mcp__memory__*` and code bindings are `tools.mcp.memory.*`; tools are `write`, `search`, `get`, `update`, `forget`, and `stats`. Its lifecycle follows the session's effective memory mode (`off` removes it from the catalog). Definitions are built-in and pinned; writes and deletes still follow policy, and `forget` is approval-gated for project/shared scopes. It never auto-injects resources; pinned-memory injection is host-controlled and placed in the user/input channel, never system instructions.
+
 ## Tools, resources, prompts
 
 - **Tools:** `tools/list` (paginated, cacheable, deterministic order SHOULD), `tools/call`. Names 1–128 chars `[A-Za-z0-9_.-]`, case-sensitive, unique per server. Use `structuredContent` as the typed result when present; validate against `outputSchema` and warn on mismatch. Tool execution errors are `isError: true` results (catchable binding errors); protocol errors are distinct typed errors.

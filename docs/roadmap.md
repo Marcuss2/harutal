@@ -20,6 +20,7 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - `rig-core` integration spike: wrap `OpenAIConfig` / `CompletionRequest` / stream events, record raw SSE through a custom transport, pin the exact version, and map `ErrorReport` to Harutal's taxonomy.
 - `harutal-runtime`: `CodeRuntime` trait, SDK generator, Monty worker integration, limits/cancellation.
 - `harutal-mcp`: `rmcp` wrapper, server supervisor skeleton, descriptor types.
+- `harutal-memory`: SQLite/FTS5 schema, scope resolution, write validation/redaction, in-process MCP adapter.
 
 **Exit criteria:** `cargo test --workspace` covers config round-trips/migrations, event replay/compaction shadowing, skill discovery precedence, SDK generation, and model capability resolution. A recorded LLM fixture drives a tool-call loop with a fake runtime.
 
@@ -44,7 +45,8 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - Web fetch/search (optional provider); attachments/images with capability gating.
 - MCP hybrid projection: stdio + Streamable HTTP, server supervisor, tool search/describe/call, definition pinning, approvals.
 - Skills catalog/load, AGENTS.md injection, self-authored skill staging/review.
-- Compaction v1: pruner/image offload, reminder + `context.compact`, fallback summarizer.
+- Compaction v1: pruner/image offload, per-block `context.compact`, 350k/50k reminders with soft/hard messages, complete-compaction threshold, fallback summarizer, trajectory audit view.
+- Memory server v1: SQLite/FTS5 store, `off`/`session`/`project`/`shared` modes, session override, `mcp__memory__*` tools, pinned untrusted injection, memory notes in compaction reminders, memory writes allowed under hard enforcement.
 - Model capability editor with provenance; per-agent overrides; credential redaction.
 
 **Exit criteria:** a real coding task in a test repo with MCP and a skill; sandbox escape tests pass on Linux; compaction replay test passes; no secrets in logs/session.
@@ -78,7 +80,7 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 
 - QuickJS JavaScript runtime (if not already enabled); Wasmtime hardened tier.
 - Windows MXC maturity / VM fallback; macOS post-sandbox-exec path.
-- Continual harness: persistent goals, schedules, heartbeats, memory (Prime Agent-style), with rollback and least privilege.
+- Continual harness: persistent goals, schedules, heartbeats, background memory consolidation/dreaming (Prime Agent/Letta-style), with rollback and least privilege.
 - Plugin/extension API; A2A export/interop; more providers/catalogs.
 - Evals: Python vs JavaScript code-mode success, Monty subset failure rates, compaction quality, RLM depth/cost.
 

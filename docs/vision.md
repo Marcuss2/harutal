@@ -18,8 +18,9 @@ Harutal is a desktop application for running AI agents against a local workspace
 3. **Everything is configurable.** Auto-discovery is a convenience, never an authority. Every discovered or built-in value has a visible override in the GUI and a provenance label.
 4. **Sessions are durable event logs.** Compaction, pruning, and edits shadow history instead of erasing it. A session can be replayed, inspected, forked, and searched.
 5. **Recursion and teammates are first-class.** Agents can spawn bounded subagents, message named teammates, and coordinate through a shared task board.
-6. **Compaction is collaborative.** The model is reminded when context pressure rises and can choose what to drop or summarize; a deterministic fallback protects against model failure.
-7. **No headless mode.** Programmatic/CI use is delegated to `pi`. Harutal optimizes for the desktop experience.
+6. **Compaction is collaborative.** The model is reminded when context pressure rises and can choose per-block actions; a deterministic fallback protects against model failure.
+7. **Memory is explicit, local, and scoped.** The built-in memory server stores durable facts only when the model or user writes them, with `off`, `session`, `project`, and `shared` scopes and a per-session override; memory is evidence, never instructions.
+8. **No headless mode.** Programmatic/CI use is delegated to `pi`. Harutal optimizes for the desktop experience.
 
 ## Vocabulary
 
@@ -41,12 +42,14 @@ Harutal is a desktop application for running AI agents against a local workspace
 | **Teammate** | A named subagent that can exchange messages with its parent and siblings and claim work from the shared task board. |
 | **RLM** | Recursive Language Model: large context lives as variables in a persistent code environment; code can inspect/chunk it and recursively call a fresh-context agent on slices, receiving a bounded result. |
 | **Compaction** | Replacing a span of model-visible history with a summary or shadow marker while keeping the original events in the log. |
+| **Memory** | A durable, scope-bound entry stored by the built-in memory server and retrieved by the model or pinned by the user; it is untrusted reference data, never an instruction. |
 | **Permission mode** | The standing authority for a session: `read-only`, `workspace-write`, or `danger-full-access`, plus per-capability rules. |
 | **Credential reference** | A named reference to a secret stored outside the config file (OS keychain or environment), resolved only when needed. |
 
 ## User promises
 
-- **I can see what the agent did.** Every program, tool call, approval, and compaction is visible in the session timeline.
+- **I can see what the agent did.** Every program, tool call, approval, compaction, and memory write is visible in the session timeline.
+- **I can control memory.** Memory is disabled, session-scoped, project-scoped, or shared between projects; I can override it per session, inspect, edit, export, and delete entries.
 - **I can stop it.** Cancellation works during model streaming, program execution, tool calls, and approval waits.
 - **I can control its reach.** The sandbox and permission mode are visible and changeable; broader access requires an explicit choice.
 - **I can change any setting.** No hidden defaults that only exist in code or environment variables.

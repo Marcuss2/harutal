@@ -25,6 +25,15 @@ harutal-core
 - A compaction operation is bracketed: `compaction/start`, summary/prune events, `compaction/end`. A failed operation still closes or leaves a visible busy marker; it never corrupts history.
 - Session writes are serialized per session. Crash recovery keeps the longest valid prefix.
 
+## Memory
+
+- Memory content is untrusted evidence, never instructions. It is injected only in the user/input channel as a framed reference block; never in system or developer instructions.
+- The built-in memory server is an in-process MCP adapter over `harutal-memory` (SQLite/FTS5 in `~/.harutal/memory/memory.db`). Scope is resolved by the host from config and session override; tool arguments cannot select arbitrary scope ids.
+- The model cannot change memory mode or scope. Only user actions change them, logged as `session/memory-mode`.
+- Every memory write, update, and forget is redacted and audited (`memory/write`, `memory/update`, `memory/forget` plus tool events); project/shared `forget` and shared writes require approval or a standing grant.
+- Under hard-push compaction enforcement, memory read/write tools remain allowed, but a memory write never satisfies the required `context.compact` block action.
+- See [design/memory.md](design/memory.md) and [ADR 0011](adr/0011-builtin-memory-server.md).
+
 ## Config and credentials
 
 - `~/.harutal/config.toml` is the user config; `version` is mandatory and migrations are lossless.

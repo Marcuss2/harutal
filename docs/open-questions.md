@@ -28,6 +28,14 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 20 | Background memory consolidation ("dreaming") and cross-session memory? | **Defer; separate store, opt-in** | Complementary to compaction; needs memory design and privacy rules. |
 | 21 | With `hard_push_enforcement` on and the model still ignoring after one retry, should the host run complete compaction immediately or end the turn with a typed error? | **Run complete compaction** | The user opted into enforcement; complete compaction is the deterministic backstop. |
 | 22 | For small-window models where 350k/500k exceed effective input, should the host clamp reminder thresholds to effective input or switch to ratio-based reminders? | **Clamp + warn; per-model override** | Absolute defaults remain; small windows need effective values. |
+| 23 | Built-in memory server default mode: `session`, `off`, or `project`? | **`session`** | Safe default with no cross-session leakage; project/shared are opt-in, off is available. |
+| 24 | Memory server surface: built-in MCP server (`mcp__memory__*`) or a first-class `memory.*` namespace? | **Built-in in-process MCP server** | Reuses MCP policy, audit, and code-mode bindings; appears in the server list as built-in. |
+| 25 | Project memory storage: user-home store keyed by project, or project-local `.harutal/memory`? | **User-home store keyed by canonical project id** | Avoids committing sensitive memory with the repository; trust-gated project config cannot relocate it. |
+| 26 | Shared memory: allow project config to enable it, or only user config/session override? | **User config or session override only** | A cloned repo must not be able to enable cross-project memory visibility. |
+| 27 | Memory inheritance in a team/RLM tree: do teammates and children share the root session scope read/write? | **Same root tree scope; siblings isolated** | Team members need shared facts; unrelated sessions must not see them. |
+| 28 | Shared-memory writes: per-write approval or first-write approval plus a standing grant? | **First write approval, then standing grant with revocation/audit** | Avoids repeated prompts without granting silent cross-project writes. |
+| 29 | Before complete compaction, should the host run a bounded model turn to flush memory? | **No in v1** | Soft/hard reminders give the model its window; measure whether that is enough before adding a call. |
+| 30 | Untrusted workspace: force memory `off` or allow a fresh `session` scope? | **Allow session scope only; no project/shared** | Keeps memory useful without exposing persisted project or shared data. |
 
 ## Deferred research / later decisions
 

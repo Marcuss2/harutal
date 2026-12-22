@@ -48,6 +48,7 @@ Harutal is a single desktop process. It does not run a web server or expose a ne
 | `harutal-llm` | Provider trait, `rig-core` boundary, Chat Completions and Responses clients, streaming normalization, model discovery, retries | Session history, policy |
 | `harutal-runtime` | Code runtime trait, SDK generation, worker lifecycle, IPC protocol, limits, sandbox launch | Tool implementations, approvals |
 | `harutal-mcp` | MCP client lifecycle, transports, tool/resource discovery, reconnection, descriptors | Policy, credential storage |
+| `harutal-memory` | Built-in memory service: SQLite/FTS5 store, scope resolution, write validation, redaction, search, export, deletion, compaction hooks | Agent loop, MCP transport |
 | `harutal-agent` | Session actor, agent loop, tool pipeline, policy, named agents, RLM, teammates, compaction | Wire protocols, UI rendering |
 | `harutal-app` | Native GUI, view models, settings forms, approval UI, command dispatch | Domain logic, persistence |
 
@@ -61,7 +62,7 @@ A **turn** opens when the session accepts input and closes when no more work is 
 user sends message
   → append user/message, turn/start
   → compaction check (reminder, model-driven compact, or fallback)
-  → build request: agent prompt + AGENTS.md + skills catalog + SDK + projected history
+  → build request: agent prompt + AGENTS.md + skills catalog + SDK + projected history + pinned memory (untrusted user block)
   → append request/header (model, agent, capabilities)
   → stream model response (assistant/message with a run_code call)
   → append tool/call (run_code)
@@ -85,7 +86,8 @@ Streaming text, reasoning deltas, and program output are live UI events. Durable
 | Request | `request/header`, `request/context` |
 | Tool | `tool/call`, `tool/result`, `approval/requested`, `approval/decided` |
 | Program | `program/start`, `program/output`, `program/end` |
-| Compaction | `compaction/reminder`, `compaction/start`, `compaction/prune`, `compaction/end` |
+| Compaction | `compaction/reminder`, `compaction/start`, `compaction/prune`, `compaction/summary`, `compaction/violation`, `compaction/end` |
+| Memory | `session/memory-mode`, `memory/write`, `memory/update`, `memory/forget` |
 | Team | `team/member`, `team/message`, `team/task` |
 | Diagnostic | `error`, `warning`, `usage` |
 

@@ -25,7 +25,7 @@ repeat
     endif
   else (no)
     if (Reminder due?\n(tokens >= next_reminder_at)\nAND tokens >= reminder_start_tokens) then (yes)
-      :Append log-only compaction/reminder\n+ injected runtime message\nsoft (< soft_until) or hard (>= soft_until)\ninclude token counts, next point, block index\nhard + enforcement restricts next program\nto context.compact / context.stats;
+      :Append log-only compaction/reminder\n+ injected runtime message\nsoft (< soft_until) or hard (>= soft_until)\ninclude token counts, next point, block index\nhard + enforcement restricts next program\nto context.compact / context.stats /\nmemory read-write tools (memory writes allowed;\nthey do not satisfy the block action);
       :Model's next program may call\ncontext.compact({ blocks: [...] });
       if (Model calls context.compact?) then (yes)
         :Validate each block action:\nid exists, not protected\nremove_block true => non-empty summary\nremove_block false => no summary\nat least one boolean; atomic batch;

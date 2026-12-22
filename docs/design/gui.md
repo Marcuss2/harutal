@@ -23,7 +23,7 @@ The GUI is a native desktop window. It renders projections of app state and sess
 
 - **Left sidebar:** workspace switcher, new session, session list with title/workspace/updated/status, search, settings entry.
 - **Center:** virtualized conversation timeline and composer. Streaming text, reasoning (collapsible), code blocks, tool/program cards, diffs, errors, compaction markers, and approval cards appear in chronological order.
-- **Right inspector:** tabs or stacked panels for files, changes/diff, agent tree, task board, terminal, and preview (Markdown, image, video, PDF, file metadata). Panels are collapsible; the layout persists in `state/gui.toml`.
+- **Right inspector:** tabs or stacked panels for files, changes/diff, agent tree, task board, memory, terminal, and preview (Markdown, image, video, PDF, file metadata). Panels are collapsible; the layout persists in `state/gui.toml`.
 - **Top bar:** workspace path, active agent, model, reasoning effort, permission mode, context pressure indicator, and a global stop button.
 
 ## Conversation timeline
@@ -68,10 +68,11 @@ Sections:
 7. **Runtime** — language (Python/JavaScript), per-call vs persistent, timeouts, memory/output/tool-call limits, parallel calls.
 8. **Permissions & sandbox** — default mode, network policy, shell/MCP approval rules, command allowlist, workspace trust list, standing grants (revocable), sandbox diagnostics ("available", "partial", "unavailable" with reason).
 9. **Compaction** — auto, reminder start/step, soft-until and hard-push thresholds and templates, hard-push enforcement toggle (default off), complete-compact threshold, output reservation, retention, headroom, agent-driven toggle, per-block action defaults, pruner limits, summarizer model, "Compact" (enforced per-block compaction), "Full compaction" (complete override).
-10. **Web search** — optional provider and credential.
-11. **Appearance** — theme, density, font size, reasoning visibility, code font.
-12. **Data** — home path, session storage, export/import, clear cache, rebuild search index, backups, open logs.
-13. **About** — version, license (MITNC-1.0), update channel, credits.
+10. **Memory** — built-in memory server mode (`off` / `session` / `project` / `shared`), scope descriptions and storage locations, memory browser (search, inspect, edit, delete, export), provenance and scope badges, and clear-store actions. Each session header has a memory mode selector that overrides the default for that session and logs `session/memory-mode`.
+11. **Web search** — optional provider and credential.
+12. **Appearance** — theme, density, font size, reasoning visibility, code font.
+13. **Data** — home path, session storage, export/import, clear cache, rebuild search index, backups, open logs.
+14. **About** — version, license (MITNC-1.0), update channel, credits.
 
 Settings changes apply live where marked; restart-required fields show a banner. Validation errors appear inline and prevent saving only that field.
 

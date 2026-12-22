@@ -1,0 +1,49 @@
+# ADR-0011: Built-in local-first memory server
+
+- **Status:** Accepted
+- **Date:** 2026-12-22
+- **Deciders:** Harutal maintainers
+- **Research:** [memory-server.md](../research/memory-server.md)
+
+## Context
+
+Harutal needs a built-in memory server so the model can preserve durable facts, preferences, decisions, and constraints across compaction and across sessions. The user requires modes `off`, `session`, `project`, and `shared` (shared memory between projects), with a per-session override, and requires that during enforced compaction the model may write memory before compacting. The memory server must work with OpenAI-compatible APIs only, code mode, MCP, the append-only session log, and MITNC-1.0; no Anthropic API/SDK and no provider-side memory.
+
+Research compared the official MCP memory server, Mem0, Zep/Graphiti, Letta/MemGPT/MemFS, the Claude memory tool (ideas only), OpenAI/ChatGPT memory, Basic Memory, LangMem, Cognee, and SQLite FTS5/vector options. The high-recall systems are LLM-extraction pipelines with Python/Node services and external vector/graph stores; the official MCP memory server is a minimal JSONL graph without scopes, ranking, or provenance; Basic Memory is AGPL-3.0; SQLite FTS5 is the only fully offline, permissive, in-process retrieval stack that fits a Rust desktop app.
+
+## Decision
+
+- **Host-owned service plus built-in MCP server.** Add `harutal-memory` for storage, scope resolution, validation, redaction, search, export, deletion, and compaction hooks. Expose it as an in-process MCP server named `memory` with canonical tool ids `mcp__memory__*` and code bindings `tools.mcp.memory.*`. No child process, stdio transport, or network. Policy, approvals, audit, and code-mode bindings are reused.
+- **Storage.** SQLite WAL + FTS5 at `~/.harutal/memory/memory.db` (never inside the repository); tables for entries, FTS index, append-only audit events, projects, and shared scopes. FTS5 BM25 only in v1; no embeddings or automatic LLM extraction. Model writes are atomic, deduplicated by exact hash and near-duplicate warnings, versioned, and supersede rather than overwrite. `rusqlite` with bundled SQLite/FTS5 is the planned dependency; all crates are in `deny.toml`'s allow list.
+- **Modes and scopes.** `off`, `session` (default), `project`, `shared`. Precedence: built-in default < user config < per-session override (user action, logged as `session/memory-mode`). Session scope is keyed by the root session id and inherited by teammates/RLM children; project scope is keyed by canonical project id in the user-home store; shared namespaces are attached only from user config or session override, never project config. Project/shared scopes require a trusted workspace. The model cannot choose arbitrary scope ids or change the mode.
+- **Tools.** `write`, `search`, `get`, `update`, `forget`, `stats`. Default write scope is the narrowest enabled scope (session); project writes require naming the scope; shared writes require a namespace, attachment grant, and approval or standing grant. `forget` is approval-gated for project/shared. Export, import, clear-store, scope changes, and shared attachment are user/GUI actions, not model tools.
+- **Injection.** Only user-pinned memory is auto-injected, bounded (default 2,000 tokens), re-rendered per request outside the compacted span, and placed in a dedicated untrusted reference-data block in the user/input channel — never system or developer instructions. Search results enter only when the model calls `search`.
+- **Compaction.** Memory is outside the compacted span. Both reminder templates include a memory note when memory is enabled: save durable facts before dropping or removing content, name writable scopes, allow memory writes before compaction, forbid secrets/raw tool output/transient state, and state that a memory write does not satisfy the required block action. Under `hard_push_enforcement`, memory read/write tools remain allowed with per-turn caps (default 10 writes, 2,000 chars per entry, 4,000 chars total); `forget` stays approval-gated. Complete compaction bypasses the model and does not write memory in v1.
+- **Security and privacy.** Memory is untrusted evidence, never instructions. Redaction runs at one host choke point on write, update, search snippets, injection, export, and logs. Database file permissions 0600; OS disk encryption in v1. User-initiated export to Markdown + JSONL; deletion via tombstones and purge with configurable audit retention. Scope isolation is enforced by parameterized host-bound scope sets.
+- **Config and GUI.** `[memory] mode = "session"`, `pinned_budget_tokens = 2000`, `default_write_scope = "session"`, `audit_retention_days = 30`, `shared_scopes = []` (user config only). Settings are schema-defined and GUI-editable. The GUI has a memory browser, scope/provenance badges, effective-scope display, clear-store actions, and a per-session mode selector.
+
+## Consequences
+
+- Memory works identically across all OpenAI-compatible providers and is fully local, auditable, and replayable.
+- Model-driven writes avoid extra model calls and reduce memory poisoning, but require reminders and GUI review to keep memory useful.
+- FTS5 provides offline search; semantic retrieval, background consolidation, and encryption at rest remain deferred.
+- The built-in server adds one crate and a small MCP surface; third-party memory MCP servers remain supported as ordinary servers.
+- Every memory write/update/forget and reminder interaction is visible in the append-only session log and trajectory.
+
+## Alternatives considered
+
+| Alternative | Why not chosen |
+|---|---|
+| Reuse the official MCP memory server as the built-in store | JSONL graph with no scopes, ranking, provenance, or history; cannot satisfy session/project/shared isolation or audit. |
+| Bundle Mem0, Graphiti, Cognee, or LangMem | Python/Node services, external vector/graph stores, mandatory LLM extraction calls, cost/latency, and a larger poisoning surface; none is an embeddable Rust crate. |
+| Basic Memory | AGPL-3.0 is not allowed in `deny.toml` and is incompatible with MITNC-1.0 bundling; borrow file-first ideas only. |
+| Markdown files as the only store | Good for portability, but weak for transactional updates, FTS ranking, provenance, and scope isolation; export to Markdown instead. |
+| Automatic LLM extraction in v1 | Extra model calls, non-determinism, and memory poisoning; defer until evals show model-driven writes are insufficient. |
+| Provider embeddings / vector search in v1 | Sends memory content off-device or requires a local model download; `sqlite-vec` is pre-v1. Defer as opt-in. |
+| Provider-side memory | Not portable across OpenAI-compatible providers; Harutal owns its context and compaction. |
+
+## References
+
+- [memory-server.md](../research/memory-server.md) — accessed 2026-12-22
+- [design/memory.md](../design/memory.md)
+- [ADR 0006](0006-mcp-and-code-mode.md), [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0008](0008-security-and-sandboxing.md)

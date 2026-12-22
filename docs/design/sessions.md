@@ -64,6 +64,7 @@ The initial vocabulary is below. Data fields are illustrative but names are stab
 | `session/title` | `{ title, source: "user" \| "model" }` |
 | `session/agent-selected` | `{ agent, model, reasoning? }` |
 | `session/workspace-changed` | `{ workspace }` |
+| `session/memory-mode` | `{ mode: "off" \| "session" \| "project" \| "shared", source: "default" \| "project" \| "session-override", previous?: "off" \| "session" \| "project" \| "shared" }` |
 | `turn/start` | `{ turn_id }` |
 | `turn/end` | `{ turn_id, reason: "complete" \| "cancelled" \| "limit" \| "error" }` |
 
@@ -105,6 +106,16 @@ A top-level `run_code` call is a `tool/call` whose program emits nested `tool/ca
 | `compaction/prune` | `{ compaction_id, block_id?, target_seq, replacement: ContentBlock[], reason: "tool-results-dropped" \| "images-dropped" \| "tool-output" \| "image" \| "manual" }` |
 | `compaction/end` | `{ compaction_id, status: "ok" \| "failed" \| "cancelled", tokens_freed?, error? }` |
 
+### Memory
+
+| Type | Data |
+|---|---|
+| `memory/write` | `{ entry_id, scope: "session" \| "project" \| "shared:<name>", kind, hash, preview, source_session, source_seq, author, trust }` |
+| `memory/update` | `{ entry_id, version, old_hash, new_hash, preview, source_session, source_seq, author }` |
+| `memory/forget` | `{ entry_id, tombstone: true, reason?, source_session, source_seq, author }` |
+
+Memory tool calls are also logged as ordinary `tool/call`/`tool/result` events (`mcp__memory__*`). The `memory/*` events are log-only audit records; they carry ids, scope, hashes, and redacted previews, never full content or secrets. The memory database keeps its own append-only audit journal; the session log and memory store are cross-referenced by entry id and source seq. Pinned-memory injection is recorded in `request/header` by content hash, not as a user message.
+
 ### Team
 
 | Type | Data |
@@ -145,7 +156,7 @@ A rebuildable SQLite FTS5 database indexes message text, tool results, and summa
 ## Compaction semantics
 
 - **Reminders.** After each tool-call step, the host compares estimated projected tokens with the reminder schedule: first at `reminder_start_tokens` (default 350,000), then every `reminder_step_tokens` (default 50,000). Below `soft_until_tokens` (default 500,000) the reminder is soft; at or above it the reminder is a hard push. A reminder is a log-only `compaction/reminder` event plus an injected runtime message in the next request; it is never stored as a user message.
-- **Hard enforcement.** With `hard_push_enforcement` enabled (default off), a hard push restricts the next program's nested tool calls to `context.compact` and `context.stats`; other calls fail with `compaction_required`. If the program ends without a valid block action, the host appends `compaction/violation`, returns a typed error, allows one retry, then falls back to complete compaction (or a typed turn error). `/compact` turns on the same enforcement for the next step regardless of the global setting; `/compact override` (alias `/compact-hard`) runs complete compaction immediately.
+- **Hard enforcement.** With `hard_push_enforcement` enabled (default off), a hard push restricts the next program's nested tool calls to `context.compact`, `context.stats`, and the built-in memory server's read/write tools; other calls fail with `compaction_required`. Memory writes are allowed beforehand but do not satisfy the required block action. If the program ends without a valid block action, the host appends `compaction/violation`, returns a typed error, allows one retry, then falls back to complete compaction (or a typed turn error). `/compact` turns on the same enforcement for the next step regardless of the global setting; `/compact override` (alias `/compact-hard`) runs complete compaction immediately.
 - **Model-driven per-block compaction.** The model calls `context.compact({ blocks: [...] })` from code mode. Each block entry sets booleans `drop_tool_results`, `drop_images`, `remove_block`; `summary` is required if and only if `remove_block` is true. The host validates block membership, protected blocks (system prompt, active user message, in-flight block), boolean combinations, summary size/shrink, and applies the batch atomically. Drops produce placeholder replacements; `remove_block` produces a block summary. It appends one bracketed transaction (`compaction/start` with trigger `model_blocks`, per-block `compaction/prune` or `compaction/summary`, `compaction/end`).
 - **Complete compaction (last resort).** At `complete_compact_tokens` (user-set; default derived from the model window using the requested output reservation), on `/compact override` (alias `/compact-hard`) or GUI "Full compaction", or after a context-overflow error, the host summarizes the oldest eligible span with a designated summarization model (or the current model), keeping the retained tail, and appends `compaction/start` (trigger `threshold`/`manual_complete`/`overflow`), `compaction/summary`, `compaction/end`. If summarization fails, the turn fails with a clear error rather than silently truncating.
 - **Pruning.** Oversized tool results are replaced in the projection with head + marker + tail; originals remain in the log. Images may be offloaded to placeholders when the model's image budget is exceeded. Per-block drops replace tool results or images with placeholders naming the original seq/attachment; originals remain in the log.

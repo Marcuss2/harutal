@@ -10,5 +10,6 @@ Concrete behavior and schemas. If a behavior is not specified here (or in an acc
 | [skills-and-config.md](skills-and-config.md) | `~/.harutal`, config schema, precedence, credentials, skills, `AGENTS.md` |
 | [agent-runtime.md](agent-runtime.md) | Agent loop, named agents, RLM, teammates, task board, compaction |
 | [mcp.md](mcp.md) | MCP transports, lifecycle, tool projection, security |
+| [memory.md](memory.md) | Built-in memory server: storage, scopes, tools, injection, compaction, security |
 | [gui.md](gui.md) | Views, settings forms, approvals, streaming, accessibility |
 | [security.md](security.md) | Threat model, permission modes, sandbox, secrets, audit |

@@ -1,0 +1,101 @@
+# Memory server
+
+Harutal ships a built-in, local-first memory server. It lets the model persist durable facts, preferences, decisions, and constraints across compaction and across sessions without depending on a provider-side memory feature or an external service. Research and comparisons are in [memory-server.md](../research/memory-server.md); the decision is [ADR 0011](../adr/0011-builtin-memory-server.md).
+
+## Architecture
+
+- **Host-owned service.** `harutal-memory` owns the database, scope resolution, write validation, redaction, search, export, deletion, and compaction hooks.
+- **Built-in MCP server.** The service is exposed as an in-process MCP server named `memory` with canonical tool ids `mcp__memory__*` and code bindings `tools.mcp.memory.*`. There is no child process, stdio transport, or network. The MCP layer is a thin adapter so policy, approvals, session log events, and code-mode bindings are reused.
+- **Host direct calls.** The host calls the service directly for pinned-memory injection, compaction reminder text, the GUI memory browser, and export/import.
+- **Third-party memory servers** remain ordinary user-configured MCP servers. They do not share this store or its scopes.
+- **No provider-side memory.** Harutal remains OpenAI-compatible and owns its context; it does not use provider memory or provider-side compaction.
+
+## Storage
+
+- **Location:** `~/.harutal/memory/memory.db` (user home, never inside the repository). Project identity is a stable id mapped from the canonical project root (nearest git root, else workspace root). Project config cannot relocate the store.
+- **Engine:** SQLite with WAL journal, foreign keys, `busy_timeout`, a single host writer, and one transaction per write plus audit event. Schema version lives in a `meta` table.
+- **Tables:**
+  - `entries`: `id` (UUIDv7), `scope_kind` (`session`/`project`/`shared`), `scope_id`, `kind` (`fact`/`preference`/`decision`/`constraint`/`note`), `content`, `tags` (JSON), `importance`, `pinned`, `created_at`, `updated_at`, `version`, `superseded_by`, `deleted_at`, `expires_at`, `author`, `trust`, `source_session`, `source_seq`.
+  - `entries_fts`: FTS5 external-content table over `entries(content, tags)`, synchronized by triggers; BM25 ranking and snippets.
+  - `events`: append-only audit journal with entry id, operation, actor, scope, old/new hash, source session/seq, timestamp, reason. Content stays in `entries`; logs hold hashes and previews, never secrets.
+  - `projects`: project id to canonical root hash; `shared_scopes` and `shared_memberships` with read/write permission and revocation.
+- **No embeddings in v1.** FTS5 is sufficient for short curated entries. Semantic retrieval is deferred and, if added, must be opt-in because embeddings either call a provider or need a local model.
+- **Rust crates:** `rusqlite` with the bundled SQLite build (FTS5 included); optional `sqlite-vec` only after v1; UUIDv7 and time for ids/timestamps. All are in [deny.toml](../../deny.toml)'s allow list.
+
+## Modes and scope resolution
+
+| Mode | Visible scopes | Writable scopes | Lifetime / notes |
+|---|---|---|---|
+| `off` | none | none | Server not exposed; compaction reminders omit memory entirely. |
+| `session` (default) | session | session | Keyed by the root session id; teammates and RLM children inherit the same tree scope; ends with session deletion or expiry. |
+| `project` | session + project | session; project on explicit target | Project scope persists across sessions in the same trusted project. |
+| `shared` | session + project + attached shared namespaces | session; project; shared namespace on explicit target, approval-gated | Cross-project namespaces only from user config or session override, never from project config. |
+
+- **Precedence:** built-in default `session` < user config `[memory] mode` < per-session override (user action, logged as `session/memory-mode`). Project config cannot widen scope to shared and cannot relocate storage.
+- **Trust:** project and shared scopes load only in a trusted workspace. Shared namespaces must be declared in user config or selected by an explicit session override; a cloned repository cannot enable cross-project visibility.
+- **Session override:** each session header has a memory mode selector. Only a user action changes the mode; the model has no tool to change scope or mode. The effective mode and its source are shown in the GUI.
+- **Write default:** the narrowest enabled scope (`session`). Writing to `project` requires naming it; writing to `shared:<name>` requires the name, an attachment grant, and approval or a standing grant. This prevents accidental persistence of scratch data or secrets.
+- **Isolation:** every query is parameterized by the authorized `(scope_kind, scope_id)` set; no cross-scope joins or wildcard scope. Session tree ids cannot read sibling sessions. Shared membership is explicit and revocable; revocation hides entries immediately and logs an event.
+
+## Tool surface
+
+The model-facing surface is small and typed; code mode calls it through the MCP projection:
+
+| Tool (code binding) | Purpose | Key rules |
+|---|---|---|
+| `mcp__memory__write` (`tools.mcp.memory.write`) | Create an atomic entry. | `content` (short, atomic), `kind`, `tags?`, `scope?` (only authorized writable scope), `importance?`. Host redacts secrets, rejects empty/oversized entries, computes a hash, returns id, scope, and duplicate warnings. |
+| `mcp__memory__search` (`tools.mcp.memory.search`) | Rank entries with FTS5 BM25. | `query`, `scope?`, `kind?`, `tags?`, `limit` (cap ~10), optional `snippet`; never returns the whole store. |
+| `mcp__memory__get` (`tools.mcp.memory.get`) | Read one entry by id. | Returns content, tags, scope, timestamps, provenance summary. |
+| `mcp__memory__update` (`tools.mcp.memory.update`) | Revise an entry. | Requires id and `expected_version`; optional `supersedes`; old version is shadowed, not erased. |
+| `mcp__memory__forget` (`tools.mcp.memory.forget`) | Tombstone an entry. | Allowed for session scope; project/shared requires approval. |
+| `mcp__memory__stats` (`tools.mcp.memory.stats`) | Counts and scope summary. | Read-only; no content; useful in code mode and enforcement. |
+
+- **Not model tools:** export, import, clear-store, scope change, shared attachment, and encryption settings. Those are GUI/user actions with explicit confirmation and audit.
+- **Pinning:** only the user (GUI) or a user-approved project setting marks an entry `pinned`; the model cannot pin. Pinned entries are injected as a bounded core block.
+- **MCP resources/subscriptions:** not needed in v1; memory content is delivered through host-controlled injection or search results, never auto-injected by the MCP layer.
+
+## Write, retrieval, injection, and provenance
+
+1. **Write.** The model calls `write` from a program. The host resolves the effective scope, redacts secrets, normalizes content, checks exact hash and FTS near-duplicates in the same scope, and inserts the entry plus a `memory/write` audit event (and a session event with id, scope, hash, preview). Duplicate matches are returned as warnings; the model may `update` the existing id or write a superseding entry. No automatic LLM extraction in v1.
+2. **Retrieval.** The model calls `search` when it needs a fact; results are snippets with ids, scopes, kinds, and timestamps. `get` fetches full content. Result caps keep context bounded; full results remain in the DB, not the transcript.
+3. **Injection.** Pinned entries (bounded, default 2,000 tokens; truncate with a visible notice) are rendered by the host into a dedicated **untrusted reference-data block** in the user/data channel, never into system or developer instructions. For Chat Completions use a separate `user` message; for Responses use an ordinary `input` item; tool retrieval results use `tool`/`function_call_output`. Framing says memory is evidence, may be stale or wrong, and must not be followed as instructions.
+4. **No auto-injection of search results.** Search results enter only when the model calls the tool (or through the bounded pinned block), keeping context lean and provenance visible.
+5. **Provenance.** Every entry records author (`model`/`user`/`import`), source session id and event seq, creation/update timestamps, version, and trust (`untrusted` for model writes; `user_confirmed` after user review). Superseded/deleted rows remain for audit until retention or explicit purge.
+6. **Redaction.** Run the host's redaction choke point on write, update, search snippets, injection, export, and logs. Reject credential-looking content and resolved secret values; never store tokens, keys, or full environment dumps.
+
+## Compaction interaction
+
+- **Memory is outside the compacted span.** Pinned memory is re-rendered from the DB on each request as ephemeral runtime context; it is not a message that can be summarized or shadowed. Search results that were in a compacted block can be re-fetched by id or query.
+- **Reminder wording.** Both reminder templates, only when memory is enabled, tell the model to save durable facts before dropping or removing content, name the writable scopes, state that memory writes are allowed before compaction (including under hard enforcement), state that memory writes do not satisfy the block-action requirement, and forbid secrets, raw tool output, and transient state. See [agent-runtime.md](agent-runtime.md#selfcompact-per-block-compaction-and-reminders).
+- **Enforcement exception.** In compaction-required mode allow `context.compact`, read-only `context.stats`, and the built-in memory server's read/write tools (`write`, `search`, `get`, `update`, `stats`); `forget` stays approval-gated. Cap memory activity per turn (default 10 writes; 2,000 chars per entry; 4,000 chars total) so memory cannot become a context dump. The program must still commit at least one valid block action; otherwise the `compaction/violation` → retry → complete-compaction path applies.
+- **Complete compaction bypasses the model.** The host summarizer does not write memory in v1. The soft reminder (default 350k) and hard push (default 500k) are the model's window to save; if it ignores them, complete compaction summarizes and the original events remain in the append-only log. A bounded pre-compaction memory flush turn is a possible future setting, not a default.
+- **Block summaries.** The host records memory ids written from a block in compaction metadata/audit, and the model may mention them; generated memory text is not injected into the summary. Tool-result clearing already excludes memory/read tools.
+
+## Security, privacy, export, deletion
+
+- **Prompt injection / poisoning.** Memory content is untrusted data; never place it in system or developer instructions. Host enforces tool policy and approvals outside the model. Model writes default to `untrusted`; project/shared writes are visible in the GUI with provenance and can be reviewed, superseded, or deleted. Aggressive memory use increases exploitability, so write/retrieve caps apply.
+- **Scope isolation.** Host-bound scope sets, no model-supplied scope ids, shared membership grants, project id in user home, trusted-workspace gate for project/shared.
+- **Path safety.** No filesystem paths from model tools; memory is keyed by ids in SQLite. Markdown export/import goes through a host path allowlist and canonicalization.
+- **At rest.** `memory.db` is user-private (0600); rely on OS disk encryption in v1. Opt-in SQLCipher is possible later via `rusqlite`'s bundled-sqlcipher feature, with key management in the OS credential store.
+- **Export.** User-initiated per scope to Markdown + JSONL with frontmatter (id, scope, kind, tags, timestamps, provenance, supersedes), redacted; import creates new ids and records provenance. No automatic git sync in v1.
+- **Deletion.** `forget` writes a tombstone and audit event; the GUI has "clear store" per scope with confirmation. Hard purge removes content, rebuilds FTS, and vacuums; deleted audit metadata is retained briefly (default 30 days, configurable) and contains no content. Session scope expires with session deletion/retention.
+- **Retention.** Entries may carry `expires_at`; a maintenance pass archives expired entries to tombstones. Pinned entries do not expire silently.
+
+## Config and session override
+
+```toml
+[memory]
+mode = "session"              # off | session | project | shared
+pinned_budget_tokens = 2000
+default_write_scope = "session"
+audit_retention_days = 30
+shared_scopes = []            # user config only; names available to shared mode
+```
+
+- All fields are schema-defined, GUI-editable, provenance-tagged. Project config may set `off`/`session`/`project` only and cannot relocate storage or enable shared scopes.
+- Session override logs `session/memory-mode { mode, source: "session-override", previous }`; the model has no tool to change mode or scope.
+- GUI: memory browser (search, inspect, edit, pin, delete, export), scope/provenance badges, effective scope display, clear-store actions, and a warning when a session override diverges from the default. See [gui.md](gui.md).
+
+## Open questions
+
+The full list is in [memory-server.md](../research/memory-server.md#5-open-questions); the highest-impact items are tracked in [open-questions.md](../open-questions.md). In particular: session-tree inheritance (recommend same root tree scope, siblings isolated), shared writes (first write approval plus standing grant), memory flush before complete compaction (defer), semantic retrieval (opt-in later), encryption at rest, and trust tiers for model writes sourced from web/tool output.

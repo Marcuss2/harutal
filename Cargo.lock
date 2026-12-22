@@ -537,6 +537,10 @@ name = "harutal-mcp"
 version = "0.0.0"
 
 [[package]]
+name = "harutal-memory"
+version = "0.0.0"
+
+[[package]]
 name = "harutal-runtime"
 version = "0.0.0"
 

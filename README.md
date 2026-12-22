@@ -47,6 +47,7 @@ Harutal is a local-first desktop AI agent harness written in Rust. It runs agent
 │   ├── harutal-llm/           OpenAI Chat Completions / Responses, model discovery
 │   ├── harutal-runtime/       Code-mode runtimes, bindings, limits, sandbox policy
 │   ├── harutal-mcp/           MCP client lifecycle and code-mode projection
+│   ├── harutal-memory/        Built-in local-first memory server (SQLite/FTS5)
 │   ├── harutal-agent/         Agent loop, named agents, RLM, teammates, compaction
 │   ├── harutal-store/         Append-only session log, projections, search
 │   └── harutal-app/           Desktop GUI shell (framework decision pending)

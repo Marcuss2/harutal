@@ -1,6 +1,6 @@
 # Research index
 
-Each note is source-cited, dated 2026-12-21 (compaction methods: 2026-12-22), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
+Each note is source-cited, dated 2026-12-21 (compaction methods and memory server: 2026-12-22), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
 
 | Note | Question | Decision |
 |---|---|---|
@@ -14,6 +14,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods: 2026-12-22), an
 | [security-sandboxing.md](security-sandboxing.md) | What is the threat model, permission model, and sandbox design? | [ADR 0008](../adr/0008-security-and-sandboxing.md) |
 | [rig-evaluation.md](rig-evaluation.md) | Is `rig-core` sufficient as the LLM wire layer, or should we publish our own? | [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md) |
 | [compaction-methods.md](compaction-methods.md) | What modern compaction methods exist and how do they compare? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
+| [memory-server.md](memory-server.md) | Which memory server design should Harutal's built-in memory be inspired by? | [ADR 0011](../adr/0011-builtin-memory-server.md) |
 
 ## Additional research points
 
