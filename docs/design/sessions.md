@@ -100,7 +100,6 @@ A top-level `run_code` call is a `tool/call` whose program emits nested `tool/ca
 | Type | Data |
 |---|---|
 | `compaction/reminder` | `{ kind: "soft" \| "hard", source: "schedule" \| "command", enforced: bool, estimated_tokens, context_window, next_reminder_tokens, complete_compact_tokens, message, index: [{ block_id, seqs, tokens, tool_results, images, protected? }] }` |
-| `compaction/deferred` | `{ reason: "skill-suggestion", suggestion_id, estimated_tokens, context_window, next_reminder_tokens }` (log-only; no runtime message injected) |
 | `compaction/start` | `{ compaction_id, trigger: "model_blocks" \| "threshold" \| "manual_blocks" \| "manual_complete" \| "overflow", model? }` |
 | `compaction/violation` | `{ reminder_seq, attempt, reason: "no-block-action" \| "disallowed-tool", tool?, call_id? }` |
 | `compaction/summary` | `{ compaction_id, block_id?, kind: "block" \| "complete", anchor_seq, shadowed_seqs: [u64], content: ContentBlock[], model?, usage?, tokens_freed?, truncated? }` |
@@ -111,10 +110,13 @@ A top-level `run_code` call is a `tool/call` whose program emits nested `tool/ca
 
 | Type | Data |
 |---|---|
-| `skill/suggestion` | `{ suggestion_id, name, mode: "create" \| "patch", scope_hint: "user" \| "project", bundle_hash, base?: { name, bundle_hash }, rationale, author_agent, author_session, source: "agent" \| "background" }` |
-| `skill/suggestion-resolved` | `{ suggestion_id, decision: "approved" \| "rejected" \| "stale", scope?: "user" \| "project", path?, bundle_hash, edited?: bool, decided_by: "user" \| "system", reason? }` |
+| `skill/suggestion` | `{ suggestion_id, name, description, source: "agent" \| "background", snapshot_seq, author_agent, author_session }` |
+| `skill/suggestion-edited` | `{ suggestion_id, name, description, edited_by: "user" }` |
+| `skill/suggestion-accepted` | `{ suggestion_id, target: "project" \| "global", name, description, path, approver: "user" }` |
+| `skill/suggestion-failed` | `{ suggestion_id, target, path, error, attempt }` (destination untouched; suggestion stays pending) |
+| `skill/suggestion-resolved` | `{ suggestion_id, outcome: "installed" \| "rejected", target?, path?, bundle_hash?, previous_hash?, lint?, decided_by: "user" \| "host", reason? }` |
 
-The full `SKILL.md`, supporting files, diff, scan results, and lint findings live in `pending/skills/<suggestion-id>/` until resolution; the session log stores ids, names, hashes, scope, rationale, and provenance, never a resolved secret value. Resolution is appended to the originating session (immediately if active, otherwise when the store next appends) and to `state/skill-approvals.jsonl`.
+A suggestion exists in the session log as name, description, snapshot seq, edits, accepted target, and outcome; no skill content exists at suggestion time. Only after acceptance does the internal authoring subagent write a bundle under `pending/skills/<suggestion-id>/bundle/`, which holds the full `SKILL.md`, supporting files, scan results, and lint findings until atomic promotion or rejection. The session log never stores a resolved secret value. Resolution is appended to the originating session (immediately if active, otherwise when the store next appends) and to `state/skill-approvals.jsonl` (including bundle and previous hashes).
 
 ### Memory
 
@@ -157,7 +159,7 @@ The projection is deterministic: same events and same format version produce the
 
 ### UI projection
 
-The UI receives live events and maintains derived views: conversation items, tool/program cards, approval queue, compaction markers (including deferred reminders), pending/resolved skill suggestions, agent tree, task board, usage totals. It can rebuild these views from a session snapshot on open. UI-only state (scroll position, collapsed cards, drafts) is not part of the session log.
+The UI receives live events and maintains derived views: conversation items, tool/program cards, approval queue, compaction markers, pending suggestions with editable name/description and authoring status, resolved suggestions, agent tree, task board, usage totals. It can rebuild these views from a session snapshot on open. UI-only state (scroll position, collapsed cards, drafts) is not part of the session log.
 
 ### Search index
 
@@ -166,7 +168,7 @@ A rebuildable SQLite FTS5 database indexes message text, tool results, and summa
 ## Compaction semantics
 
 - **Reminders.** After each tool-call step, the host compares estimated projected tokens with the reminder schedule: first at `reminder_start_tokens` (default 350,000), then every `reminder_step_tokens` (default 50,000). Below `soft_until_tokens` (default 500,000) the reminder is soft; at or above it the reminder is a hard push. A reminder is a log-only `compaction/reminder` event plus an injected runtime message in the next request; it is never stored as a user message.
-- **Skill-suggestion deferral.** While `compaction.defer_on_skill_suggestion` is true and a suggestion staged in the current turn is pending, automatic reminders and hard-push enforcement for that session are deferred until the earlier of the next user turn or all such suggestions being resolved. Boundary crossings append log-only `compaction/deferred` events and inject no reminder; no compaction-required mode is entered. One deferral exists per turn and later suggestions do not extend it. Complete compaction at `complete_compact_tokens`, overflow recovery, effective-input overflow protection, and manual `/compact` / `/compact override` are never deferred. Because the suggestion is a durable artifact in `pending/skills/`, compaction before or after resolution cannot lose it.
+- **Skill suggestions.** Pending suggestions and accepted authoring never defer reminders, hard-push enforcement, complete compaction, overflow recovery, or manual compaction. The suggestion record stores its own `snapshot_seq` and context snapshot, and an accepted authoring subagent holds a frozen snapshot, so compaction cannot lose the review or authoring material.
 - **Hard enforcement.** With `hard_push_enforcement` enabled (default off), a hard push restricts the next program's nested tool calls to `context.compact`, `context.stats`, and the built-in memory server's read/write tools; other calls fail with `compaction_required`. Memory writes are allowed beforehand but do not satisfy the required block action. If the program ends without a valid block action, the host appends `compaction/violation`, returns a typed error, allows one retry, then falls back to complete compaction (or a typed turn error). `/compact` turns on the same enforcement for the next step regardless of the global setting; `/compact override` (alias `/compact-hard`) runs complete compaction immediately.
 - **Model-driven per-block compaction.** The model calls `context.compact({ blocks: [...] })` from code mode. Each block entry sets booleans `drop_tool_results`, `drop_images`, `remove_block`; `summary` is required if and only if `remove_block` is true. The host validates block membership, protected blocks (system prompt, active user message, in-flight block), boolean combinations, summary size/shrink, and applies the batch atomically. Drops produce placeholder replacements; `remove_block` produces a block summary. It appends one bracketed transaction (`compaction/start` with trigger `model_blocks`, per-block `compaction/prune` or `compaction/summary`, `compaction/end`).
 - **Complete compaction (last resort).** At `complete_compact_tokens` (user-set; default derived from the model window using the requested output reservation), on `/compact override` (alias `/compact-hard`) or GUI "Full compaction", or after a context-overflow error, the host summarizes the oldest eligible span with a designated summarization model (or the current model), keeping the retained tail, and appends `compaction/start` (trigger `threshold`/`manual_complete`/`overflow`), `compaction/summary`, `compaction/end`. If summarization fails, the turn fails with a clear error rather than silently truncating.

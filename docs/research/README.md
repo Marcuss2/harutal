@@ -27,7 +27,7 @@ The user asked for additional research points beyond the initial list. These wer
 - **Testing strategy**: deterministic recorded-LLM fixtures, replay tests, sandbox escape/canary tests, GUI snapshot tests.
 - **Accessibility and i18n**: screen readers on Linux AT-SPI, CJK/IME matrix, keyboard-first navigation.
 - **Data lifecycle**: session export/import, backups, retention, rebuildable indexes, search.
-- **Self-improving/continual harness**: agent-suggested skills (v1), persistent goals, schedules, memory — only skill suggestions are in v1 scope; the rest is future research.
+- **Self-improving/continual harness**: agent-suggested skills with on-approval authoring subagents (v1), persistent goals, schedules, memory — only skill suggestions/authoring are in v1 scope; the rest is future research.
 - **Extension model**: MCP + skills + named agents cover extensibility for v1; a plugin API is deferred.
 - **Provider compatibility probes**: optional active capability probing and safe mismatch handling.
 - **Web search providers**: optional; provider selection is an open question.

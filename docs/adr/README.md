@@ -16,6 +16,6 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0010](0010-rig-as-llm-wire-layer.md) | `rig-core` as the LLM wire layer behind `harutal-llm` | Accepted |
 | [0011](0011-builtin-memory-server.md) | Built-in local-first memory server | Accepted (storage engine amended by ADR 0012) |
 | [0012](0012-memory-storage-engine.md) | Memory storage engine: Turso with the native crate | Accepted |
-| [0013](0013-skill-suggestions-and-browser.md) | Agent-suggested skills, compaction deferral, and skill browser | Proposed (amends ADR 0005, 0007) |
+| [0013](0013-skill-suggestions-and-browser.md) | Agent-suggested skills, authoring subagents, and skill browser | Accepted (amends ADR 0005; compaction timing unchanged) |
 
 Use [TEMPLATE.md](TEMPLATE.md) for new records.

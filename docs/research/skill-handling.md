@@ -2,8 +2,10 @@
 
 - **Question:** How do existing agent harnesses auto-load skills, and how do they encourage agents to write skills of their own?
 - **Accessed:** 2026-12-22
-- **Status:** Research note. Feeds [ADR 0013](../adr/0013-skill-suggestions-and-browser.md) (proposed) and complements [skills-agents-config.md](skills-agents-config.md).
+- **Status:** Research note. Feeds [ADR 0013](../adr/0013-skill-suggestions-and-browser.md) (accepted) and complements [skills-agents-config.md](skills-agents-config.md).
 - **Method:** Primary documentation, repository source, and vendor writeups; web content is treated as data. Hermes Agent was the only harness found with a full self-improvement loop, so its docs and source get the deepest treatment. Cursor and GitHub Copilot were not verified against primary pages in this pass.
+
+> **Update 2026-12-22:** The final flow settled with the user is recorded in [ADR 0013](../adr/0013-skill-suggestions-and-browser.md): suggestions carry only a name and brief description; no subagent runs until the user clicks Add as project/global; the host then spawns a restricted authoring subagent with the suggestion-time context snapshot and the required bundled `writing-for-agents`; compaction is never deferred; explicit direct writes follow normal permissions. The Recommendation and Open questions below reflect this final flow.
 
 ## Short answer
 
@@ -11,7 +13,7 @@ Auto-loading has converged on one pattern: **progressive disclosure**. Every har
 
 Self-authoring has **not** converged. Most harnesses let a human or a built-in authoring helper create skills, but do not run an automatic loop. **Hermes Agent** goes further: it instructs the agent to record reusable workflows, nudges it during long turns, runs a forked post-turn review asking whether to save or update skills, offers `/learn` and `/refine`, and runs a background curator that prunes or consolidates unused skills. It defaults to writing skills freely; approval is an opt-in setting.
 
-For Harutal, the useful borrowings are the progressive-disclosure registry, skills-first routing of procedural knowledge, class-level "patch before create" hygiene, an advisory linter, and read-before-write. Direct autonomous writes should not be the default: Harutal's user-directed suggestion flow (in-turn suggestion, bottom-bar notification, user review, bounded compaction deferral) gives the agent initiative without letting it silently change its future behavior.
+For Harutal, the useful borrowings are the progressive-disclosure registry, skills-first routing of procedural knowledge, class-level "patch before create" hygiene, an advisory linter, and read-before-write. Direct autonomous writes should not be the default: Harutal's user-directed suggestion flow (model proposes a name and description; the user edits and accepts, then a restricted authoring subagent writes the approved skill) gives the agent initiative without letting it silently change its future behavior.
 
 ## Findings
 
@@ -67,29 +69,29 @@ For Harutal, the useful borrowings are the progressive-disclosure registry, skil
 - **Not every model needs to write skills in-turn.** Hermes adds explicit prompt pressure, timed nudges, and a separate forked reviewer. That costs extra calls and can create churn. A single in-turn `suggest` action available to the model, backed by strong prompt guidance, gets most of the value with less machinery.
 - **Patch-first and class-level naming matter more than tool count.** The best quality rules in Hermes are: patch the loaded skill before creating a new one; never name a skill after a PR/error/session artifact; keep support files topical; don't restate AGENTS.md or tool schemas; capture lessons, not logs. Steal these as prompt guidance and linter rules.
 - **User corrections are skill material.** Hermes routes a user's style/format/workflow preferences for a task into the skill body, not just memory. Harutal can add the same routing to suggestion guidance for agents.
-- **Project directories stay repo-owned.** Hermes's curator never modifies project or external skill dirs, and new agent-created skills land in the agent-local or configured store. Harutal's trust-gated project skills should be even stricter: suggestions default to the user store; project promotion is an explicit user choice in a trusted workspace.
-- **Discovery has supply-chain cost.** Hermes's hub scans downloads, quarantines dangerous skills, records hashes, and warns that PII checks are advisory. Any Harutal Discover tab needs explicit network opt-in, scan-on-install, and a durable install record. A giant bundled catalog (Hermes style) also pollutes the catalog; Harutal should ship only a small curated set.
+- **Project directories stay repo-owned.** Hermes's curator never modifies project or external skill dirs, and new agent-created skills land in the agent-local or configured store. Harutal's trust-gated project skills should be even stricter: the user's Add as project click is the explicit project choice in a trusted workspace; the authoring subagent writes only staging and the host promotes to the chosen store.
+- **Discovery has supply-chain cost.** Hermes's hub scans downloads, quarantines dangerous skills, records hashes, and warns that PII checks are advisory. Any Harutal Discover tab needs explicit network opt-in, scan-on-install, and a durable install record. A giant bundled catalog (Hermes style) also pollutes the catalog; Harutal requires `writing-for-agents` for authoring and defers the rest of the bundled set.
 - **What Harutal should not copy yet:** free autonomous writes, default-on background review forks, LLM consolidation sweeps, a hub with default network access, or a large bundled skill seed.
 
 ## Recommendation for Harutal
 
-The user proposed a different authoring flow on 2026-12-22, recorded in [ADR 0013](../adr/0013-skill-suggestions-and-browser.md):
+The user finalized the authoring flow on 2026-12-22, recorded in [ADR 0013](../adr/0013-skill-suggestions-and-browser.md):
 
-- Keep catalog + on-demand load. Bundle only a few high-value skills.
-- Replace direct agent skill writes with **suggestions**: the agent calls `tools.skills.suggest` at any point during a turn; the suggestion is staged as an inert artifact; the composer bottom bar shows a notification ("A skill is available") whose click reveals the name and basic description.
-- Clicking the notification opens a review card with name, description, target scope, full `SKILL.md`/diff, supporting files, rationale, provenance, and scan/lint findings; the user approves, edits, rejects, or defers. Approving targets the user store by default; promoting to the trusted project needs an explicit choice.
-- A pending suggestion **defers automatic compaction reminders for the remainder of the current turn**, bounded so it cannot disable the host's overflow guard or be used by a model to stall compaction. The suggestion artifact survives independently of the transcript, so review can happen later even after compaction.
-- Add a **skill browser** like a plugin manager: Global, Project, Discover, Trash; provider filter (Git repos, ClawHub, skills.sh), status filter, search; pending suggestions surfaced there and in the bottom bar; Trash recoverable.
-- Later self-improvement mechanisms (background review, curator) may produce the same suggestion artifacts; they must never write skill roots directly. No auto-approval by default.
+- Keep catalog + on-demand load. The only fixed bundled skill is `writing-for-agents`, which the authoring subagent uses.
+- Unsolicited **suggestions** carry only a name and brief description (`tools.skills.suggest`). The composer bottom-bar widget shows “A skill is available”, editable name/description fields directly under it, and three buttons: **Reject**, **Add as project skill**, and **Add as global skill**. Add as project is grayed out with a hover explanation when no trusted project is available. No subagent runs before the user clicks Add; leaving the widget unresolved is an implicit Later (it persists across restarts and compaction).
+- The Add click selects the destination and starts an internal, host-owned authoring subagent. It receives the frozen context snapshot and read-only session prefix from the suggestion point, read-only workspace/skills access, the approved name and description, and the pinned bundled `writing-for-agents` skill. It can write only to its staging bundle (no shell, network, MCP, credentials, or live roots). The host validates/scans and atomically promotes to the chosen store with no second overwrite confirmation; same-name replacements keep the prior version in Trash/backups.
+- There is **no compaction deferral**. Pending records and snapshots survive independently, so compaction runs normally while suggestions wait or accepted skills author.
+- Explicit user requests to write or edit a skill may use direct writes under the normal permission, approval, and sandbox rules; no universal skill ban. Prompt guidance uses direct writes only on an explicit request.
+- Add a **skill browser** like a plugin manager: Global, Project, Discover, Trash; provider filter (Git repos, ClawHub, skills.sh), status filter, search; a Pending queue with the same editor and buttons; Trash recoverable.
+- Later self-improvement mechanisms (background review, curator) may only create the same name/description suggestions; they never author, write skill roots, or auto-approve before user acceptance.
 - Adopt Hermes's procedural-vs-declarative routing guidance, patch-first/class-level rules, advisory linter, and read-before-write/hash checks.
 
 ## Open questions
 
-- Does the compaction deferral end at the next user turn, when the suggestion is resolved, or both? (ADR 0013 recommends: end at the earlier of resolution or the next user turn, with a hard overflow guard.)
-- Should approved suggestions default to the user store or the project store? (Recommended: user; project is an explicit trusted-workspace choice.)
-- Which Discover providers ship in v1, and is network discovery opt-in? (Recommended: Git repos configured by the user; ClawHub and skills.sh behind an explicit opt-in; all installs scanned and pinned.)
-- What is the final initial bundled skill set? (Recommended start: `writing-for-agents`, `agent-swarming`, `harutal-guide`, `memory-usage`; keep it small and read-only.)
-- Should background review or the curator ever be enabled by default, or only as opt-in future features? (Recommended: defer; suggestions only, no autonomous writes.)
+- What are the authoring subagent's model and budget defaults? (Recommended: inherit the suggesting agent's model, overridable via `skills.author_model`; count tokens against the session budget.)
+- Which Discover providers ship in v1, and is network discovery opt-in? (Recommended: Git repos configured by the user, ClawHub and skills.sh behind explicit opt-in; all installs scanned and pinned.)
+- Which bundled skills beyond `writing-for-agents`? (Deferred; only `writing-for-agents` is fixed now.)
+- Should background review or the curator ever be enabled by default, or only as opt-in future features? (Recommended: defer; name/description suggestions only, no autonomous authoring, writes, or approval.)
 
 ## Sources
 

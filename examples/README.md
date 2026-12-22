@@ -7,6 +7,7 @@ Copy these into `~/.harutal/` to start. They are illustrative and match the sche
 - `config/mcp.toml` → `~/.harutal/mcp.toml`
 - `skills/release-checklist/SKILL.md` → `~/.harutal/skills/release-checklist/SKILL.md`
 - `user-AGENTS.md` → `~/.harutal/AGENTS.md` (user-global instructions)
+- Bundled skill source: [crates/harutal-skills/bundled/writing-for-agents/SKILL.md](../crates/harutal-skills/bundled/writing-for-agents/SKILL.md) (embedded read-only; required as the authoring subagent's guide)
 
 Project examples:
 

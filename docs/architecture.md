@@ -44,7 +44,7 @@ Harutal is a single desktop process. It does not run a web server or expose a ne
 | `harutal-core` | IDs, messages, content blocks, session events, tool schemas, capability records, permission types, errors | I/O, policy, UI |
 | `harutal-config` | Typed config, defaults, precedence, validation, migrations, credential references, format-preserving writes | Secret storage, skill parsing |
 | `harutal-store` | Session JSONL framing, projections, crash recovery, attachments, rebuildable search index | Agent logic, model calls |
-| `harutal-skills` | Skill discovery/validation, `AGENTS.md` chain, file watching, skill rendering | Tool execution |
+| `harutal-skills` | Skill discovery/validation, `AGENTS.md` chain, file watching, skill rendering, bundled `writing-for-agents` asset, suggestion staging | Tool execution |
 | `harutal-llm` | Provider trait, `rig-core` boundary, Chat Completions and Responses clients, streaming normalization, model discovery, retries | Session history, policy |
 | `harutal-runtime` | Code runtime trait, SDK generation, worker lifecycle, IPC protocol, limits, sandbox launch | Tool implementations, approvals |
 | `harutal-mcp` | MCP client lifecycle, transports, tool/resource discovery, reconnection, descriptors | Policy, credential storage |
@@ -141,10 +141,10 @@ Fields: context window, max output tokens, API protocol, reasoning support and l
 
 ## Skills and instructions
 
-- **Skills** are discovered from project `.agents/skills` and user roots (`~/.harutal/skills`, `~/.agents/skills`, bundled skills), with deterministic precedence. Discovery reads frontmatter only; the body loads on demand through a skill tool. Changes are watched and announced as a catalog delta; the full catalog updates at the next turn or compaction.
+- **Skills** are discovered from project `.agents/skills` and user roots (`~/.harutal/skills`, `~/.agents/skills`, custom paths, bundled skills), with deterministic precedence. Discovery reads frontmatter only; the body loads on demand through a skill tool. Changes are watched and announced as a catalog delta; the full catalog updates at the next turn or compaction.
 - **`AGENTS.md`** is loaded as a chain from the user home and the project root down to the working directory. It is injected as durable context with a byte budget; deeper files become relevant when the working directory or file operations reach them.
-- **Agent-suggested skills** replace direct agent writes. The agent calls `tools.skills.suggest`; validated proposals are staged as inert artifacts under `~/.harutal/pending/skills/` and announced in the composer bottom bar. The user reviews (name, description, full preview/diff, provenance, scan/lint findings) and approves, edits, rejects, or defers in the GUI; approval promotes to the user store by default (project only in a trusted workspace, explicit choice). A pending suggestion defers automatic compaction reminders for the rest of the turn while host overflow/complete-compaction backstops stay active. A skill browser covers global, project, Discover, Trash, and pending suggestions. See [ADR 0013](adr/0013-skill-suggestions-and-browser.md).
-- **Bundled skills** are a small read-only embedded set (initial: `writing-for-agents`, `agent-swarming`, `harutal-guide`, `memory-usage`) at the lowest precedence; agents cannot modify them.
+- **Skill authoring.** Unsolicited knowledge goes through `tools.skills.suggest({ name, description })`; the suggestion appears in a composer bottom-bar widget with editable name/description and exactly **Reject**, **Add as project skill** (grayed with a hover explanation when unavailable), and **Add as global skill**. No subagent runs before the user clicks Add. The click chooses the destination and spawns an internal, host-owned authoring subagent with the suggestion-time context snapshot, read-only session and workspace access, the approved name/description, and the pinned bundled `writing-for-agents` skill. The subagent writes only to a staging bundle; the host validates/scans and atomically promotes it to the chosen user or trusted-project native store, with prior versions kept in Trash/backups. Compaction continues normally — there is no compaction deferral. An explicit user request to write or edit a skill may use direct writes under the normal permission, approval, and sandbox rules. A skill browser covers Global, Project, Discover, Trash, and the pending queue. See [ADR 0013](adr/0013-skill-suggestions-and-browser.md).
+- **Bundled skills.** `writing-for-agents` is required: embedded, read-only, versioned with the app at lowest precedence (rank 600), and pinned as the authoring subagent's guide together with the approved name and description. The rest of the bundled set is deferred.
 
 See [design/skills-and-config.md](design/skills-and-config.md).
 
@@ -215,7 +215,7 @@ See [ADR 0008](adr/0008-security-and-sandboxing.md) and [design/security.md](des
 ├── agents/<name>.toml       # named agent records
 ├── prompts/                 # prompt files referenced by agents
 ├── mcp.toml                 # MCP server definitions
-├── pending/skills/          # staged skill suggestions awaiting GUI review
+├── pending/skills/          # skill suggestions (name/description) and, after approval, staging bundles
 ├── sessions/
 │   └── <session-id>/
 │       ├── meta.json        # title, workspace, agent, parent, timestamps
