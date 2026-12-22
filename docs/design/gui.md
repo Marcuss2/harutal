@@ -35,6 +35,7 @@ The GUI is a native desktop window. It renders projections of app state and sess
 - **Approval cards** are pinned at the bottom of the timeline and also raise a notification. They show the tool, program context, exact arguments/command/path/URL, sandbox mode, risk, and justification. Actions: **Allow once**, **Allow for session**, **Always allow** (with scope), **Deny**. Keyboard: Enter allow once, Escape deny. The card remains until answered or cancelled; an unanswered approval eventually times out and denies.
 - **Compaction markers** show reminders (soft/hard push), per-block actions (tool results/images dropped, block replaced with summary), and complete compactions, with tokens freed and a summary preview. Clicking opens the shadowed events in a read-only history view. The active context remains visually distinct.
 - **Skill suggestion markers** show when the agent proposed a skill (name and description), when the name/description were edited, when the user rejected it or chose Add as project/global, and the authoring result (installed or failed). Selecting one opens the pending entry; suggestions survive compaction and restarts via `pending/skills/` rather than the timeline.
+- **Retry and failure entries** appear inline in the transcript, DSH-style: while a request is waiting, show `Retried model request (2/10) · 8s`, the retry delay, and the classified failure reason, expandable to the full sanitized error. Hovering or clicking the error offers copy. Failures after exhaustion show `This turn failed` with the last error, attempt count, and a **Resume turn** action when safe; Resume sends no new user message, starts a fresh budget, and appends a new attempt. An interrupted stream is labeled separately and is not silently regenerated. While a retry or cooldown is active, failed, or paused, Stop remains available.
 
 ## Trajectory and audit view
 
@@ -42,15 +43,22 @@ A dedicated Trajectory tab shows the session's append-only event stream in order
 
 - Every event appears: turn/step boundaries, model requests, tool calls and nested subtool calls, reminders, enforcement violations, per-block `compaction/prune` and `compaction/summary` events, placeholders, complete compactions, skill suggestions, edits, authoring start/failure, and resolutions, shadowed seqs, token counts, durations, and usage.
 - Selecting a row shows its full JSON payload, related seqs, and shadowed events. Compaction rows link to the affected blocks and summary.
-- The view is read-only and exportable; filters by event type, turn, block, or model. No compaction action is hidden from the trajectory.
+- The view is read-only; a redacted export is planned for a later version. Filters by event type, turn, block, or model. No compaction action is hidden from the trajectory.
 - **Errors** are typed and actionable: provider auth, rate limit, context overflow, sandbox unavailable, runtime crash, MCP disconnected, etc. A retry action appears only when it is safe.
 - **Virtualization:** only visible items are rendered; streaming updates affect only the active item. Markdown re-parses on block boundaries, not on every token.
 
+## Usage, cost, and analytics
+
+- The session header/summary shows request count, token counts (input, output, reasoning, cached input), cache hit rate, and cost when known. Opening it shows the analytics view filtered by session, turn, agent, provider, model, protocol, and outcome; failed attempts and retries are included.
+- Every request attempt is attributed to its provider, protocol, wire model ID, and the local alias at the time, so rollups remain stable when aliases or prices change later. Tree rollups cover RLM/teammate sessions and agent costs.
+- Cost is optional. It is prefilled from the configured price table or provider-reported data when available; the user can enter or edit pricing per provider/model or append a manual cost adjustment from the analytics row. Each value carries provenance (`preset`, `provider`, `user`) and currency. Unknown cost is shown as `unpriced`, excluded from totals, and never displayed as zero. Changing prices does not rewrite historical rows; they keep the pricing snapshot recorded when the request ran.
+- Local analytics are always recorded as part of the session log; external telemetry remains off by default.
+
 ## Composer
 
-- Multi-line text input with Markdown, file drop/paste, image/video/audio attachments, and @-mentions for files and skills.
+- Multi-line text input with Markdown, file drop/paste, image attachments (enabled by default when the model capability allows), audio/video attachment pickers (visible but disabled with a reason until both the model capability and Harutal harness support are enabled), and @-mentions for files and skills.
 - Agent selector (named agents), model selector (route/model), reasoning effort selector, permission mode selector, and runtime indicator (fixed Python/Monty).
-- Send/Stop: Enter sends, Shift+Enter newline; while a turn is running, the primary button becomes Stop, with a secondary "Send next" queue action.
+- Send/Stop: Enter sends, Shift+Enter newline; whenever any work is active (streaming, retry/backoff wait, protocol fallback, program execution, tool/MCP call, approval wait, compaction, skill authoring, owned child work, or discovery/fetch), the primary button becomes **Stop** and is always enabled. Clicking Stop interrupts the operation immediately without confirmation; a secondary "Send next" queue action remains available. Stop is disabled only when the session is fully idle.
 - **Bottom bar (composer status row):** a persistent row along the bottom of the composer, in the style of DeepSeek Harness's composer bar. It holds attachment add, permission mode (e.g. `Full access`), the context-pressure meter, any skill-suggestion widget, the agent/model and reasoning selector, the runtime indicator, and Send/Stop. At narrow widths secondary controls collapse into a menu; the suggestion widget and context meter are never hidden.
 - **Skill suggestion widget.** When the agent has proposed a skill, a non-modal widget appears in the bottom bar without stealing focus or blocking the turn: `A skill is available`, or `2 skills are available` when several are pending. Directly under that heading are editable **Name** and **Description** fields and three buttons: **Reject**, **Add as project skill**, and **Add as global skill**. The fields validate inline; invalid values disable both Add buttons. There is no default target, no **Later** button (leaving it unresolved keeps it pending), and no content preview before authoring. **Add as project skill** is grayed out with a hover/tooltip reason when there is no active project workspace, the workspace is untrusted, or the store is unavailable. Clicking an Add button approves authoring and the destination: the widget then shows authoring progress, and on completion either a success/installed state or an error with retry/reject. The widget remains until resolution; a small dot on the sidebar/session row indicates another session has pending suggestions. An assistive live region announces new suggestions.
 - **Context-pressure meter** shows estimated tokens vs the model window and opens compaction controls (Compact, Full compaction, trajectory).
@@ -75,7 +83,7 @@ The Skills page mirrors the plugin-manager layout: a title and subtitle, a tab r
 - The bottom-bar widget expands inline directly under the **“A skill is available”** heading (and appears identically in the Pending queue). It is non-modal and keyboard-operable, so the conversation stays visible and usable.
 - Shows: editable Name, editable brief Description, provenance (agent, session, turn/step, model, timestamp), and the three buttons **Reject**, **Add as project skill**, **Add as global skill**. The heading does not open a separate review card. No skill content exists until after an Add click, so there is no content preview/diff before authoring.
 - Inline validation enforces Agent Skills name/description rules. When **Add as project skill** is unavailable, the button is grayed out and hover/focus help names the reason (no active project workspace, workspace not trusted, or project skill store unavailable). The user can trust the workspace from the explanation and return.
-- Clicking an Add button freezes the name/description and destination for that authoring run, disables edits/buttons, and displays **Writing skill…** while the internal authoring subagent works. On success the suggestion is promoted atomically to the chosen store (no second overwrite confirmation; a replaced same-name skill goes to Trash/backups), the widget shows a success state, and the browser/pending badge/timeline update. The catalog delta is announced on the next model boundary.
+- Clicking an Add button freezes the name/description and destination for that authoring run, disables edits/buttons, and displays **Writing skill…** while the internal authoring subagent works. **Stop** cancels authoring at any moment: the target stays untouched, the suggestion remains pending, and the widget returns to Retry/Reject. On success the suggestion is promoted atomically to the chosen store (no second overwrite confirmation; a replaced same-name skill goes to Trash/backups), the widget shows a success state, and the browser/pending badge/timeline update. The catalog delta is announced on the next model boundary.
 - On authoring, validation, scan, or policy failure, the destination is untouched, the failure reason is shown, and the pending suggestion remains so the user can retry or reject. Reject at any time before promotion removes the pending suggestion and records the rejection.
 - Empty/error cases: pending cap reached (suggestion tool returns a typed error, no partial stage), authoring budget exhausted, target store made unavailable between Add and promotion (failure with retry/reject).
 
@@ -86,8 +94,8 @@ Settings are generated from the config schema. Each setting row shows label, hel
 Sections:
 
 1. **General** — language, telemetry (off by default), update check, default agent.
-2. **Providers** — base URL, API protocol (`auto`/`chat_completions`/`responses`), credential (write-only; masked preview), organization/project, headers, timeout, retries, compatibility switches, "Refresh models" and discovery diagnostics.
-3. **Models** — per-provider model list with discovered models and user overrides. Each model editor exposes: context window, max output tokens, API protocol, reasoning support/default/levels, input and output modalities, tool calling, structured outputs, pricing, tokenizer/estimation, and compatibility switches. Overridden fields show a badge and a reset button. A custom model can be added manually.
+2. **Providers** — base URL, API protocol (`responses` default, or `chat_completions`), Chat fallback policy, credential (write-only; masked preview), organization/project, headers, timeout, max retries (default 10), compatibility switches, "Refresh models" and discovery diagnostics.
+3. **Models** — per-provider model list with discovered models and user overrides, fetch/refresh and search, and a local editable alias. Each model editor exposes: context window, max output tokens, API protocol, reasoning support/default/levels, input and output modalities (image on, audio/video off by default), tool calling, structured outputs, optional pricing/cost, tokenizer/estimation, and compatibility switches. Overridden fields show a badge and a reset button. A custom model can be added manually; fetched metadata never overwrites an override.
 4. **Agents** — list and editor for named agents (model, reasoning, prompt or prompt file, tools, skills, MCP servers, permission mode, limits). Project agents appear only in trusted workspaces and are marked as project-scoped.
 5. **MCP servers** — list, add, edit, enable/disable, test connection, show discovered tools/resources and their annotations, allow/deny lists, timeout/reconnect, credential references. A server's tools can be inspected before enabling.
 6. **Skills** — opens the full Skills browser (Global / Project / Discover / Trash, pending queue, provider and status filters, search) plus authoring settings: suggestions on/off (`skills.agent_authoring`), authoring model (`skills.author_model`; empty inherits the suggesting agent's model), per-turn and pending caps, network discovery opt-in. Row actions and the pending editor are described under [Skill browser and review](#skill-browser-and-review).
@@ -95,12 +103,12 @@ Sections:
 8. **Permissions & sandbox** — default mode, network policy, shell/MCP approval rules, command allowlist, workspace trust list, standing grants (revocable), sandbox diagnostics ("available", "partial", "unavailable" with reason).
 9. **Compaction** — auto, reminder start/step, soft-until and hard-push thresholds and templates, hard-push enforcement toggle (default off), complete-compact threshold, output reservation, retention, headroom, agent-driven toggle, per-block action defaults, pruner limits, summarizer model, "Compact" (enforced per-block compaction), "Full compaction" (complete override).
 10. **Memory** — built-in memory server mode (`off` / `session` / `project` / `shared`), scope descriptions and storage locations, memory browser (search, inspect, edit, delete, export), provenance and scope badges, and clear-store actions. Each session header has a memory mode selector that overrides the default for that session and logs `session/memory-mode`.
-11. **Web search** — optional provider and credential.
+11. **Web search** — host-side search and fetch only: search provider (default none; options include self-hosted SearXNG or a keyed provider such as Tavily), credential, SearXNG base URL, network policy, SSRF/domain limits, and result caps. `tools.web.fetch` is always available; `tools.web.search` is registered only when a provider is configured. Provider-hosted web search is not supported.
 12. **Appearance** — theme, density, font size, reasoning visibility, code font.
 13. **Data** — home path, session storage, export/import, clear cache, rebuild search index, backups, open logs.
 14. **About** — version, license (MITNC-1.0), update channel, credits.
 
-Settings changes apply live where marked; restart-required fields show a banner. Validation errors appear inline and prevent saving only that field.
+Settings changes apply live where marked; restart-required fields show a banner. Validation errors appear inline and prevent saving only that field. Mid-conversation changes apply to the next request; prefix-affecting changes (model, protocol, instructions, tools, skills, reasoning) show a warning that the prompt cache is invalidated and log the change. Changing the model opens a confirmation that recommends compaction, warns about reasoning-replay incompatibility and the new context limit, and offers **Compact and switch / Switch anyway / Cancel**. The in-flight request keeps its snapshot.
 
 ## Approvals and notifications
 
@@ -130,10 +138,10 @@ Settings changes apply live where marked; restart-required fields show a banner.
 - **Empty workspace:** recent workspaces, "Open folder", "Trust workspace" explanation.
 - **Untrusted workspace:** banner explaining that project instructions/skills are not loaded; action to trust or review.
 - **No providers/models:** guided setup card; the app remains usable in read-only settings mode.
-- **Provider errors:** auth (open provider settings), rate limit (retry with countdown), context overflow (compact/retry), model missing (open model picker).
+- **Provider errors:** auth (open provider settings), rate limit/transient (inline retry with countdown and Stop), retry exhaustion (inline failure with copy error and Resume turn), context overflow (compact/retry), model missing (open model picker).
 - **Runtime unavailable:** explain which runtime/sandbox is missing and how to fix it; no fallback to unsandboxed execution.
 - **MCP errors:** server card shows last error, reconnect status, and logs.
-- **Crash recovery:** interrupted sessions are marked; user can inspect the valid prefix or export it.
+- **Crash recovery:** interrupted sessions are marked; the user can inspect the valid prefix (redacted export is planned for later).
 
 ## Component scope
 
@@ -150,7 +158,7 @@ The terminal is permanently dropped. The rest is split between v1 and later work
 - Inspector: files tree, file viewer (Markdown/code/text), image preview, read-only diff view.
 - Settings: generated from config schema with provenance, reset-to-default, and restart badges for every setting.
 - Themes: built-in DSH dark and WAGECAGE.WTF dark/light; configurable design-language tokens; external theme files loaded at runtime with schema validation and a GUI selector/editor.
-- Usage: token/cost/tree rollups, stop reasons, basic export.
+- Usage: token/cache/cost/tree rollups, stop reasons, versioned-log conversion; export deferred to later.
 
 ### Later (post-v1)
 

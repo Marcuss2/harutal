@@ -36,6 +36,7 @@ Harutal is a single desktop process. It does not run a web server or expose a ne
 3. **One tool surface.** Host tools and MCP tools are functions in the generated SDK. The model sees one top-level tool, `run_code`.
 4. **Settings are data.** Every user-facing setting is described by the config schema and rendered from it. Code does not keep a second list of settings.
 5. **Bound everything.** Every request, program, tool call, agent, and message has a limit and a cancellation path.
+6. **Stop always works.** One Stop command interrupts every wait and in-flight operation in the focused session: retry cooldowns, protocol fallback, streams, programs, tool and MCP calls, approvals, compaction, skill authoring, and network fetches. Cancellation never auto-retries.
 
 ## Crates and ownership
 
@@ -100,6 +101,7 @@ The session actor owns one live agent run. It serializes commands (send, cancel,
 - **Model request.** The LLM client receives a stateless history (Harutal owns conversation state), the agent's system prompt, a compact skill catalog, and the generated SDK for the active tool set. The only function tool advertised to the provider is `run_code`.
 - **Program execution.** A model `run_code` call runs the program in the agent's persistent Monty worker with host bindings, and returns a lossless JSON value, captured logs, or a structured error. Nested calls are logged with the parent program id.
 - **Continuation.** After a program result, the loop appends the result and starts the next step. It stops when the model answers without a call, a limit is reached, or the user cancels.
+- **Stop.** Stop is always available while work is active. It preempts retry/cooldown sleeps, aborts the in-flight HTTP stream, kills the worker process tree, cancels pending tool, MCP, and approval waits, aborts owned child work, and records a cancelled turn. Completed effects remain in the log; cancelled work is never auto-retried.
 - **Parallelism.** Nested tool calls may run concurrently when their tools declare parallel safety, up to a configurable cap. Top-level programs run serially per session.
 
 See [design/agent-runtime.md](design/agent-runtime.md).
@@ -125,19 +127,19 @@ See [design/tools.md](design/tools.md).
 - **Chat Completions** — `/chat/completions`, SSE chunks, `tools`/`tool_calls`.
 - **Responses** — `/responses`, typed SSE events, `function` tools, reasoning items.
 
-Both are driven statelessly: Harutal sends the projected history and does not depend on provider-side conversation state. The provider route chooses a protocol (`auto`, `chat_completions`, `responses`); `auto` prefers Responses when the route/model supports it and falls back to Chat Completions for Chat-only gateways or explicit user choice. Responses-only models (newer OpenAI models that require it for tool calling) route to Responses. The wire layer wraps `rig-core` behind `harutal-llm`'s canonical event stream, with raw traffic recorded through a custom HTTP transport; only function tools are exposed, and OpenAI-hosted tools are disabled because they bypass Harutal's policy. **ADR 0004** ([0004](adr/0004-openai-wire-protocol.md)), **ADR 0010** ([0010](adr/0010-rig-as-llm-wire-layer.md)).
+Both are driven statelessly: Harutal sends the projected history and does not depend on provider-side conversation state. The user selects the protocol (`responses`, the default, or `chat_completions`) per provider or model; Chat Completions is the fallback when Responses is not supported. Requests keep a stable prompt prefix, append only, and send `prompt_cache_key` only where supported; cached-input tokens are recorded. Transient failures retry up to 10 times by default with quadratic backoff and jitter, while cancellation interrupts the wait. The wire layer wraps `rig-core` behind `harutal-llm`'s canonical event stream, with raw traffic recorded through a custom HTTP transport; only function tools are exposed, all provider-hosted tools (including provider web search) are disabled, and host-side web search/fetch is exposed through code mode because hosted tools bypass Harutal's policy. **ADR 0004** ([0004](adr/0004-openai-wire-protocol.md)), **ADR 0010** ([0010](adr/0010-rig-as-llm-wire-layer.md)).
 
-The normalized stream event set is: text delta, reasoning delta, tool-call start/arguments/end, item done, usage, finish reason, incomplete/failed, and error. Raw provider JSON is retained for the session log. Provider-specific fields (for example Responses reasoning items with `encrypted_content`, assistant `phase`, or Chat `reasoning_content`) are stored as opaque records tagged with provider/model/protocol/prefix and replayed in order; they are invalidated on model-family/protocol switch or history edit.
+The normalized stream event set is: text delta, reasoning delta, tool-call start/arguments/end, item done, usage, finish reason, incomplete/failed, and error. Raw provider JSON is retained for the session log. Provider-specific fields (for example Responses reasoning items with `encrypted_content`, assistant `phase`, or Chat `reasoning_content`) are autodetected from the provider response, stored as opaque records tagged with provider/base URL/protocol/model/prefix digest, and replayed in order only on the same origin and unchanged prefix; they are invalidated on model-family/protocol switch or history edit. Replayed items are never sent across providers or models.
 
 ### Model capabilities
 
-A model record is a merge of built-in preset, discovered metadata, and user override:
+A model record is a merge of built-in preset, fetched provider metadata, and user override:
 
 ```text
-built-in preset  <  provider /models discovery  <  user override in config
+built-in preset  <  fetched provider metadata  <  user override in config
 ```
 
-Fields: context window, max output tokens, API protocol, reasoning support and levels, input/output modalities, tool calling, structured outputs, tokenizer/estimation, and provider compatibility switches. Provenance is stored with each resolved value so the GUI can show where it came from. See [ADR 0004](adr/0004-openai-wire-protocol.md) and [ADR 0005](adr/0005-config-and-home-layout.md).
+Fields: context window, max output tokens, API protocol, reasoning support and levels, input/output modalities, tool calling, structured outputs, tokenizer/estimation, pricing/cost metadata, and provider compatibility switches. Metadata fetch adapters (for example llama.cpp, LiteLLM, LM Studio, Ollama, OpenRouter, and DeepSeek) supply defaults with provenance and never overwrite user overrides. Every field is user-editable; images default on, audio and video input default off. Each model can carry a local display alias that is independent of the wire model ID. Provenance is stored with each resolved value so the GUI can show where it came from. See [ADR 0004](adr/0004-openai-wire-protocol.md) and [ADR 0005](adr/0005-config-and-home-layout.md).
 
 ## Skills and instructions
 

@@ -16,13 +16,13 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - `harutal-config`: schema, defaults, TOML load/merge/validate, `toml_edit` writes, migrations, provenance.
 - `harutal-store`: JSONL framing, crash recovery, projections, blobs.
 - `harutal-skills`: Agent Skills discovery/validation, AGENTS.md chain, watcher, suggestion staging/validation (no live-root agent writes).
-- `harutal-llm`: provider trait, `rig-core` 0.47.x boundary, model capability merge, one wire protocol (Chat Completions or Responses), streaming normalization, recording HTTP transport, model discovery.
+- `harutal-llm`: provider trait, `rig-core` 0.47.2 boundary, model capability merge, Chat Completions and Responses wire adapters, streaming normalization, recording HTTP transport, model discovery, retry/backoff with cancellation, cache-token usage.
 - `rig-core` integration spike: wrap `OpenAIConfig` / `CompletionRequest` / stream events, record raw SSE through a custom transport, pin the exact version, and map `ErrorReport` to Harutal's taxonomy.
 - `harutal-runtime`: generated Python SDK, Monty persistent-worker integration, limits/cancellation.
 - `harutal-mcp`: `rmcp` wrapper, server supervisor skeleton, descriptor types.
 - `harutal-memory`: Turso/FTS schema, scope resolution, write validation/redaction, in-process MCP adapter.
 
-**Exit criteria:** `cargo test --workspace` covers config round-trips/migrations, event replay/compaction shadowing, skill discovery precedence, SDK generation, and model capability resolution. A recorded LLM fixture drives a tool-call loop with a fake runtime.
+**Exit criteria:** `cargo test --workspace` covers config round-trips/migrations, event replay/compaction shadowing, skill discovery precedence, SDK generation, model capability resolution, session-log version conversions, and retry/Stop behavior with controlled clocks. A recorded LLM fixture drives a tool-call loop with a fake runtime.
 
 ## Phase 2 — Minimal vertical slice (basics running)
 
@@ -32,9 +32,10 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - Provider setup: base URL, API key (keychain), model discovery, capability editor, rig-core Chat/Responses route working end-to-end.
 - Agent loop: turn/step, `run_code` only, Monty runtime with fs tools (read/write/edit/list/glob/grep), session log, cancel.
 - Permission engine v1: `read-only`/`workspace-write`/`danger-full-access`, ask/deny/allow, path policy.
-- Session persistence and crash recovery; basic export.
+- Session persistence and crash recovery; versioned log format and conversion fixtures (exports deferred).
+- Inline retry/failure entries with Stop/Cancel, Resume after retry exhaustion, DSH-style error copy, optional cost/pricing analytics, and local model aliases.
 
-**Exit criteria:** an end-to-end scripted test and a manual demo: user message → model writes Python → `tools.fs.read` → result → final answer, with the session log replaying exactly and cancellation working.
+**Exit criteria:** an end-to-end scripted test and a manual demo: user message → model writes Python → `tools.fs.read` → result → final answer, with the session log replaying exactly and cancellation working for streaming, retry waits, programs, tools, and approvals.
 
 ## Phase 3 — Code-mode completeness
 
@@ -42,12 +43,12 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 
 - Monty compatibility hardening: typed unsupported-feature errors (no fallback runtime), persistent-worker lifecycle edge cases, and OS-sandbox launch verification.
 - Shell tool with process supervision, background jobs, output limits, sandbox launch (Linux bubblewrap+seccomp first).
-- Web fetch/search (optional provider); attachments/images with capability gating.
+- Host-side web search/fetch (optional configured provider, no provider-hosted search); attachments/images with capability gating.
 - MCP hybrid projection: stdio + Streamable HTTP, server supervisor, tool search/describe/call, definition pinning, approvals.
 - Skills catalog/load, AGENTS.md injection, agent skill suggestions (name/description widget with editable fields, Reject / Add as project / Add as global, authoring subagent only after acceptance, approval ledger), explicit direct writes under normal permissions, skill browser (Global / Project / Discover / Trash, pending queue), bundled `writing-for-agents` (ADR 0013).
 - Compaction v1: pruner/image offload, per-block `context.compact`, 350k/50k reminders with soft/hard messages, complete-compaction threshold, fallback summarizer, trajectory audit view.
 - Memory server v1: Turso/FTS store, `off`/`session`/`project`/`shared` modes, session override, `mcp__memory__*` tools, pinned untrusted injection, memory notes in compaction reminders, memory writes allowed under hard enforcement.
-- Model capability editor with provenance; per-agent overrides; credential redaction.
+- Model capability editor with provenance, fetch adapters, search, and local aliases; per-agent overrides; credential redaction.
 
 **Exit criteria:** a real coding task in a test repo with MCP and a skill; sandbox escape tests pass on Linux; compaction replay test passes; no secrets in logs/session.
 
@@ -58,7 +59,7 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - Named agent files and selection; per-agent limits/policy.
 - RLM: persistent context variables, `agents.rlm`, fan-out, `rlm/call` telemetry, tree budgets.
 - Teammates: spawn/message/list/wait/interrupt, inbox, shared task board with CAS + leases, agent tree GUI.
-- Budgets and observability: tokens/cost/wall-clock, stop reasons, tree rollups.
+- Budgets and observability: tokens/cost/wall-clock, cache-hit rates, stop reasons, tree rollups.
 - Team mode toggle, task board view, compaction for child sessions.
 
 **Exit criteria:** a demo where a lead spawns two teammates, they coordinate on tasks, one uses RLM over a large file, and the tree stays within budget and cancels cleanly.
@@ -80,6 +81,7 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 
 - Windows MXC maturity / VM fallback; macOS post-sandbox-exec path.
 - Continual harness: persistent goals, schedules, heartbeats, background memory consolidation/dreaming (Prime Agent/Letta-style), with rollback and least privilege.
+- Audio/video expansion if promoted: audio input via Chat content part, optional microphone capture, audio output playback, then video frame sampling; see [media-support.md](research/media-support.md) and open question #36. No speech/transcription endpoint or hosted video tool without an ADR exception.
 - Plugin/extension API; A2A export/interop; more providers/catalogs.
 - Evals: Monty subset failure rates, compaction quality, RLM depth/cost.
 

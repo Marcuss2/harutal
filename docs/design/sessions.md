@@ -47,7 +47,13 @@ A session is an append-only event log plus a small metadata file. Everything the
 
 - `seq` is a per-session monotonic integer starting at 1. Gaps are invalid.
 - `ts` is UTC RFC 3339 with milliseconds.
-- Unknown event types are preserved and skipped by projections that do not understand them. A session with a newer `format` than the app supports is read-only until upgraded.
+- Unknown event types and unknown provider payload fields are preserved and skipped by projections that do not understand them.
+
+### Schema versioning and conversions
+
+- `header.format` is a monotonic integer schema version for the event vocabulary. The app writes the current version; older versions are read through deterministic, tested one-step converters. A breaking event-shape or semantics change increments `format` and ships a converter.
+- Conversion writes a new-format file atomically, keeps the original and a backup, and never edits the source log in place. Converters preserve unknown event types and raw provider fields; they do not silently drop data they do not understand.
+- A session with a newer `format` than the app supports is opened read-only and refuses writes until a newer app converts it. Exports are read-only projections of the current format.
 
 ### Metadata
 
@@ -65,6 +71,7 @@ The initial vocabulary is below. Data fields are illustrative but names are stab
 | `session/agent-selected` | `{ agent, model, reasoning? }` |
 | `session/workspace-changed` | `{ workspace }` |
 | `session/memory-mode` | `{ mode: "off" \| "session" \| "project" \| "shared", source: "default" \| "project" \| "session-override", previous?: "off" \| "session" \| "project" \| "shared" }` |
+| `session/settings-changed` | `{ changes: { key: { from, to } }, source: "user" \| "session", prefix_invalidated: bool, reasoning_invalidated: bool, cache_invalidated: bool }` — non-secret values only; applies to the next model request |
 | `turn/start` | `{ turn_id }` |
 | `turn/end` | `{ turn_id, reason: "complete" \| "cancelled" \| "limit" \| "error" }` |
 
@@ -76,8 +83,12 @@ The initial vocabulary is below. Data fields are illustrative but names are stab
 | `assistant/message` | `{ turn_id, step_id, content: ContentBlock[], finish_reason?, usage? }` |
 | `system/message` | `{ content: ContentBlock[], digest: string }` (logged when the rendered system prompt changes) |
 | `runtime/reminder` | `{ kind: "context-pressure" \| "skill" \| "team" \| "other", content: ContentBlock[] }` |
-| `request/header` | `{ turn_id, step_id, provider, model, reasoning?, api, agent, tool_sdk_digest, prompt_digest, context_tokens }` |
-| `usage` | `{ turn_id, step_id, provider, model, input_tokens, output_tokens, reasoning_tokens?, cost? }` |
+| `request/header` | `{ request_id, turn_id, step_id, provider, model, model_alias?, reasoning?, api, agent, tool_sdk_digest, prompt_digest, context_tokens }` |
+| `request/attempt` | `{ request_id, turn_id, step_id, attempt, max_retries, provider, model, model_alias?, api, retry_of?, resumed_from? }` — one per provider attempt; `resumed_from` records a user-triggered Resume, a fresh budget, and no new `user/message` |
+| `request/retry` | `{ request_id, attempt, max_retries, delay_ms, next_attempt_at, error: { code, http_status?, message } }` — log-only; drives the inline retry entry and countdown |
+| `request/failed` | `{ request_id, turn_id, step_id, attempts, resumable, error: { code, http_status?, message }, partial_output? }` — shown inline with copy and Resume when `resumable` |
+| `usage` | `{ request_id, attempt, turn_id, step_id, provider, model, model_alias?, api, input_tokens, cached_input_tokens?, output_tokens, reasoning_tokens?, cost?: { amount, currency, source: "preset" \| "provider" \| "user", pricing_snapshot? } }` — cost is optional; unknown is never stored as zero |
+| `cost/adjustment` | `{ request_id?, turn_id?, amount, currency, source: "user", note? }` — optional manual cost correction; the original `usage` stays immutable and totals use the latest adjustment |
 
 `ContentBlock` is a tagged union: `text`, `reasoning`, `tool_call`, `tool_result`, `image`, `audio`, `video`, `file`, `attachment_ref`, `summary`. Images and files are normally `attachment_ref` blocks pointing to blobs; text may be inline or a blob reference.
 
@@ -159,7 +170,11 @@ The projection is deterministic: same events and same format version produce the
 
 ### UI projection
 
-The UI receives live events and maintains derived views: conversation items, tool/program cards, approval queue, compaction markers, pending suggestions with editable name/description and authoring status, resolved suggestions, agent tree, task board, usage totals. It can rebuild these views from a session snapshot on open. UI-only state (scroll position, collapsed cards, drafts) is not part of the session log.
+The UI receives live events and maintains derived views: conversation items, inline request retry/failure entries with Resume, tool/program cards, approval queue, compaction markers, pending suggestions with editable name/description and authoring status, resolved suggestions, agent tree, task board, usage totals. Every active operation shows a live status with Cancel/Stop; Stop is always available while work is in flight. The GUI rebuilds these views from a session snapshot on open. UI-only state (scroll position, collapsed cards, drafts) is not part of the session log.
+
+### Analytics projection
+
+Analytics is derived from `request/attempt`, `request/failed`, `usage`, and `cost/adjustment` events. Every attempt is attributed to its provider, protocol, wire model ID, and local alias snapshot, including failed attempts. It reports request counts, latency, tokens (input, output, reasoning, cached input), cache hit rate, optional cost, and stop/retry counts, per request, session, model, provider, and agent tree. Cost is summed only when known; unpriced requests are counted separately and never treated as zero. Historical rows keep the pricing snapshot recorded at the time; a later price change creates new rows, not rewritten history. Attribution and token usage are always recorded locally; telemetry to external services stays off.
 
 ### Search index
 
@@ -182,6 +197,7 @@ Exact trigger thresholds and the compaction tool schema are in [agent-runtime.md
 
 ## Cancellation and crash recovery
 
-- Cancellation is a session command. It aborts the in-flight model stream, kills the active runtime process tree, cancels pending tool calls and approvals, and appends a `turn/end` with reason `cancelled`. Completed effects remain logged.
+- Cancellation is a session command and a user promise. Stop is available while any work is active and preempts every wait: retry/cooldown sleeps, protocol fallback, an in-flight model stream, program execution (kill the process tree), pending tool and MCP calls, approval waits, compaction, skill authoring, owned child work, and model discovery/fetch. It appends `turn/end` with reason `cancelled` (or the matching operation-end event) and discards uncommitted partial output. Completed effects remain logged. Cancelled work is never auto-retried.
+- **Resume after exhausted retries.** When `request/failed` is `resumable`, the failure entry offers Resume. It appends a new `request/attempt` with `resumed_from`, a fresh retry budget, and no new `user/message`; provisional partial output is discarded or marked shadowed before the attempt. The failed attempt and its events remain in the log. Stop during retry waits or streaming behaves like any other cancellation.
 - On startup, the store scans unfinished sessions, verifies the valid prefix, and marks unmatched starts (turns, programs, compactions) as interrupted in the UI. It never rewrites history.
 - Only one writer may own a session at a time. A second app instance opens the session read-only or refuses to write until the lock is released.

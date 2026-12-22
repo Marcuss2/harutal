@@ -7,7 +7,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.0 | Accepted |
 | [0002](0002-gui-framework.md) | Native GUI framework | Accepted (egui/eframe 0.38.x) |
 | [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker) |
-| [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Proposed |
+| [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (wire layer amended by ADR 0010) |
 | [0005](0005-config-and-home-layout.md) | Configuration, `~/.harutal`, and skills layout | Proposed |
 | [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Proposed |
 | [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Proposed |

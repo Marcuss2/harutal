@@ -10,6 +10,7 @@ These hold in every branch; the reasoning is in [docs/vision.md](docs/vision.md)
 - **Code mode only.** The model runs Python through the generated tool API in Monty. Every host or MCP tool call passes through the same policy, approval, and session log.
 - **OpenAI-compatible APIs only.** Chat Completions and Responses. No Anthropic API or SDK.
 - **The session log is append-only.** Compaction, pruning, and edits are new events that shadow earlier ones.
+- **Stop always works.** Any active work can be interrupted from the GUI; cancellation covers retry waits, streams, programs, tools, approvals, compaction, authoring, and network waits, and is covered by tests.
 - **Every user-facing setting has a schema and a GUI control.** Discovery fills defaults; the user can override every value and see its provenance.
 - **Secrets stay out of config, logs, session events, and rendered tool output.** Use credential references and redact resolved values.
 

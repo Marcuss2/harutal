@@ -42,10 +42,10 @@ Idle
 ```
 
 - **Queued input.** Messages that arrive while a turn is running are queued for the next step. The GUI can offer "send now" as a separate interrupt action.
-- **Retries.** Transient network, rate-limit, and 5xx errors are retried with backoff before any content is emitted. After partial content, the attempt is aborted and reported; the session never contains a half-written assistant message as a durable fact.
-- **Model selection snapshot.** The provider/model/reasoning choice is snapshotted at step start. A change applies to the next step.
+- **Retries.** Transient network/timeout, 408, 429, and 5xx errors are retried before any content or tool call is emitted. The default is **10 retries (11 attempts)** per request, configurable per provider; delay for retry `n` is `2s × n²` plus random jitter, with `Retry-After` taking precedence. The waiting attempt is visible inline (attempt, delay, failure reason, Cancel) and Stop interrupts the wait. Never retry auth, not-found, invalid-request, policy, refusal, partial-output, or tool-call failures. After exhaustion, append `request/failed` and show the failure with a safe **Resume** action. The session never contains a half-written assistant message as a durable fact. After partial content, the attempt is aborted and reported; Resume discards or shadows provisional text and starts a fresh attempt with a fresh budget and no new user message.
+- **Model selection snapshot.** The provider/model/reasoning choice is snapshotted at step start and applies to the next model request; in-flight requests keep their snapshot. Mid-conversation changes are allowed: prefix-affecting changes (model, protocol, instructions, tools, skills, reasoning) warn that the prompt cache is invalidated and are logged. A model change shows a confirmation recommending compaction, warns about reasoning-replay incompatibility and the destination context limit, and offers Compact and switch / Switch anyway / Cancel.
 - **Context overflow.** A confirmed context-length error triggers one compaction and retry when auto-compaction is enabled. A second failure ends the turn with a typed error.
-- **Cancellation.** Cancelling aborts the model stream, kills the runtime process tree, cancels pending tool calls and approvals, and appends `turn/end` with reason `cancelled`. Completed effects remain.
+- **Cancellation.** The GUI Stop action is available whenever any work is active and cancels the focused session's active work at any moment: it interrupts retry/backoff sleeps and protocol fallback, aborts the model stream, kills the runtime process tree, cancels pending tool and MCP calls, approval waits, compaction, skill authoring, owned child work, and model discovery/fetch, then appends `turn/end` with reason `cancelled`. Completed effects remain; uncommitted partial output is discarded; cancelled work is never auto-retried. The same cancellation contract is enforceable in tests via controlled clocks and gates.
 
 ## Recursive Language Models (RLM)
 
@@ -232,6 +232,7 @@ context.compact({
 - The active user message and system prompt are never shadowed.
 - The most recent `retain` tokens remain verbatim.
 - Compaction never runs concurrently with another compaction on the same session.
+- Stop cancels an in-flight compaction (marking it failed/cancelled without shadowing further events) or skill authoring; a later compaction or authoring run starts fresh.
 - Skill suggestions never suspend or modify compaction; they rely on durable pending records and the authoring subagent's snapshot.
 - A compaction failure leaves the log readable and the session usable.
 - The GUI shows compaction markers; clicking one reveals the shadowed events and summary. The model sees only the summary and retained tail.

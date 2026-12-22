@@ -99,7 +99,7 @@ Two layers:
 | Approval/elicitation wait | Separate user-configurable budget; pauses program clock |
 
 - Cancellation propagates: stdio `notifications/cancelled`; HTTP close SSE stream; ignore late responses; settle pending bindings as `MCP_CANCELLED`.
-- Do not trust servers to stop promptly; the host stops waiting.
+- Do not trust servers to stop promptly; the host stops waiting. The GUI **Stop** action triggers this cancellation for every in-flight MCP request and MRTR/elicitation wait; a stdio server that ignores cancellation may be terminated per policy.
 - Retry only on transport failure before any response and only for explicitly retry-safe tools. Never auto-retry non-idempotent calls.
 - Cap result bytes; validate inputs against `inputSchema` before dispatch and outputs against `outputSchema` (warn on mismatch). Bound schema size/depth; local `$ref` only; reject invalid `x-mcp-header` tools.
 

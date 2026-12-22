@@ -50,6 +50,8 @@ The only function tool advertised to the LLM is `run_code`:
 
 The description identifies Python, the SDK location/summary, and the runtime's usage notes. The full generated SDK is provided as a prompt section (see below), not embedded in the tool schema. The tool schema may be omitted entirely if the model is answering without tools; when tools are available, `run_code` is always present.
 
+No provider-hosted tool is ever advertised. In particular, provider-side web search is not supported; `web.search` and `web.fetch` are host-side code-mode bindings with Harutal policy, approval, network rules, SSRF checks, and audit.
+
 ## Generated SDK
 
 The host generates Python declarations from the active tool descriptors.
@@ -138,6 +140,8 @@ Python/Monty is the only code-mode language and runtime (ADR 0003); there is no 
 5. When the program finishes, the worker returns the result or a typed error and remains alive for the agent's next step. On cancel, failure, policy change, tool-set change, or session end, the host reaps the worker and its process group.
 6. On timeout, cancellation, output limit, or tool-call limit, the host rejects new calls, requests cooperative stop, waits a short grace, then kills the process tree and settles pending calls as cancelled. Output emitted after stop is discarded.
 
+The GUI **Stop** command is always available while work is active and cancels at any moment: retry/backoff sleeps and protocol fallback, the in-flight model stream, the running program and nested tool/MCP calls, approval waits, compaction, skill authoring, and model discovery/fetch. Cancellation is prompt even when cooperative stop is ignored; completed effects remain logged and cancelled work is never auto-retried.
+
 Monty's binding transport is separate from the program's stdout/stderr so that a program printing arbitrary bytes cannot corrupt protocol traffic.
 
 ### Persistent state
@@ -182,7 +186,7 @@ Policy runs in the host before a tool executes. It sees the tool descriptor, can
 - `fs.read`, `fs.list`, `fs.glob`, `fs.grep`: read-only; allowed in all modes inside the workspace.
 - `fs.write`, `fs.edit`: write; allowed in `workspace-write` inside the workspace; outside requires approval.
 - `shell.exec`: execute; requires approval by default; commands matching a user allowlist may be pre-approved. The sandbox limits the process even after approval.
-- `web.fetch`: network; requires approval by default, subject to host allowlist.
+- `web.fetch`, `web.search`: host-side network tools; approval by default, subject to host allowlist, domain policy, SSRF checks, timeouts, and response caps. Provider-hosted web search is never used.
 - MCP tools: annotations are untrusted hints. Default to approval-required. Only a server the user has marked trusted, or a specific tool grant, can lower the default; `readOnlyHint` alone never auto-approves. `destructiveHint` and unknown annotations require approval; `openWorldHint` counts as network. A changed tool definition (hash mismatch) requires re-approval.
 - `skills.suggest`, `agents.*`, `tasks.*`: metadata/proposal operations; allowed inside the current session subject to the agent's tool allowlist and suggestion caps. `skills.suggest({ name, description })` records a pending suggestion under `~/.harutal/pending/skills/`; it writes no skill content, spawns no subagent, and touches no live skill root. Only after the user clicks Add as project or Add as global does the host spawn the internal authoring subagent.
 - **Skill roots follow normal permissions.** There is no skill-specific hard ban on direct writes. When the user explicitly asks the agent to create or edit a skill, `fs.*`, `shell.exec`, or MCP tools may write a live skill root if the normal permission, approval, and sandbox rules for that path allow it; skill writes are never auto-approved. The internal authoring subagent uses a separate strict policy: read-only session prefix and workspace, and write access only to its staging bundle; no shell, network, MCP, or live roots. Ordinary files under `pending/` are host-owned and not writable by ordinary workers.
@@ -195,7 +199,7 @@ The exact names may be refined in the tool spec, but the initial surface is:
 |---|---|
 | `fs` | `read`, `write`, `edit`, `list`, `glob`, `grep`, `stat` |
 | `shell` | `exec`; background jobs via `jobs.list/get/kill` |
-| `web` | `fetch`; `search` when a search provider is configured |
+| `web` | `search`, `fetch` (host-side only; `fetch` always available; `search` registered only when a host search provider is configured; no provider-hosted search) |
 | `skills` | `list`, `load`, `validate`, `suggest` |
 | `agents` | `spawn`, `list`, `message`, `wait`, `interrupt`, `rlm` |
 | `tasks` | `create`, `list`, `get`, `claim`, `complete`, `release`, `reopen`, `reassign` |

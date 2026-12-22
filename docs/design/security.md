@@ -49,7 +49,7 @@ Rules match tool name and/or arguments (path, argv, domain). Precedence: **deny 
 
 ### Approvals
 
-The approval card shows the tool, canonical name, parent program, exact arguments (no truncation), path/command/URL, sandbox mode, the capability requested and why, and risk. Actions: allow once, allow for session, always allow (with scope), deny. The approval UI is never rendered from model/tool output; untrusted content is shown as data, not as a control. If no answer arrives before the approval timeout, the request is denied. A pending approval pauses the program execution clock (ADR 0003) but not the session budget.
+The approval card shows the tool, canonical name, parent program, exact arguments (no truncation), path/command/URL, sandbox mode, the capability requested and why, and risk. Actions: allow once, allow for session, always allow (with scope), deny. The approval UI is never rendered from model/tool output; untrusted content is shown as data, not as a control. If no answer arrives before the approval timeout, the request is denied. A pending approval pauses the program execution clock (ADR 0003) but not the session budget. The GUI **Stop** button cancels a pending approval immediately; cancellation settles it as denied/cancelled and the tool never runs.
 
 Auto-approval is opt-in and limited to read-only tools inside the workspace and sandboxed commands inside the boundary. Destructive, outside-workspace, network, MCP-install, credential, or config/skill writes never auto-approve.
 
@@ -112,6 +112,7 @@ Startup probes: locate/verify the backend, run a canary (write outside allowed f
 - `shell.exec` network defaults off; enabling it uses an allowlist proxy in a network namespace/Seatbelt/WFP fence. Approvals show the domain and resolved address class.
 - Allowlist-first, deny wins, exact/wildcard rules, block loopback/link-local/private/metadata by default, resolve-and-pin, validate redirects, allowlist Unix sockets (e.g. `docker.sock` is host-equivalent and warns).
 - Every allow/deny is logged with domain and reason (redacted). An allowed domain can still exfiltrate; keep credentials least-privilege and use approvals for open-world tools.
+- Host-side `web.search` and `web.fetch` are approval-gated by default and use the single redaction/policy choke point. Fetch checks block loopback, link-local, private, and metadata addresses, pin DNS, revalidate every redirect, cap response bytes/time, and treat snippets, pages, and citations as untrusted data. Search adapters are explicit (no silent cross-provider failover), credentials stay in the host, and provider queries are only sent after the user configures that provider.
 
 ## Credentials and redaction
 

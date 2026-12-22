@@ -50,7 +50,7 @@ Harutal is a desktop application for running AI agents against a local workspace
 
 - **I can see what the agent did.** Every program, tool call, approval, compaction, and memory write is visible in the session timeline.
 - **I can control memory.** Memory is disabled, session-scoped, project-scoped, or shared between projects; I can override it per session, inspect, edit, export, and delete entries.
-- **I can stop it.** Cancellation works during model streaming, program execution, tool calls, and approval waits.
+- **I can stop it.** A persistent Stop button interrupts any active work at any time: retry cooldowns and protocol fallback, model streaming, program execution, tool and MCP calls, approval waits, compaction, skill authoring, and discovery or fetch. Cancellation returns control promptly, keeps completed effects in the log, and never auto-retries the cancelled work.
 - **I can control its reach.** The sandbox and permission mode are visible and changeable; broader access requires an explicit choice.
 - **I can change any setting.** No hidden defaults that only exist in code or environment variables.
 - **I can leave.** Configuration is plain TOML, skills are Markdown, sessions are JSONL, and exports are readable without Harutal.

@@ -64,6 +64,7 @@ harutal-core
 
 - Unit tests for pure logic; integration tests for event-log replay, config round-trips, and policy decisions.
 - Runtime tests cover timeout, cancellation, output limits, denied calls, and sandbox-unavailable behavior.
+- Cancellation tests cover every active operation and wait: model streaming, retry backoff and protocol fallback, program execution, nested tool and MCP calls, approval waits, compaction, skill authoring, and model discovery or fetch. Tests use controlled clocks or gates to prove Stop unblocks each wait promptly; cancelled work is never auto-retried and completed effects remain logged.
 - Recorded LLM fixtures test the agent loop deterministically; no test may require a live model or API key.
 - GUI work needs at least one test for state-to-view mapping; visual/accessibility checks are added when the framework supports them.
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` are the minimum gate.

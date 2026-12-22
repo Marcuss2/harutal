@@ -183,15 +183,16 @@ fallback_files = []          # e.g. ["CLAUDE.md"]; off by default
 [providers.openai]
 display_name = "OpenAI"
 base_url = "https://api.openai.com/v1"
-api = "auto"                    # auto | chat_completions | responses
+api = "responses"               # responses (default) | chat_completions
 credential = "credential:openai" # or "env:OPENAI_API_KEY"; resolved only in the host
 timeout_ms = 600000
-max_retries = 5
+max_retries = 10                # retries after the initial attempt; quadratic 2s base + jitter
 default_model = "gpt-5.2"
 discovery = "manual"            # manual | startup | 24h
 
 [providers.openai.models."gpt-5.2"]
 # User overrides only; omitted fields come from catalog/discovery/defaults.
+alias = "GPT-5.2"               # local display name only; never sent on the wire
 context_window = 400000
 max_output_tokens = 128000
 tool_calling = true
@@ -224,6 +225,7 @@ json_schema = true
 strict = true
 
 [providers.openai.models."gpt-5.2".pricing]
+# Optional: when known, prefill estimated cost; user edits win. Unknown cost is not zero.
 input_per_million = 1.75
 output_per_million = 14.0
 cache_read_per_million = 0.175
@@ -239,8 +241,11 @@ currency = "USD"
 # tool_choice = true
 
 [web]
-search_provider = ""         # none | brave | tavily | ... (optional)
-search_credential = ""
+# Host-side only; provider-hosted web search is not supported.
+# Empty provider = tools.web.search is not registered; tools.web.fetch is still available.
+search_provider = ""         # none (default) | tavily | searxng | perplexity | brave | exa | kagi | you | firecrawl | jina | ...
+search_credential = ""       # credential ref for keyed providers; empty for SearXNG
+searxng_base_url = ""        # user-supplied self-hosted SearXNG base URL
 
 [telemetry]
 enabled = false
@@ -365,7 +370,7 @@ Two authoring paths implement [ADR 0013](../adr/0013-skill-suggestions-and-brows
 - **No authoring before approval.** A suggestion starts no subagent and writes no skill content. The host validates the name and description, records the suggestion, and captures `snapshot_seq` plus a reproducible frozen projection of the suggesting agent's context at the suggestion point. Pending suggestions live at `~/.harutal/pending/skills/<suggestion-id>/suggestion.json` with name, edited description, provenance (agent/session/turn/step/model/timestamp), `snapshot_seq`, and state; no `bundle/` exists yet. Pending suggestions survive restarts and compaction and never depend on the transcript window. Clicking **Add as project skill** or **Add as global skill** is the approval that starts authoring.
 - **Limits:** default maximum 3 suggestions per turn and 20 pending suggestions overall (`skills.max_suggestions_per_turn`, `skills.max_pending_suggestions`); exceeding either returns a typed `suggestion_limit` error. Duplicate name/description suggestions collapse to the existing pending item.
 - **Editable fields:** name and description follow Agent Skills frontmatter rules (name 1–64 chars lowercase letters/digits/hyphens; description 1–1024 chars). The user can edit both in the widget before accepting; edits persist to `suggestion.json` and are passed verbatim to the authoring subagent. Invalid fields show an inline error and disable both Add buttons.
-- **Acceptance:** clicking **Add as project skill** or **Add as global skill** is the approval to author and the explicit choice of destination: `~/.harutal/skills/<name>/` for global, or `<active-workspace>/.harutal/skills/<name>/` for project. Only then does the host spawn the internal `skill-author` subagent. The project button is disabled with a hover/tooltip explanation when there is no active project workspace, the workspace is untrusted, or the target store is unavailable; there is no default destination.
+- **Acceptance:** clicking **Add as project skill** or **Add as global skill** is the approval to author and the explicit choice of destination: `~/.harutal/skills/<name>/` for global, or `<active-workspace>/.harutal/skills/<name>/` for project. Only then does the host spawn the internal `skill-author` subagent. The project button is disabled with a hover/tooltip explanation when there is no active project workspace, the workspace is untrusted, or the target store is unavailable; there is no default destination. The GUI **Stop** button cancels in-flight authoring at any moment: the target stays untouched, the pending suggestion remains, and the user can retry or reject. Cancellation is logged and never auto-retried.
 - **Authoring subagent:** host-owned, internal (not a teammate, not on the task board, not messageable, cannot spawn agents). It gets the frozen snapshot at `snapshot_seq`, read-only access to the session log/blobs only up to `snapshot_seq`, read-only workspace and skills catalog access (including a same-name skill in the destination so it can update rather than duplicate), the approved name and description, and the bundled **`writing-for-agents`** skill as its pinned guide. Its only write access is `~/.harutal/pending/skills/<suggestion-id>/bundle/`; no live roots, config, memory, or session writes; no shell, network, MCP, or credentials. The host enforces this policy. `[skills] author_model = ""` inherits the suggesting agent's model when empty; the authoring work counts against the session budget and is logged.
 - **Finish and promotion:** the subagent returns a complete Agent Skills bundle (`SKILL.md` plus optional `references/`, `scripts/`, `assets/`), merging updates into an existing same-name skill in the chosen store. The host validates frontmatter, name/directory match, paths/symlink safety, size limits, and supported file types; runs secret/content security scanning; and runs advisory lint. Validation, security, or policy failures block promotion, leave the target untouched, and show the error in the widget; the suggestion stays pending for retry or rejection. On success the host atomically promotes the bundle to the selected root with no second confirmation. If the destination already had that skill name, the accepted result replaces it and the prior version is retained in Trash/backups. `state/skill-approvals.jsonl` records suggestion id, target path/scope, bundle hash, previous hash when replacing, approver, and timestamp.
 - **Catalog effect:** after promotion the host invalidates the catalog. The active turn keeps its prefix; the change is announced with a short delta note and becomes part of the full catalog at the next turn or compaction. The installed skill is loadable immediately by name. Bundled scripts never run automatically; they execute through the normal code-mode tool pipeline and policy.
@@ -380,7 +385,7 @@ Two authoring paths implement [ADR 0013](../adr/0013-skill-suggestions-and-brows
 #### Bottom-bar suggestion widget
 
 - A valid pending suggestion places a non-modal widget in the composer bottom bar: **“A skill is available”** (or “2 skills are available”). Directly under that heading are editable **Name** and **Description** fields and exactly three buttons: **Reject**, **Add as project skill**, and **Add as global skill**. There is no default target, no **Later** button (leaving it unresolved is later), and no **Edit & Approve** or content preview before authoring.
-- The widget does not steal focus or open a modal. **Reject** removes the pending suggestion and records the rejection. **Add as project skill** is grayed out with a hover/tooltip explanation when unavailable (no workspace, untrusted workspace, or unavailable store); **Add as global skill** is available whenever name and description are valid. During authoring after Add, the fields and buttons are locked and progress is shown; success collapses into a confirmation/catalog update, and failure shows an error while allowing retry or reject.
+- The widget does not steal focus or open a modal. **Reject** removes the pending suggestion and records the rejection. **Add as project skill** is grayed out with a hover/tooltip explanation when unavailable (no workspace, untrusted workspace, or unavailable store); **Add as global skill** is available whenever name and description are valid. During authoring after Add, the fields and buttons are locked and progress is shown; Stop cancels authoring and leaves the pending suggestion; success collapses into a confirmation/catalog update, and failure shows an error while allowing retry or reject.
 - The suggestion is announced through an accessible live region; another session's pending suggestion is marked on its sidebar/session row. Native OS notifications are opt-in. A suggestion from a teammate or RLM child appears in the root session's widget with provenance naming the child. The same editable controls and three buttons appear in the browser's Pending queue.
 
 ### Skill browser and discovery
