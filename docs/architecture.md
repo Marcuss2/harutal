@@ -22,12 +22,12 @@ This document describes the shape of Harutal before implementation. Decisions ar
 └─────────────────────────────────────────────────────────────────────────────────┘
         │                                       │
         ▼                                       ▼
-  ~/.harutal/ (config, skills, sessions)    OpenAI-compatible provider
-  project/ (AGENTS.md, .agents/skills,      MCP servers (stdio / HTTP)
-            trusted .harutal/)
+  XDG roots (config, data, state, cache)    OpenAI-compatible provider
+  project/ (AGENTS.md, .agents/skills,      MCP servers (stdio / HTTP), plugin hooks
+            .agents/plugins)                 optional system FFmpeg/media helpers
 ```
 
-Harutal is a single desktop process. It does not run a web server or expose a network API for its own UI. The GUI and the core communicate in-process through typed commands and events. The only child processes are the code runtime worker and stdio MCP servers.
+Harutal is a single desktop process. It does not run a web server or expose a network API for its own UI. The GUI and the core communicate in-process through typed commands and events. Child processes are the code runtime worker, stdio MCP servers, approved plugin hook handlers, and bounded media helpers (optional system FFmpeg); all run under Harutal policy/sandbox.
 
 ## Design rules
 
@@ -36,7 +36,7 @@ Harutal is a single desktop process. It does not run a web server or expose a ne
 3. **One tool surface.** Host tools and MCP tools are functions in the generated SDK. The model sees one top-level tool, `run_code`.
 4. **Settings are data.** Every user-facing setting is described by the config schema and rendered from it. Code does not keep a second list of settings.
 5. **Bound everything.** Every request, program, tool call, agent, and message has a limit and a cancellation path.
-6. **Stop always works.** One Stop command interrupts every wait and in-flight operation in the focused session: retry cooldowns, protocol fallback, streams, programs, tool and MCP calls, approvals, compaction, skill authoring, and network fetches. Cancellation never auto-retries.
+6. **Stop always works.** One Stop command interrupts every wait and in-flight operation in the focused session: retry cooldowns, protocol fallback, streams, programs, tool and MCP calls, approvals, compaction, skill authoring, plugin hook handlers, media capture/decode/playback, and network fetches. Cancellation never auto-retries.
 
 ## Crates and ownership
 
@@ -45,12 +45,13 @@ Harutal is a single desktop process. It does not run a web server or expose a ne
 | `harutal-core` | IDs, messages, content blocks, session events, tool schemas, capability records, permission types, errors | I/O, policy, UI |
 | `harutal-config` | Typed config, defaults, precedence, validation, migrations, credential references, format-preserving writes | Secret storage, skill parsing |
 | `harutal-store` | Session JSONL framing, projections, crash recovery, attachments, rebuildable search index | Agent logic, model calls |
-| `harutal-skills` | Skill discovery/validation, `AGENTS.md` chain, file watching, skill rendering, bundled `writing-for-agents` asset, suggestion staging | Tool execution |
+| `harutal-skills` | Agent Skills discovery/validation, Agent Plugins package manifest/skill discovery, `AGENTS.md` chain, file watching, skill rendering, bundled `writing-for-agents` asset, suggestion staging | Tool execution |
+| `harutal-web` | Host-side `web.fetch`, canonical search types, `SearchProvider` trait, Exa adapter (first provider), SSRF/network/caps | Policy/approval, UI, session history |
 | `harutal-llm` | Provider trait, `rig-core` boundary, Chat Completions and Responses clients, streaming normalization, model discovery, retries | Session history, policy |
 | `harutal-runtime` | Code runtime trait, SDK generation, worker lifecycle, IPC protocol, limits, sandbox launch | Tool implementations, approvals |
-| `harutal-mcp` | MCP client lifecycle, transports, tool/resource discovery, reconnection, descriptors | Policy, credential storage |
+| `harutal-mcp` | MCP client lifecycle, transports, tool/resource discovery, reconnection, descriptors, plugin `mcp.json` mapping | Policy, credential storage |
 | `harutal-memory` | Built-in memory service: Turso/FTS store, scope resolution, write validation, redaction, search, export, deletion, compaction hooks | Agent loop, MCP transport |
-| `harutal-agent` | Session actor, agent loop, tool pipeline, policy, named agents, RLM, teammates, compaction | Wire protocols, UI rendering |
+| `harutal-agent` | Session actor, agent loop, tool pipeline, policy, named agents, RLM, teammates, compaction, Agent Plugins orchestration and hook policy | Wire protocols, UI rendering |
 | `harutal-app` | Native GUI, view models, settings forms, approval UI, command dispatch | Domain logic, persistence |
 
 Dependency direction is acyclic: `core` at the bottom, `app` at the top, and `agent` orchestrating the middle crates. See [agent-handbook.md](agent-handbook.md#dependency-direction).
@@ -90,6 +91,7 @@ Streaming text, reasoning deltas, and program output are live UI events. Durable
 | Compaction | `compaction/reminder`, `compaction/start`, `compaction/prune`, `compaction/summary`, `compaction/violation`, `compaction/end` |
 | Memory | `session/memory-mode`, `memory/write`, `memory/update`, `memory/forget` |
 | Team | `team/member`, `team/message`, `team/task` |
+| Plugins/hooks | `plugin/approval-decided`, `hook/event` |
 | Diagnostic | `error`, `warning`, `usage` |
 
 Exact shapes and replay rules are in [design/sessions.md](design/sessions.md).
@@ -129,7 +131,7 @@ See [design/tools.md](design/tools.md).
 
 Both are driven statelessly: Harutal sends the projected history and does not depend on provider-side conversation state. The user selects the protocol (`responses`, the default, or `chat_completions`) per provider or model; Chat Completions is the fallback when Responses is not supported. Requests keep a stable prompt prefix, append only, and send `prompt_cache_key` only where supported; cached-input tokens are recorded. Transient failures retry up to 10 times by default with quadratic backoff and jitter, while cancellation interrupts the wait. The wire layer wraps `rig-core` behind `harutal-llm`'s canonical event stream, with raw traffic recorded through a custom HTTP transport; only function tools are exposed, all provider-hosted tools (including provider web search) are disabled, and host-side web search/fetch is exposed through code mode because hosted tools bypass Harutal's policy. **ADR 0004** ([0004](adr/0004-openai-wire-protocol.md)), **ADR 0010** ([0010](adr/0010-rig-as-llm-wire-layer.md)).
 
-The normalized stream event set is: text delta, reasoning delta, tool-call start/arguments/end, item done, usage, finish reason, incomplete/failed, and error. Raw provider JSON is retained for the session log. Provider-specific fields (for example Responses reasoning items with `encrypted_content`, assistant `phase`, or Chat `reasoning_content`) are autodetected from the provider response, stored as opaque records tagged with provider/base URL/protocol/model/prefix digest, and replayed in order only on the same origin and unchanged prefix; they are invalidated on model-family/protocol switch or history edit. Replayed items are never sent across providers or models.
+The normalized stream event set is: text delta, reasoning delta, audio delta/done, tool-call start/arguments/end, item done, usage, finish reason, incomplete/failed, and error. Media scope is [ADR 0015](adr/0015-audio-video-support.md): audio input via Chat `input_audio` (Responses when wired), microphone capture, Chat audio output playback via raw SSE (rig gap handled in `harutal-llm`), and video input via sampled frames to images with optional system FFmpeg. Hosted `video_read`, speech/transcription endpoints, and provider-native video parts are not used. Raw provider JSON is retained for the session log. Provider-specific fields (for example Responses reasoning items with `encrypted_content`, assistant `phase`, or Chat `reasoning_content`) are autodetected from the provider response, stored as opaque records tagged with provider/base URL/protocol/model/prefix digest, and replayed in order only on the same origin and unchanged prefix; they are invalidated on model-family/protocol switch or history edit. Replayed items are never sent across providers or models.
 
 ### Model capabilities
 
@@ -139,16 +141,23 @@ A model record is a merge of built-in preset, fetched provider metadata, and use
 built-in preset  <  fetched provider metadata  <  user override in config
 ```
 
-Fields: context window, max output tokens, API protocol, reasoning support and levels, input/output modalities, tool calling, structured outputs, tokenizer/estimation, pricing/cost metadata, and provider compatibility switches. Metadata fetch adapters (for example llama.cpp, LiteLLM, LM Studio, Ollama, OpenRouter, and DeepSeek) supply defaults with provenance and never overwrite user overrides. Every field is user-editable; images default on, audio and video input default off. Each model can carry a local display alias that is independent of the wire model ID. Provenance is stored with each resolved value so the GUI can show where it came from. See [ADR 0004](adr/0004-openai-wire-protocol.md) and [ADR 0005](adr/0005-config-and-home-layout.md).
+Fields: context window, max output tokens, API protocol, reasoning support and levels, input/output modalities, tool calling, structured outputs, tokenizer/estimation, pricing/cost metadata, and provider compatibility switches. Metadata fetch adapters (for example llama.cpp, LiteLLM, LM Studio, Ollama, OpenRouter, and DeepSeek) supply defaults with provenance and never overwrite user overrides. Every field is user-editable; images default on; audio/video model capabilities default off until enabled, while harness support exists for audio input/output and video frame sampling (ADR 0015). Each model can carry a local display alias that is independent of the wire model ID. Provenance is stored with each resolved value so the GUI can show where it came from. See [ADR 0004](adr/0004-openai-wire-protocol.md) and [ADR 0005](adr/0005-config-and-home-layout.md).
 
 ## Skills and instructions
 
-- **Skills** are discovered from project `.agents/skills` and user roots (`~/.harutal/skills`, `~/.agents/skills`, custom paths, bundled skills), with deterministic precedence. Discovery reads frontmatter only; the body loads on demand through a skill tool. Changes are watched and announced as a catalog delta; the full catalog updates at the next turn or compaction.
-- **`AGENTS.md`** is loaded as a chain from the user home and the project root down to the working directory. It is injected as durable context with a byte budget; deeper files become relevant when the working directory or file operations reach them.
+- **Skills** are discovered from project `.agents/skills`, project Agent Plugins (`<project>/.agents/plugins/<plugin>/skills`), custom paths, user-native Data-root `skills/`, `~/.agents/skills`, `~/.skills`, user Agent Plugins, and bundled skills, with deterministic precedence (ADR 0005, ADR 0014). Discovery reads frontmatter only; the body loads on demand through a skill tool. Changes are watched and announced as a catalog delta; the full catalog updates at the next turn or compaction.
+- **`AGENTS.md`** is loaded as a chain from `$XDG_CONFIG_HOME/harutal/AGENTS.md` then `~/.agents/AGENTS.md`, then the project root down to the working directory. It is injected as durable context with a byte budget; deeper files become relevant when the working directory or file operations reach them. No fallback files are read; `CLAUDE.md` is never read, loaded, or touched except an explicit user-confirmed move offer when `AGENTS.md` is missing. Missing, large (default >16 KiB), and `CLAUDE.md` conditions produce warnings and new-session `writing-for-agents` offers (ADR 0005).
 - **Skill authoring.** Unsolicited knowledge goes through `tools.skills.suggest({ name, description })`; the suggestion appears in a composer bottom-bar widget with editable name/description and exactly **Reject**, **Add as project skill** (grayed with a hover explanation when unavailable), and **Add as global skill**. No subagent runs before the user clicks Add. The click chooses the destination and spawns an internal, host-owned authoring subagent with the suggestion-time context snapshot, read-only session and workspace access, the approved name/description, and the pinned bundled `writing-for-agents` skill. The subagent writes only to a staging bundle; the host validates/scans and atomically promotes it to the chosen user or trusted-project native store, with prior versions kept in Trash/backups. Compaction continues normally — there is no compaction deferral. An explicit user request to write or edit a skill may use direct writes under the normal permission, approval, and sandbox rules. A skill browser covers Global, Project, Discover, Trash, and the pending queue. See [ADR 0013](adr/0013-skill-suggestions-and-browser.md).
-- **Bundled skills.** `writing-for-agents` is required: embedded, read-only, versioned with the app at lowest precedence (rank 600), and pinned as the authoring subagent's guide together with the approved name and description. The rest of the bundled set is deferred.
+- **Bundled skills.** `writing-for-agents` is required: embedded, read-only, versioned with the app at lowest precedence (rank 600), and pinned as the authoring subagent's guide together with the approved name and description; it also guides the `AGENTS.md` write/rewrite sessions with progressive-disclosure emphasis. The rest of the bundled set is deferred.
 
 See [design/skills-and-config.md](design/skills-and-config.md).
+
+## Agent Plugins, hooks, and media
+
+- **Agent Plugins 1.1.0** are read from `<project>/.agents/plugins/<plugin>/` (trusted workspace only) and `~/.agents/plugins/<plugin>/`; packages supply skills, `mcp.json`, and `hooks.json`. Manifests are validated first, package paths contained, component failures isolated, and unsupported versions/extensions rejected or ignored as the spec requires. There is no `.harutal/` project directory or `.harutal.toml`. See [ADR 0014](adr/0014-agent-plugins-and-hooks.md), [design/plugins.md](design/plugins.md).
+- **Hooks** (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`) are disabled globally by default (`plugins.enable_hooks = false`), require per-plugin hash-pinned approval and a trusted project workspace, and run each handler as a fresh sandboxed subprocess (network off, read-only plugin/workspace, only `PLUGIN_DATA` writable, no credentials). Hook deny wins; allow is advisory in v1; context is untrusted user-role text; Stop continuations are capped and interruptible; hooks fail closed when no sandbox is available. They are not code-mode tools.
+- **Media** (ADR 0015): audio input, microphone capture, Chat audio output playback, and video frame sampling are in scope with bounded parsers/processes, capability/settings gates, and Stop cancellation. Settings and GUI details are in [design/llm.md](design/llm.md), [design/gui.md](design/gui.md), [design/sessions.md](design/sessions.md), [design/skills-and-config.md](design/skills-and-config.md).
+- **Web** (ADR 0016): `tools.web.fetch` is required and always registered; `tools.web.search` is host-side only and backed by the `SearchProvider` trait in `harutal-web`, with Exa as the first adapter. No provider-hosted/server-side search tools.
 
 ## MCP
 
@@ -192,55 +201,62 @@ Trust boundaries:
 
 ```text
 trusted:      host process (config, credentials, policy, session store, LLM client)
-untrusted:    code runtime worker, stdio MCP servers, remote MCP servers, model output,
-              workspace files, web content, skill bodies, MCP tool metadata
-external:     model provider API
+untrusted:    code runtime worker, stdio MCP servers, remote MCP servers, plugin hook handlers,
+              model output, workspace files, web content, skill/plugin bodies, MCP tool metadata, media
+external:     model provider API, configured web search provider, media/FFmpeg helper inputs
 ```
 
 Enforcement points:
 
 1. **Runtime launch** — OS sandbox, working directory, environment, memory/time limits.
 2. **Binding call** — policy, approval, path/command validation, timeout, logging.
-3. **MCP launch/connect** — restricted environment, network policy, auth, reconnect limits.
-4. **Credential resolution** — only the host resolves secrets; values are redacted from diagnostics.
-5. **Model context** — untrusted tool output is labeled and never treated as instructions; approvals show raw content.
+3. **MCP launch/connect** — restricted environment, network policy, auth, reconnect limits, plugin `mcp.json` mapping with per-server approval.
+4. **Hook launch** (ADR 0014) — hash-pinned approval plus global hook enable gate; fresh sandboxed process per event with no network/credentials, read-only plugin root/workspace, only `PLUGIN_DATA` writable, timeout/output caps. Hook `deny` wins; `allow` never overrides Harutal approval in v1; hooks fail closed without a sandbox.
+5. **Credential resolution** — only the host resolves secrets; OS keychain only (unavailable keychain is an error; no plaintext fallback); explicit `env:` refs allowed; values redacted from diagnostics.
+6. **Model context** — untrusted tool output, plugin/hook context, media metadata, and skill bodies are labeled and never treated as instructions; approvals show raw content.
 
 See [ADR 0008](adr/0008-security-and-sandboxing.md) and [design/security.md](design/security.md).
 
 ## Persistence layout
 
 ```text
-~/.harutal/
-├── config.toml              # user configuration (TOML, versioned)
-├── AGENTS.md                # user-global instructions
-├── skills/                  # user skills, Agent Skills format
-├── agents/<name>.toml       # named agent records
-├── prompts/                 # prompt files referenced by agents
-├── mcp.toml                 # MCP server definitions
-├── pending/skills/          # skill suggestions (name/description) and, after approval, staging bundles
-├── sessions/
-│   └── <session-id>/
-│       ├── meta.json        # title, workspace, agent, parent, timestamps
-│       ├── events.jsonl     # append-only event log
-│       └── blobs/           # content-addressed attachments/prompts
-├── cache/                   # models.json, search.sqlite, temp files (rebuildable)
-├── state/                   # gui.toml, trusted-workspaces.toml, skill-approvals.jsonl, skill-installs.jsonl
-├── secrets/                 # explicit weak fallback when OS keychain unavailable
-├── logs/                    # local diagnostics (redacted)
-└── backups/                 # pre-migration and manual config backups
+$XDG_CONFIG_HOME/harutal/      # default ~/.config/harutal
+├── config.toml                # user configuration (TOML, versioned)
+├── AGENTS.md                  # user-global instructions
+├── agents/<name>.toml         # user-scope named agent records
+├── prompts/                   # prompt files referenced by agents
+└── mcp.toml                   # MCP server definitions
 
-project/
-├── AGENTS.md                # project instructions
-├── AGENTS.local.md          # optional local overlay
-├── .agents/skills/          # cross-client project skills
-└── .harutal/                # optional; trusted workspaces only
-    ├── config.toml
-    ├── agents/<name>.toml
-    ├── mcp.toml
-    └── skills/<name>/SKILL.md
+$XDG_DATA_HOME/harutal/        # default ~/.local/share/harutal
+├── skills/                    # Harutal-native user skills
+├── pending/skills/            # suggestions and, after approval, staging bundles
+├── sessions/<session-id>/     # meta.json, events.jsonl, blobs/ (append-only authority)
+├── memory/memory.db           # built-in memory store
+├── projects/trusted-workspaces.toml
+├── plugin-data/<plugin-key>/  # PLUGIN_DATA for approved plugins
+└── backups/
+
+$XDG_STATE_HOME/harutal/       # default ~/.local/state/harutal
+├── gui.toml
+├── skill-approvals.jsonl
+├── skill-installs.jsonl
+├── plugin-approvals.jsonl
+└── logs/
+
+$XDG_CACHE_HOME/harutal/       # default ~/.cache/harutal
+├── models.json                # discovery cache
+├── search.sqlite              # rebuildable session search index
+└── temp/
+
+project/                       # project integration is trust-gated; no Harutal-specific project files
+├── AGENTS.md                  # project instructions
+├── AGENTS.local.md            # optional local overlay
+└── .agents/
+    ├── skills/<name>/SKILL.md # standalone project skills
+    └── plugins/<plugin>/      # Agent Plugins 1.1 packages (plugin.json, skills/, mcp.json, hooks.json)
 ```
 
-Secrets live in the OS keychain where available, referenced from config as `credential:<name>` or `env:<VAR>`. The search index, model cache, and blobs index are rebuildable; JSONL, TOML, and Markdown are the sources of truth. Project config, agents, MCP, and skills are trust-gated until the user marks the workspace trusted.
+Persistent credentials live only in the OS keychain, referenced from config as `credential:<name>` or explicit `env:<VAR>`; a missing keychain is an error (ADR 0005). The search index, model cache, and blob index are rebuildable; JSONL, TOML, and Markdown are the sources of truth. Project instructions, skills, and Agent Plugins packages are trust-gated; MCP servers still need approval and hooks require explicit hash-pinned approval (ADR 0014).
 
 ## Related documents
 

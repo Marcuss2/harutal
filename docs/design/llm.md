@@ -1,6 +1,6 @@
 # LLM wire layer
 
-Implements [ADR 0004](../adr/0004-openai-wire-protocol.md); wire-layer implementation in [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md). Research: [openai-api.md](../research/openai-api.md), [rig-evaluation.md](../research/rig-evaluation.md), [model-discovery-capabilities-settings.md](../research/model-discovery-capabilities-settings.md).
+Implements [ADR 0004](../adr/0004-openai-wire-protocol.md), [ADR 0015](../adr/0015-audio-video-support.md); wire-layer implementation in [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md). Research: [openai-api.md](../research/openai-api.md), [rig-evaluation.md](../research/rig-evaluation.md), [model-discovery-capabilities-settings.md](../research/model-discovery-capabilities-settings.md).
 
 ## Canonical types
 
@@ -18,13 +18,15 @@ pub struct GenerateRequest {
     pub parallel_tool_calls: bool,              // default false for the top-level run_code
     pub reasoning: Option<ReasoningSelection>,  // level from the model capability record
     pub output_limit: Option<u32>,              // run policy, clamped to model capability
-    pub modalities: ModalityRequest,            // text, images, audio input; video deferred
+    pub modalities: ModalityRequest,            // text, images, audio in/out; video input is sampled frames as images
     pub stream: bool,                           // always true in the GUI
 }
 
 pub enum StreamEvent {
     TextDelta(String),
     ReasoningDelta(String),
+    AudioDelta { data: Vec<u8>, transcript_delta: Option<String> }, // Chat audio output (ADR 0015)
+    AudioDone { attachment_id: String },
     ToolCallStart { id: String, name: String },
     ToolCallArgsDelta { id: String, delta: String },
     ToolCallDone { id: String, name: String, arguments: JsonValue },
@@ -46,7 +48,7 @@ pub enum StreamEvent {
 - **Client construction.** Build `OpenAIConfig` with the resolved base URL and credential (`with_base_url`), then `client()` or `connect(recording_transport)`. Pick the route explicitly: `client.chat(model)` for Chat Completions, `client.responses(model)` for Responses, or `OpenAIConfig::with_route` when the capability resolver chose one. Construct only OpenAI-shaped clients; never construct or re-export rig's Anthropic, ChatGPT, or Copilot providers.
 - **Request mapping.** Map the canonical request to `CompletionRequest`: `chat_history` (`Message`), `preamble`, `tools: Vec<Arc<ToolDefinition>>` (raw JSON Schema), `tool_choice`, `max_tokens`, `options: GenerationOptions` (reasoning, cache, parallel tool calls, top_p, seed, stop, cache key, `on_unsupported`), and `provider_options`. Set `OpenAiOptions::new().store(false)` on both routes. Keep the system prompt and tool definitions at the front, keep history append-only, and put volatile reminders after it. Send `prompt_cache_key` only where the capability record says it is supported. Pass opaque Responses items through `OpenAiResponsesOptions::input(items)` and reasoning summary/context through the same options object. Use `additional_params` only for explicit user-provided raw parameters.
 - **History and replay.** Harutal projects its append-only log into rig `Message`s; rig's `Origin` and `AssistantContent::Opaque` carry provider/model/response metadata and opaque items. Harutal decides what is replayed and emits invalidation events; rig's `completion::history::adapt` is a reference for same-producer replay, not the authority.
-- **Streaming.** Consume `Model::stream` and map `StreamEvent::{Start, Text, Reasoning, Arguments, End}` to the canonical `StreamEvent`. Log unmodeled payloads as opaque. Dropping the stream cancels the request. Stop interrupts the HTTP stream or any retry/backoff wait immediately. The recording transport captures raw SSE frames before decoding; `CompletionResponse.raw` captures the terminal provider document.
+- **Streaming.** Consume `Model::stream` and map `StreamEvent::{Start, Text, Reasoning, Arguments, End}` to the canonical `StreamEvent`. Log unmodeled payloads as opaque. Dropping the stream cancels the request. Stop interrupts the HTTP stream or any retry/backoff wait immediately. The recording transport captures raw SSE frames before decoding; `CompletionResponse.raw` captures the terminal provider document. **Media beyond rig:** pinned `rig-core` 0.47.2 drops Chat `delta.audio.data` bytes and does not encode Responses audio input; `harutal-llm` parses those raw SSE frames and implements the wire additions required by ADR 0015, with fixtures proving bytes/transcript preservation.
 - **Errors.** Map `ProviderError` / `ErrorReport` (`kind`, `retryable`, `code`, `http_status`, `refusal`, `request_id`, `provider_response`, rate-limit `retry_after`) to Harutal's taxonomy. Context-overflow and capability-mismatch classification stays in `harutal-llm`; retry and compaction decisions stay in the agent loop.
 - **Capabilities.** Rig's bundled catalog (`Catalog::facts`, `ModelSpec`) and explicit fetch adapters (for example llama.cpp `/props`, LiteLLM `/model/info`, LM Studio `/api/v1/models`, Ollama `/api/show`, OpenRouter and DeepSeek `/models`) supply defaults for limits, reasoning options, modalities, interleaved reasoning fields, tool/structured-output support, and pricing, with provenance. Every field is user-overridable and user overrides always win. Fetched metadata never overwrites an override. Map `OnUnsupported` to a visible warning/error; never silently drop a user-set option.
 - **Guardrails.** `rig-agent`, `rig-harness`, `rig-ecs`, `rig-rmcp`, and vector-store crates are not dependencies. Rig's providers compile unconditionally (rig#2237); if binary-level exclusion becomes required, publish Harutal's own wire crate (ADR 0010 contingency). Workspace MSRV is 1.97.1.
@@ -66,16 +68,18 @@ pub enum StreamEvent {
 - Response: `choices[0].message`; assistant `tool_calls[]` → canonical tool calls; `reasoning_content`/provider extension → opaque `ProviderItem` plus a reasoning block for the UI.
 - Tool result: `{role: "tool", tool_call_id, content}`. Only the outer `run_code` result is sent; nested program calls are not.
 - Streaming: `chat.completion.chunk`; `choices[].delta.content`/`reasoning_content`/`tool_calls[].function.arguments`; final `finish_reason`; usage in the final chunk (or with `include_usage`); ends with `data: [DONE]`.
+- Audio input: user content part `input_audio` with base64 `data` and `format` (`wav`/`mp3`), normalized from a validated, duration/size-capped attachment (ADR 0015). Audio output: when the model capability declares it, request `modalities: ["text", "audio"]` and `audio`; parse raw SSE `delta.audio.data`/`transcript`/`expires_at` (and non-streaming `message.audio`) into canonical `AudioDelta`/`AudioDone` plus an audio blob, keeping transcript text as text. Responses does not support audio output; if the selected protocol lacks a required media capability, return a typed capability error instead of silently switching protocol.
 - Model-specific restrictions: newer OpenAI models reject tool calling in Chat unless `reasoning_effort = "none"`; show an actionable error offering the Responses protocol. DeepSeek/Together thinking mode with tools requires replaying `reasoning_content`; the adapter enforces it.
 
 ## Responses adapter
 
 - Request: `input` item array (messages, `function_call`, `function_call_output`, reasoning items), top-level `instructions` for the system prompt, `tools[]` (flat function tools), `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `reasoning: {effort, summary?, context?}`, `store: false`, `stream: true`, and `prompt_cache_key` only where supported. Request `reasoning.encrypted_content` where the provider supports and requires it for stateless replay.
 - Response: `output[]` typed items; `message` items contain `output_text`/refusal parts; `function_call` items carry `call_id`, `name`, `arguments`; `reasoning` items carry `summary` and `encrypted_content`. Preserve every output item in order as `ProviderItem`.
-- Tool result: `{type: "function_call_output", call_id, output}`; `output` may be a string or content parts (images/files) where the model supports it.
+- Audio input: `input_audio` parts with an inline `audio_url` data URL (or `file_id` only when Files API is explicitly supported/configured; v1 uses inline data); formats/limits follow model capability and ADR 0015. Audio output is not supported on Responses.
+- Tool result: `{type: "function_call_output", call_id, output}`; `output` may be a string or content parts (images/files) where the model supports it. Video is never sent as a provider-native part or `video_read` tool; it is sampled to image frames client-side (ADR 0015).
 - Streaming: typed SSE events with `sequence_number`; handle `response.created`, `response.in_progress`, `response.output_item.added/done`, `response.content_part.added/done`, `response.output_text.delta/done`, `response.function_call_arguments.delta/done`, `response.reasoning_summary_text.delta`, `response.reasoning_text.delta`, `response.completed/incomplete/failed`, `error`. No `[DONE]`.
 - Stateless replay: `store: false`; no `previous_response_id`/Conversations in v1. Autodetect and preserve all provider output items (including encrypted reasoning and assistant `phase`) in order on the same provider/base URL/model/protocol/prefix. On model-family/protocol switch or history edit, drop/invalidate provider reasoning items and log a warning.
-- Do not enable hosted tools (web search, file search, code interpreter, MCP, computer use, image generation); they bypass Harutal's policy pipeline. Provider-hosted video (`video_read`) is not supported; if video input is enabled later, the portable path is sampled frames sent as images. Audio output is Chat-only; audio/video harness scope and effort are in [media-support.md](../research/media-support.md).
+- Do not enable hosted tools (web search, file search, code interpreter, MCP, computer use, image generation); they bypass Harutal's policy pipeline. Provider-hosted `video_read` is not supported and provider-native video parts are not included in v1; the portable path is sampled frames sent as images. Audio output is Chat-only. Audio input, microphone capture, audio output playback, and video frame input are in scope per [ADR 0015](../adr/0015-audio-video-support.md) and [media-support.md](../research/media-support.md).
 
 ## Reasoning
 
@@ -134,10 +138,10 @@ After the retry loop is exhausted, the failed turn shows an inline failure entry
 
 - Explicit `GET {base}/models` with Bearer auth; parse standard `{object:"list", data:[...]}`; tolerate missing/extra fields.
 - Enrich when present (DeepSeek, OpenRouter, Ollama `/api/show`, vLLM, LM Studio native endpoints). OpenAI/Ollama/vLLM/LM Studio often return bare IDs; rely on presets + user overrides.
-- Bounded: 15 s timeout, 4 MiB response cap, 5,000 models max, one page unless explicitly supported. Cache in `cache/models.json` with `fetched_at`, endpoint, ETag, and recognized fields. Discovery is manual by default; optional startup/24h.
+- Bounded: 15 s timeout, 4 MiB response cap, 5,000 models max, one page unless explicitly supported. Cache in Cache-root `models.json` with `fetched_at`, endpoint, ETag, and recognized fields. Discovery is manual by default; optional startup/24h.
 - Manual model entry is always available. Every discovered value is a default with provenance, never a lock-in.
 - Model records have a stable identity (provider + base URL + wire model ID) and an optional local display alias. Aliases can be edited and searched with the wire ID, survive refresh/discovery, and are never sent on the wire.
-- Fetch adapters are explicit and cancellable: DeepSeek `/models`, llama.cpp `/props` + `/v1/models`, LiteLLM `/model/info`/`/model_group/info`, LM Studio `/api/v1/models`, Ollama `/api/show`, OpenRouter `/api/v1/models`, and generic `{data:[...]}` `/models`. Fetched metadata fills capability defaults with provenance; never overwrites user overrides; unknown fields are labelled unknown/assumed. Image input defaults on; audio/video input default off.
+- Fetch adapters are explicit and cancellable: DeepSeek `/models`, llama.cpp `/props` + `/v1/models`, LiteLLM `/model/info`/`/model_group/info`, LM Studio `/api/v1/models`, Ollama `/api/show`, OpenRouter `/api/v1/models`, and generic `{data:[...]}` `/models`. Fetched metadata fills capability defaults with provenance; never overwrites user overrides; unknown fields are labelled unknown/assumed. Image input defaults on; audio/video model capability fields default off until enabled by the user or accepted discovery metadata (ADR 0015); harness support for audio input/output and video frame sampling is implemented but every attachment requires both the model capability and harness support.
 
 ## Tests
 
@@ -148,6 +152,7 @@ Recorded fixture tests for both SSE dialects and provider quirks:
 - OpenRouter stateless 400 on `store: true`/`previous_response_id`.
 - Fireworks usage in final chunk.
 - Ollama base64-only images and missing `tool_choice`.
+- Audio input encoding/validation (Chat WAV/MP3, Responses inline when enabled), raw SSE audio output bytes + transcript, audio-only missing-device fallback paths, video frame sampling to image parts, capability errors for protocol/model gaps.
 - vLLM `previous_response_id` capability flag.
 - Responses compaction item replay and gateway drop.
 - Unknown event tolerance, stream ending without terminal event, malformed tool arguments.

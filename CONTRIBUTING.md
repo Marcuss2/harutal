@@ -24,7 +24,7 @@ The workspace is empty of dependencies while the first implementation lands. Whe
 - One logical change per PR.
 - Include tests for behavior, not just types.
 - Update the relevant spec/README and add or supersede an ADR if a decision changes.
-- Do not commit secrets, sessions, caches, or local `.harutal` data.
+- Do not commit secrets, sessions, caches, or local XDG Harutal data (`~/.config/harutal`, `~/.local/share/harutal`, `~/.local/state/harutal`, `~/.cache/harutal`). Project `.agents/` content is tracked, but plugin hooks require explicit approval and never run in CI.
 - Explain any new permission, network, or sandbox capability in the PR description.
 
 ## License

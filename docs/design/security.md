@@ -21,11 +21,12 @@ trusted host process
   ├─ worker process (untrusted)          code mode: Monty (persistent worker per agent)
   ├─ shell.exec child (untrusted)        spawned from host policy, never in host
   ├─ stdio MCP server (untrusted)        ordinary OS process; per-server env/sandbox
+  ├─ plugin hook handler (untrusted)     fresh process per event; explicit hook approval + sandbox
   └─ remote MCP server (untrusted)       HTTP; host-side auth/SSRF/network policy
 
 untrusted data read by the model
   workspace files, web pages, MCP tool descriptions/instructions/results,
-  skill bodies, AGENTS.md, provider error text, images/audio/video
+  skill bodies, plugin manifests/hook outputs, AGENTS.md, provider error text, images/audio/video
 ```
 
 Every binding call and tool dispatch is mediated by the host. The worker has no ambient authority: Monty's language-level sandbox omits filesystem, network, environment, process, FFI, and C-extension access unless the host exposes a host function or mount, and the worker still runs in the OS-sandboxed subprocess for crash isolation and defense in depth. The worker's program stdout/stderr is captured and capped; Monty's binding transport is separate.
@@ -40,7 +41,7 @@ Every binding call and tool dispatch is mediated by the host. The worker has no 
 
 - Default: `workspace-write`, sandbox on, worker network off, host network tools ask.
 - `danger-full-access` requires an explicit confirmation and shows a persistent "unsandboxed" indicator in the session. It is logged.
-- Project rules/config take effect only in a trusted workspace. Trust is keyed to the repository root and revocable.
+- Project instructions, skills, and Agent Plugins packages take effect only in a trusted workspace; the trust dialog carries a warning that repository content can influence the agent and (after explicit approval) execute plugin/MCP code. Trust is keyed to the repository root, shown as a persistent indicator, and revocable. Project MCP servers still need per-server approval; project plugin hooks need explicit per-plugin hook approval and an available sandbox (ADR 0014).
 - Child agents (teammates/RLM) inherit or narrow the parent's policy; widening requires user approval at the parent session.
 
 ### Rule evaluation
@@ -53,7 +54,7 @@ The approval card shows the tool, canonical name, parent program, exact argument
 
 Auto-approval is opt-in and limited to read-only tools inside the workspace and sandboxed commands inside the boundary. Destructive, outside-workspace, network, MCP-install, credential, or config/skill writes never auto-approve.
 
-**Skill roots are permission-gated, not categorically agent-unwritable.** When the user explicitly asks the agent to create or edit a skill and the agent has the required permission/approval for that target path, direct writes through `fs.*`, `shell.exec`, MCP, or skill tools are permitted under the normal approval and sandbox rules. There is no universal `use_skills_suggest` rejection; skill writes are never auto-approved, and sandbox/protected-path rules still apply. Unsolicited authoring uses suggestions: pending suggestions are host-owned records under `~/.harutal/pending/skills/`; after the user clicks Add as project or Add as global, the host spawns the internal authoring subagent. That subagent may read the frozen suggestion-time context snapshot, the session prefix up to `snapshot_seq`, and the workspace/skills read-only, but may write only its staging bundle — never a live skill root, config, memory, workspace, or session. The host validates/scans and atomically promotes the resulting bundle to the user-selected store. Ordinary workers cannot write `pending/` staging.
+**Skill roots are permission-gated, not categorically agent-unwritable.** When the user explicitly asks the agent to create or edit a skill and the agent has the required permission/approval for that target path, direct writes through `fs.*`, `shell.exec`, MCP, or skill tools are permitted under the normal approval and sandbox rules. There is no universal `use_skills_suggest` rejection; skill writes are never auto-approved, and sandbox/protected-path rules still apply. Unsolicited authoring uses suggestions: pending suggestions are host-owned records under Data `pending/skills/`; after the user clicks Add as project or Add as global, the host spawns the internal authoring subagent. That subagent may read the frozen suggestion-time context snapshot, the session prefix up to `snapshot_seq`, and the workspace/skills read-only, but may write only its staging bundle — never a live skill root, config, memory, workspace, or session. The host validates/scans and atomically promotes the resulting bundle to the user-selected store: Data-root `skills/` for global or `.agents/skills/` in a trusted workspace for project. Ordinary workers cannot write `pending/` staging. Agent Plugins package roots (`~/.agents/plugins/`, project `.agents/plugins/`) and hook handler files are read-only to workers and to the skill-author subagent; plugin hooks execute only after explicit hash-pinned approval (ADR 0014, [plugins.md](plugins.md)).
 
 ## Sandbox policy
 
@@ -65,7 +66,7 @@ pub struct SandboxPolicy {
         pub read_allow: Vec<PathRule>,    // workspace, runtime, toolchain paths
         pub write_allow: Vec<PathRule>,   // workspace, session temp
         pub deny: Vec<PathRule>,          // credentials, browser profiles, keychain, /etc/shadow
-        pub protected: Vec<PathRule>,     // read-only inside writable roots: .git, .agents, .harutal, hooks, shell rc
+        pub protected: Vec<PathRule>,     // read-only inside writable roots: .git, .agents, hooks, shell rc (no .harutal project dir)
         pub follow_symlinks: bool,        // false
     },
     pub network: NetworkPolicy {
@@ -91,7 +92,8 @@ Defaults:
 
 - Worker program: filesystem read = workspace + runtime/toolchain; write = workspace + session temp; deny credential paths; protected paths read-only; **network off**; no host environment.
 - `shell.exec`: policy-derived sandbox, network off or allowlist; never runs in the host process.
-- stdio MCP server: per-server env allowlist, filesystem/network sandbox where the backend supports it; default network off.
+- Plugin hook handlers: fresh subprocess per invocation in the OS sandbox; network off by default, read-only plugin root and workspace, only Data-root `plugin-data/<plugin-key>/` writable, minimal env with `PLUGIN_ROOT`/`PLUGIN_DATA` and no credentials, time/output limits; hooks unavailable if no sandbox exists. A hook `allow` never satisfies a required Harutal approval (v1); `deny` always wins.
+- stdio MCP server: per-server env allowlist, filesystem/network sandbox where the backend supports it; default network off; plugin-provided servers use Harutal's MCP manager with per-server approval.
 - Remote MCP: host-side network policy + SSRF checks; tokens stay in the host.
 - `danger-full-access`: explicit, visible, logged; no silent default.
 
@@ -112,12 +114,12 @@ Startup probes: locate/verify the backend, run a canary (write outside allowed f
 - `shell.exec` network defaults off; enabling it uses an allowlist proxy in a network namespace/Seatbelt/WFP fence. Approvals show the domain and resolved address class.
 - Allowlist-first, deny wins, exact/wildcard rules, block loopback/link-local/private/metadata by default, resolve-and-pin, validate redirects, allowlist Unix sockets (e.g. `docker.sock` is host-equivalent and warns).
 - Every allow/deny is logged with domain and reason (redacted). An allowed domain can still exfiltrate; keep credentials least-privilege and use approvals for open-world tools.
-- Host-side `web.search` and `web.fetch` are approval-gated by default and use the single redaction/policy choke point. Fetch checks block loopback, link-local, private, and metadata addresses, pin DNS, revalidate every redirect, cap response bytes/time, and treat snippets, pages, and citations as untrusted data. Search adapters are explicit (no silent cross-provider failover), credentials stay in the host, and provider queries are only sent after the user configures that provider.
+- Host-side `web.fetch` is required and always registered; `web.search` is host-side only and uses the configured `SearchProvider` adapter (Exa first, ADR 0016). Both are approval-gated by default and use the single redaction/policy choke point. Fetch checks block loopback, link-local, private, and metadata addresses, pin DNS, revalidate every redirect, cap response bytes/time, and treat snippets, pages, and citations as untrusted data. Search adapters are explicit (no silent cross-provider failover), credentials stay in the host, and provider queries are only sent after the user configures that provider. Provider-hosted/server-side search tools and other hosted tools are never used.
 
 ## Credentials and redaction
 
 - Resolve credentials only in the host; pass per-process env allowlists (`env_clear()` + explicit values), never the full host environment.
-- Store in the OS keychain; `~/.harutal/secrets/` is an explicit, labelled weak fallback. Use `secrecy`/`zeroize` for in-memory values.
+- Store persistent credentials only in the OS keychain (ADR 0005). An unavailable keychain or missing entry is a typed error; never fall back to plaintext files or automatically to environment variables. Explicit `env:<VAR>` references are an intentional user-selected source. Use `secrecy`/`zeroize` for in-memory values.
 - A single redaction choke point runs before logs, errors, diagnostics, tool results, session events, and GUI state. Redact known resolved values and common key patterns; provider error bodies are untrusted and may echo headers.
 - Never put secrets in config, argv, prompts, or session events. GUI fields are write-only; the host generates the masked preview.
 
@@ -134,10 +136,11 @@ Startup probes: locate/verify the backend, run a canary (write outside allowed f
 - Releases: `--locked`, pinned toolchain, signed artifacts/provenance where feasible.
 - MCP: pinned server versions, exact install-command consent, tool-definition pinning, per-server env/credentials, sandbox, network policy, small roster.
 - Runtime bundle: pin/verify; updates are supply-chain events. Skills/scripts are untrusted code: approval + sandbox.
+- Agent Plugins: explicit install/update only; manifest/component/handler hashes pinned; changed bytes require re-approval; unknown extensions ignored; schemas never fetched at load; hooks disabled by default and require a working sandbox.
 
 ## Escape-test checklist
 
-Run on each supported OS: write outside workspace; read denied credential path; network connect; symlink escape; protected-path write; fork bomb; child `setsid`; output flood; timeout; cancel; kill process tree; sandbox-unavailable path; proxy bypass; DNS rebinding; MCP tool-definition change. Add these to CI where the platform supports it.
+Run on each supported OS: write outside workspace; read denied credential path; network connect; symlink escape; protected-path write; fork bomb; child `setsid`; output flood; timeout; cancel; kill process tree; sandbox-unavailable path; proxy bypass; DNS rebinding; MCP tool-definition change; plugin hook path containment; hook env credential leak; hook write outside `PLUGIN_DATA`; hook corrupt/oversized output; hook Stop kill; hook blocked when sandbox unavailable; hook `deny`/`allow` precedence over policy. Add these to CI where the platform supports it.
 
 ## Phased rollout
 

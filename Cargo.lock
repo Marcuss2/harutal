@@ -553,6 +553,10 @@ name = "harutal-store"
 version = "0.0.0"
 
 [[package]]
+name = "harutal-web"
+version = "0.0.0"
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

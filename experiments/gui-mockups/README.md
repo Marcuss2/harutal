@@ -70,7 +70,7 @@ Both frameworks reproduced the DSH scene closely in both design languages, at 16
 
 Current state in both mockups: token-driven palette/radii/fonts/borders/shadows, embedded at compile time from `common/scene.json`; fixed three-theme enum/cycle/aliases; no `--theme-file`, directory scan or runtime file read. Adding a fourth theme or changing design-language behavior requires a rebuild and (for GPUI, and for behavior in both) code changes.
 
-Production recommendation (framework-independent): put themes in `~/.harutal/themes/<id>.toml`, validate against a schema and load them at runtime; express design-language behavior as tokens (label transform, tracking, radius, border, shadow, component variants, density, motion), and keep layout invariants in code. Both egui and GPUI can support this; it is not a differentiator between them. A small proof would be adding `--theme-file <path>` to both mockups and removing the `is_wagecage` shortcuts.
+Production recommendation (framework-independent): put themes in Config-root `themes/<id>.toml` (`$XDG_CONFIG_HOME/harutal/themes/<id>.toml`), validate against a schema and load them at runtime; express design-language behavior as tokens (label transform, tracking, radius, border, shadow, component variants, density, motion), and keep layout invariants in code. Both egui and GPUI can support this; it is not a differentiator between them. A small proof would be adding `--theme-file <path>` to both mockups and removing the `is_wagecage` shortcuts.
 
 ## Component scope — v1 vs later
 

@@ -36,7 +36,7 @@ auto_approve_read_only = false
 backend = "auto"
 allow_unsandboxed = false
 follow_symlinks = false
-protected_paths = [".git", ".agents", ".harutal", ".aws", ".mcp.json", ".git/hooks", ".vscode", ".idea"]
+protected_paths = [".git", ".agents", ".aws", ".mcp.json", ".git/hooks", ".vscode", ".idea"]
 deny_read_paths = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh"]
 network = "off"
 network_allowlist = []
@@ -89,12 +89,31 @@ max_skill_bytes = 1048576
 skill_repos = []                # user-added git repositories of skills
 discover_network = false        # opt-in network catalogs for the Discover tab
 
+[plugins]
+enable_hooks = false           # global opt-in; hooks also need per-plugin hash-pinned approval
+max_stop_continuations = 3
+hook_timeout_ms = 30000
+max_hook_output_bytes = 262144
+max_hook_context_bytes = 8192
+max_hook_context_per_turn_bytes = 16384
+
+[media]
+audio_input = true             # harness support; per-model audio/video capabilities stay off by default
+microphone = true
+audio_output = true
+video_frames = true
+ffmpeg_path = ""               # empty = discover ffmpeg/ffprobe on PATH; never bundled
+audio_max_bytes = 26214400
+audio_max_duration_ms = 300000
+video_max_frames = 12
+video_max_frame_edge_px = 1024
+
 [instructions]
 max_bytes = 65536
 max_source_bytes = 1048576
+large_file_warning_bytes = 16384  # per file; warns and offers rewrite via writing-for-agents
 files = ["AGENTS.md"]
 local_files = ["AGENTS.local.md"]
-fallback_files = []
 
 [providers.openai]
 display_name = "OpenAI"
@@ -156,11 +175,11 @@ currency = "USD"
 # tool_choice = true
 
 [web]
-# Host-side only; provider-hosted web search is not supported.
-# Empty provider = tools.web.search unavailable; tools.web.fetch remains available.
-search_provider = ""
-search_credential = ""
-searxng_base_url = ""
+# Host-side only; provider-hosted/server-side web search is never used.
+# tools.web.fetch is required and always available. tools.web.search registers only
+# when the configured provider (Exa first) is available and its credential resolves.
+search_provider = "exa"        # exa | none
+search_credential = "credential:exa"  # resolved only in the host from the OS keychain
 
 [telemetry]
 enabled = false

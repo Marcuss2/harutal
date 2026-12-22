@@ -12,7 +12,7 @@ Harutal ships a built-in, local-first memory server. It lets the model persist d
 
 ## Storage
 
-- **Location:** `~/.harutal/memory/memory.db` (user home, never inside the repository). Project identity is a stable id mapped from the canonical project root (nearest git root, else workspace root). Project config cannot relocate the store.
+- **Location:** Data-root `memory/memory.db` (`$XDG_DATA_HOME/harutal/memory/memory.db`, default `~/.local/share/harutal/memory/memory.db`; never inside the repository). Project identity is a stable id mapped from the canonical project root (nearest git root, else workspace root). No config layer can relocate the store.
 - **Engine:** Turso Database (`turso` crate pinned to `=0.8.4`, MIT) with SQLite-compatible file format, WAL journal, foreign keys, `busy_timeout`, a single host writer, and one transaction per write plus audit event. Schema version lives in a `meta` table. The engine decision and its build caveat are in [ADR 0012](../adr/0012-memory-storage-engine.md).
 - **Tables:**
   - `entries`: `id` (UUIDv7), `scope_kind` (`session`/`project`/`shared`), `scope_id`, `kind` (`fact`/`preference`/`decision`/`constraint`/`note`), `content`, `tags` (JSON), `importance`, `pinned`, `created_at`, `updated_at`, `version`, `superseded_by`, `deleted_at`, `expires_at`, `author`, `trust`, `source_session`, `source_seq`.
@@ -31,7 +31,7 @@ Harutal ships a built-in, local-first memory server. It lets the model persist d
 | `off` | none | none | Server not exposed; compaction reminders omit memory entirely. |
 | `session` (default) | session | session | Keyed by the root session id; teammates and RLM children inherit the same tree scope; ends with session deletion or expiry. |
 | `project` | session + project | session; project on explicit target | Project scope persists across sessions in the same trusted project. |
-| `shared` | session + project + attached shared namespaces | session; project; shared namespace on explicit target, approval-gated | Cross-project namespaces only from user config or session override, never from project config. |
+| `shared` | session + project + attached shared namespaces | session; project; shared namespace on explicit target, approval-gated | Cross-project namespaces only from user config or session override; there is no project config layer. |
 
 - **Precedence:** built-in default `session` < user config `[memory] mode` < per-session override (user action, logged as `session/memory-mode`). Project config cannot widen scope to shared and cannot relocate storage.
 - **Trust:** project and shared scopes load only in a trusted workspace. Shared namespaces must be declared in user config or selected by an explicit session override; a cloned repository cannot enable cross-project visibility.

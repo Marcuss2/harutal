@@ -10,7 +10,6 @@ Thumbs.db
 .vscode/
 
 # Local runtime data (never commit credentials, sessions, or caches)
-.harutal/
 *.local.toml
 .env
 .env.*

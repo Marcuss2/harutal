@@ -5,7 +5,7 @@ A session is an append-only event log plus a small metadata file. Everything the
 ## On-disk layout
 
 ```text
-~/.harutal/sessions/<session-id>/
+$XDG_DATA_HOME/harutal/sessions/<session-id>/      # default ~/.local/share/harutal/sessions/<session-id>/
 ├── meta.json       # session metadata; atomically replaced
 ├── events.jsonl    # header line + one event per line, append-only
 ├── blobs/          # content-addressed payloads (attachments, large prompts/results)
@@ -72,6 +72,7 @@ The initial vocabulary is below. Data fields are illustrative but names are stab
 | `session/workspace-changed` | `{ workspace }` |
 | `session/memory-mode` | `{ mode: "off" \| "session" \| "project" \| "shared", source: "default" \| "project" \| "session-override", previous?: "off" \| "session" \| "project" \| "shared" }` |
 | `session/settings-changed` | `{ changes: { key: { from, to } }, source: "user" \| "session", prefix_invalidated: bool, reasoning_invalidated: bool, cache_invalidated: bool }` — non-secret values only; applies to the next model request |
+| `workspace/trust-changed` | `{ workspace, trusted: bool, approved_by: "user", warning_acknowledged: bool }` |
 | `turn/start` | `{ turn_id }` |
 | `turn/end` | `{ turn_id, reason: "complete" \| "cancelled" \| "limit" \| "error" }` |
 
@@ -90,7 +91,7 @@ The initial vocabulary is below. Data fields are illustrative but names are stab
 | `usage` | `{ request_id, attempt, turn_id, step_id, provider, model, model_alias?, api, input_tokens, cached_input_tokens?, output_tokens, reasoning_tokens?, cost?: { amount, currency, source: "preset" \| "provider" \| "user", pricing_snapshot? } }` — cost is optional; unknown is never stored as zero |
 | `cost/adjustment` | `{ request_id?, turn_id?, amount, currency, source: "user", note? }` — optional manual cost correction; the original `usage` stays immutable and totals use the latest adjustment |
 
-`ContentBlock` is a tagged union: `text`, `reasoning`, `tool_call`, `tool_result`, `image`, `audio`, `video`, `file`, `attachment_ref`, `summary`. Images and files are normally `attachment_ref` blocks pointing to blobs; text may be inline or a blob reference.
+`ContentBlock` is a tagged union: `text`, `reasoning`, `tool_call`, `tool_result`, `image`, `audio`, `video`, `file`, `attachment_ref`, `summary`. Images and files are normally `attachment_ref` blocks pointing to blobs; text may be inline or a blob reference. Concrete media blocks (ADR 0015): `audio { attachment_id, mime, duration_ms, channels, sample_rate_hz, source: "user" | "model", transcript? }` and `video { attachment_id, mime, duration_ms, width?, height?, frames?: [{ attachment_id, timestamp_ms }], source: "user" }`. Media bytes live in content-addressed blobs; raw capture elides inline base64 to blob references.
 
 ### Tools, programs, approvals
 
@@ -103,6 +104,8 @@ The initial vocabulary is below. Data fields are illustrative but names are stab
 | `program/end` | `{ call_id, outcome: "ok" \| "error" \| "timeout" \| "abort" \| "output-limit" \| "sandbox-unavailable", duration_ms, value?, error? }` |
 | `approval/requested` | `{ approval_id, call_id, tool, args, risk, sandbox, justification? }` |
 | `approval/decided` | `{ approval_id, decision: "once" \| "session" \| "always" \| "deny", decided_by: "user" \| "policy" \| "timeout" }` |
+| `plugin/approval-decided` | `{ plugin_id, plugin_source: "user" \| "project", package_hash, decision: "hooks-approved" \| "hooks-revoked" \| "hooks-invalidated" \| "denied", decided_by: "user" \| "policy", reason? }` |
+| `hook/event` | `{ plugin_id, plugin_source, hook_event: "SessionStart" \| "UserPromptSubmit" \| "PreToolUse" \| "PostToolUse" \| "Stop", handler_digest, outcome: "context" \| "no_opinion" \| "allow" \| "deny" \| "continue" \| "failure", reason?, context?, context_bytes?, duration_ms, error? }` — appended for every invocation; additional context is recorded as an untrusted user-role block with provenance, never as system text |
 
 A top-level `run_code` call is a `tool/call` whose program emits nested `tool/call` events with `parent_call_id` set to the top-level call id. Nested calls are not visible to the LLM as separate tool messages; only the program's final result is.
 
@@ -110,11 +113,11 @@ A top-level `run_code` call is a `tool/call` whose program emits nested `tool/ca
 
 | Type | Data |
 |---|---|
-| `compaction/reminder` | `{ kind: "soft" \| "hard", source: "schedule" \| "command", enforced: bool, estimated_tokens, context_window, next_reminder_tokens, complete_compact_tokens, message, index: [{ block_id, seqs, tokens, tool_results, images, protected? }] }` |
+| `compaction/reminder` | `{ kind: "soft" \| "hard", source: "schedule" \| "command", enforced: bool, estimated_tokens, context_window, next_reminder_tokens, complete_compact_tokens, message, index: [{ block_id, seqs, tokens, tool_results, images, audio?, video?, protected? }] }` |
 | `compaction/start` | `{ compaction_id, trigger: "model_blocks" \| "threshold" \| "manual_blocks" \| "manual_complete" \| "overflow", model? }` |
 | `compaction/violation` | `{ reminder_seq, attempt, reason: "no-block-action" \| "disallowed-tool", tool?, call_id? }` |
 | `compaction/summary` | `{ compaction_id, block_id?, kind: "block" \| "complete", anchor_seq, shadowed_seqs: [u64], content: ContentBlock[], model?, usage?, tokens_freed?, truncated? }` |
-| `compaction/prune` | `{ compaction_id, block_id?, target_seq, replacement: ContentBlock[], reason: "tool-results-dropped" \| "images-dropped" \| "tool-output" \| "image" \| "manual" }` |
+| `compaction/prune` | `{ compaction_id, block_id?, target_seq, replacement: ContentBlock[], reason: "tool-results-dropped" \| "images-dropped" \| "audio-dropped" \| "video-dropped" \| "tool-output" \| "image" \| "audio" \| "video" \| "manual" }` |
 | `compaction/end` | `{ compaction_id, status: "ok" \| "failed" \| "cancelled", tokens_freed?, error? }` |
 
 ### Skills
@@ -127,7 +130,7 @@ A top-level `run_code` call is a `tool/call` whose program emits nested `tool/ca
 | `skill/suggestion-failed` | `{ suggestion_id, target, path, error, attempt }` (destination untouched; suggestion stays pending) |
 | `skill/suggestion-resolved` | `{ suggestion_id, outcome: "installed" \| "rejected", target?, path?, bundle_hash?, previous_hash?, lint?, decided_by: "user" \| "host", reason? }` |
 
-A suggestion exists in the session log as name, description, snapshot seq, edits, accepted target, and outcome; no skill content exists at suggestion time. Only after acceptance does the internal authoring subagent write a bundle under `pending/skills/<suggestion-id>/bundle/`, which holds the full `SKILL.md`, supporting files, scan results, and lint findings until atomic promotion or rejection. The session log never stores a resolved secret value. Resolution is appended to the originating session (immediately if active, otherwise when the store next appends) and to `state/skill-approvals.jsonl` (including bundle and previous hashes).
+A suggestion exists in the session log as name, description, snapshot seq, edits, accepted target, and outcome; no skill content exists at suggestion time. Only after acceptance does the internal authoring subagent write a bundle under Data `pending/skills/<suggestion-id>/bundle/`, which holds the full `SKILL.md`, supporting files, scan results, and lint findings until atomic promotion or rejection. The session log never stores a resolved secret value. Resolution is appended to the originating session (immediately if active, otherwise when the store next appends) and to State-root `skill-approvals.jsonl` (including bundle and previous hashes).
 
 ### Memory
 
@@ -178,16 +181,16 @@ Analytics is derived from `request/attempt`, `request/failed`, `usage`, and `cos
 
 ### Search index
 
-A rebuildable SQLite FTS5 database indexes message text, tool results, and summaries. It is derived data: deleting `cache/search.sqlite` loses nothing and the index rebuilds from session logs. Search results link to `session_id` and `seq`.
+A rebuildable SQLite FTS5 database indexes message text, tool results, and summaries. It is derived data under the Cache root (`$XDG_CACHE_HOME/harutal/search.sqlite`, default `~/.cache/harutal/search.sqlite`): deleting it loses nothing and the index rebuilds from session logs. Search results link to `session_id` and `seq`.
 
 ## Compaction semantics
 
 - **Reminders.** After each tool-call step, the host compares estimated projected tokens with the reminder schedule: first at `reminder_start_tokens` (default 350,000), then every `reminder_step_tokens` (default 50,000). Below `soft_until_tokens` (default 500,000) the reminder is soft; at or above it the reminder is a hard push. A reminder is a log-only `compaction/reminder` event plus an injected runtime message in the next request; it is never stored as a user message.
 - **Skill suggestions.** Pending suggestions and accepted authoring never defer reminders, hard-push enforcement, complete compaction, overflow recovery, or manual compaction. The suggestion record stores its own `snapshot_seq` and context snapshot, and an accepted authoring subagent holds a frozen snapshot, so compaction cannot lose the review or authoring material.
 - **Hard enforcement.** With `hard_push_enforcement` enabled (default off), a hard push restricts the next program's nested tool calls to `context.compact`, `context.stats`, and the built-in memory server's read/write tools; other calls fail with `compaction_required`. Memory writes are allowed beforehand but do not satisfy the required block action. If the program ends without a valid block action, the host appends `compaction/violation`, returns a typed error, allows one retry, then falls back to complete compaction (or a typed turn error). `/compact` turns on the same enforcement for the next step regardless of the global setting; `/compact override` (alias `/compact-hard`) runs complete compaction immediately.
-- **Model-driven per-block compaction.** The model calls `context.compact({ blocks: [...] })` from code mode. Each block entry sets booleans `drop_tool_results`, `drop_images`, `remove_block`; `summary` is required if and only if `remove_block` is true. The host validates block membership, protected blocks (system prompt, active user message, in-flight block), boolean combinations, summary size/shrink, and applies the batch atomically. Drops produce placeholder replacements; `remove_block` produces a block summary. It appends one bracketed transaction (`compaction/start` with trigger `model_blocks`, per-block `compaction/prune` or `compaction/summary`, `compaction/end`).
+- **Model-driven per-block compaction.** The model calls `context.compact({ blocks: [...] })` from code mode. Each block entry sets booleans `drop_tool_results`, `drop_images`, `drop_audio`, `drop_video`, `remove_block`; `summary` is required if and only if `remove_block` is true. The host validates block membership, protected blocks (system prompt, active user message, in-flight block), boolean combinations, summary size/shrink, and applies the batch atomically. Drops produce placeholder replacements naming the original attachment/seq (video frames are images; `drop_video` drops the video block and its derived frames); `remove_block` produces a block summary. It appends one bracketed transaction (`compaction/start` with trigger `model_blocks`, per-block `compaction/prune` or `compaction/summary`, `compaction/end`).
 - **Complete compaction (last resort).** At `complete_compact_tokens` (user-set; default derived from the model window using the requested output reservation), on `/compact override` (alias `/compact-hard`) or GUI "Full compaction", or after a context-overflow error, the host summarizes the oldest eligible span with a designated summarization model (or the current model), keeping the retained tail, and appends `compaction/start` (trigger `threshold`/`manual_complete`/`overflow`), `compaction/summary`, `compaction/end`. If summarization fails, the turn fails with a clear error rather than silently truncating.
-- **Pruning.** Oversized tool results are replaced in the projection with head + marker + tail; originals remain in the log. Images may be offloaded to placeholders when the model's image budget is exceeded. Per-block drops replace tool results or images with placeholders naming the original seq/attachment; originals remain in the log.
+- **Pruning.** Oversized tool results are replaced in the projection with head + marker + tail; originals remain in the log. Images may be offloaded to placeholders when the model's image budget is exceeded; audio/video attachments follow the same blob/offload rules. Per-block drops replace tool results, images, audio, or video with placeholders naming the original seq/attachment; originals remain in the log.
 - **Retention.** Complete compaction keeps the most recent span (configured by ratio or tokens) verbatim. The active user message, system prompt, and in-flight block are never shadowed; per-block actions may target older completed blocks.
 - **Bracketing.** `compaction/start` and `compaction/end` bracket every operation. A crash between them leaves an unmatched start; on recovery the operation is treated as failed and the log remains readable.
 
@@ -197,7 +200,7 @@ Exact trigger thresholds and the compaction tool schema are in [agent-runtime.md
 
 ## Cancellation and crash recovery
 
-- Cancellation is a session command and a user promise. Stop is available while any work is active and preempts every wait: retry/cooldown sleeps, protocol fallback, an in-flight model stream, program execution (kill the process tree), pending tool and MCP calls, approval waits, compaction, skill authoring, owned child work, and model discovery/fetch. It appends `turn/end` with reason `cancelled` (or the matching operation-end event) and discards uncommitted partial output. Completed effects remain logged. Cancelled work is never auto-retried.
+- Cancellation is a session command and a user promise. Stop is available while any work is active and preempts every wait: retry/cooldown sleeps, protocol fallback, an in-flight model stream, program execution (kill the process tree), pending tool and MCP calls, approval waits, compaction, skill authoring, plugin hook handlers (kill process tree), media recording/decoding/streaming/playback, owned child work, and model discovery/fetch. It appends `turn/end` with reason `cancelled` (or the matching operation-end event) and discards uncommitted partial output. Completed effects remain logged. Cancelled work is never auto-retried.
 - **Resume after exhausted retries.** When `request/failed` is `resumable`, the failure entry offers Resume. It appends a new `request/attempt` with `resumed_from`, a fresh retry budget, and no new `user/message`; provisional partial output is discarded or marked shadowed before the attempt. The failed attempt and its events remain in the log. Stop during retry waits or streaming behaves like any other cancellation.
 - On startup, the store scans unfinished sessions, verifies the valid prefix, and marks unmatched starts (turns, programs, compactions) as interrupted in the UI. It never rewrites history.
 - Only one writer may own a session at a time. A second app instance opens the session read-only or refuses to write until the lock is released.

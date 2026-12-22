@@ -10,7 +10,7 @@ display_name = "Default"
 model = "openai/gpt-5.2"
 reasoning = "medium"
 prompt = "You are a careful coding agent."
-prompt_file = ""                 # mutually exclusive with prompt; relative to ~/.harutal/prompts or absolute
+prompt_file = ""                 # mutually exclusive with prompt; relative to $XDG_CONFIG_HOME/harutal/prompts or absolute
 tools = ["*"]                    # canonical names or namespace patterns; "*" means all registered
 skills = ["*"]                   # skill name patterns
 mcp = ["*"]                      # MCP server names
@@ -22,7 +22,8 @@ max_children = 8                 # live children per agent tree
 
 - The root agent of a session is selected from `agents`. Changing it mid-session appends `session/agent-selected`.
 - A child can select a different named agent when spawned or when making an RLM call, subject to an allowlist in its definition. Model and reasoning overrides are optional.
-- **Internal skill-author subagent.** Accepting a skill suggestion spawns a host-owned internal subagent that is not a named teammate or task-board member. It is not messageable and cannot spawn agents; it receives the suggestion-time context snapshot, read-only session/workspace skills access, the approved name/description, and the pinned bundled `writing-for-agents` skill, and may write only its staging bundle. Its token use counts against the session budget. See [skills-and-config.md](skills-and-config.md#skill-authoring).
+- **Internal skill-author subagent.** Accepting a skill suggestion spawns a host-owned internal subagent that is not a named teammate or task-board member. It is not messageable and cannot spawn agents; it receives the suggestion-time context snapshot, read-only session/workspace skills access, the approved name/description, and the pinned bundled `writing-for-agents` skill, and may write only its staging bundle. Its token use counts against the session budget. See [skills-and-config.md](skills-and-config.md#skill-authoring). Separately, the GUI's **Write AGENTS.md** / **Rewrite AGENTS.md** offers start normal visible user sessions (not hidden agents) with the same bundled skill pinned; those sessions edit only the target file under normal permissions and user approval.
+- **Plugins and hooks.** Agent Plugins packages contribute skills, MCP servers, and opt-in hooks per [plugins.md](plugins.md). Project packages are trust-gated; hook approvals are separate and hash-pinned. Hook `additional_context` enters the model request as capped, untrusted user-role runtime context; hook `PreToolUse` denies block calls; hook `Stop` continuations are bounded steps; none of these modify agent definitions.
 - The system prompt is assembled from stable sections: harness core instructions, agent prompt, `AGENTS.md` chain, skill catalog, generated SDK, runtime instructions, and compaction instructions. Stable sections come first for provider prompt caching. The rendered prompt digest is logged in `request/header`.
 
 ## Session actor and step lifecycle
@@ -152,12 +153,12 @@ Defaults: `threshold_ratio = 0.8`, `retain_ratio = 0.16`, `headroom_tokens = 819
 
 - **Reminders (SelfCompact).** After each tool-call step, the token meter measures the projected context. A reminder is due at `reminder_start_tokens` (default 350,000), then at each multiple of `reminder_step_tokens` (default 50,000). `tokens < soft_until_tokens` (default 500,000) uses the soft template; `tokens >= soft_until_tokens` uses the hard-push template. Reminder thresholds are absolute token counts, configurable per agent and per model, and validated against the model's effective input budget. The reminder is log-only (`compaction/reminder`) and injected into the next request's projection; it is not stored as a user message.
 - **Suggestions never alter compaction.** A pending skill suggestion is a small durable record with a frozen `snapshot_seq`/context snapshot; no authoring subagent runs until the user clicks Add as project or Add as global. Reminders, hard-push enforcement, complete compaction at `complete_compact_tokens`, overflow recovery, and manual `/compact` / `/compact override` all proceed normally whether a suggestion is pending or an accepted skill is being authored. An accepted authoring subagent holds its own snapshot, so compaction in the main session cannot disturb it. There is no compaction deferral. If the next request would exceed `effective_input`, the host compacts or ends the turn with a typed error rather than sending an oversized request.
-- **Model-driven per-block compaction.** In its next program the model may call `context.compact({ blocks: [...] })`. Each entry selects a named block and booleans: `drop_tool_results`, `drop_images`, `remove_block`; `summary` is required if and only if `remove_block` is true. Host validation and effects are in SelfCompact below. The model may also call this tool without a reminder.
+- **Model-driven per-block compaction.** In its next program the model may call `context.compact({ blocks: [...] })`. Each entry selects a named block and booleans: `drop_tool_results`, `drop_images`, `drop_audio`, `drop_video`, `remove_block`; `summary` is required if and only if `remove_block` is true. Host validation and effects are in SelfCompact below. The model may also call this tool without a reminder.
 - **Complete compaction (last resort).** At `complete_compact_tokens` (user-set; default derived as `min(floor(W * threshold_ratio), W - O_req - B)`), on `/compact override` (alias `/compact-hard`) or GUI "Full compaction", or after a context-overflow error, the host runs complete compaction without waiting for the model: it summarizes the oldest eligible balanced span with the configured summarizer (default current model), keeping the retained tail, using the fixed summary template; it retries once on truncation and fails with a typed error rather than truncating silently. Overflow recovery allows one compaction and retry. Complete compaction may run cheap pruning/offload first.
 - **Cheap-first cascade.** For complete compaction and oversized outputs, stages run in order: cache-disciplined request shape → tool-result clearing/pruning → offload → image offload → optional archive tier → optional progressive section summaries → summary. Per-block drop actions are the model's cheap path; complete compaction is the host's backstop.
 - **Cache discipline.** Keep a stable prefix, append-only history, and volatile content at the end. Mask tools instead of removing them from the tool list. Before a cache-invalidating edit, require a minimum number of tokens freed (a `clear_at_least`-style check) so the edit is worth the cache write; a summary call reuses the warm prefix.
 - **Tool-result clearing.** Above a configurable threshold, clear the oldest tool results, keep the last N tool uses (default 3), exclude configured tools (memory, read), optionally clear tool inputs, and never clear a running async call. Record a `compaction/prune` event with shadowed seqs; originals stay in the log.
-- **Offload and pruning.** Oversized tool results are pruned to head + marker + tail (defaults 8192/4096/1024 chars), huge outputs are written to a readable file with a preview and path (the agent can read the file back), and old images are offloaded to a placeholder naming the attachment path. Pruning events shadow only the affected items and keep originals in the log. Offloads are logged and restorable or explicitly marked permanent.
+- **Offload and pruning.** Oversized tool results are pruned to head + marker + tail (defaults 8192/4096/1024 chars), huge outputs are written to a readable file with a preview and path (the agent can read the file back), and old images/audio/video are offloaded to placeholders naming the attachment path. Pruning events shadow only the affected items and keep originals in the log. Offloads are logged and restorable or explicitly marked permanent.
 - **Archive tier (optional).** When pressure remains, the host may move the oldest eligible spans to an archive store and replace them with a lightweight marker plus a retrieval pointer, with no model call (Claude Code snip / OpenHands forgotten-ids pattern).
 - **Progressive degradation (optional).** For large windows, logical sections can be summarized at staged thresholds (e.g. 0.75/0.85/0.9) instead of one cliff; behind a setting, off by default.
 - **Recoverable by default.** Offloaded payloads keep a path; summaries include retrieval pointers for offloaded files, archived spans, subagents, background jobs, and goals. A redacted session-history export is searchable by the agent and the shadowed-event viewer shows originals in the GUI.
@@ -179,6 +180,8 @@ context.compact({
       "id": "b12",
       "drop_tool_results": true,
       "drop_images": false,
+      "drop_audio": false,
+      "drop_video": false,
       "remove_block": false,
       "summary": null
     },
@@ -186,6 +189,8 @@ context.compact({
       "id": "b07",
       "drop_tool_results": false,
       "drop_images": true,
+      "drop_audio": false,
+      "drop_video": false,
       "remove_block": true,
       "summary": "..."
     }
@@ -195,10 +200,12 @@ context.compact({
 
 - `id`: a named block in the current projection. Unknown ids, protected blocks (system prompt, active user message, in-flight/current block), and non-block seqs are rejected.
 - `drop_tool_results`: boolean. Replace every tool result in the block with a placeholder naming the block id, original seq, and tool call id; the tool call message stays so pairs remain balanced.
-- `drop_images`: boolean. Replace every image part in the block with a placeholder naming the attachment id and path.
+- `drop_images`: boolean. Replace every image part in the block (including sampled video frames) with a placeholder naming the attachment id and path.
+- `drop_audio`: boolean. Replace every audio block/part in the block with a placeholder naming the attachment id and path.
+- `drop_video`: boolean. Replace every video block in the block and its derived frame images with a placeholder naming the attachment id and path.
 - `remove_block`: boolean. Replace the whole block with `summary`: a compaction summary anchored at the block's first seq; all block seqs are shadowed.
 - `summary`: required non-empty string if and only if `remove_block` is true; forbidden otherwise. It must fit `max_summary_tokens` and the remaining budget; by default it must also be smaller than the block it replaces.
-- At least one boolean must be true. `remove_block: true` combined with `drop_tool_results` or `drop_images` is rejected as ambiguous. A drop flag on a block with nothing to drop is reported as a no-op.
+- At least one boolean must be true. `remove_block: true` combined with any drop boolean (`drop_tool_results`, `drop_images`, `drop_audio`, `drop_video`) is rejected as ambiguous. A drop flag on a block with nothing to drop is reported as a no-op.
 - Multiple blocks are validated and applied atomically. Originals stay in the append-only log; placeholders and summaries are projection replacements. The host appends one bracketed transaction (`compaction/start { trigger: "model_blocks" }` → per-block `compaction/prune` for drops or `compaction/summary` for removals → `compaction/end`); each event carries `block_id` and the shadowed seqs.
 
 #### Reminder behavior

@@ -43,9 +43,11 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 
 - Monty compatibility hardening: typed unsupported-feature errors (no fallback runtime), persistent-worker lifecycle edge cases, and OS-sandbox launch verification.
 - Shell tool with process supervision, background jobs, output limits, sandbox launch (Linux bubblewrap+seccomp first).
-- Host-side web search/fetch (optional configured provider, no provider-hosted search); attachments/images with capability gating.
+- Host-side web: required `tools.web.fetch` (SSRF/network/caps/redaction) and `harutal-web` `SearchProvider` trait with Exa first (ADR 0016); search registers only when enabled with a resolved keychain credential; no provider-hosted/server-side search. Attachments and capability gating for images, audio, and video frames (ADR 0015).
 - MCP hybrid projection: stdio + Streamable HTTP, server supervisor, tool search/describe/call, definition pinning, approvals.
-- Skills catalog/load, AGENTS.md injection, agent skill suggestions (name/description widget with editable fields, Reject / Add as project / Add as global, authoring subagent only after acceptance, approval ledger), explicit direct writes under normal permissions, skill browser (Global / Project / Discover / Trash, pending queue), bundled `writing-for-agents` (ADR 0013).
+- XDG config/data/state/cache roots and no project-specific config files (ADR 0005). Skills catalog/load, AGENTS.md chain with missing/large/`CLAUDE.md` warning offers (new-session `writing-for-agents`), agent skill suggestions (name/description widget with editable fields, Reject / Add as project / Add as global, authoring subagent only after acceptance, approval ledger), explicit direct writes under normal permissions, skill browser (Global / Project / Discover / Trash, pending queue, plugin badges), bundled `writing-for-agents` covering AGENTS.md and skill bundles with progressive-disclosure emphasis (ADR 0013, ADR 0005).
+- Agent Plugins 1.1 loader: `.agents/plugins` (project, trusted only) and `~/.agents/plugins`; manifest/schema validation, skills, `mcp.json` mapping, package hash pinning and component isolation; optional hooks (all five events, global opt-in default off, per-plugin hash-pinned approval, sandboxed handlers, Stop cancellation/caps, audit events) (ADR 0014).
+- Media: audio input (WAV/MP3 inline Chat; Responses when wired), microphone capture, Chat audio output playback from raw SSE, and video input via sampled frames with optional system FFmpeg (no bundling); capability/settings gating, blob/raw-capture elision, bounded workers, Stop cancellation (ADR 0015).
 - Compaction v1: pruner/image offload, per-block `context.compact`, 350k/50k reminders with soft/hard messages, complete-compaction threshold, fallback summarizer, trajectory audit view.
 - Memory server v1: Turso/FTS store, `off`/`session`/`project`/`shared` modes, session override, `mcp__memory__*` tools, pinned untrusted injection, memory notes in compaction reminders, memory writes allowed under hard enforcement.
 - Model capability editor with provenance, fetch adapters, search, and local aliases; per-agent overrides; credential redaction.
@@ -81,8 +83,8 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 
 - Windows MXC maturity / VM fallback; macOS post-sandbox-exec path.
 - Continual harness: persistent goals, schedules, heartbeats, background memory consolidation/dreaming (Prime Agent/Letta-style), with rollback and least privilege.
-- Audio/video expansion if promoted: audio input via Chat content part, optional microphone capture, audio output playback, then video frame sampling; see [media-support.md](research/media-support.md) and open question #36. No speech/transcription endpoint or hosted video tool without an ADR exception.
-- Plugin/extension API; A2A export/interop; more providers/catalogs.
+- Audio/video follow-ups out of v1: speech/transcription endpoints and Realtime need a separate endpoint ADR exception; provider-native video content parts, in-app video playback, and bundled FFmpeg remain later slices (ADR 0015).
+- Plugin extension namespaces, marketplace/discovery UX updates, and A2A export/interop; more search/MCP/model providers behind existing traits/catalogs.
 - Evals: Monty subset failure rates, compaction quality, RLM depth/cost.
 
 ## Sequencing notes

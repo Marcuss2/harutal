@@ -4,70 +4,76 @@ This spec implements ADR 0005. Research: [skills-agents-config.md](../research/s
 
 ## Home and project layout
 
+Linux roots (resolved from the XDG base-directory environment variables; only absolute values are used, while unset, empty, or relative values fall back to the defaults):
+
 ```text
-~/.harutal/
-├── config.toml              # user configuration; version = 1; no secrets
-├── AGENTS.md                # user-global instructions
-├── skills/                  # user skills (Agent Skills format)
-│   └── <skill-name>/
-│       ├── SKILL.md
-│       ├── scripts/
-│       ├── references/
-│       └── assets/
-├── agents/                  # named agent records, one TOML file per agent
-│   └── <agent-name>.toml
-├── prompts/                 # prompt files referenced by agents
-│   └── <agent-name>.md
-├── mcp.toml                 # MCP server definitions; credential references only
-├── pending/                 # staged agent skill suggestions (host-owned)
-│   └── skills/<suggestion-id>/{suggestion.json,bundle/}  # bundle only after acceptance
-├── sessions/                # append-only source of truth
-│   └── <session-id>/{meta.json,events.jsonl,blobs/}
-├── cache/                   # rebuildable: models.json, search.sqlite, temp files
-├── state/                   # GUI/trust state; not session authority
-│   ├── gui.toml
-│   ├── trusted-workspaces.toml
-│   ├── skill-approvals.jsonl
-│   └── skill-installs.jsonl  # Discover/install provenance and hashes
-├── secrets/                 # fallback credential store (OS keychain is primary)
-├── logs/                    # redacted local diagnostics
-└── backups/                 # pre-migration and manual config backups
+$XDG_CONFIG_HOME/harutal/          # default ~/.config/harutal
+├── config.toml                    # user configuration; version = 1; no secrets
+├── AGENTS.md                      # user-global instructions
+├── agents/<name>.toml             # named agent records
+├── prompts/<name>.md              # prompt files referenced by agents
+└── mcp.toml                       # MCP server definitions; credential references only
+
+$XDG_DATA_HOME/harutal/            # default ~/.local/share/harutal
+├── skills/<name>/                 # Harutal-native user skills (Agent Skills format)
+├── pending/skills/<suggestion-id>/{suggestion.json,bundle/}
+├── sessions/<session-id>/{meta.json,events.jsonl,blobs/}
+├── memory/memory.db
+├── projects/trusted-workspaces.toml
+├── plugin-data/<plugin-key>/      # writable PLUGIN_DATA for plugin subprocesses
+└── backups/                       # migration and manual backups
+
+$XDG_STATE_HOME/harutal/           # default ~/.local/state/harutal
+├── gui.toml
+├── skill-approvals.jsonl
+├── skill-installs.jsonl
+├── plugin-approvals.jsonl
+└── logs/                          # redacted local diagnostics
+
+$XDG_CACHE_HOME/harutal/           # default ~/.cache/harutal
+├── models.json
+├── search.sqlite
+└── temp/
 ```
 
-Project side:
+Project side (trust-gated):
 
 ```text
 <project>/
 ├── AGENTS.md
 ├── AGENTS.local.md                  # optional untracked overlay
-├── .agents/skills/<name>/SKILL.md   # cross-client project skills
-└── .harutal/                        # optional, trusted workspaces only
-    ├── config.toml
-    ├── agents/<name>.toml
-    ├── mcp.toml
-    └── skills/<name>/SKILL.md
+└── .agents/
+    ├── skills/<name>/SKILL.md       # standalone project skills
+    └── plugins/<plugin>/            # Agent Plugins 1.1 packages
+        ├── plugin.json
+        ├── skills/
+        ├── mcp.json
+        └── hooks.json
 ```
 
-- **Home resolution:** explicit override (tests/portable profile) → `$HARUTAL_HOME` → `~/.harutal`. Blank environment values are ignored. The resolved path is shown in Settings.
-- **Shared roots:** `~/.agents/skills` and `~/.agents/AGENTS.md` are read for cross-client compatibility. Harutal writes its own assets under `~/.harutal`.
-- **Project trust:** the first time a workspace is opened, the GUI asks whether to trust it. Until trusted, project `AGENTS.md`, project `.harutal/` config/agents/MCP, and project skills are not loaded into the model context. The decision is stored in `state/trusted-workspaces.toml` and logged as a session event. Project MCP servers still require per-server approval even in a trusted workspace.
-- **Source of truth:** TOML, Markdown, and JSONL. `cache/` is rebuildable; `state/` is convenience/trust state, not session history.
+- **Home resolution:** on Linux each root follows XDG (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`); unset/empty/relative variables use the defaults above. There is no `--home` CLI flag or `HARUTAL_HOME` variable in v1; tests override the XDG variables. Resolved roots are shown in Settings. Non-Linux mappings are decided when those targets are added.
+- **Data carries project and session data:** sessions, memory, project trust records, plugin data, backups, user skills, and pending skill staging live under the Data root; state ledgers/logs live under State; caches are rebuildable.
+- **Shared roots:** `~/.agents/skills`, `~/.skills`, `~/.agents/plugins`, and `~/.agents/AGENTS.md` are read for cross-client compatibility. Harutal never writes those shared/plugin roots automatically; its own assets live under the XDG roots above.
+- **No project Harutal files:** Harutal never creates `<project>/.harutal/` or `<project>/.harutal.toml`, and there is no project config or project named-agent layer. Project integration is `AGENTS.md`/`AGENTS.local.md` plus `.agents/` (skills and Agent Plugins, ADR 0014); see [plugins.md](plugins.md).
+- **Project trust:** the first time a workspace is opened, the GUI shows an explicit warning that trusting a repository lets its instructions, skills, MCP definitions, and (after separate approval) executable plugins/hooks influence the agent, with **Trust** / **Keep untrusted**. The decision is stored in Data `projects/trusted-workspaces.toml`, logged as a session event, shown as a persistent trusted indicator, and revocable. Until trusted, project `AGENTS.md`, `.agents/skills`, and `.agents/plugins` are not loaded. Project MCP servers still need per-server approval; project hooks need trusted workspace plus explicit hook approval (ADR 0014).
+- **Source of truth:** TOML, Markdown, and JSONL. Cache is rebuildable; state is local GUI/approval state, not session authority.
 
 ## Config files and precedence
 
 | Layer | Location | Notes |
 |---|---|---|
 | Built-in defaults | compiled schema | Every setting has a default |
-| User config | `~/.harutal/config.toml` | GUI's default write target |
-| Project config | `<project>/.harutal/config.toml` | Trusted workspaces only |
-| Named agent | `~/.harutal/agents/<name>.toml`, shadowed by `<project>/.harutal/agents/<name>.toml` | Agent-scoped fields |
+| User config | `$XDG_CONFIG_HOME/harutal/config.toml` (default `~/.config/harutal/config.toml`) | GUI's default write target |
+| Named agent | `$XDG_CONFIG_HOME/harutal/agents/<name>.toml` | User-scope agent fields |
 | Session override | Logged in the session event log | Model, agent, reasoning, permission mode |
 
-- Environment variables are not a general config layer. `HARUTAL_HOME` changes path resolution; secrets use `credential:<name>` or `env:<VAR>` references.
-- Each resolved value carries provenance: `default`, `user`, `project`, `agent`, or `session`. "Reset to default" removes the key from the writable layer; defaults are never materialized into the file.
+There is **no project config layer** and no project-scoped named agents: project integration is `AGENTS.md` plus `.agents/` (ADR 0005, ADR 0014).
+
+- Environment variables are not a general config layer. XDG base-directory variables choose roots; secrets use explicit `credential:<name>` or `env:<VAR>` references.
+- Each resolved value carries provenance: `default`, `user`, `agent`, or `session`. "Reset to default" removes the key from the writable layer; defaults are never materialized into the file.
 - Unknown keys are preserved on write and surfaced as diagnostics, not silently dropped.
-- Every file has a mandatory `version` field. A file from a newer version is opened read-only; migrations run on read, back up the original, and are lossless.
-- Model capability resolution is field-level: `default < catalog < discovered < user < project < agent < session`, plus non-layered `probed`/`observed` evidence. Only overrides are stored in TOML; discovery lives in the rebuildable `cache/models.json`. Unknown models default conservatively: 128,000 context, 16,384 output, text-only input, reasoning off, tool calling on (code mode requires it), structured output off. Every resolved field carries provenance in the GUI.
+- Every file has a mandatory `version` field. A file from a newer version is opened read-only; migrations run on read, back up the original under Data `backups/`, and are lossless.
+- Model capability resolution is field-level: `default < catalog < discovered < user < agent < session`, plus non-layered `probed`/`observed` evidence. Only overrides are stored in TOML; discovery lives in the rebuildable cache file `models.json` under the Cache root. Unknown models default conservatively: 128,000 context, 16,384 output, text-only input, reasoning off, tool calling on (code mode requires it), structured output off. Every resolved field carries provenance in the GUI.
 
 ### `config.toml` (initial schema)
 
@@ -85,12 +91,6 @@ theme = "system"             # system | light | dark
 density = "comfortable"      # comfortable | compact
 font_size = 14
 show_reasoning = true
-
-[paths]
-# Optional overrides. Defaults are under ~/.harutal.
-# sessions = "~/.harutal/sessions"
-# cache = "~/.harutal/cache"
-# logs = "~/.harutal/logs"
 
 [runtime]
 # Python/Monty with a persistent worker per agent is fixed (ADR 0003);
@@ -118,7 +118,7 @@ command_allowlist = []
 backend = "auto"             # auto | bubblewrap | landlock | seatbelt | mxc | job_object | none
 allow_unsandboxed = false    # danger; explicit, visible, logged
 follow_symlinks = false
-protected_paths = [".git", ".agents", ".harutal", ".aws", ".mcp.json", ".git/hooks", ".vscode", ".idea"]
+protected_paths = [".git", ".agents", ".aws", ".mcp.json", ".git/hooks", ".vscode", ".idea"]
 deny_read_paths = ["~/.ssh", "~/.aws", "~/.gnupg", "~/.config/gh"]
 extra_write_roots = []
 extra_read_roots = []
@@ -173,12 +173,31 @@ max_pending_suggestions = 20  # global pending-suggestion cap
 skill_repos = []              # user-added git repositories of skills
 discover_network = false      # opt-in network catalogs for the Discover tab
 
+[plugins]
+enable_hooks = false          # global opt-in; hooks also need per-plugin approval
+max_stop_continuations = 3
+hook_timeout_ms = 30000
+max_hook_output_bytes = 262144
+max_hook_context_bytes = 8192
+max_hook_context_per_turn_bytes = 16384
+
+[media]
+audio_input = true            # harness support; model capability stays opt-in
+microphone = true
+audio_output = true
+video_frames = true
+ffmpeg_path = ""              # empty = discover ffmpeg/ffprobe on PATH; no bundled FFmpeg
+audio_max_bytes = 26214400
+audio_max_duration_ms = 300000
+video_max_frames = 12
+video_max_frame_edge_px = 1024
+
 [instructions]
 max_bytes = 65536
 max_source_bytes = 1048576
+large_file_warning_bytes = 16384  # per file; warns and offers rewrite via writing-for-agents
 files = ["AGENTS.md"]
 local_files = ["AGENTS.local.md"]
-fallback_files = []          # e.g. ["CLAUDE.md"]; off by default
 
 [providers.openai]
 display_name = "OpenAI"
@@ -241,11 +260,11 @@ currency = "USD"
 # tool_choice = true
 
 [web]
-# Host-side only; provider-hosted web search is not supported.
-# Empty provider = tools.web.search is not registered; tools.web.fetch is still available.
-search_provider = ""         # none (default) | tavily | searxng | perplexity | brave | exa | kagi | you | firecrawl | jina | ...
-search_credential = ""       # credential ref for keyed providers; empty for SearXNG
-searxng_base_url = ""        # user-supplied self-hosted SearXNG base URL
+# Host-side only; provider-hosted/server-side web search is never used.
+# tools.web.fetch is required and always available. tools.web.search registers only
+# when the selected provider is enabled and its credential resolves.
+search_provider = "exa"      # exa (first adapter) | none
+search_credential = "credential:exa"  # resolved only in the host from the OS keychain
 
 [telemetry]
 enabled = false
@@ -279,7 +298,7 @@ context_budget = 200000                   # run policy, used by compaction
 context_window = 200000
 ```
 
-Agent files are loaded by name. A project agent with the same name shadows a user agent only in a trusted workspace. The agent editor in Settings writes these files through `toml_edit`. Capability claims (`context_window`, modalities, reasoning support) stay separate from run policy (`reasoning` selection, `output_limit`, `context_budget`).
+Agent files are loaded by name from the Config-root `agents/` directory. There are no project agent files. The agent editor in Settings writes these files through `toml_edit`. Capability claims (`context_window`, modalities, reasoning support) stay separate from run policy (`reasoning` selection, `output_limit`, `context_budget`).
 
 ### MCP file
 
@@ -312,9 +331,9 @@ Credential references are expanded only in the host, only at use, and are redact
 - The GUI remembers the last-read content hash. If the file changed externally:
   - disjoint keys → re-apply the pending edits to the latest file;
   - same key changed → show a conflict (keep hand edit, keep GUI edit, or open a diff).
-- The config directory is watched with `notify` (debounced); a parse/validation error keeps the last-good config and never overwrites the broken file.
+- The config root is watched with `notify` (debounced); a parse/validation error keeps the last-good config and never overwrites the broken file.
 - Each schema field is marked **live** or **restart**. Live fields apply on the next request; restart fields show a pending-restart badge.
-- Secrets are write-only in the GUI: saved keys show a masked preview and are never read back into an input field. The host generates the mask; the full value never reaches the view-model layer. The credential store is the OS keychain where available; `~/.harutal/secrets/` is an explicit, labelled weak fallback (0700/0600, never silent). `credential:<name>` and `env:<VAR>` references pin the source; an omitted reference defaults to keychain first, then environment, with the effective source shown in the GUI.
+- Secrets are write-only in the GUI: saved keys show a masked preview and are never read back into an input field. The host generates the mask; the full value never reaches the view-model layer. Persistent credentials live only in the OS keychain. If the OS keychain is unavailable or the named entry is missing, `credential:<name>` fails with a typed error; there is no plaintext `secrets/` file and no automatic environment fallback. Explicit `env:<VAR>` references remain an intentional user-selected source. The effective source is shown in the GUI.
 
 ## Skills
 
@@ -334,18 +353,20 @@ Required frontmatter: `name` (1–64 chars, lowercase letters/digits/hyphens, ma
 
 | Rank | Scope | Root | Trust |
 |---|---|---|---|
-| 100 | Project native | `<project>/.harutal/skills` | Trusted workspace |
-| 200 | Project shared | `<project>/.agents/skills` | Trusted workspace |
+| 100 | Project direct | `<project>/.agents/skills` | Trusted workspace |
+| 200 | Project plugin | `<project>/.agents/plugins/<plugin>/skills` | Trusted workspace; plugin package |
 | 300 | User custom | `skills.extra_paths` | User config |
-| 400 | User native | `~/.harutal/skills` | Always |
+| 400 | User native | Data-root `skills/` (`$XDG_DATA_HOME/harutal/skills`) | Always |
 | 500 | User shared | `~/.agents/skills` | Always (read-only) |
+| 510 | User shared extra | `~/.skills` | Always (read-only) |
+| 550 | User plugin | `~/.agents/plugins/<plugin>/skills` | Always; package provenance |
 | 600 | Bundled | packaged assets | Always |
 
 - Discovery reads frontmatter only; the body is read on activation.
 - Project skills override user skills by name; within a rank, first wins and a warning is logged for shadowed names.
 - Monorepo support: when `skills.scan_ancestors` is true, scan from the working directory up to the project root, nearest directory first, then native before shared within a directory. Bounds: depth 6, at most 2,000 directories. Discovery skips `.git`, `node_modules`, and hidden staging directories.
-- Flat `<name>.md` skills are not part of v1; directory bundles only. (Open question.)
-- Discovery is watched at depth 1 per root (skill bundle add/remove, `SKILL.md` add/remove/change). Resource-subtree edits do not change the catalog. Missing roots are followed from the nearest existing ancestor.
+- Flat `<name>.md` skills are not part of v1; directory bundles only. Plugin-bundled skills use Agent Plugins 1.1 discovery (immediate child directories of `skills/` containing `SKILL.md`) and keep plugin provenance; see [plugins.md](plugins.md).
+- Discovery is watched at depth 1 per root (skill bundle add/remove, `SKILL.md` add/remove/change). Resource-subtree edits do not change the catalog. Missing roots are followed from the nearest existing ancestor. Project plugin skills follow the same rules via the plugins loader.
 
 ### Progressive disclosure
 
@@ -367,12 +388,12 @@ Two authoring paths implement [ADR 0013](../adr/0013-skill-suggestions-and-brows
 #### Unsolicited suggestions
 
 - **Tool:** `tools.skills.suggest({ name, description })`, callable in code mode at any point during a turn. The model supplies only a name and brief description — no body, files, rationale, or scope. It returns `{ suggestion_id, status: "pending" }` immediately and does not block the turn. `skills.agent_authoring` is `suggest` (default) or `off` (`off` hides the tool; it does not affect explicit direct writes).
-- **No authoring before approval.** A suggestion starts no subagent and writes no skill content. The host validates the name and description, records the suggestion, and captures `snapshot_seq` plus a reproducible frozen projection of the suggesting agent's context at the suggestion point. Pending suggestions live at `~/.harutal/pending/skills/<suggestion-id>/suggestion.json` with name, edited description, provenance (agent/session/turn/step/model/timestamp), `snapshot_seq`, and state; no `bundle/` exists yet. Pending suggestions survive restarts and compaction and never depend on the transcript window. Clicking **Add as project skill** or **Add as global skill** is the approval that starts authoring.
+- **No authoring before approval.** A suggestion starts no subagent and writes no skill content. The host validates the name and description, records the suggestion, and captures `snapshot_seq` plus a reproducible frozen projection of the suggesting agent's context at the suggestion point. Pending suggestions live at Data `pending/skills/<suggestion-id>/suggestion.json` with name, edited description, provenance (agent/session/turn/step/model/timestamp), `snapshot_seq`, and state; no `bundle/` exists yet. Pending suggestions survive restarts and compaction and never depend on the transcript window. Clicking **Add as project skill** or **Add as global skill** is the approval that starts authoring.
 - **Limits:** default maximum 3 suggestions per turn and 20 pending suggestions overall (`skills.max_suggestions_per_turn`, `skills.max_pending_suggestions`); exceeding either returns a typed `suggestion_limit` error. Duplicate name/description suggestions collapse to the existing pending item.
 - **Editable fields:** name and description follow Agent Skills frontmatter rules (name 1–64 chars lowercase letters/digits/hyphens; description 1–1024 chars). The user can edit both in the widget before accepting; edits persist to `suggestion.json` and are passed verbatim to the authoring subagent. Invalid fields show an inline error and disable both Add buttons.
-- **Acceptance:** clicking **Add as project skill** or **Add as global skill** is the approval to author and the explicit choice of destination: `~/.harutal/skills/<name>/` for global, or `<active-workspace>/.harutal/skills/<name>/` for project. Only then does the host spawn the internal `skill-author` subagent. The project button is disabled with a hover/tooltip explanation when there is no active project workspace, the workspace is untrusted, or the target store is unavailable; there is no default destination. The GUI **Stop** button cancels in-flight authoring at any moment: the target stays untouched, the pending suggestion remains, and the user can retry or reject. Cancellation is logged and never auto-retried.
-- **Authoring subagent:** host-owned, internal (not a teammate, not on the task board, not messageable, cannot spawn agents). It gets the frozen snapshot at `snapshot_seq`, read-only access to the session log/blobs only up to `snapshot_seq`, read-only workspace and skills catalog access (including a same-name skill in the destination so it can update rather than duplicate), the approved name and description, and the bundled **`writing-for-agents`** skill as its pinned guide. Its only write access is `~/.harutal/pending/skills/<suggestion-id>/bundle/`; no live roots, config, memory, or session writes; no shell, network, MCP, or credentials. The host enforces this policy. `[skills] author_model = ""` inherits the suggesting agent's model when empty; the authoring work counts against the session budget and is logged.
-- **Finish and promotion:** the subagent returns a complete Agent Skills bundle (`SKILL.md` plus optional `references/`, `scripts/`, `assets/`), merging updates into an existing same-name skill in the chosen store. The host validates frontmatter, name/directory match, paths/symlink safety, size limits, and supported file types; runs secret/content security scanning; and runs advisory lint. Validation, security, or policy failures block promotion, leave the target untouched, and show the error in the widget; the suggestion stays pending for retry or rejection. On success the host atomically promotes the bundle to the selected root with no second confirmation. If the destination already had that skill name, the accepted result replaces it and the prior version is retained in Trash/backups. `state/skill-approvals.jsonl` records suggestion id, target path/scope, bundle hash, previous hash when replacing, approver, and timestamp.
+- **Acceptance:** clicking **Add as project skill** or **Add as global skill** is the approval to author and the explicit choice of destination: Data-root `skills/<name>/` for global, or `<active-workspace>/.agents/skills/<name>/` for project. Only then does the host spawn the internal `skill-author` subagent. The project button is disabled with a hover/tooltip explanation when there is no active project workspace, the workspace is untrusted, or the target store is unavailable; there is no default destination. The GUI **Stop** button cancels in-flight authoring at any moment: the target stays untouched, the pending suggestion remains, and the user can retry or reject. Cancellation is logged and never auto-retried.
+- **Authoring subagent:** host-owned, internal (not a teammate, not on the task board, not messageable, cannot spawn agents). It gets the frozen snapshot at `snapshot_seq`, read-only access to the session log/blobs only up to `snapshot_seq`, read-only workspace and skills catalog access (including a same-name skill in the destination so it can update rather than duplicate), the approved name and description, and the bundled **`writing-for-agents`** skill as its pinned guide. Its only write access is Data `pending/skills/<suggestion-id>/bundle/`; no live roots, config, memory, or session writes; no shell, network, MCP, or credentials. The host enforces this policy. `[skills] author_model = ""` inherits the suggesting agent's model when empty; the authoring work counts against the session budget and is logged.
+- **Finish and promotion:** the subagent returns a complete Agent Skills bundle (`SKILL.md` plus optional `references/`, `scripts/`, `assets/`), merging updates into an existing same-name skill in the chosen store. The host validates frontmatter, name/directory match, paths/symlink safety, size limits, and supported file types; runs secret/content security scanning; and runs advisory lint. Validation, security, or policy failures block promotion, leave the target untouched, and show the error in the widget; the suggestion stays pending for retry or rejection. On success the host atomically promotes the bundle to the selected root with no second confirmation. If the destination already had that skill name, the accepted result replaces it and the prior version is retained in Trash/backups. State-root `skill-approvals.jsonl` records suggestion id, target path/scope, bundle hash, previous hash when replacing, approver, and timestamp.
 - **Catalog effect:** after promotion the host invalidates the catalog. The active turn keeps its prefix; the change is announced with a short delta note and becomes part of the full catalog at the next turn or compaction. The installed skill is loadable immediately by name. Bundled scripts never run automatically; they execute through the normal code-mode tool pipeline and policy.
 - **Lint rules (advisory, never blocking):** incident-log shape (body dense in PR/issue numbers or narration instead of generalizable rules), oversized body (>~24k chars), reference sprawl (>60 reference files), near-duplicate/overlap with an existing skill, and missing "when to use" context. Findings are recorded and shown on the installed skill row. Patch-first and class-level naming guidance is in the authoring prompt and `writing-for-agents`.
 - **After a change:** the ledger binds the installed hash. If a user later edits the skill, that is a user action and allowed; any later unsolicited change goes through a new suggestion. No compaction deferral exists: `compaction.defer_on_skill_suggestion`, `compaction/deferred`, and any paused-compaction UI are removed. Reminders, enforcement, complete compaction, overflow recovery, and manual compaction run normally while suggestions are pending or being authored.
@@ -391,9 +412,9 @@ Two authoring paths implement [ADR 0013](../adr/0013-skill-suggestions-and-brows
 ### Skill browser and discovery
 
 - A dedicated **Skills** page (not only a Settings subsection) is opened from the sidebar and Settings:
-  - **Global skills** — user native `~/.harutal/skills`, user shared `~/.agents/skills`, custom `extra_paths`, and bundled skills. Each row shows name, description, source root, scope, status, and provenance; bundled rows carry a **Bundled** badge.
-  - **Project skills** — trusted workspace roots (`.harutal/skills`, `.agents/skills`, ancestors when enabled). In an untrusted workspace the page explains why they are not loaded and offers trust.
-  - **Discover Skills** — remote provider browser with provider tabs **Git Repos**, **ClawHub**, and **skills.sh**; search and refresh are explicit and only work when `skills.discover_network` is enabled (plus configured `skills.skill_repos`). Every install is scanned before activation, pinned to a bundle hash, and recorded in `state/skill-installs.jsonl`; refresh checks for updates without overwriting local edits, and old copies go to Trash/backups.
+  - **Global skills** — Data-root `skills/`, `~/.agents/skills`, `~/.skills`, custom `extra_paths`, plugin-provided skills (`~/.agents/plugins/<plugin>/skills`, with a **Plugin** badge), and bundled skills. Each row shows name, description, source root, scope, status, and provenance; bundled rows carry a **Bundled** badge and are read-only.
+  - **Project skills** — trusted workspace roots (`.agents/skills`, project plugin skills under `.agents/plugins/<plugin>/skills`, ancestors when enabled). In an untrusted workspace the page explains why they are not loaded and offers trust.
+  - **Discover Skills** — remote provider browser with provider tabs **Git Repos**, **ClawHub**, and **skills.sh**; search and refresh are explicit and only work when `skills.discover_network` is enabled (plus configured `skills.skill_repos`). Every install is scanned before activation, pinned to a bundle hash, and recorded in State-root `skill-installs.jsonl`; refresh checks for updates without overwriting local edits, and old copies go to Trash/backups.
   - **Trash** — replaced or deleted user/project skills with restore and permanently-delete (confirmation required). Prior versions replaced by an accepted suggestion are restorable. Bundled skills are restored from the app.
 - A visible **Pending** count/badge opens the pending queue, which lists unresolved suggestions with editable name/description, the same three buttons, and an authoring progress/error state after acceptance. Installed store rows use statuses Enabled, Disabled, Stale, Locked, and Archived; search matches names, descriptions, and tags.
 - Actions on installed rows: enable/disable, reload, open folder, reveal in file manager, export, lock/pin, delete to Trash, restore, change invocation policy, and view lint/scan results. Hooks/plugin-provided skills can appear as read-only rows with provenance.
@@ -402,19 +423,31 @@ Two authoring paths implement [ADR 0013](../adr/0013-skill-suggestions-and-brows
 
 ### Bundled skills
 
-- **`writing-for-agents` is required.** It is embedded, read-only, versioned with the app at lowest precedence (rank 600), and is the authoring subagent's pinned guide for every accepted suggestion, together with the approved name and description. The source asset is [crates/harutal-skills/bundled/writing-for-agents/SKILL.md](../../crates/harutal-skills/bundled/writing-for-agents/SKILL.md). The host always uses the bundled copy; a user skill of the same name does not replace it for authoring. Users can view/copy it to user skills but cannot edit the bundled asset.
+- **`writing-for-agents` is required.** It is embedded, read-only, versioned with the app at lowest precedence (rank 600), and is the authoring subagent's pinned guide for every accepted suggestion, and the pinned guide for the `AGENTS.md` write/rewrite sessions offered by the instruction warnings. Its source asset is [crates/harutal-skills/bundled/writing-for-agents/SKILL.md](../../crates/harutal-skills/bundled/writing-for-agents/SKILL.md). It covers both skill-bundle authoring and `AGENTS.md` authoring, with progressive disclosure as the central rule (AGENTS.md is an always-loaded short map; details live in skills/docs and load on demand). The host always uses the bundled copy; a user skill of the same name does not replace it for authoring. Users can view/copy it to user skills but cannot edit the bundled asset.
 - The remaining bundled set is deferred; no other bundled skills are fixed in this decision. No large bundled catalog.
 
 ### Future self-improvement loops
 
 - A background post-turn review (Hermes-style) and a curator (usage tracking, stale/archive, optional consolidation) are deferred. If added, they may only create the same suggestion records (name and description) through the pending queue; they never spawn authoring, write skill roots, or auto-approve before the user accepts. Curator archival is recoverable via Trash; no automatic deletion. No background review or LLM consolidation runs by default.
 
+## Plugins and hooks
+
+Agent Plugins 1.1 packages in `<project>/.agents/plugins/` (trusted workspace only) and `~/.agents/plugins/` supply skills, MCP server definitions, and optional portable hooks. The loader, package approvals, all five hook events, sandbox envelope, and GUI controls are specified in [plugins.md](plugins.md). Hooks are globally disabled by default (`plugins.enable_hooks = false`) and additionally require per-plugin approval; project trust alone never executes them.
+
 ## AGENTS.md
 
-- Primary file name: `AGENTS.md`; local overlay: `AGENTS.local.md`. Fallback files (for example `CLAUDE.md`) are opt-in via `instructions.fallback_files` and default off.
-- User-global chain: `~/.harutal/AGENTS.md`, then `~/.agents/AGENTS.md` if present. Identical content is deduplicated.
+- Primary file name: `AGENTS.md`; local overlay: `AGENTS.local.md`. **No fallback instruction files are loaded.** `CLAUDE.md` is never read, loaded, or modified (always-detected only for the warning/move offer below); there is no `instructions.fallback_files` setting.
+- User-global chain: `$XDG_CONFIG_HOME/harutal/AGENTS.md` (default `~/.config/harutal/AGENTS.md`), then `~/.agents/AGENTS.md` if present. Identical content is deduplicated.
 - Project chain: from the project root (nearest ancestor with `.git`, else cwd) down to the session cwd, broad to specific, loading `AGENTS.md` then `AGENTS.local.md` in each directory. Nested files below cwd are discovered when a file operation touches that directory.
 - Injection: one durable user-role message with explicit `Instructions from: <path>` headers. More specific files appear later and take precedence. Literal `</system-reminder>` text in files is escaped so repository content cannot close the harness frame.
 - Budget: 65,536 bytes per chain (user-global and project separately), 1 MiB per source file. Over budget, broader files are omitted before the most specific file is truncated, with a visible budget notice naming omitted/truncated paths.
-- Refresh: touch-driven (successful file operations) plus session resume. The GUI offers "Reload instructions". External edits are picked up on the next step after a file operation or reload, not continuously. (Open question: add a watcher.)
+- Refresh: touch-driven (successful file operations) plus session resume. The GUI offers **Reload instructions**. External edits are picked up on the next step after a file operation or reload, not continuously; there is no filesystem watcher for instruction files in v1.
 - Instructions from files are untrusted content. They never override the harness system prompt, policy, or explicit user instructions.
+
+### Instruction guidance and offers
+
+- **Missing `AGENTS.md`.** At project open (and when the project root chain has no `AGENTS.md` at any level from repo root to cwd), if no `CLAUDE.md` exists beside it, show a dismissible warning that the project has no agent instructions and offer **Write AGENTS.md**. Accepting starts a new visible session whose task is pinned to the bundled `writing-for-agents` skill and the target path; that session proposes the file/diff and writes only with normal permission/approval (nothing is auto-overwritten).
+- **`CLAUDE.md` detected without `AGENTS.md`.** When `CLAUDE.md` exists where `AGENTS.md` is missing, show a warning explaining that Harutal does not read `CLAUDE.md`, with **Move to AGENTS.md** (explicit user confirmation renames the file; Harutal never reads its contents to generate instructions) or **Dismiss**. If both exist, no warning and `CLAUDE.md` is ignored. The move is never automatic; if the move fails, report the error and leave both files untouched.
+- **Large `AGENTS.md`.** Any loaded `AGENTS.md` file larger than `instructions.large_file_warning_bytes` (default 16,384 bytes per file) triggers a warning naming the file, size, and estimated context cost, with **Rewrite AGENTS.md** opening a new visible session pinned to the bundled `writing-for-agents` skill. The session proposes a progressive-disclosure rewrite (short always-loaded map, detailed procedures moved to or linked from skills/docs) and applies it under normal permissions after user approval. The warning can be dismissed until that file changes.
+- **New-session link.** The warning/offer records the originating session id and target path; the new session is a normal user session (not hidden, not a teammate) whose prompt names the pinned `writing-for-agents` skill and target path. Stop in the new session works like any other session.
+- **Trust warning.** Omitting the trust warning is not allowed: project `AGENTS.md` is not loaded until the workspace is trusted (see Home and project layout), and the trust dialog warns that repository content can influence the agent.

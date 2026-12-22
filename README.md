@@ -11,12 +11,14 @@ Harutal is a local-first desktop AI agent harness written in Rust. It runs agent
 - **Native desktop GUI** — no Electron, no WebView, no browser-based UI. The GUI is the primary way people use Harutal.
 - **Code mode only** — the model's execution surface is a code runtime with generated bindings for host tools and MCP tools. There is no separate native JSON tool-calling mode.
 - **OpenAI-compatible APIs only** — Chat Completions and Responses. No Anthropic API.
-- **Skills** — `.agents`-compatible skills, plus a user home at `~/.harutal` that holds configuration and user-level assets. `AGENTS.md` provides workspace instructions.
-- **MCP servers** — configured in the GUI or config, projected into the code-mode API.
+- **Skills and plugins** — Agent Skills in `.agents` format, Agent Plugins 1.1 packages (skills, MCP definitions, opt-in sandboxed hooks), and `AGENTS.md` workspace instructions. Harutal follows Linux XDG base directories and keeps project integration in `AGENTS.md` plus `.agents/` (no `.harutal/` project directory).
+- **MCP servers** — configured in the GUI or config or supplied by Agent Plugins packages, projected into the code-mode API.
 - **Named agents** — each agent is a named combination of a model, prompt, tools, skills, and limits.
 - **Recursive delegation and teammates** — RLM-style recursive subcalls, named teammates that can message one another, and a shared task board.
 - **Agent-driven compaction** — the model decides which parts of the context are no longer relevant when reminded, with an append-only session log and deterministic projections.
-- **Full user control** — every variable is visible and editable in the GUI, including model discovery and overrides for reasoning levels, image/video capability, context size, and other metadata that providers do not expose reliably.
+- **Multimodal** — image input, audio input/microphone capture, Chat audio output playback, and video input via sampled frames (optional system FFmpeg, no bundling); provider-hosted video tools and speech/transcription endpoints are not used (ADR 0015).
+- **Host-side web** — required `web.fetch` and a `SearchProvider` trait with Exa as the first adapter; provider-hosted/server-side search tools are disabled (ADR 0016).
+- **Full user control** — every variable is visible and editable in the GUI, including model discovery and overrides for reasoning levels, image/audio/video capability, context size, and other metadata that providers do not expose reliably.
 - **Local-first state** — sessions, configuration, skills, and caches live on disk and can be inspected, backed up, and versioned.
 
 ### Explicitly out of scope
@@ -43,9 +45,10 @@ Harutal is a local-first desktop AI agent harness written in Rust. It runs agent
 ├── crates/
 │   ├── harutal-core/          Domain vocabulary, IDs, events, errors
 │   ├── harutal-config/        Config schema, precedence, migrations, GUI-safe writes
-│   ├── harutal-skills/        .agents skills, AGENTS.md discovery and validation
+│   ├── harutal-skills/        Agent Skills, Agent Plugins package discovery, AGENTS.md validation
 │   ├── harutal-llm/           OpenAI Chat Completions / Responses, model discovery
 │   ├── harutal-runtime/       Python/Monty code-mode runtime, bindings, limits, sandbox policy
+│   ├── harutal-web/           Host-side web fetch, SearchProvider trait, Exa adapter
 │   ├── harutal-mcp/           MCP client lifecycle and code-mode projection
 │   ├── harutal-memory/        Built-in local-first memory server (Turso/FTS)
 │   ├── harutal-agent/         Agent loop, named agents, RLM, teammates, compaction

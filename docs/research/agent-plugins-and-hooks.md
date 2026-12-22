@@ -1,5 +1,7 @@
 # Agent Plugins, `.agents`, and hooks
 
+> **Decision update (2026-12-22):** Adopted in [ADR 0014](../adr/0014-agent-plugins-and-hooks.md). Harutal uses Agent Plugins 1.1.0 packages under project `.agents/plugins` (trusted workspaces only) and user `~/.agents/plugins`, plus standalone project skills in `.agents/skills`; there is no `.harutal/` project directory and no `.harutal.toml`. Hooks support all five events behind global `plugins.enable_hooks = false`, explicit per-plugin hash-pinned approval, trusted-workspace gating, and a fresh sandboxed handler process per event; hook `deny` wins and `allow` is advisory in v1. Project config/named agents are not provided. See [design/plugins.md](../design/plugins.md).
+
 - **Accessed:** 2026-12-22
 - **Scope:** what the existing `.agents` conventions actually specify, whether they include hooks, what supporting those hooks requires, and how Harutal should relate to them. Related: [skills-agents-config.md](skills-agents-config.md), [security-sandboxing.md](security-sandboxing.md), [mcp-integration.md](mcp-integration.md), [ADR 0005](../adr/0005-config-and-home-layout.md), [ADR 0008](../adr/0008-security-and-sandboxing.md).
 - **Rule followed:** specification text is authoritative over vendor summaries and community adapters.

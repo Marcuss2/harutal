@@ -50,7 +50,7 @@ The only function tool advertised to the LLM is `run_code`:
 
 The description identifies Python, the SDK location/summary, and the runtime's usage notes. The full generated SDK is provided as a prompt section (see below), not embedded in the tool schema. The tool schema may be omitted entirely if the model is answering without tools; when tools are available, `run_code` is always present.
 
-No provider-hosted tool is ever advertised. In particular, provider-side web search is not supported; `web.search` and `web.fetch` are host-side code-mode bindings with Harutal policy, approval, network rules, SSRF checks, and audit.
+No provider-hosted tool is ever advertised. In particular, provider-hosted/server-side web search is not supported; `web.fetch` (required) and `web.search` (host-side provider adapter, Exa first) are host-side code-mode bindings with Harutal policy, approval, network rules, SSRF checks, and audit (ADR 0016).
 
 ## Generated SDK
 
@@ -186,10 +186,32 @@ Policy runs in the host before a tool executes. It sees the tool descriptor, can
 - `fs.read`, `fs.list`, `fs.glob`, `fs.grep`: read-only; allowed in all modes inside the workspace.
 - `fs.write`, `fs.edit`: write; allowed in `workspace-write` inside the workspace; outside requires approval.
 - `shell.exec`: execute; requires approval by default; commands matching a user allowlist may be pre-approved. The sandbox limits the process even after approval.
-- `web.fetch`, `web.search`: host-side network tools; approval by default, subject to host allowlist, domain policy, SSRF checks, timeouts, and response caps. Provider-hosted web search is never used.
+- `web.fetch`: required host-side network tool, always registered; approval by default, subject to host allowlist, domain policy, SSRF checks, timeouts, and response caps. It does not depend on any search provider.
+- `web.search`: host-side network tool registered only when the configured `SearchProvider` (first adapter: Exa; `web.search_provider = "exa"`) is available and its credential resolves. Same policy/approval/SSRF/audit path; provider-hosted search is never used. Filters the adapter does not support are rejected, not faked; no silent cross-provider failover.
+- Plugin hooks are host lifecycle extensions (ADR 0014), never SDK tools: programs cannot invoke hook handlers directly. A hook `PreToolUse` deny blocks a pending binding call; `additional_context` is injected as untrusted user-role context, not as a tool result.
 - MCP tools: annotations are untrusted hints. Default to approval-required. Only a server the user has marked trusted, or a specific tool grant, can lower the default; `readOnlyHint` alone never auto-approves. `destructiveHint` and unknown annotations require approval; `openWorldHint` counts as network. A changed tool definition (hash mismatch) requires re-approval.
-- `skills.suggest`, `agents.*`, `tasks.*`: metadata/proposal operations; allowed inside the current session subject to the agent's tool allowlist and suggestion caps. `skills.suggest({ name, description })` records a pending suggestion under `~/.harutal/pending/skills/`; it writes no skill content, spawns no subagent, and touches no live skill root. Only after the user clicks Add as project or Add as global does the host spawn the internal authoring subagent.
+- `skills.suggest`, `agents.*`, `tasks.*`: metadata/proposal operations; allowed inside the current session subject to the agent's tool allowlist and suggestion caps. `skills.suggest({ name, description })` records a pending suggestion under Data-root `pending/skills/`; it writes no skill content, spawns no subagent, and touches no live skill root. Only after the user clicks Add as project or Add as global does the host spawn the internal authoring subagent.
 - **Skill roots follow normal permissions.** There is no skill-specific hard ban on direct writes. When the user explicitly asks the agent to create or edit a skill, `fs.*`, `shell.exec`, or MCP tools may write a live skill root if the normal permission, approval, and sandbox rules for that path allow it; skill writes are never auto-approved. The internal authoring subagent uses a separate strict policy: read-only session prefix and workspace, and write access only to its staging bundle; no shell, network, MCP, or live roots. Ordinary files under `pending/` are host-owned and not writable by ordinary workers.
+
+### Web search provider trait (ADR 0016)
+
+`harutal-web` owns the canonical web types and the provider boundary; `harutal-agent` registers the bindings and applies policy; `harutal-app` renders settings. Exa implements `SearchProvider` first; additional providers add adapters without changing the code-mode surface.
+
+```rust
+pub trait SearchProvider: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn capabilities(&self) -> SearchCapabilities;
+    async fn search(&self, request: SearchRequest, cancel: &CancellationToken)
+        -> Result<SearchResponse, SearchError>;
+}
+```
+
+- `SearchRequest`: `query` (1–500 chars), `count` (1–20; host caps model-visible count at 10), optional `recency`, `after`/`before`, `domains`/`exclude_domains` (≤20 each), `safe`, `locale`, deadline/cancellation.
+- `SearchCapabilities`: supported filters, max results, snippet support, and provider-answer rejection (Harutal accepts ranked results only, never generated answers). Unsupported filters return a typed `unsupported_filter` error.
+- `SearchResponse`: ordered, URL-deduplicated `{rank, title, url, snippet, published_at?, source?, provider}`; plain-text snippets capped per result (default 1,200 chars) and overall (default 64 KiB).
+- `SearchError`: typed `credential_missing`, `credential_store_unavailable`, `invalid_request`, `unsupported_filter`, `rate_limited`, `timeout`, `provider_error`, `cancelled`, `response_too_large`, `protocol_error`.
+- Credentials resolve host-side only from the OS keychain (or an explicit `env:<VAR>` reference); keychain absence/missing entry is an error, never fallback. Every provider call is cancellable, rate-limited, logged, and redacted.
+- `harutal-web` also owns the required local `web.fetch` service (SSRF-safe DNS pinning, redirect validation, response caps, Markdown/text extraction); vendor extract services are not part of the initial trait.
 
 ## Built-in tools (initial set)
 
@@ -199,7 +221,7 @@ The exact names may be refined in the tool spec, but the initial surface is:
 |---|---|
 | `fs` | `read`, `write`, `edit`, `list`, `glob`, `grep`, `stat` |
 | `shell` | `exec`; background jobs via `jobs.list/get/kill` |
-| `web` | `search`, `fetch` (host-side only; `fetch` always available; `search` registered only when a host search provider is configured; no provider-hosted search) |
+| `web` | `search`, `fetch` (host-side only; `fetch` required and always available; `search` registered only when the configured provider (Exa first) is available with a resolved credential; no provider-hosted search) |
 | `skills` | `list`, `load`, `validate`, `suggest` |
 | `agents` | `spawn`, `list`, `message`, `wait`, `interrupt`, `rlm` |
 | `tasks` | `create`, `list`, `get`, `claim`, `complete`, `release`, `reopen`, `reassign` |

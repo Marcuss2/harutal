@@ -8,7 +8,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [code-mode-runtime.md](code-mode-runtime.md) | Which code-mode language and Rust runtime? (Python/Monty chosen) | [ADR 0003](../adr/0003-code-mode-runtime.md) |
 | [openai-api.md](openai-api.md) | How should Harutal speak Chat Completions and Responses? | [ADR 0004](../adr/0004-openai-wire-protocol.md) |
 | [skills-agents-config.md](skills-agents-config.md) | What is the skill format, home layout, config precedence, and trust model? | [ADR 0005](../adr/0005-config-and-home-layout.md) |
-| [agent-plugins-and-hooks.md](agent-plugins-and-hooks.md) | What does the `.agents` ecosystem specify, and can Harutal support portable hooks? | [ADR 0005](../adr/0005-config-and-home-layout.md), [ADR 0008](../adr/0008-security-and-sandboxing.md) |
+| [agent-plugins-and-hooks.md](agent-plugins-and-hooks.md) | What does the `.agents` ecosystem specify, and can Harutal support portable hooks? | [ADR 0014](../adr/0014-agent-plugins-and-hooks.md), amending [ADR 0005](../adr/0005-config-and-home-layout.md) / [ADR 0008](../adr/0008-security-and-sandboxing.md) |
 | [mcp-integration.md](mcp-integration.md) | How should MCP be integrated and projected into code mode? | [ADR 0006](../adr/0006-mcp-and-code-mode.md) |
 | [rlm-teams-compaction.md](rlm-teams-compaction.md) | How should RLM, teammates, and compaction work? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
 | [model-discovery-capabilities-settings.md](model-discovery-capabilities-settings.md) | How should models be discovered and every capability overridden? | [ADR 0004](../adr/0004-openai-wire-protocol.md), [ADR 0005](../adr/0005-config-and-home-layout.md) |
@@ -18,8 +18,8 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [memory-server.md](memory-server.md) | Which memory server design should Harutal's built-in memory be inspired by? | [ADR 0011](../adr/0011-builtin-memory-server.md) |
 | [pure-rust-sqlite-alternatives.md](pure-rust-sqlite-alternatives.md) | Is there a SQLite-like database written completely in Rust, and should the memory server use it? | [ADR 0012](../adr/0012-memory-storage-engine.md), [ADR 0011](../adr/0011-builtin-memory-server.md) |
 | [skill-handling.md](skill-handling.md) | How do harnesses auto-load skills and push agents to author their own? | [ADR 0013](../adr/0013-skill-suggestions-and-browser.md) |
-| [web-search-providers.md](web-search-providers.md) | Which host-side web search APIs/providers can Harutal use, and what should be configured by default? | [ADR 0004](../adr/0004-openai-wire-protocol.md) (host-side only); provider choice open (#35) |
-| [media-support.md](media-support.md) | How much work is audio/video support, and what belongs in v1? | Open scope decision (#36); informs [ADR 0004](../adr/0004-openai-wire-protocol.md) |
+| [web-search-providers.md](web-search-providers.md) | Which host-side web search APIs/providers can Harutal use, and what should be configured by default? | [ADR 0016](../adr/0016-web-search-provider-trait.md): Exa first behind a `SearchProvider` trait; `fetch` required |
+| [media-support.md](media-support.md) | How much work is audio/video support, and what belongs in v1? | [ADR 0015](../adr/0015-audio-video-support.md): audio input/mic/Chat audio output/video frame sampling in scope; endpoints/hosted video/playback out |
 
 ## Additional research points
 
@@ -33,8 +33,8 @@ The user asked for additional research points beyond the initial list. These wer
 - **Self-improving/continual harness**: agent-suggested skills with on-approval authoring subagents (v1), persistent goals, schedules, memory — only skill suggestions/authoring are in v1 scope; the rest is future research.
 - **Extension model**: MCP + skills + named agents cover extensibility for v1; a plugin API is deferred.
 - **Provider compatibility probes**: optional active capability probing and safe mismatch handling.
-- **Web search providers**: researched in [web-search-providers.md](web-search-providers.md); default to no search provider, keep `web.fetch` available, and offer optional host-side search (SearXNG or a keyed provider). Final adapter set remains open (#35).
-- **Audio/video support**: researched in [media-support.md](media-support.md); current recommendation is capability fields default off and out of current v1 pending scope decision (#36).
+- **Web search providers**: researched in [web-search-providers.md](web-search-providers.md); `web.fetch` is required, Exa is the first host-side `SearchProvider` adapter, and provider-hosted/server-side search stays disabled (ADR 0016).
+- **Audio/video support**: researched in [media-support.md](media-support.md); audio input, microphone capture, Chat audio output playback, and video frame sampling are in scope (ADR 0015); capability fields default off until user-enabled.
 - **Model catalog**: bundled presets vs. live discovery; staleness and provenance.
 - **Cross-platform sandbox maturity**: Windows MXC, macOS sandbox-exec deprecation, Linux user namespaces/AppArmor.
 - **License compatibility**: MITNC-1.0 and third-party dependencies (e.g., Monty MIT, Slint royalty-free terms, rig-core MIT).
