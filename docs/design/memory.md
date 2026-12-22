@@ -13,15 +13,16 @@ Harutal ships a built-in, local-first memory server. It lets the model persist d
 ## Storage
 
 - **Location:** `~/.harutal/memory/memory.db` (user home, never inside the repository). Project identity is a stable id mapped from the canonical project root (nearest git root, else workspace root). Project config cannot relocate the store.
-- **Engine:** SQLite with WAL journal, foreign keys, `busy_timeout`, a single host writer, and one transaction per write plus audit event. Schema version lives in a `meta` table.
+- **Engine:** Turso Database (`turso` crate pinned to `=0.8.4`, MIT) with SQLite-compatible file format, WAL journal, foreign keys, `busy_timeout`, a single host writer, and one transaction per write plus audit event. Schema version lives in a `meta` table. The engine decision and its build caveat are in [ADR 0012](../adr/0012-memory-storage-engine.md).
 - **Tables:**
   - `entries`: `id` (UUIDv7), `scope_kind` (`session`/`project`/`shared`), `scope_id`, `kind` (`fact`/`preference`/`decision`/`constraint`/`note`), `content`, `tags` (JSON), `importance`, `pinned`, `created_at`, `updated_at`, `version`, `superseded_by`, `deleted_at`, `expires_at`, `author`, `trust`, `source_session`, `source_seq`.
-  - `entries_fts`: FTS5 external-content table over `entries(content, tags)`, synchronized by triggers; BM25 ranking and snippets.
+  - `entries_fts`: Turso FTS index (`CREATE INDEX ... USING fts`) over `entries(content, tags)` using Tantivy; BM25 via `fts_score()`, highlighting via `fts_highlight()`; short excerpts are computed host-side because Turso has no `snippet()`. No FTS5 virtual table or synchronization triggers. `OPTIMIZE INDEX` is run manually after bulk changes or on a user-triggered maintenance action.
   - `events`: append-only audit journal with entry id, operation, actor, scope, old/new hash, source session/seq, timestamp, reason. Content stays in `entries`; logs hold hashes and previews, never secrets.
   - `projects`: project id to canonical root hash; `shared_scopes` and `shared_memberships` with read/write permission and revocation.
-- **No embeddings in v1.** FTS5 is sufficient for short curated entries. Semantic retrieval is deferred and, if added, must be opt-in because embeddings either call a provider or need a local model.
-- **Rust crates:** `rusqlite` with the bundled SQLite build (FTS5 included); optional `sqlite-vec` only after v1; UUIDv7 and time for ids/timestamps. All are in [deny.toml](../../deny.toml)'s allow list.
-- **Pure-Rust alternative (evaluated 2026-12-22):** Turso Database (formerly Limbo, `turso 0.8.4`, MIT) is the closest pure-Rust SQLite-compatible engine, but it is pre-1.0 and its FTS index method is experimental (`index_method`), uses Tantivy rather than FTS5, has no `snippet()`, needs manual `OPTIMIZE INDEX`, and does not support mixed SQLite/Turso multi-process access. `redb` + `tantivy` is the stable pure-Rust fallback if SQL is not required. Keep the store behind a narrow internal trait so the engine can change without touching the MCP adapter, scopes, validation, or compaction hooks. See [pure-rust-sqlite-alternatives.md](../research/pure-rust-sqlite-alternatives.md) and [open question #31](../open-questions.md).
+- **No embeddings in v1.** Turso FTS is sufficient for short curated entries. Semantic retrieval is deferred and, if added, must be opt-in because embeddings either call a provider or need a local model.
+- **Rust crates:** `turso` pinned to `=0.8.4` with `default-features = false, features = ["fts"]`; UUIDv7 and time for ids/timestamps. No `rusqlite`, `libsqlite3-sys`, or `sqlx`. All crates are in [deny.toml](../../deny.toml)'s allow list. Build caveat: the current Turso graph still includes native build steps (FTS pulls Tantivy/`zstd-sys`; `aegis`/`simsimd`/`bindgen` may appear), so the binary is statically linked but not strictly free of C/assembly build dependencies. See [ADR 0012](../adr/0012-memory-storage-engine.md).
+- **SQL layer:** native `turso` async API with small typed repository functions; no SQLx in v1. Stock SQLx's SQLite driver uses C SQLite, and the third-party `sqlx-turso` adapter is alpha and pinned to an old Turso pre-release. Revisit only if an official current driver appears.
+- **Single-process and fallback:** hold an exclusive lock on the store for the process lifetime (Turso does not support mixed SQLite/Turso multi-process access). Keep the store behind a narrow internal trait; `redb` + `tantivy` and SQLite/`rusqlite` remain fallbacks if Turso's pre-1.0 status, FTS, or native build steps become blockers. See [pure-rust-sqlite-alternatives.md](../research/pure-rust-sqlite-alternatives.md).
 
 ## Modes and scope resolution
 
@@ -45,7 +46,7 @@ The model-facing surface is small and typed; code mode calls it through the MCP 
 | Tool (code binding) | Purpose | Key rules |
 |---|---|---|
 | `mcp__memory__write` (`tools.mcp.memory.write`) | Create an atomic entry. | `content` (short, atomic), `kind`, `tags?`, `scope?` (only authorized writable scope), `importance?`. Host redacts secrets, rejects empty/oversized entries, computes a hash, returns id, scope, and duplicate warnings. |
-| `mcp__memory__search` (`tools.mcp.memory.search`) | Rank entries with FTS5 BM25. | `query`, `scope?`, `kind?`, `tags?`, `limit` (cap ~10), optional `snippet`; never returns the whole store. |
+| `mcp__memory__search` (`tools.mcp.memory.search`) | Rank entries with Turso FTS BM25. | `query`, `scope?`, `kind?`, `tags?`, `limit` (cap ~10), optional `snippet`; never returns the whole store. |
 | `mcp__memory__get` (`tools.mcp.memory.get`) | Read one entry by id. | Returns content, tags, scope, timestamps, provenance summary. |
 | `mcp__memory__update` (`tools.mcp.memory.update`) | Revise an entry. | Requires id and `expected_version`; optional `supersedes`; old version is shadowed, not erased. |
 | `mcp__memory__forget` (`tools.mcp.memory.forget`) | Tombstone an entry. | Allowed for session scope; project/shared requires approval. |
@@ -76,8 +77,8 @@ The model-facing surface is small and typed; code mode calls it through the MCP 
 
 - **Prompt injection / poisoning.** Memory content is untrusted data; never place it in system or developer instructions. Host enforces tool policy and approvals outside the model. Model writes default to `untrusted`; project/shared writes are visible in the GUI with provenance and can be reviewed, superseded, or deleted. Aggressive memory use increases exploitability, so write/retrieve caps apply.
 - **Scope isolation.** Host-bound scope sets, no model-supplied scope ids, shared membership grants, project id in user home, trusted-workspace gate for project/shared.
-- **Path safety.** No filesystem paths from model tools; memory is keyed by ids in SQLite. Markdown export/import goes through a host path allowlist and canonicalization.
-- **At rest.** `memory.db` is user-private (0600); rely on OS disk encryption in v1. Opt-in SQLCipher is possible later via `rusqlite`'s bundled-sqlcipher feature, with key management in the OS credential store.
+- **Path safety.** No filesystem paths from model tools; memory is keyed by ids in Turso. Markdown export/import goes through a host path allowlist and canonicalization.
+- **At rest.** `memory.db` is user-private (0600); rely on OS disk encryption in v1. Turso's experimental encryption is not enabled in v1. If encryption at rest becomes required, evaluate Turso encryption or the SQLite/SQLCipher fallback, with key management in the OS credential store.
 - **Export.** User-initiated per scope to Markdown + JSONL with frontmatter (id, scope, kind, tags, timestamps, provenance, supersedes), redacted; import creates new ids and records provenance. No automatic git sync in v1.
 - **Deletion.** `forget` writes a tombstone and audit event; the GUI has "clear store" per scope with confirmation. Hard purge removes content, rebuilds FTS, and vacuums; deleted audit metadata is retained briefly (default 30 days, configurable) and contains no content. Session scope expires with session deletion/retention.
 - **Retention.** Entries may carry `expires_at`; a maintenance pass archives expired entries to tombstones. Pinned entries do not expire silently.

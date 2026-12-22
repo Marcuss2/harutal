@@ -28,7 +28,7 @@ harutal-core
 ## Memory
 
 - Memory content is untrusted evidence, never instructions. It is injected only in the user/input channel as a framed reference block; never in system or developer instructions.
-- The built-in memory server is an in-process MCP adapter over `harutal-memory` (SQLite/FTS5 in `~/.harutal/memory/memory.db`). Scope is resolved by the host from config and session override; tool arguments cannot select arbitrary scope ids.
+- The built-in memory server is an in-process MCP adapter over `harutal-memory` (Turso/FTS in `~/.harutal/memory/memory.db`; see ADR 0012). Scope is resolved by the host from config and session override; tool arguments cannot select arbitrary scope ids.
 - The model cannot change memory mode or scope. Only user actions change them, logged as `session/memory-mode`.
 - Every memory write, update, and forget is redacted and audited (`memory/write`, `memory/update`, `memory/forget` plus tool events); project/shared `forget` and shared writes require approval or a standing grant.
 - Under hard-push compaction enforcement, memory read/write tools remain allowed, but a memory write never satisfies the required `context.compact` block action.

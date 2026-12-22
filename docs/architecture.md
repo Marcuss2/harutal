@@ -48,7 +48,7 @@ Harutal is a single desktop process. It does not run a web server or expose a ne
 | `harutal-llm` | Provider trait, `rig-core` boundary, Chat Completions and Responses clients, streaming normalization, model discovery, retries | Session history, policy |
 | `harutal-runtime` | Code runtime trait, SDK generation, worker lifecycle, IPC protocol, limits, sandbox launch | Tool implementations, approvals |
 | `harutal-mcp` | MCP client lifecycle, transports, tool/resource discovery, reconnection, descriptors | Policy, credential storage |
-| `harutal-memory` | Built-in memory service: SQLite/FTS5 store, scope resolution, write validation, redaction, search, export, deletion, compaction hooks | Agent loop, MCP transport |
+| `harutal-memory` | Built-in memory service: Turso/FTS store, scope resolution, write validation, redaction, search, export, deletion, compaction hooks | Agent loop, MCP transport |
 | `harutal-agent` | Session actor, agent loop, tool pipeline, policy, named agents, RLM, teammates, compaction | Wire protocols, UI rendering |
 | `harutal-app` | Native GUI, view models, settings forms, approval UI, command dispatch | Domain logic, persistence |
 

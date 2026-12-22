@@ -1,5 +1,7 @@
 # Built-in memory server: designs, comparison, and recommendation
 
+> **Update 2026-12-22:** The storage-engine recommendation in this note (SQLite WAL + FTS5) was superseded by [ADR 0012](../adr/0012-memory-storage-engine.md), which adopts Turso Database with the native `turso` crate. The memory-server design, scopes, tools, and comparisons remain the basis for ADR 0011. See [pure-rust-sqlite-alternatives.md](pure-rust-sqlite-alternatives.md).
+
 - **Date:** 2026-12-22
 - **Status:** Research note. Feeds [open-questions.md](../open-questions.md) #20 and #23–30, [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md), [design/agent-runtime.md](../design/agent-runtime.md), [design/sessions.md](../design/sessions.md), [design/skills-and-config.md](../design/skills-and-config.md), and [design/gui.md](../design/gui.md).
 - **Scope:** A built-in memory server for Harutal with modes `off`, `session`, `project`, and `shared`; per-session override; memory writes before enforced compaction. Compares the official MCP memory server, Mem0, Zep/Graphiti, Letta/MemGPT/MemFS, the Claude memory tool (ideas only; Anthropic API/SDK is not supported), OpenAI/ChatGPT memory, Basic Memory, LangMem, Cognee, and local-first SQLite FTS5/vector options.

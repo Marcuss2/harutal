@@ -15,7 +15,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [rig-evaluation.md](rig-evaluation.md) | Is `rig-core` sufficient as the LLM wire layer, or should we publish our own? | [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md) |
 | [compaction-methods.md](compaction-methods.md) | What modern compaction methods exist and how do they compare? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
 | [memory-server.md](memory-server.md) | Which memory server design should Harutal's built-in memory be inspired by? | [ADR 0011](../adr/0011-builtin-memory-server.md) |
-| [pure-rust-sqlite-alternatives.md](pure-rust-sqlite-alternatives.md) | Is there a SQLite-like database written completely in Rust, and should the memory server use it? | [ADR 0011](../adr/0011-builtin-memory-server.md), [open question #31](../open-questions.md) |
+| [pure-rust-sqlite-alternatives.md](pure-rust-sqlite-alternatives.md) | Is there a SQLite-like database written completely in Rust, and should the memory server use it? | [ADR 0012](../adr/0012-memory-storage-engine.md), [ADR 0011](../adr/0011-builtin-memory-server.md) |
 
 ## Additional research points
 
