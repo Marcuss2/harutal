@@ -2,7 +2,7 @@
 
 - **Question:** Is there an embedded SQL database like SQLite but written completely in Rust, and should Harutal use one for the built-in memory server?
 - **Accessed:** 2026-12-22
-- **Status:** Decision recorded in [ADR 0012](../adr/0012-memory-storage-engine.md): use Turso with the native `turso` crate, no SQLx. This note records the evaluation, including build-purity and SQLx caveats; the remaining build-purity question is [open question #31](../open-questions.md).
+- **Status:** Decision recorded in [ADR 0012](../adr/0012-memory-storage-engine.md): use Turso with the native `turso` crate and a small typed repository layer, no SQLx. The user accepted the current native build steps for v1; monitor them as deferred research.
 
 ## Short answer
 
@@ -46,7 +46,7 @@ Yes. The closest thing to "SQLite written in Rust" is **Turso Database** (former
    - "SQLite mode" is not a swappable backend interface: `sqlx-sqlite` is FFI over the SQLite C API and owns a `sqlite3*` handle. It calls, among others, `sqlite3_bind_text64`, `sqlite3_bind_blob64`, `sqlite3_extended_result_codes`, `sqlite3_sql`, `sqlite3_column_database_name`, `sqlite3_column_origin_name`, `sqlite3_commit_hook`, `sqlite3_rollback_hook`, `sqlite3_update_hook`, and `sqlite3_create_collation_v2`. Turso's SQLite C API compatibility layer (`turso_sqlite3`) is ongoing and its COMPAT matrix marks many of those missing or stubbed, so sqlx-sqlite cannot simply link against Turso's C API library today. [Turso COMPAT][turso-compat]
    - Mainline SQLx has no Turso/libSQL driver: the libSQL/Turso driver request in SQLx and the SQLx-backend request in Turso are open. [SQLx issue #2674][sqlx-turso-issue] [Turso issue #635][turso-sqlx-issue]
    - The third-party `sqlx-turso 0.1.0-alpha.1` (MIT OR Apache-2.0, May 2026) is explicitly WIP, depends on `sqlx =0.9.0` and `turso =0.7.0-pre.3` (older than current `0.8.4`), has ~156 downloads and an 8-star repository, and provides its own `sqlx_turso::query!` macro family rather than stock `sqlx::query!`. Its README says APIs and behavior may change before production use. [sqlx-turso crate][sqlx-turso-crate] [sqlx-turso README][sqlx-turso-readme]
-   - For v1, use the native `turso` async API with small typed repository functions and integration tests. SQLx's pool/migrations/checked-query macros are not needed for the small memory schema; revisit only if an official, current driver appears.
+   - For v1, use the native `turso` async API behind a small typed repository layer with integration tests. SQLx's pool/migrations/checked-query macros are not needed for the small memory schema; revisit only if an official, current driver appears.
 
 ## Comparison
 
@@ -62,7 +62,7 @@ Yes. The closest thing to "SQLite written in Rust" is **Turso Database** (former
 ## Adopted design and follow-ups
 
 - **Adopt Turso with the native `turso` crate** (pinned `=0.8.4`, MIT, `default-features = false, features = ["fts"]`) for the v1 memory store. See [ADR 0012](../adr/0012-memory-storage-engine.md). Keep the store behind a narrow `MemoryStore` trait so SQLite/`rusqlite` or `redb` + `tantivy` remain fallbacks.
-- **Do not use SQLx for v1.** Stock SQLx SQLite is C SQLite; `sqlx-turso` is alpha and pinned to an old Turso pre-release. Use the native Turso async API with typed repository functions and integration tests.
+- **Do not use SQLx for v1.** Stock SQLx SQLite is C SQLite; `sqlx-turso` is alpha and pinned to an old Turso pre-release. Use the native Turso async API behind a small typed repository layer that owns SQL and row mapping; services own scope resolution, validation, redaction, and transactions.
 - **FTS:** use Turso's Tantivy-backed FTS index with `experimental_index_method(true)`; use `fts_match()`/`fts_score()`/`fts_highlight()`, compute excerpts in Rust because `snippet()` is absent, and run `OPTIMIZE INDEX` manually after bulk changes or via a user-triggered maintenance action. No other secondary indexes in v1. FTS changes are visible after `COMMIT`; tests must not read FTS inside the write transaction.
 - **Single-process:** take an exclusive lock on `~/.harutal/memory/memory.db` for the process lifetime; Turso does not support mixed SQLite/Turso multi-process access. Verify export/backup and that base tables remain readable by stock `sqlite3`.
 - **Build caveat:** the binary is statically linked, but the current Turso graph still contains native build steps (`cc` via `aegis`/`simsimd`, `bindgen`/`clang-sys`, and `zstd-sys` through FTS). Verify this in CI and report the dependency tree. If zero C/assembly build dependencies become a hard requirement, reopen the decision and evaluate `redb` + `tantivy` configured without zstd, or SQLite/`rusqlite`.
@@ -70,7 +70,7 @@ Yes. The closest thing to "SQLite written in Rust" is **Turso Database** (former
 
 ## Open questions
 
-- Are Turso's current native build steps (`aegis`, `simsimd`, `bindgen`/`clang-sys`, and `zstd-sys` with FTS) acceptable for v1, or is zero C/assembly build dependencies a hard requirement? Tracked as [open question #31](../open-questions.md).
+- Accepted: the user accepted Turso's current native build steps for v1 on 2026-12-22; monitor them and fall back to `redb` + `tantivy` if zero C/assembly build dependencies become a hard requirement.
 - Should the memory DB remain readable by stock `sqlite3` after Turso adoption? Base tables should remain SQLite-file-format compatible, but FTS indexes use Turso/Tantivy rather than FTS5.
 - When should `sqlx-turso` be re-evaluated? Only after it is stable and tracks current Turso; an official SQLx driver would be preferable.
 

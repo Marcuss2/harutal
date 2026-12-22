@@ -36,7 +36,6 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 28 | Shared-memory writes: per-write approval or first-write approval plus a standing grant? | **First write approval, then standing grant with revocation/audit** | Avoids repeated prompts without granting silent cross-project writes. |
 | 29 | Before complete compaction, should the host run a bounded model turn to flush memory? | **No in v1** | Soft/hard reminders give the model its window; measure whether that is enough before adding a call. |
 | 30 | Untrusted workspace: force memory `off` or allow a fresh `session` scope? | **Allow session scope only; no project/shared** | Keeps memory useful without exposing persisted project or shared data. |
-| 31 | Turso's build graph still includes native steps (`cc` via `aegis`/`simsimd`, `bindgen`/`clang-sys`, and `zstd-sys` when FTS is enabled). Accept these for v1, or require zero C/assembly build dependencies? | **Accept for v1; keep storage behind a trait and monitor Turso 0.9/1.0; fall back to `redb` + `tantivy` if zero-C becomes a hard requirement** | The user chose Turso for static linking, but strict build purity would favor `redb` + `tantivy` configured without zstd. See [ADR 0012](adr/0012-memory-storage-engine.md). |
 
 ## Deferred research / later decisions
 
@@ -61,3 +60,4 @@ These are the decisions that still need the user (or a later eval). Proposed def
 - **Provider-side state:** whether `store:true`/`previous_response_id`/Conversations should ever be offered, given retention and portability tradeoffs. Provider-side compaction is out of scope.
 - **Provider OAuth/device flows** beyond API keys, if a gateway requires them.
 - **rig-core lifecycle:** exact-version upgrade cadence, binary-level exclusion of rig's non-OpenAI providers (rig#2237), and the trigger for publishing Harutal's own wire crate (ADR 0010).
+- **Turso build purity and upgrades:** monitor native build steps (`aegis`/`simsimd`/`bindgen`/`zstd-sys`) across Turso 0.9/1.0; fall back to `redb` + `tantivy` if zero-C build dependencies become a hard requirement (ADR 0012).
