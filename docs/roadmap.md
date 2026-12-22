@@ -18,7 +18,7 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - `harutal-skills`: Agent Skills discovery/validation, AGENTS.md chain, watcher, suggestion staging/validation (no live-root agent writes).
 - `harutal-llm`: provider trait, `rig-core` 0.47.x boundary, model capability merge, one wire protocol (Chat Completions or Responses), streaming normalization, recording HTTP transport, model discovery.
 - `rig-core` integration spike: wrap `OpenAIConfig` / `CompletionRequest` / stream events, record raw SSE through a custom transport, pin the exact version, and map `ErrorReport` to Harutal's taxonomy.
-- `harutal-runtime`: `CodeRuntime` trait, SDK generator, Monty worker integration, limits/cancellation.
+- `harutal-runtime`: generated Python SDK, Monty persistent-worker integration, limits/cancellation.
 - `harutal-mcp`: `rmcp` wrapper, server supervisor skeleton, descriptor types.
 - `harutal-memory`: Turso/FTS schema, scope resolution, write validation/redaction, in-process MCP adapter.
 
@@ -40,7 +40,7 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 
 **Goal:** Harutal is useful on real repositories.
 
-- CPython subprocess fallback; explicit unsupported-feature errors; runtime backend selector.
+- Monty compatibility hardening: typed unsupported-feature errors (no fallback runtime), persistent-worker lifecycle edge cases, and OS-sandbox launch verification.
 - Shell tool with process supervision, background jobs, output limits, sandbox launch (Linux bubblewrap+seccomp first).
 - Web fetch/search (optional provider); attachments/images with capability gating.
 - MCP hybrid projection: stdio + Streamable HTTP, server supervisor, tool search/describe/call, definition pinning, approvals.
@@ -70,7 +70,7 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 - macOS Seatbelt profile + canaries; Windows Job Objects + MXC/legacy/WSL2 plan; Linux AppArmor/user-namespace diagnostics.
 - Network allowlist proxy; deny-read/protected paths; audit stream; redaction canaries.
 - Full settings coverage (every schema field reachable), accessibility (AccessKit/Linux AT-SPI), CJK/IME matrix, themes.
-- Packaging: per-platform installers, Monty worker binaries, optional CPython strategy, code signing/notarization, update check.
+- Packaging: per-platform installers, Monty worker binaries, code signing/notarization, update check.
 - CI: fmt, clippy, tests, cargo deny/audit, SBOM, license checks, GUI snapshots.
 - Documentation: user guide, security guide, troubleshooting, migration notes.
 
@@ -78,11 +78,10 @@ Phase 0 is complete when this document and the research/ADRs exist. Implementati
 
 ## Phase 6 — Future research (not v1)
 
-- QuickJS JavaScript runtime (if not already enabled); Wasmtime hardened tier.
 - Windows MXC maturity / VM fallback; macOS post-sandbox-exec path.
 - Continual harness: persistent goals, schedules, heartbeats, background memory consolidation/dreaming (Prime Agent/Letta-style), with rollback and least privilege.
 - Plugin/extension API; A2A export/interop; more providers/catalogs.
-- Evals: Python vs JavaScript code-mode success, Monty subset failure rates, compaction quality, RLM depth/cost.
+- Evals: Monty subset failure rates, compaction quality, RLM depth/cost.
 
 ## Sequencing notes
 

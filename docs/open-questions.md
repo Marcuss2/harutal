@@ -7,8 +7,8 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | # | Question | Recommended | Why it matters |
 |---|---|---|---|
 | 1 | **Resolved 2026-12-22:** GUI framework — egui/eframe 0.38.x as single primary ([ADR 0002](adr/0002-gui-framework.md); [mockup receipts](../experiments/gui-mockups/README.md)); GPUI not maintained as a parallel fallback | **Decided: egui/eframe 0.38.x** | Lower footprint, far lower raw render cost, comparable visual fidelity and fast headless tests; GPUI is contingency only if a hard gate fails. |
-| 2 | Code-mode language/runtime: Python/Monty default, CPython fallback, QuickJS optional? | **Yes** | Monty is fast and a language-level sandbox; CPython covers full stdlib/packages; JS is optional. |
-| 3 | Should the code runtime be persistent per agent or fresh per call? | **Persistent per agent** (idle-evicted), fresh per call as an option | Persistent enables context-as-variable RLM; fresh is the safest for one-shot untrusted work. |
+| 2 | **Resolved 2026-12-22:** Code-mode language/runtime — Python with Pydantic Monty only, no fallback runtime, no other language ([ADR 0003](adr/0003-code-mode-runtime.md)) | **Decided: Python + Monty only** | Monty is fast and a language-level sandbox; CPython fallback and JavaScript/QuickJS are out of scope as scope creep. |
+| 3 | **Resolved 2026-12-22:** Should the code runtime be persistent per agent or fresh per call? | **Decided: persistent worker per agent only** (idle-evicted; discarded/replaced per ADR 0003) | Persistent enables context-as-variable RLM; there is no fresh-per-call mode. |
 | 4 | Support trust-gated project `.harutal/` (config, agents, MCP, skills) or only user `~/.harutal` + project `.agents/skills`? | **Trust-gated project `.harutal/`** | Team-shareable agents/MCP; never loads from a cloned repo until trusted. |
 | 5 | Team mode default for a new root session: off or on? RLM depth default? | **Team mode off; RLM depth 2** | Team tools add context; RLM depth 2 matches Prime Agent. Both are GUI-editable. |
 | 6 | Host network tools default: ask or deny? Sandbox network default? | **Host tools ask; worker/shell/stdio MCP off** | Ask is usable; the sandbox still prevents direct exfiltration. |
@@ -19,7 +19,7 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 11 | Is video input/output in v1? | **Defer** | No GUI framework has first-class video; FFmpeg/libmpv adds weight and codec licensing questions. |
 | 12 | Telemetry and update checks: off by default? | **Telemetry off; update check opt-in** | Privacy and local-first defaults. |
 | 13 | Agent-authored skills: how do unsolicited suggestions, authoring subagents, and direct writes relate? | **Suggestions carry name/description only; the user edits name/description and chooses Add as project/global or Reject; the authoring subagent starts only after acceptance; explicit direct writes follow normal permissions** ([ADR 0013](adr/0013-skill-suggestions-and-browser.md)) | Preserves user agency and supports legitimate direct edits; no compaction deferral is needed. |
-| 14 | License review: is bundling `python-build-standalone` (MPL-2.0) acceptable, or should CPython be user-provided / PSF-2.0 built? | **User-provided or PSF-2.0 build first** | MPL-2.0 file-level copyleft needs review against MITNC-1.0 distribution plans. |
+| 14 | **Resolved 2026-12-22:** CPython licensing/bundling — is bundling `python-build-standalone` (MPL-2.0) acceptable, or should CPython be user-provided / PSF-2.0 built? | **Decided: no CPython runtime or bundle** | Python/Monty is the only runtime (ADR 0003), so no CPython licensing/bundling work is needed. |
 | 15 | Protocol policy: `auto` prefers Responses when supported; stateless only (`store:false`, no `previous_response_id`) in v1? | **Yes** | Responses is recommended for new work and required for some models; stateless keeps Harutal in control of history, privacy, and compaction. |
 | 16 | LLM wire layer: adopt `rig-core` 0.47.x behind `harutal-llm`, or publish our own wire crate? | **Adopt `rig-core` 0.47.x behind `harutal-llm`; own crate is the contingency** | rig covers Responses/Chat, caller-built input, opaque replay, lenient streaming, errors, and a model catalog; caveats: MSRV 1.97.1, all providers compiled incl. Anthropic (rig#2237), fast 0.x churn. |
 | 17 | Compaction cascade: add an archive/snip tier and progressive section summaries before full summarization? | **Archive tier yes; progressive sections behind a setting** | Cheaper than summarizing and reduces cliff-edge loss; adds settings and events. |
@@ -44,7 +44,7 @@ These are the decisions that still need the user (or a later eval). Proposed def
 ## Deferred research / later decisions
 
 - **Token accounting accuracy:** provider usage anchors vs. heuristics for CJK/JSON; cost/cache economics; per-tree rollups.
-- **Monty maturity:** pin version, track issues, measure unsupported-feature failure rate vs. CPython; run Python-vs-JS code-mode evals.
+- **Monty maturity:** pin version, track issues/upgrades, and measure unsupported-feature failure rates for the supported Python subset.
 - **Windows sandbox:** MXC availability, legacy elevated helper, WSL2/VM fallback, minimum build.
 - **macOS deprecation:** fallback if `sandbox-exec` is removed; signed App Sandbox helper vs. VM.
 - **Linux user namespaces:** require them and document Ubuntu AppArmor profile, or offer Landlock fallback.

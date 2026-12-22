@@ -32,7 +32,7 @@ Harutal is a desktop application for running AI agents against a local workspace
 | **Agent run** | One live execution of an agent, identified by an agent id. Root agents and subagents are both agent runs. |
 | **Turn** | One user input (or queued message) through to the point where no more work is owed. |
 | **Step** | One model request plus the tool calls (code runs) it produces. |
-| **Program** | The Python or JavaScript source written by the model in code mode, executed by the code runtime. |
+| **Program** | The Python source written by the model in code mode, executed by the Monty runtime. |
 | **Tool** | A host capability callable from a program, e.g. reading a file, running a shell command, fetching a URL, or loading a skill. |
 | **SDK** | The generated, typed description of the tools and MCP servers available to a particular agent. It is the model's source of truth for tool arguments and results. |
 | **Skill** | A reusable instruction bundle in the `.agents` format: a `SKILL.md` with YAML frontmatter, optional references, scripts, and assets. |

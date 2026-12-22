@@ -93,10 +93,8 @@ show_reasoning = true
 # logs = "~/.harutal/logs"
 
 [runtime]
-language = "python"          # python | javascript (ADR 0003)
-backend = "python-monty"     # python-monty | python-cpython | javascript-quickjs
-mode = "persistent"          # persistent | per_call (ADR 0003)
-fallback_on_unsupported = "ask"  # ask | allow | deny (never silent)
+# Python/Monty with a persistent worker per agent is fixed (ADR 0003);
+# there is no language/backend/mode/fallback selector.
 timeout_ms = 120000
 max_timeout_ms = 600000
 max_output_bytes = 67108864

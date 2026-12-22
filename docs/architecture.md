@@ -98,7 +98,7 @@ Exact shapes and replay rules are in [design/sessions.md](design/sessions.md).
 The session actor owns one live agent run. It serializes commands (send, cancel, change model, approve), builds requests from the projection, and executes tool calls through the pipeline.
 
 - **Model request.** The LLM client receives a stateless history (Harutal owns conversation state), the agent's system prompt, a compact skill catalog, and the generated SDK for the active tool set. The only function tool advertised to the provider is `run_code`.
-- **Program execution.** A model `run_code` call starts a worker, runs the program with host bindings, and returns a lossless JSON value, captured logs, or a structured error. Nested calls are logged with the parent program id.
+- **Program execution.** A model `run_code` call runs the program in the agent's persistent Monty worker with host bindings, and returns a lossless JSON value, captured logs, or a structured error. Nested calls are logged with the parent program id.
 - **Continuation.** After a program result, the loop appends the result and starts the next step. It stops when the model answers without a call, a limit is reached, or the user cancels.
 - **Parallelism.** Nested tool calls may run concurrently when their tools declare parallel safety, up to a configurable cap. Top-level programs run serially per session.
 
@@ -106,13 +106,13 @@ See [design/agent-runtime.md](design/agent-runtime.md).
 
 ## Code mode
 
-The runtime is a language-agnostic seam: a program, named async bindings, a deadline, output/memory limits, and a sandbox policy. The runtime knows nothing about tools or policy; it sends binding calls to the host and returns results.
+The runtime executes model-written Python through a host-mediated binding seam: a program, named async bindings, a deadline, output/memory limits, and a sandbox policy. The runtime knows nothing about tools or policy; it sends binding calls to the host and returns results.
 
-- **Language and runtime.** Python is the default; Pydantic Monty is the default runtime (language-level sandbox, crash-isolated worker), with a CPython subprocess fallback for full Python and optional QuickJS for JavaScript. See [ADR 0003](adr/0003-code-mode-runtime.md).
-- **SDK.** The host generates typed declarations from tool schemas for the active language. The SDK is the model's source of truth for names, arguments, required fields, and result shapes; native tool schemas are not sent for host tools.
+- **Language and runtime.** Python is the only supported code-mode language. Pydantic Monty (`monty` + `monty-pool`) is the only runtime: a language-level sandbox in crash-isolated worker subprocesses under the OS sandbox. There is no fallback runtime and no other language; see [ADR 0003](adr/0003-code-mode-runtime.md).
+- **SDK.** The host generates typed Python declarations from tool schemas. The SDK is the model's source of truth for names, arguments, required fields, and result shapes; native tool schemas are not sent for host tools.
 - **Bindings.** Every binding call carries a call id, tool name, and JSON arguments. The host applies policy, approval, timeouts, logging, and result normalization before returning.
-- **Worker isolation.** The worker runs in a child process under the configured sandbox. User stdout/stderr are captured as logs; Monty uses its `TurnEvent` suspend/resume protocol, and CPython/QuickJS use a dedicated control channel so program output cannot corrupt it.
-- **State.** A persistent worker per agent is the default so variables and RLM context survive across steps; it is discarded on cancellation, sandbox change, tool-set change, worker failure, or session end. A per-call fresh worker is an option.
+- **Worker isolation.** The worker runs in a child process under the configured sandbox. User stdout/stderr are captured as logs; Monty uses its `TurnEvent` suspend/resume protocol and typed host-call transport, which are separate from program output.
+- **State.** A persistent worker per agent is the only state model, so variables and RLM context survive across steps. It is idle-evicted and discarded on cancellation, sandbox change, tool-set change, worker failure, or session end.
 - **Limits.** Wall-clock deadline (including nested tool waits), output bytes, heap/address-space limit, tool-call count, parallel-call cap, and message size. Cancellation kills the process tree and settles active bindings as cancelled.
 - **Attachments.** A tool may return an attachment reference (image, file). The host decides whether to surface it to the model based on the model's capability record and the session's attachment policy.
 

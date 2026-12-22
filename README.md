@@ -1,6 +1,6 @@
 # Harutal
 
-Harutal is a local-first desktop AI agent harness written in Rust. It runs agents that work primarily by **writing and executing code** (Python or JavaScript) against a host-provided tool API, rather than by emitting one native tool call at a time.
+Harutal is a local-first desktop AI agent harness written in Rust. It runs agents that work primarily by **writing and executing code** (Python, via Monty) against a host-provided tool API, rather than by emitting one native tool call at a time.
 
 > **Status: research and scaffolding.** There is no runnable harness yet. The research notes under [`docs/research`](docs/research/README.md) and the decisions under [`docs/adr`](docs/adr/README.md) are being written before implementation starts.
 
@@ -45,12 +45,12 @@ Harutal is a local-first desktop AI agent harness written in Rust. It runs agent
 │   ├── harutal-config/        Config schema, precedence, migrations, GUI-safe writes
 │   ├── harutal-skills/        .agents skills, AGENTS.md discovery and validation
 │   ├── harutal-llm/           OpenAI Chat Completions / Responses, model discovery
-│   ├── harutal-runtime/       Code-mode runtimes, bindings, limits, sandbox policy
+│   ├── harutal-runtime/       Python/Monty code-mode runtime, bindings, limits, sandbox policy
 │   ├── harutal-mcp/           MCP client lifecycle and code-mode projection
-│   ├── harutal-memory/        Built-in local-first memory server (SQLite/FTS5)
+│   ├── harutal-memory/        Built-in local-first memory server (Turso/FTS)
 │   ├── harutal-agent/         Agent loop, named agents, RLM, teammates, compaction
 │   ├── harutal-store/         Append-only session log, projections, search
-│   └── harutal-app/           Desktop GUI shell (framework decision pending)
+│   └── harutal-app/           Desktop GUI shell (egui/eframe)
 ├── docs/
 │   ├── research/              Source-cited research notes
 │   ├── adr/                   Architecture Decision Records

@@ -69,7 +69,7 @@ Two layers:
 ### Naming
 
 - Canonical tool id: `mcp__<server>__<tool>` (server name `[A-Za-z0-9_-]{1,32}`, unique in scope).
-- Code binding: `tools.mcp.<server>.<binding>` where `<binding>` is the raw tool name iff it is a safe identifier in the target language and not a reserved binding name (`call`, `search`, `describe`, `servers`, `resources`, `prompts`, `tasks`). Otherwise emit a subscript with the raw string: `tools.mcp.github["create-issue"](...)` (JS) / `tools["mcp"]["github"]["create-issue"](...)` (Python). Do not mangle names; raw names are the MCP contract.
+- Code binding: `tools.mcp.<server>.<binding>` where `<binding>` is the raw tool name iff it is a safe Python identifier and not a reserved binding name (`call`, `search`, `describe`, `servers`, `resources`, `prompts`, `tasks`). Otherwise emit a subscript with the raw string: `tools["mcp"]["github"]["create-issue"](...)`. Do not mangle names; raw names are the MCP contract.
 - A server whose config name is not a safe identifier uses `tools.mcp["my-server"].<binding>`.
 - A tool whose name collides with a reserved binding is reachable through `tools.mcp.call`.
 - Every descriptor carries the canonical id; the host logs the real tool regardless of code spelling.

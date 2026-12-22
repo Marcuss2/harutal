@@ -54,7 +54,7 @@ RLM has two layers: a **persistent code environment** that can hold large contex
 Harutal therefore supports:
 
 - **Prompt/context as variables.** The runtime keeps state per agent (ADR 0003). Large inputs can be bound as variables (for example `context`, `files`) with only metadata in the model context; the model writes code to inspect and chunk them. This is the full RLM pattern from the paper and Prime Agent.
-- **Recursive calls.** `tools.agents.rlm(...)` makes a bounded one-shot call with a fresh context; the parent can fan out with `Promise.all`/`asyncio.gather` and aggregate results. Prime Agent's `rlm.spawn` + `rlm.collect` show the async-handle alternative; Harutal's persistent teammates cover that role (below).
+- **Recursive calls.** `tools.agents.rlm(...)` makes a bounded one-shot call with a fresh context; the parent can fan out with `asyncio.gather` and aggregate results. Prime Agent's `rlm.spawn` + `rlm.collect` show the async-handle alternative; Harutal's persistent teammates cover that role (below).
 
 ```python
 result = await tools.agents.rlm({

@@ -18,7 +18,7 @@ A permission grant never weakens the sandbox; a sandbox never auto-approves a cr
 ```text
 trusted host process
   config, credentials, policy/approval engine, session store, LLM client, GUI
-  ├─ worker process (untrusted)          code mode: Monty / CPython / QuickJS
+  ├─ worker process (untrusted)          code mode: Monty (persistent worker per agent)
   ├─ shell.exec child (untrusted)        spawned from host policy, never in host
   ├─ stdio MCP server (untrusted)        ordinary OS process; per-server env/sandbox
   └─ remote MCP server (untrusted)       HTTP; host-side auth/SSRF/network policy
@@ -28,7 +28,7 @@ untrusted data read by the model
   skill bodies, AGENTS.md, provider error text, images/audio/video
 ```
 
-Every binding call and tool dispatch is mediated by the host. The worker has no ambient authority: in Monty it is absent by construction; in CPython/QuickJS the OS sandbox is the boundary. The worker's program stdout/stderr is captured and capped; the control channel is separate.
+Every binding call and tool dispatch is mediated by the host. The worker has no ambient authority: Monty's language-level sandbox omits filesystem, network, environment, process, FFI, and C-extension access unless the host exposes a host function or mount, and the worker still runs in the OS-sandboxed subprocess for crash isolation and defense in depth. The worker's program stdout/stderr is captured and capped; Monty's binding transport is separate.
 
 ## Permission modes
 

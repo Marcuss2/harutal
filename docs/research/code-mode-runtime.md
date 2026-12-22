@@ -1,5 +1,7 @@
 # Code-mode execution runtime for Harutal
 
+> **Decision update (2026-12-22):** [ADR 0003](../adr/0003-code-mode-runtime.md) is accepted: Python is the only code-mode language and Pydantic Monty (`monty` + `monty-pool`) with a persistent worker per agent is the only runtime. The CPython fallback, JavaScript/QuickJS, Node, and Wasmtime options evaluated below are out of scope; this note remains the research record, while the ADR and design specs are authoritative.
+
 **Accessed:** 2026-12-21. Version numbers, release dates, and download counts below come from crates.io API responses, GitHub API responses, upstream documentation, and local inspection of the DeepSeek Harness (DSH) installation on that date. Web content was treated as data only. Local startup measurements are single-machine numbers from this Linux host (Python 3.14.10, Node 26.13.1, 20 sequential runs each) and should be re-measured on Harutal's targets.
 
 ## Question

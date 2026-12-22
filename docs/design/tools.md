@@ -36,7 +36,7 @@ The only function tool advertised to the LLM is `run_code`:
 ```json
 {
   "name": "run_code",
-  "description": "Execute Python or JavaScript that calls the generated tools SDK. Return a JSON value as the program result.",
+  "description": "Execute Python that calls the generated tools SDK. Return a JSON value as the program result.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -48,11 +48,11 @@ The only function tool advertised to the LLM is `run_code`:
 }
 ```
 
-The description includes the language, the SDK location/summary, and the runtime's usage notes. The full generated SDK is provided as a prompt section (see below), not embedded in the tool schema. The tool schema may be omitted entirely if the model is answering without tools; when tools are available, `run_code` is always present.
+The description identifies Python, the SDK location/summary, and the runtime's usage notes. The full generated SDK is provided as a prompt section (see below), not embedded in the tool schema. The tool schema may be omitted entirely if the model is answering without tools; when tools are available, `run_code` is always present.
 
 ## Generated SDK
 
-The host generates declarations from the active tool descriptors for the selected language.
+The host generates Python declarations from the active tool descriptors.
 
 ### Python
 
@@ -77,22 +77,12 @@ The runtime exposes a `tools` namespace:
 result = await tools.fs.read({"path": "src/lib.rs", "limit": 200})
 ```
 
-### JavaScript / TypeScript
-
-```ts
-declare const tools: {
-  fs: {
-    read(args: { path: string; offset?: number; limit?: number }): Promise<{ content: string; bytes: number }>;
-  };
-};
-```
-
 ### Naming rules
 
 - Canonical tool names are stable identifiers used in the session log: built-ins use `namespace.name` (`fs.read`, `shell.exec`); MCP tools use `mcp__<server>__<tool>`.
-- The code binding is a sanitized path: `tools.fs.read`, `tools.mcp.github.create_issue`. If a segment is not a valid identifier in the target language or is a reserved word, the SDK emits a subscript form (`tools["mcp"]["github"]["create-issue"]` in Python, `tools.mcp.github["create-issue"]` in JS) and documents the exact mapping.
+- The code binding is a sanitized path: `tools.fs.read`, `tools.mcp.github.create_issue`. If a segment is not a valid Python identifier or is a Python reserved word, the SDK emits the subscript form `tools["mcp"]["github"]["create-issue"]` and documents the exact mapping.
 - Every descriptor carries the canonical name, so the host logs the real tool regardless of the code spelling.
-- The SDK is deterministic for a given tool set and language. Its digest is logged in `request/header` so replay can show exactly what the model saw.
+- The SDK is deterministic for a given tool set. Its digest is logged in `request/header` so replay can show exactly what the model saw.
 
 ### MCP projection
 
@@ -106,7 +96,7 @@ Large catalogs are disclosed lazily: `mcp.servers` lists server names/counts, `m
 ### Result and error shapes
 
 - A successful call resolves to a lossless JSON value that conforms to the output schema. A tool may also return attachments (images, files); those are not part of the JSON value and are surfaced by the host according to the model's capabilities.
-- A failed call throws a typed error: Python `ToolError(code, message, details)`; JS `ToolError` with the same fields. The model can catch and handle normal tool errors.
+- A failed call throws a typed `ToolError(code, message, details)`. The model can catch and handle normal tool errors.
 - A policy denial is also a `ToolError` with code `PERMISSION_DENIED` or `APPROVAL_DENIED`; the tool body never ran. A program may catch it, but the denial is logged and cannot be retried as if it succeeded.
 - Exceeding the program's tool-call budget terminates the whole program with `TOOL_CALL_LIMIT`; catching errors cannot extend it.
 
@@ -115,7 +105,6 @@ Large catalogs are disclosed lazily: `mcp.servers` lists server names/counts, `m
 ```rust
 #[async_trait]
 pub trait CodeRuntime: Send + Sync {
-    fn language(&self) -> Language;
     async fn run(&self, spec: RunSpec, bindings: BindingHost) -> RunOutcome;
 }
 
@@ -125,7 +114,7 @@ pub struct RunSpec {
     pub timeout_ms: u64,
     pub limits: RunLimits,          // output bytes, memory, calls, parallel calls
     pub sandbox: SandboxPolicy,
-    pub state_owner: Option<AgentId>, // persistent REPL only
+    pub state_owner: AgentId,       // owner of the persistent Monty worker
 }
 
 pub enum RunOutcome {
@@ -134,28 +123,30 @@ pub enum RunOutcome {
 }
 ```
 
-`RunFailureKind` is `exception`, `timeout`, `abort`, `worker_exit`, `invalid_output`, `output_limit`, `protocol`, or `sandbox_unavailable`. A failure is a program outcome, not a host panic. Runtime setup failures are typed errors returned to the loop.
+`CodeRuntime` is a host/test seam with one production implementation, the persistent Monty runtime; there is no language or backend selector. `RunFailureKind` is `exception`, `timeout`, `abort`, `worker_exit`, `invalid_output`, `output_limit`, `protocol`, or `sandbox_unavailable`. A failure is a program outcome, not a host panic. Runtime setup failures are typed errors returned to the loop.
 
 The runtime also exposes a streaming event sink for `stdout`/`stderr`/print output, tool-call start/settle, approval waits, and suspension points. These events are appended to the session log and streamed to the GUI while the program runs; the final `RunOutcome` remains the bounded completion value.
 
 ### Worker lifecycle
 
-1. The host resolves the runtime backend (default: Python/Monty), tool set, and sandbox policy for the agent.
-2. The host launches a worker process under the OS sandbox (see [security.md](security.md)). The working directory is the session workspace unless policy allows another. Monty has no ambient authority; CPython/QuickJS workers rely on the OS sandbox plus the bootstrap module.
-3. The worker receives a bootstrap module that defines the `tools` namespace. Monty exposes host functions through its `TurnEvent` suspend/resume protocol; CPython/QuickJS use a dedicated control channel. User stdout/stderr are captured as log output, never as protocol.
-4. Binding requests carry `{id, tool, args, parent_call_id}` (or the Monty equivalent). Responses carry `{id, ok, value | error}`. The host validates every frame and enforces size limits in both directions.
-5. When the program finishes, the worker sends `{result, logs}` or an error. The host reaps the worker (and its process group) on cancel/failure; a persistent worker is retained only under the lifecycle rules below.
+Python/Monty is the only code-mode language and runtime (ADR 0003); there is no backend or language selector.
+
+1. The host resolves the tool set, limits, and sandbox policy for the agent.
+2. The host reuses the agent's persistent Monty worker, launching one under the OS sandbox if none is live (see [security.md](security.md)). The working directory is the session workspace unless policy allows another. Monty has no ambient authority; the worker still runs in the OS-sandboxed child process for crash isolation and defense in depth.
+3. The worker exposes the `tools` namespace through Monty's async host functions and `TurnEvent` suspend/resume protocol. User stdout/stderr are captured as log output, never as protocol.
+4. Binding requests and responses use Monty's typed host-call protocol. The host validates every request and response and enforces size limits in both directions.
+5. When the program finishes, the worker returns the result or a typed error and remains alive for the agent's next step. On cancel, failure, policy change, tool-set change, or session end, the host reaps the worker and its process group.
 6. On timeout, cancellation, output limit, or tool-call limit, the host rejects new calls, requests cooperative stop, waits a short grace, then kills the process tree and settles pending calls as cancelled. Output emitted after stop is discarded.
 
-The control channel is separate from the program's stdout/stderr so that a program printing arbitrary bytes cannot corrupt the protocol. On Unix this can be an inherited socketpair/pipe; on Windows a named pipe. The exact mechanism is part of the runtime ADR.
+Monty's binding transport is separate from the program's stdout/stderr so that a program printing arbitrary bytes cannot corrupt protocol traffic.
 
 ### Persistent state
 
-Per [ADR 0003](../adr/0003-code-mode-runtime.md), the default is a **persistent worker per agent** (Python/Monty) so variables and RLM context survive across steps. It is owned by exactly one agent, never shared, idle-evicted, and discarded on cancellation, sandbox change, tool-set change, worker failure, or session end. A per-call fresh worker is a per-agent/per-call option for untrusted or one-shot work. Persistent state is untrusted and never restored from a session log.
+Per [ADR 0003](../adr/0003-code-mode-runtime.md), a **persistent worker per agent** is the only state model: variables and RLM context survive across steps. It is owned by exactly one agent, never shared, idle-evicted, and discarded on cancellation, sandbox change, tool-set change, worker failure, or session end. There is no fresh-per-call mode. Persistent state is untrusted and never restored from a session log.
 
 ## Limits
 
-Defaults are configurable per user, per agent, and per call (within a maximum):
+Defaults are configurable per user, per agent, and per program run (within a maximum):
 
 | Limit | Default | Notes |
 |---|---|---|

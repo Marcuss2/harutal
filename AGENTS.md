@@ -7,7 +7,7 @@ Harutal is a Rust desktop AI agent harness: native non-web GUI, code mode only, 
 These hold in every branch; the reasoning is in [docs/vision.md](docs/vision.md).
 
 - **Desktop GUI only.** Headless and CI use belongs to `pi`; do not add a CLI runner, server mode, or automation endpoint.
-- **Code mode only.** The model runs Python or JavaScript through the generated tool API. Every host or MCP tool call passes through the same policy, approval, and session log.
+- **Code mode only.** The model runs Python through the generated tool API in Monty. Every host or MCP tool call passes through the same policy, approval, and session log.
 - **OpenAI-compatible APIs only.** Chat Completions and Responses. No Anthropic API or SDK.
 - **The session log is append-only.** Compaction, pruning, and edits are new events that shadow earlier ones.
 - **Every user-facing setting has a schema and a GUI control.** Discovery fills defaults; the user can override every value and see its provenance.

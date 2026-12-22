@@ -13,10 +13,8 @@ font_size = 14
 show_reasoning = true
 
 [runtime]
-language = "python"
-backend = "python-monty"
-mode = "persistent"
-fallback_on_unsupported = "ask"
+# Python/Monty with a persistent worker per agent is fixed (ADR 0003);
+# there is no language/backend/mode/fallback selector.
 timeout_ms = 120000
 max_timeout_ms = 600000
 max_output_bytes = 67108864
