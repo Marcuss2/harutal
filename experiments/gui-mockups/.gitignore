@@ -2,3 +2,5 @@ target/
 **/target/
 **/bench/raw/
 *.tmp
+__pycache__/
+*.pyc
