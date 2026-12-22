@@ -12,7 +12,7 @@
 3. **Recoverability separates good from brittle compaction.** Originals in an append-only log, offload with a readable pointer, and Cursor exposing chat history as files during summarization all reduce the cost of a bad summary. LangChain states the principle plainly: "Compaction should be recoverable." The EMNLP 2026 survey names the failure **F3: Post-compression Access Failure**.
 4. **Who decides matters as much as what is dropped.** Fixed threshold/interval compaction can fire mid-derivation. SelfCompact shows a model-invoked compaction tool plus a short rubric (when to fire, when to suppress) matches or exceeds fixed-interval summarization at 30–70% lower per-question cost. Strong systems combine an automatic pressure trigger, a model-facing tool, and a deterministic fallback.
 5. **Cache economics change the design.** Manus calls KV-cache hit rate the single most important production metric: stable prefix, append-only context, mask tools instead of removing them. Replacing history invalidates the cached suffix; Anthropic's `clear_at_least` exists to ensure a clearing step frees enough tokens to justify the cache write. Compaction is not automatically cheaper.
-6. **Provider-native compaction is now real and stateless-compatible.** OpenAI Responses accepts `context_management: [{type: "compaction", compact_threshold: N}]` and emits an encrypted opaque compaction item; it is ZDR-friendly with `store: false`, and there is a standalone stateless `POST /responses/compact` endpoint. Anthropic has threshold compaction (beta `compact-2026-01-12`) and on-demand compaction (beta `compact-2026-09-04`). rig-core 0.47.2 already exposes OpenAI `context_management` and compaction input items.
+6. **Provider-side compaction is out of scope for Harutal.** Some provider APIs offer server-side compaction (for example OpenAI Responses `context_management`), but Harutal supports only the standard OpenAI-compatible Chat Completions and Responses message contract and performs all compaction itself. Provider-specific compaction is opaque, provider-specific, and not portable across gateways.
 7. **Academic methods split into trainable and inference-time.** Context-Folding, AgentFold, SWE-Pruner, FoldAct, and SUPO need training or a learned compressor. ReSum, ACON's guideline optimization, SelfCompact, and ACE offer inference-time lessons a harness can adopt without fine-tuning.
 8. **Handoff is a real alternative for task boundaries.** Amp removed compaction in favor of Handoff (goal-directed extraction into a new thread, user-editable draft); Cline's `new_task` does the same with a structured context block. This suits "start the next task cleanly" better than mid-task compaction, but does not replace staying inside one long task.
 9. **Memory consolidation is complementary, not a replacement.** Letta's dreaming / sleep-time compute, Mem0, and Zep/Graphiti consolidate cross-session knowledge in the background. They do not keep one long task inside the window; Harutal's in-session pipeline still needs to exist.
@@ -144,42 +144,11 @@ These are covered in detail in [rlm-teams-compaction.md](rlm-teams-compaction.md
 - **SelfCompact:** model-invoked compaction tool + rubric; 30–70% lower per-question cost vs fixed-interval; up to +18.1 points on competition math and +5–9 points on agentic search.
 - **Infinite Context:** model-authored `block_compact({ids, content})` over `run_code` blocks; no auxiliary model; warns that smaller context does not guarantee cache hits or lower cost.
 
-## 4. Provider-side API compaction
+## 4. Provider-side API compaction (out of scope)
 
-### 4.1 OpenAI Responses API
+Some provider APIs offer server-side compaction or context-editing features (OpenAI Responses `context_management` / `/responses/compact`; Anthropic Messages compaction and context editing). They are recorded here only as context: Harutal supports OpenAI-compatible Chat Completions and Responses and does not use provider-specific compaction features. Compaction is Harutal-owned ([ADR 0007](../adr/0007-agents-rlm-teams-compaction.md)), so behavior is identical across all supported providers and fully auditable in the session log.
 
-From [OpenAI's Compaction guide](https://platform.openai.com/docs/guides/compaction) and [OpenRouter's compaction reference](https://openrouter.ai/docs/api_reference/responses/compaction):
-
-- **Server-side compaction:** set `context_management: [{type: "compaction", compact_threshold: N}]` on `POST /responses`. When the rendered token count crosses the threshold, the server runs compaction, emits an encrypted `compaction` output item in the same stream, and prunes context before continuing inference. No separate call is needed.
-- **Stateless chaining:** append output items (including compaction items) to the input array as usual. With `previous_response_id`, pass only the new user message.
-- **Privacy:** server-side compaction is ZDR-friendly when `store: false` is set.
-- **Opaque item:** the compaction item carries forward prior state and reasoning using fewer tokens; it is opaque and not human-interpretable.
-- **Standalone `POST /responses/compact`:** fully stateless and ZDR-friendly; send the full context window and receive a canonical compacted window (encrypted compaction item plus retained items). Do not prune the output. It rejects histories containing `configuration_update` items; strip them, compact, then append one fresh `configuration_update` with the latest effort/format. `additional_tools` are not restored.
-- **Compatibility:** OpenRouter notes compaction is supported for OpenAI models served by OpenAI or Azure; providers translated to Chat Completions or Anthropic Messages drop the field and return a normal response; other Responses-compatible providers receive it as-is with no guarantee.
-- **rig-core 0.47.2:** `OpenAiResponsesOptions::context_management([ContextManagement::compaction(None)])` builds the request; compaction input items can be passed through `input(Vec<Value>)`; opaque provider items are represented by `AssistantContent::Opaque` / `ProviderItem`.
-
-### 4.2 Anthropic Messages API (informational; not supported by Harutal)
-
-From [Compaction](https://platform.claude.com/docs/en/build-with-claude/compaction), [Compaction at a token threshold](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold), [Compaction on demand](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand), and [Context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing):
-
-- **Threshold compaction:** beta `compact-2026-01-12`; `context_management.edits: [{type: "compact_20260112"}]`. Default trigger 150,000 input tokens (minimum 50K per the cookbook); knobs `trigger`, `instructions`, `pause_after_compaction`. The API creates a `compaction` block containing the summary and continues; on subsequent requests it drops content before the block. Stateless round-trip through the response.
-- **On-demand compaction:** beta `compact-2026-09-04`; send `compaction: {type: "summarize"}` with the conversation; the response is a single signed `compaction` block (readable summary + signature), not a reply. Put the block first in `messages` in place of the summarized messages. Supports keeping recent turns word for word, background compaction, and preserved thinking.
-- **Context editing:** `clear_tool_uses_20250919` with `trigger` (input tokens), `keep` (default 3 tool uses), `clear_at_least`, `exclude_tools`, `clear_tool_inputs`; never clears async tool calls that are still running. `clear_thinking_20251015` manages earlier thinking blocks. Tool-result clearing invalidates cached prefixes, so `clear_at_least` ensures the clearing frees enough to justify the cache write; thinking blocks that are kept preserve the cache.
-- **Memory tool:** `memory_20250818`, a model-driven file-based memory (view/create/str_replace/insert/delete/rename) implemented by the client.
-- **Cookbook framing:** compaction is a whole-transcript operation; tool-result clearing is a sub-transcript operation; memory is cross-session; each targets a different kind of context growth ([cookbook](https://platform.claude.com/cookbook/tool-use-context-engineering-context-engineering-tools), published 2026-03-20).
-
-### 4.3 Provider-side vs harness-side
-
-| Aspect | Harness-side (local) | Provider-side (OpenAI Responses / Anthropic) |
-|---|---|---|
-| Control and audit | Full events, prompts, summary text in the session log | Opaque item or signed block; provider-defined summary |
-| Portability | Works across every provider | Provider-specific; translated gateways may drop it |
-| Quality | Depends on summarizer model and prompt | Model-native compaction; reasoning carried forward |
-| Extra call | Usually one summarizer call (unless model-driven) | None in threshold mode; on-demand is a dedicated call |
-| Cache | Can reuse warm prefix for the summary call; replacement invalidates suffix | Server manages cache and prefix behavior |
-| Stateless / ZDR | Yes | OpenAI: ZDR-friendly with `store: false`; item round-tripped statelessly |
-| Recovery | Originals in the append-only log | Opaque, not human-readable; only the producing provider can read it |
-| Verdict | **Authoritative default** for Harutal | **Optional per-provider/agent** capability; never the sole strategy |
+Why not rely on it: the summary is opaque or provider-defined; it is provider-specific and may be dropped by gateways; and the harness still needs its own compaction and overflow recovery for every provider. The API shape of the Anthropic context-editing knobs (`keep`, `clear_at_least`, `exclude_tools`) is still a useful design pattern for Harutal's own tool-result clearing step (§8).
 
 ## 5. Academic methods
 
@@ -235,9 +204,6 @@ These operate inside the model server or tokenizer. They are not harness feature
 | Amp Handoff | User-triggered | Goal-directed extraction into a new thread + relevant files; editable draft | Old thread retained | Yes | — | Adopt as explicit handoff command |
 | Manus context engineering | Continuous | Stable prefix, append-only, mask tools, file system, recitation | Files retain raw data | No | **Cache-first** | Adopt cache discipline and recitation |
 | DSH / Prime / SelfCompact / Infinite Context | Pressure + model tool + fallback | Prune/offload → rubric-driven tool → fallback; block compaction | Append-only log | Mixed | Warm prefix summarizer; block replacement | Already the core of ADR 0007 |
-| OpenAI server-side compaction | Threshold in request or standalone endpoint | Server emits encrypted compaction item; prunes before continuing | Opaque item; provider-only | No | Server-managed; ZDR with `store:false` | Optional per-provider/agent; rig supports it |
-| Anthropic threshold/on-demand compaction | API threshold or explicit request | Signed compaction block; server drops earlier messages | Signed block; readable summary text | On-demand call only | Server-managed | Informational (API not supported) |
-| Anthropic context editing | Threshold rules | Clear old tool results/thinking blocks; `clear_at_least`, `exclude_tools` | Originals not in request; client holds history | No | Invalidates prefix unless enough cleared | Adopt rule shape for Harutal clearing |
 | Letta dreaming / Mem0 / Zep | Background or on compaction | Cross-session memory consolidation (graph/files) | Memory store | Yes | — | Future opt-in; separate from compaction |
 
 ### 6.2 Research methods
@@ -267,13 +233,13 @@ These operate inside the model server or tokenizer. They are not harness feature
 | Orphaned lock / crash between start and end | DSH | Bracket every operation; unmatched start is failed on recovery; never rewrite history |
 | Estimator drift (CJK, JSON schemas) | DSH; context-rot research | Prefer provider usage anchors for identical envelopes; show uncertainty; conservative headroom |
 | Permanent image offload | DSH | Log the path; make manual restore possible or clearly mark permanent |
-| Provider opaque item portability | OpenAI/OpenRouter docs; design/llm.md | Tag with origin; invalidate on model/protocol switch; fallback to local; never prune a standalone compact window |
+| Opaque provider items (reasoning) | OpenAI/OpenRouter docs; design/llm.md | Tag with origin; invalidate on model/protocol switch; never depend on provider-side compaction |
 | Summary stacking / long meandering threads | Amp | Handoff for task boundaries; cap repeated compactions; keep original thread accessible |
 | Over-compaction cost/latency | ACON; ReSum; SelfCompact | Cheap steps first; model-driven timing; metrics per task |
 
 ## 8. Recommendations for Harutal
 
-1. **Keep local compaction authoritative.** Add provider-native compaction only as an explicit per-provider/agent opt-in. Local compaction stays deterministic, auditable, portable, and replayable.
+1. **Harutal-owned compaction only.** Harutal supports only OpenAI-compatible Chat Completions and Responses APIs and does not use provider-side compaction features. Compaction stays deterministic, auditable, portable, and replayable.
 2. **Expand the pipeline into a cheap-first cascade** (each stage independently logged and reversible in the projection):
    - **Measure** (existing): token meter, provider usage anchors, trigger formula.
    - **Cache discipline:** stable prefix, append-only, volatile content at the end, mask tools instead of removing them; a minimum-freed threshold (`clear_at_least`-style) before a cache-invalidating edit.
@@ -283,30 +249,28 @@ These operate inside the model server or tokenizer. They are not harness feature
    - **Image offload** (existing): log the attachment path; allow manual restore or mark permanent.
    - **Archive/snip tier (new, optional):** when still above pressure, move the oldest eligible spans to an archive store and replace with a marker + retrieval pointer, with no model call (Claude Code snip / OpenHands forgotten ids).
    - **Progressive section summaries (optional):** summarize logical sections at staged thresholds (e.g., 0.75/0.85/0.9) rather than one cliff (Claude Code context collapse).
-   - **Model-driven `context.compact` with rubric** (existing): add SelfCompact-style trigger and suppress conditions; the reminder includes the compact index, budget, and rules; the host validates protected items, balanced pairs, retention, shrink, and budget.
+   - **SelfCompact probe + `context.compact` with rubric** (existing): see the operational flow and [decision graph](../design/agent-runtime.md#selfcompact-rubric-gated-compaction); the reminder includes the compact index, budget, and rules; the host validates protected items, balanced pairs, retention, shrink, and budget.
    - **Deterministic fallback summarizer** (existing): fixed section template, warm-prefix call, retry once on output-cap truncation, mark twice-capped, typed error on failure.
    - **Reactive overflow recovery:** one compaction and retry on a provider context-length error, then a typed error.
 3. **Make compaction recoverable by default.** Offloaded payloads get a path; the summary includes retrieval pointers; the session transcript is searchable via a redacted history file or the GUI shadowed-event viewer; a summary may reference history files (Cursor pattern). Never silently drop data that the model may need later.
 4. **Summary format:** keep the existing sections (Goal; Constraints & Preferences; Progress; Outstanding Work with recovery pointers; Key Decisions; Next Steps; Critical Context) and add Codex-style concise handoff fields for short compactions. Preserve exact paths, commands, errors, identifiers, numbers, and user corrections. Do not inject the summarizer's analysis scratchpad. Require the summary to shrink its source.
 5. **Handoff / new-thread action:** add a user-triggered "Handoff" (GUI and command) that extracts goal-relevant context into a new session draft with relevant files, user-editable, linked to the parent session. It complements compaction and handles task boundaries cleanly (Amp, Cline).
-6. **Provider-native compaction (optional):** when enabled for a provider/agent, pass OpenAI Responses `context_management` with a configured threshold; treat the returned compaction item as an opaque `ProviderItem` with origin tags; do not prune a standalone `/responses/compact` window; invalidate items on model/protocol switch; fall back to local compaction if the gateway drops the field. rig-core 0.47.2 supports the request shape and opaque items.
-7. **Memory / background consolidation:** keep out of v1. Design hooks for a future opt-in background "dreaming" step (Letta-style) that consolidates cross-session notes after a task or on compaction; keep it separate from in-session compaction and schema-defined.
-8. **Expose every knob with provenance:** `threshold_ratio`, `retain_ratio`, `headroom_tokens`, tool-result clear trigger/keep/exclude/`clear_at_least`/clear inputs, offload threshold, prune sizes, archive on/off, progressive stages, model-driven on/off, fallback summarizer model, provider compaction on/off/threshold, handoff, image offload. The GUI renders from the schema.
-9. **Build a compaction eval suite before tuning defaults.** Metrics: task success, context occupancy over time, tokens freed, cost per task, cache hit rate, retrieval/re-read rate, count of F1/F2/F3 failures, compaction count per task. Compare policies (fixed threshold vs rubric vs cascade) on long-horizon tasks; use the survey's failure taxonomy and Chroma-style long-context tasks.
-10. **Guardrails:** never compact across unbalanced tool pairs; never shadow the system prompt, active user message, or retained tail; bracket operations with start/end events; revalidate before commit; failures leave the log readable; no silent truncation.
+6. **Memory / background consolidation:** keep out of v1. Design hooks for a future opt-in background "dreaming" step (Letta-style) that consolidates cross-session notes after a task or on compaction; keep it separate from in-session compaction and schema-defined.
+7. **Expose every knob with provenance:** `threshold_ratio`, `retain_ratio`, `headroom_tokens`, tool-result clear trigger/keep/exclude/`clear_at_least`/clear inputs, offload threshold, prune sizes, archive on/off, progressive stages, SelfCompact probe interval/ratio/rubric, model-driven on/off, fallback summarizer model, handoff, image offload. The GUI renders from the schema.
+8. **Build a compaction eval suite before tuning defaults.** Metrics: task success, context occupancy over time, tokens freed, cost per task, cache hit rate, retrieval/re-read rate, count of F1/F2/F3 failures, compaction count per task. Compare policies (fixed threshold vs rubric vs cascade) on long-horizon tasks; use the survey's failure taxonomy and Chroma-style long-context tasks.
+9. **Guardrails:** never compact across unbalanced tool pairs; never shadow the system prompt, active user message, or retained tail; bracket operations with start/end events; revalidate before commit; failures leave the log readable; no silent truncation.
 
 ## 9. Open questions
 
-1. **Provider-native compaction opt-in:** default off in v1, or a per-provider switch in the model editor? Recommended: off in v1; opt-in per agent/provider with a visible warning that the item is opaque and non-portable.
-2. **Cascade thresholds:** one 0.8 trigger with cheap stages, or staged thresholds (0.75/0.85/0.9)? Recommended: keep one trigger for v1, run cheap stages first, add progressive section summaries behind a setting.
-3. **Archive/snip tier:** add a deterministic archive-with-marker tier before summarization? Recommended: yes, configurable and off only for small windows.
-4. **Tool-result clearing defaults:** keep last 3 tool uses, `clear_at_least` ~5K tokens, exclude memory/read tools? Recommended: start with keep 3, clear_at_least 5K, exclude memory tool.
-5. **History file for summarization:** should the summarizer and the model get a redacted session-history file path (Cursor pattern)? Recommended: yes for the summarizer; model access through a read/grep tool on a redacted export.
-6. **Handoff UI:** ship the handoff command in v1 or after the core loop? Recommended: after core loop; it is a new session flow.
-7. **Background memory consolidation:** future opt-in, separate store; which format (files vs graph)? Recommended: defer until sessions/memory design.
-8. **Summary scratchpad:** allow an `<analysis>` block stripped before injection? Recommended: yes for the fallback summarizer.
-9. **Offload retention and redaction:** where do offloaded payloads live and how long? Recommended: under the session attachments area, logged, with secret redaction and a retention setting.
-10. **Learned compressor integration:** watch ACON/SWE-Pruner; allow an optional local compressor only if it can run in the sandbox and preserve structure. Not v1.
+1. **Cascade thresholds:** one 0.8 trigger with cheap stages, or staged thresholds (0.75/0.85/0.9)? Recommended: keep one trigger for v1, run cheap stages first, add progressive section summaries behind a setting.
+2. **Archive/snip tier:** add a deterministic archive-with-marker tier before summarization? Recommended: yes, configurable and off only for small windows.
+3. **Tool-result clearing defaults:** keep last 3 tool uses, `clear_at_least` ~5K tokens, exclude memory/read tools? Recommended: start with keep 3, clear_at_least 5K, exclude memory tool.
+4. **History file for summarization:** should the summarizer and the model get a redacted session-history file path (Cursor pattern)? Recommended: yes for the summarizer; model access through a read/grep tool on a redacted export.
+5. **Handoff UI:** ship the handoff command in v1 or after the core loop? Recommended: after core loop; it is a new session flow.
+6. **Background memory consolidation:** future opt-in, separate store; which format (files vs graph)? Recommended: defer until sessions/memory design.
+7. **Summary scratchpad:** allow an `<analysis>` block stripped before injection? Recommended: yes for the fallback summarizer.
+8. **Offload retention and redaction:** where do offloaded payloads live and how long? Recommended: under the session attachments area, logged, with secret redaction and a retention setting.
+9. **Learned compressor integration:** watch ACON/SWE-Pruner; allow an optional local compressor only if it can run in the sandbox and preserve structure. Not v1.
 
 ## 10. Sources
 

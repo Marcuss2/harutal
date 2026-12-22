@@ -1,0 +1,78 @@
+@startuml selfcompact-decision-graph
+title SelfCompact decision graph — Harutal code mode
+skinparam defaultTextAlignment left
+skinparam shadowing false
+start
+repeat
+  :Agent step finishes
+(run_code result appended to projected history);
+  if (Task complete?) then (yes)
+    :Return final answer;
+    stop
+  else (no)
+  endif
+  if (Probe due?
+steps_since_probe >= N
+OR pressure >= probe_ratio) then (yes)
+    :Host probe call
+same model, same prefix, tools off
+append rubric prompt;
+    :Parse JSON verdict
+C1, C2, C3, N1 + quoted evidence;
+    if (Every Y has verbatim evidence?) then (yes)
+      if (C1 CLOSED-UNIT
+AND C2 SUMMARIZABLE
+AND C3 PROGRESS
+AND NOT N1 STUCK) then (compress)
+        :Host summarizer call
+append summarizer prompt to same prefix
+same model, output capped;
+        :Validate summary:
+non-empty, shrinks source, fits budget,
+protected items untouched, tool pairs balanced;
+        if (Valid?) then (yes)
+          :Append compaction/start, summary, end;
+          :Project <compacted-summary> over shadowed span;
+        else (no)
+          :Retry once with shorter instruction;
+          if (Retry valid?) then (yes)
+            :Commit compaction;
+          else (no)
+            :Fallback summarizer or typed failure;
+          endif
+        endif
+      else (continue)
+        :Drop probe; history unchanged;
+      endif
+    else (no)
+      :Missing evidence = N; treat as continue;
+    endif
+  else (no)
+  endif
+  if (Pressure >= hard trigger
+OR context-overflow error?) then (yes)
+    :Cheap stages first:
+clear old tool results, offload, prune, image offload;
+    if (Still >= hard trigger?) then (yes)
+      :Deterministic fallback summarizer
+(same model or configured);
+      :Validate + commit compaction;
+    else (no)
+      :Pressure relieved; no summary call;
+    endif
+  else (no)
+  endif
+repeat while (Task still running?) is (yes) not (no)
+:Return final answer;
+stop
+legend right
+  Coding-agent rubric:
+  C1 CLOSED-UNIT: latest step ended with tool results visible
+  C2 SUMMARIZABLE: 3-5 cite-able facts carry the state
+  C3 PROGRESS: new fact, decision, or file change since last compaction
+  N1 STUCK: last K steps added no new progress
+  Fire iff C1 AND C2 AND C3 AND NOT N1
+  Every Y needs a verbatim quote; missing evidence = N
+  Token backstop overrides the rubric
+endlegend
+@enduml

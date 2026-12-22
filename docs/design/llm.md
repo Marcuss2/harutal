@@ -112,7 +112,7 @@ pub enum StreamEvent {
 - Harutal always sends the projected history; no provider-side state in v1.
 - Opaque provider items are stored with provider/model/protocol/prefix tags. Replay verbatim in order on the same provider/model/prefix.
 - On model-family switch, protocol switch, or history edit (compaction, pruning, instruction change), provider reasoning items are invalidated; emit a new event shadowing the old one and log a warning. Never mutate historical events.
-- Harutal's compaction is authoritative. Provider `/responses/compact` or `context_management` are opt-in per-provider/agent capabilities (default off in v1; [open question 17](../open-questions.md)): rig-core 0.47.2 exposes the request shape and opaque compaction items. If enabled, treat returned items as opaque, do not prune a standalone compact window, restate settings after compaction, invalidate items on model/protocol switch, and fall back to local compaction if the gateway drops them. See [compaction-methods.md](../research/compaction-methods.md).
+- Harutal's compaction is authoritative and the only compaction used. Harutal supports OpenAI-compatible Chat Completions and Responses and does not call provider-side compaction (`/responses/compact`, `context_management`, or provider compaction items); provider-side compaction is out of scope. If a provider emits an unknown item anyway, log it, treat it as opaque, and drop it on replay. See [compaction-methods.md](../research/compaction-methods.md).
 - Prior input tokens are still billed when using `previous_response_id`; Harutal's stateless replay has predictable billing.
 
 ## Errors and retries
