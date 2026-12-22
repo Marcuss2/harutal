@@ -143,19 +143,12 @@ retain = retain_tokens, or floor((W - O) * retain_ratio)
 
 Defaults: `threshold_ratio = 0.8`, `retain_ratio = 0.16`, `headroom_tokens = 8192`. Invalid combinations (retain ≥ trigger, non-positive effective input) fail validation with a clear message.
 
-### Triggers
+### Triggers and schedule
 
-- **Auto (pressure).** At or above `trigger`, append `compaction/reminder` with current stats and a compact index of model-visible items. The model may call `context.compact` in its next program.
-- **Model-driven.** `context.compact({ summary, shadow: { from_seq, to_seq } })` (or an explicit seq list). The host validates:
-  - the shadowed set is contiguous in the current model projection;
-  - it excludes the system prompt, the active user message, and the retained tail;
-  - tool-call/result pairs are balanced;
-  - the summary is non-empty and fits the remaining budget.
-  On success, append `compaction/start`, `compaction/summary` (with `anchor_seq`, `shadowed_seqs`, summary content), and `compaction/end`.
-- **Fallback.** If pressure remains and the model does not compact within one step, the host summarizes the oldest eligible span with the configured summarizer model (default: current model) and appends the same events. The summary prompt preserves decisions, file paths, commands, errors, user requirements, and open tasks. If summarization fails, the turn fails with a clear error rather than truncating silently.
-- **Overflow recovery.** A provider context-length error triggers a fallback compaction and one retry.
-- **Manual.** The GUI offers "Compact now", which runs the fallback on the oldest eligible span.
-- **Cheap-first cascade.** Stages run in order and each is independently logged and reversible in the projection: measure → cache-disciplined request shape → tool-result clearing → offload/prune/image offload → optional archive tier → optional progressive section summaries → rubric-driven `context.compact` → deterministic fallback → one reactive overflow retry. Pruning or clearing may drop pressure below threshold and skip summarization with no model call. The full comparison behind this ordering is in [compaction-methods.md](../research/compaction-methods.md).
+- **Reminders (SelfCompact).** After each tool-call step, the token meter measures the projected context. A reminder is due at `reminder_start_tokens` (default 350,000), then at each multiple of `reminder_step_tokens` (default 50,000). `tokens < soft_until_tokens` (default 500,000) uses the soft template; `tokens >= soft_until_tokens` uses the hard-push template. Reminder thresholds are absolute token counts, configurable per agent and per model, and validated against the model's effective input budget. The reminder is log-only (`compaction/reminder`) and injected into the next request's projection; it is not stored as a user message.
+- **Model-driven per-block compaction.** In its next program the model may call `context.compact({ blocks: [...] })`. Each entry selects a named block and booleans: `drop_tool_results`, `drop_images`, `remove_block`; `summary` is required if and only if `remove_block` is true. Host validation and effects are in SelfCompact below. The model may also call this tool without a reminder.
+- **Complete compaction (last resort).** At `complete_compact_tokens` (user-set; default derived from the model window as `min(floor(W * threshold_ratio), W - O - B)`), or on `/compact` / GUI "Compact now", or after a context-overflow error, the host runs complete compaction without waiting for the model: it summarizes the oldest eligible balanced span with the configured summarizer (default current model), keeping the retained tail, using the fixed summary template; it retries once on truncation and fails with a typed error rather than truncating silently. Overflow recovery allows one compaction and retry. Complete compaction may run cheap pruning/offload first.
+- **Cheap-first cascade.** For complete compaction and oversized outputs, stages run in order: cache-disciplined request shape → tool-result clearing/pruning → offload → image offload → optional archive tier → optional progressive section summaries → summary. Per-block drop actions are the model's cheap path; complete compaction is the host's backstop.
 - **Cache discipline.** Keep a stable prefix, append-only history, and volatile content at the end. Mask tools instead of removing them from the tool list. Before a cache-invalidating edit, require a minimum number of tokens freed (a `clear_at_least`-style check) so the edit is worth the cache write; a summary call reuses the warm prefix.
 - **Tool-result clearing.** Above a configurable threshold, clear the oldest tool results, keep the last N tool uses (default 3), exclude configured tools (memory, read), optionally clear tool inputs, and never clear a running async call. Record a `compaction/prune` event with shadowed seqs; originals stay in the log.
 - **Offload and pruning.** Oversized tool results are pruned to head + marker + tail (defaults 8192/4096/1024 chars), huge outputs are written to a readable file with a preview and path (the agent can read the file back), and old images are offloaded to a placeholder naming the attachment path. Pruning events shadow only the affected items and keep originals in the log. Offloads are logged and restorable or explicitly marked permanent.
@@ -167,27 +160,63 @@ Defaults: `threshold_ratio = 0.8`, `retain_ratio = 0.16`, `headroom_tokens = 819
 - **Summary template.** Fallback summaries use fixed sections: Goal; Constraints & Preferences; Progress (Done / In Progress / Blocked); Outstanding Work with recovery pointers for subagents, background jobs, and goals; Key Decisions; Next Steps; Critical Context. A short Codex-style handoff variant (progress and decisions; constraints/preferences; next steps; critical references) is allowed for short compactions. Preserve exact paths, commands, errors, identifiers, numbers, and user corrections. Do not inject the summarizer's analysis scratchpad; only the final summary enters history. A summary must shrink its source and fit the remaining budget. On an output-cap truncation, retry once with a shorter instruction; mark a twice-capped summary with a truncation disclosure.
 - **Measurement anchors.** Prefer provider-reported usage for an identical request envelope; fall back to heuristics and show uncertainty (CJK and JSON schemas are under-priced by simple character ratios). Replacing history invalidates the cached suffix, so smaller context is not automatically cheaper; prefer head-anchored replacement and warm-prefix summarizer calls.
 
-### SelfCompact (rubric-gated compaction)
+### SelfCompact (per-block compaction and reminders)
 
-SelfCompact ([arXiv:2606.23525](https://arxiv.org/abs/2606.23525)) hands the timing decision to the model: at probe intervals the host appends a short rubric to the current context, the same model answers `compress` or `continue` with verbatim evidence, and only a `compress` verdict triggers a summarizer call whose output replaces the old trajectory. Harutal implements it as follows (source: [selfcompact-decision-graph.puml](selfcompact-decision-graph.puml); rendered: [selfcompact-decision-graph.svg](selfcompact-decision-graph.svg)):
+SelfCompact is the model-driven path. Instead of summarizing the whole conversation, the model acts on named blocks. A **named block** is the complete assistant message produced by one top-level `run_code` call plus all of its tool results and attachments; the block id comes from the call description `[block: <ids>] <goal>`.
 
-![SelfCompact decision graph](selfcompact-decision-graph.svg)
+#### Block action schema
 
-1. **Probe points.** At the end of each `run_code` step (after tool results are appended), the host checks `steps_since_probe >= probe_interval_steps` (default 8) or `pressure >= probe_ratio` (default 0.5 of the window). The hard `trigger` (0.8) and context-overflow recovery are independent backstops.
-2. **Probe call.** The host makes a separate call to the same model on the same projected prefix with tools disabled and a strict JSON schema output: `{ "c1": bool, "c2": bool, "c3": bool, "n1": bool, "evidence": {...} }`. The rubric prompt is appended as the last user message and is not stored in the projected history; a log-only `compaction/probe` event records the verdict, evidence, model, and usage.
-3. **Rubric (coding-agent adaptation).**
-   - **C1 CLOSED-UNIT:** the latest step is a closed unit — the program finished and its tool results are visible, not mid-edit or mid-investigation.
-   - **C2 SUMMARIZABLE:** 3–5 cite-able facts carry the state (paths, decisions, errors, next step). Answer N when the value is dispersed across many small steps and a summary would lose it.
-   - **C3 PROGRESS:** a new concrete fact, decision, or file change appeared since the last compaction.
-   - **N1 STUCK:** the last K steps added no new progress (repeated failures or retries). If yes, do not compact to mask it; change approach.
-   - Every Y requires a verbatim quote from the trajectory; missing evidence counts as N. Fire iff `C1 ∧ C2 ∧ C3 ∧ ¬N1`.
-4. **Summarize and commit.** On fire, the host appends the summarizer prompt to the same prefix (warm cache) and calls the same model (or the configured summarizer model), tools disabled, with `max_summary_tokens`. The summary is validated by the same host rules as `context.compact` (contiguous span, protected items, balanced pairs, non-empty, shrinks source, fits budget), then `compaction/start`, `compaction/summary`, and `compaction/end` are appended and the projection shows `<compacted-summary>` over the shadowed span. The next step resumes from system prompt + summary + retained tail. On truncation, retry once with a shorter instruction; on failure use the fallback summarizer or end the turn with a typed error.
-5. **Continue.** On `continue` (or an invalid or evidence-free verdict) the probe is discarded, history is unchanged, and the agent proceeds. The next probe point is the next interval or the hard backstop.
-6. **Backstop.** If pressure reaches `trigger` or a context-overflow error occurs, the cheap-first cascade runs (tool-result clearing, offload, prune, image offload); if pressure remains, the deterministic fallback summarizer runs regardless of the rubric, followed by one overflow retry.
-7. **Model-initiated path.** The model may still call `context.compact({ summary, shadow })` at any step; the pressure reminder includes the same rubric and compact index. Both paths share host validation and the same events.
-8. **Settings.** `selfcompact_enabled`, `probe_interval_steps`, `probe_ratio`, `rubric_prompt`, `summarizer_prompt`, `max_summary_tokens`, `summarizer_model`, plus the existing compaction settings. All are schema-defined, GUI-editable, and provenance-tagged.
+```json
+context.compact({
+  blocks: [
+    {
+      "id": "b12",
+      "drop_tool_results": true,
+      "drop_images": false,
+      "remove_block": false,
+      "summary": null
+    },
+    {
+      "id": "b07",
+      "drop_tool_results": false,
+      "drop_images": true,
+      "remove_block": true,
+      "summary": "..."
+    }
+  ]
+})
+```
 
-Differences from the paper: Harutal answers the probe with a structured JSON call rather than a `<summarize>` stop token because code mode only exposes `run_code`; history is never rewritten, only shadowed in the append-only log; a host backstop and deterministic fallback remain for safety and overflow recovery.
+- `id`: a named block in the current projection. Unknown ids, protected blocks (system prompt, active user message, in-flight/current block), and non-block seqs are rejected.
+- `drop_tool_results`: boolean. Replace every tool result in the block with a placeholder naming the block id, original seq, and tool call id; the tool call message stays so pairs remain balanced.
+- `drop_images`: boolean. Replace every image part in the block with a placeholder naming the attachment id and path.
+- `remove_block`: boolean. Replace the whole block with `summary`: a compaction summary anchored at the block's first seq; all block seqs are shadowed.
+- `summary`: required non-empty string if and only if `remove_block` is true; forbidden otherwise. It must fit `max_summary_tokens` and the remaining budget; by default it must also be smaller than the block it replaces.
+- At least one boolean must be true. `remove_block: true` combined with `drop_tool_results` or `drop_images` is rejected as ambiguous. A drop flag on a block with nothing to drop is reported as a no-op.
+- Multiple blocks are validated and applied atomically. Originals stay in the append-only log; placeholders and summaries are projection replacements. The host appends one bracketed transaction (`compaction/start { trigger: "model_blocks" }` → per-block `compaction/prune` for drops or `compaction/summary` for removals → `compaction/end`); each event carries `block_id` and the shadowed seqs.
+
+#### Reminder behavior
+
+- Check at each tool-call boundary after results are appended. Token occupancy is the projected context size; it is not reset by tool calls.
+- First reminder at `reminder_start_tokens` (default 350,000), then every `reminder_step_tokens` (default 50,000). If a single step jumps across several boundaries, emit one reminder at the current occupancy and schedule the next boundary above it.
+- Message class by current occupancy: **soft** while `tokens < soft_until_tokens` (default 500,000); **hard push** from `soft_until_tokens` onward. Templates are configurable and include current tokens, the next reminder point, the complete-compact threshold, and a block index (id, token estimate, tool-result count, image count).
+- Soft reminder: advisory; it lists the per-block options. Hard push: an explicit instruction to compact at least one block now and names the complete-compact threshold that will fire if ignored. The host does not block a turn for ignoring a hard push; it keeps reminding and complete compaction at the threshold is the enforcement.
+- After any successful block compaction, recompute tokens. If below `reminder_start_tokens`, reset the schedule; otherwise schedule the next 50k boundary above the new occupancy.
+- The reminder is a log-only `compaction/reminder` event plus an injected runtime message in the next request projection; it never becomes a user message.
+
+#### Complete compaction vs per-block compaction
+
+| | Per-block (SelfCompact) | Complete compaction |
+|---|---|---|
+| Trigger | Reminder or model calls `context.compact` | `complete_compact_tokens`, `/compact`, GUI "Compact now", overflow |
+| Who acts | Model chooses blocks and options | Host summarizer over the oldest eligible span |
+| Summary | Only for `remove_block`, written by the model | Fixed template, written by the summarizer model |
+| Granularity | Named block; tool results/images can be dropped without a summary | Oldest balanced span; retained tail kept verbatim |
+| Result | Cheap cleanup or block replacement | Backstop that guarantees room under the threshold |
+
+#### Settings
+
+`selfcompact_enabled`, `reminder_start_tokens`, `reminder_step_tokens`, `soft_until_tokens`, `reminder_soft_template`, `reminder_hard_template`, `complete_compact_tokens` (0 = derive from the model window), `threshold_ratio`, `retain_ratio`, `headroom_tokens`, `max_summary_tokens`, `summarizer_provider`, `summarizer_model`, plus the prune/offload settings. All are schema-defined, GUI-editable, and provenance-tagged. Per-model overrides are supported; if `reminder_start_tokens` is at or above the model's effective input budget, the host warns and either clamps it or falls back to the derived complete-compact threshold.
 
 ### Invariants
 

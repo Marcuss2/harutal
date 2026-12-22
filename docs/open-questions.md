@@ -26,7 +26,11 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 18 | Tool-result clearing defaults: keep last N, minimum freed tokens, excluded tools? | **Keep last 3 tool uses, clear at least 5K tokens, exclude memory/read tools** | Clears the dominant bloat without touching retrieval or memory results. |
 | 19 | Handoff / new-thread action in v1? | **After the core loop** | Clean task-boundary UX (Amp/Cline pattern), but a new session flow. |
 | 20 | Background memory consolidation ("dreaming") and cross-session memory? | **Defer; separate store, opt-in** | Complementary to compaction; needs memory design and privacy rules. |
-| 21 | SelfCompact probe defaults: probe every N steps, at what soft pressure, and with which rubric? | **Probe every 8 completed steps or at 0.5 window pressure; four-gate rubric; backstop at 0.8** | Controls extra probe calls vs. compaction timing; tune with evals. |
+| 21 | Reminder thresholds for small-window models: absolute 350k/500k defaults with per-model overrides, or automatic ratio fallback? | **Absolute defaults + per-model overrides; warn/clamp when the window is smaller** | 350k/500k only works on large windows; smaller models need effective values or ratio fallback. |
+| 22 | Hard push: message-only or enforced block action? | **Message + complete-compact threshold; optional strict mode later** | Enforcing a turn failure on model non-compliance is brittle; threshold backstop is deterministic. |
+| 23 | Drop placeholder: marker + original reference only, or keep head/tail preview? | **Marker + original reference; optional head/tail setting** | Model should know what was dropped and be able to recover it from the log. |
+| 24 | Complete-compact threshold default: derived from the model window, or fixed absolute? | **Derived default (`min(0.8W, W-O-B)`), absolute user override** | Works across window sizes; user can pin an exact token threshold. |
+| 25 | Reminder measurement point: projected context size at each tool-call boundary, or tokens since the last tool call? | **Projected context size at the tool-call boundary (not reset by tool calls)** | "350k after the last tool call" is ambiguous; in code mode nearly every step has a tool call. |
 
 ## Deferred research / later decisions
 

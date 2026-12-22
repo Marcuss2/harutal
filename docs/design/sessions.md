@@ -98,10 +98,10 @@ A top-level `run_code` call is a `tool/call` whose program emits nested `tool/ca
 
 | Type | Data |
 |---|---|
-| `compaction/reminder` | `{ pressure, estimated_tokens, context_window, threshold, message, index: [{ seq, role, summary, protected? }] }` |
-| `compaction/start` | `{ compaction_id, trigger: "auto" \| "model" \| "manual" \| "overflow", model? }` |
-| `compaction/summary` | `{ compaction_id, anchor_seq, shadowed_seqs: [u64], content: ContentBlock[], model?, usage?, tokens_freed?, truncated? }` |
-| `compaction/prune` | `{ compaction_id, target_seq, replacement: ContentBlock[], reason: "tool-output" \| "image" \| "manual" }` |
+| `compaction/reminder` | `{ kind: "soft" \| "hard", estimated_tokens, context_window, next_reminder_tokens, complete_compact_tokens, message, index: [{ block_id, seqs, tokens, tool_results, images, protected? }] }` |
+| `compaction/start` | `{ compaction_id, trigger: "model_blocks" \| "threshold" \| "manual" \| "overflow", model? }` |
+| `compaction/summary` | `{ compaction_id, block_id?, kind: "block" \| "complete", anchor_seq, shadowed_seqs: [u64], content: ContentBlock[], model?, usage?, tokens_freed?, truncated? }` |
+| `compaction/prune` | `{ compaction_id, block_id?, target_seq, replacement: ContentBlock[], reason: "tool-results-dropped" \| "images-dropped" \| "tool-output" \| "image" \| "manual" }` |
 | `compaction/end` | `{ compaction_id, status: "ok" \| "failed" \| "cancelled", tokens_freed?, error? }` |
 
 ### Team
@@ -143,11 +143,11 @@ A rebuildable SQLite FTS5 database indexes message text, tool results, and summa
 
 ## Compaction semantics
 
-- **Trigger.** Before a request, the token meter compares estimated input tokens against the model's context window and output reservation. Above `threshold_ratio`, the host appends `compaction/reminder` and gives the model a chance to compact.
-- **Model-driven.** The model calls `context.compact` from code mode with a summary and a selection of model-visible items to shadow. The host validates that the selection is a contiguous span of the current projection, that required items (system prompt, active user request) are retained, and that the summary fits the budget. It appends `compaction/start`, `compaction/summary`, `compaction/end`.
-- **Fallback.** If pressure remains above threshold and the model does not compact, a designated summarization model (or the current model) produces a summary of the oldest eligible span. If summarization fails, the turn fails with a clear error rather than silently truncating.
-- **Pruning.** Oversized tool results are replaced in the projection with head + marker + tail; originals remain in the log. Images may be offloaded to placeholders when the model's image budget is exceeded.
-- **Retention.** The most recent span (configured by ratio or tokens) is always retained verbatim. The active user message and system prompt are never shadowed.
+- **Reminders.** After each tool-call step, the host compares estimated projected tokens with the reminder schedule: first at `reminder_start_tokens` (default 350,000), then every `reminder_step_tokens` (default 50,000). Below `soft_until_tokens` (default 500,000) the reminder is soft; at or above it the reminder is a hard push. A reminder is a log-only `compaction/reminder` event plus an injected runtime message in the next request; it is never stored as a user message.
+- **Model-driven per-block compaction.** The model calls `context.compact({ blocks: [...] })` from code mode. Each block entry sets booleans `drop_tool_results`, `drop_images`, `remove_block`; `summary` is required if and only if `remove_block` is true. The host validates block membership, protected blocks (system prompt, active user message, in-flight block), boolean combinations, summary size/shrink, and applies the batch atomically. Drops produce placeholder replacements; `remove_block` produces a block summary. It appends one bracketed transaction (`compaction/start` with trigger `model_blocks`, per-block `compaction/prune` or `compaction/summary`, `compaction/end`).
+- **Complete compaction (last resort).** At `complete_compact_tokens` (user-set; default derived from the model window), on `/compact` or GUI "Compact now", or after a context-overflow error, the host summarizes the oldest eligible span with a designated summarization model (or the current model), keeping the retained tail, and appends `compaction/start` (trigger `threshold`/`manual`/`overflow`), `compaction/summary`, `compaction/end`. If summarization fails, the turn fails with a clear error rather than silently truncating.
+- **Pruning.** Oversized tool results are replaced in the projection with head + marker + tail; originals remain in the log. Images may be offloaded to placeholders when the model's image budget is exceeded. Per-block drops replace tool results or images with placeholders naming the original seq/attachment; originals remain in the log.
+- **Retention.** Complete compaction keeps the most recent span (configured by ratio or tokens) verbatim. The active user message, system prompt, and in-flight block are never shadowed; per-block actions may target older completed blocks.
 - **Bracketing.** `compaction/start` and `compaction/end` bracket every operation. A crash between them leaves an unmatched start; on recovery the operation is treated as failed and the log remains readable.
 
 Exact trigger thresholds and the compaction tool schema are in [agent-runtime.md](agent-runtime.md).

@@ -59,7 +59,7 @@ Sections:
 6. **Skills** — discovered skills (name, description, root, scope, invocation policy), validation warnings, enable/disable, "reload", and a pending-review queue for agent-authored skills with diff and approve/reject.
 7. **Runtime** — language (Python/JavaScript), per-call vs persistent, timeouts, memory/output/tool-call limits, parallel calls.
 8. **Permissions & sandbox** — default mode, network policy, shell/MCP approval rules, command allowlist, workspace trust list, standing grants (revocable), sandbox diagnostics ("available", "partial", "unavailable" with reason).
-9. **Compaction** — auto, thresholds, retention, headroom, agent-driven toggle, pruner limits, summarizer model, "Compact now".
+9. **Compaction** — auto, reminder start/step, soft-until and hard-push thresholds and templates, complete-compact threshold, retention, headroom, agent-driven toggle, per-block action defaults, pruner limits, summarizer model, "Compact now" (complete compaction).
 10. **Web search** — optional provider and credential.
 11. **Appearance** — theme, density, font size, reasoning visibility, code font.
 12. **Data** — home path, session storage, export/import, clear cache, rebuild search index, backups, open logs.

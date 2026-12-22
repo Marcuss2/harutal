@@ -207,7 +207,7 @@ The exact names may be refined in the tool spec, but the initial surface is:
 | `skills` | `list`, `load`, `validate`, `create` |
 | `agents` | `spawn`, `list`, `message`, `wait`, `interrupt`, `rlm` |
 | `tasks` | `create`, `list`, `get`, `claim`, `complete`, `release`, `reopen`, `reassign` |
-| `context` | `stats`, `compact` |
+| `context` | `stats`, `compact` (per-block actions; complete compaction is host/user-triggered) |
 | `ui` | `ask_user`, `present` |
 | `mcp` | dynamic server/tool namespace |
 
