@@ -22,6 +22,11 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 14 | License review: is bundling `python-build-standalone` (MPL-2.0) acceptable, or should CPython be user-provided / PSF-2.0 built? | **User-provided or PSF-2.0 build first** | MPL-2.0 file-level copyleft needs review against MITNC-1.0 distribution plans. |
 | 15 | Protocol policy: `auto` prefers Responses when supported; stateless only (`store:false`, no `previous_response_id`) in v1? | **Yes** | Responses is recommended for new work and required for some models; stateless keeps Harutal in control of history, privacy, and compaction. |
 | 16 | LLM wire layer: adopt `rig-core` 0.47.x behind `harutal-llm`, or publish our own wire crate? | **Adopt `rig-core` 0.47.x behind `harutal-llm`; own crate is the contingency** | rig covers Responses/Chat, caller-built input, opaque replay, lenient streaming, errors, and a model catalog; caveats: MSRV 1.97.1, all providers compiled incl. Anthropic (rig#2237), fast 0.x churn. |
+| 17 | Provider-native compaction (OpenAI Responses `context_management` / `/responses/compact`): opt-in default off, or on when supported? | **Off in v1; per-provider/agent opt-in** | The compaction item is opaque and provider-specific; local compaction stays auditable and portable. |
+| 18 | Compaction cascade: add an archive/snip tier and progressive section summaries before full summarization? | **Archive tier yes; progressive sections behind a setting** | Cheaper than summarizing and reduces cliff-edge loss; adds settings and events. |
+| 19 | Tool-result clearing defaults: keep last N, minimum freed tokens, excluded tools? | **Keep last 3 tool uses, clear at least 5K tokens, exclude memory/read tools** | Clears the dominant bloat without touching retrieval or memory results. |
+| 20 | Handoff / new-thread action in v1? | **After the core loop** | Clean task-boundary UX (Amp/Cline pattern), but a new session flow. |
+| 21 | Background memory consolidation ("dreaming") and cross-session memory? | **Defer; separate store, opt-in** | Complementary to compaction; needs memory design and privacy rules. |
 
 ## Deferred research / later decisions
 
@@ -43,6 +48,6 @@ These are the decisions that still need the user (or a later eval). Proposed def
 - **GUI:** binary/RSS budgets, Linux AT-SPI coverage, GPUI switch trigger, terminal/diff/PDF components.
 - **Model probing:** opt-in active capability tests; when to run them; cache identity.
 - **Opaque provider items:** retention/export/redaction rules for encrypted reasoning, compaction items, and `reasoning_content`; how long to keep invalidated items after a model-family switch.
-- **Provider-side state/compaction:** whether `store:true`/`previous_response_id`/Conversations or `/responses/compact` should ever be offered as an opt-in, given retention and portability tradeoffs.
+- **Provider-side state:** whether `store:true`/`previous_response_id`/Conversations should ever be offered, given retention and portability tradeoffs; provider-native compaction is covered by #17.
 - **Provider OAuth/device flows** beyond API keys, if a gateway requires them.
 - **rig-core lifecycle:** exact-version upgrade cadence, binary-level exclusion of rig's non-OpenAI providers (rig#2237), and the trigger for publishing Harutal's own wire crate (ADR 0010).

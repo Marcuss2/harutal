@@ -202,6 +202,8 @@ The Infinite Context plugin (formerly Block PTC) is an agent-driven compaction i
 
 ### 3.5 Compaction comparison
 
+For a broader survey of production harnesses, provider APIs, academic methods, memory consolidation, and token/KV compression, see [compaction-methods.md](compaction-methods.md).
+
 | Aspect | DSH compaction-basic | DSH + pruner/image offload | Prime Agent | SelfCompact | Infinite Context (DSH plugin) | Harutal design (proposed) |
 |---|---|---|---|---|---|---|
 | **Trigger** | Pressure at pre-step/request; overflow; model switch; `/compact` | Pruner/offload only after a trigger qualifies | Auto threshold (95%, reserve 16384, keep 20000); overflow; empty-reply; `compact.run` | Periodic probe rubric; model chooses compress/continue | Model chooses when; no threshold required | Reminder at pressure (0.8 ratio); model tool; deterministic fallback; overflow |

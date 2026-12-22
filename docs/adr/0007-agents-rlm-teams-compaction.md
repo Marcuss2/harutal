@@ -39,6 +39,8 @@ Harutal must support named agents (model + prompt + policy), RLM-like recursive 
 - Defaults: `threshold_ratio = 0.8`, `retain_ratio = 0.16`, `headroom_tokens = 8192`, prune 8192/4096/1024 chars, image offload on. Per-model overrides are supported.
 - Provider usage anchors are preferred over heuristics for identical envelopes; uncertainty is shown. Replacing history invalidates the cached suffix, so compaction is not assumed to reduce cost.
 
+**Update (2026-12-22):** A broader survey of modern compaction methods ([compaction-methods.md](../research/compaction-methods.md)) confirms the pipeline above and adds these decisions: (1) the pipeline is a cheap-first cascade — cache-disciplined request shape, tool-result clearing (keep last N, minimum freed tokens, excluded tools), recoverable offload to files, head/tail pruning, image offload, optional archive/snip tier with retrieval marker, optional progressive section summaries, rubric-driven model compaction, deterministic fallback, one reactive overflow retry; (2) compaction is recoverable by default: offloaded payloads keep a path, summaries carry retrieval pointers, and a redacted transcript export is searchable; (3) provider-native compaction (OpenAI Responses `context_management` compaction items or standalone compact window) is an opt-in per-provider/agent capability, treated as opaque provider items with origin tags and never the sole strategy; (4) a user-triggered Handoff creates a new session draft from goal-relevant context; (5) background memory consolidation (dreaming) is deferred; (6) a compaction eval suite gates default changes. Defaults remain as stated until eval data exists.
+
 ## Consequences
 
 - RLM is a real context-as-variable scaffold, not just a sub-LLM call; it requires a persistent runtime.
@@ -66,3 +68,4 @@ Harutal must support named agents (model + prompt + policy), RLM-like recursive 
 - [SelfCompact](https://arxiv.org/abs/2606.23525) — accessed 2026-12-21
 - [Infinite Context](https://github.com/mengwEX/infinite-context) — accessed 2026-12-21
 - [RLM/teams/compaction research](../research/rlm-teams-compaction.md)
+- [Modern compaction methods survey](../research/compaction-methods.md) — accessed 2026-12-22

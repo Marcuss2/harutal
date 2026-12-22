@@ -1,6 +1,6 @@
 # Research index
 
-Each note is source-cited, dated 2026-12-21, and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
+Each note is source-cited, dated 2026-12-21 (compaction methods: 2026-12-22), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
 
 | Note | Question | Decision |
 |---|---|---|
@@ -13,6 +13,7 @@ Each note is source-cited, dated 2026-12-21, and ends with open questions. Prima
 | [model-discovery-capabilities-settings.md](model-discovery-capabilities-settings.md) | How should models be discovered and every capability overridden? | [ADR 0004](../adr/0004-openai-wire-protocol.md), [ADR 0005](../adr/0005-config-and-home-layout.md) |
 | [security-sandboxing.md](security-sandboxing.md) | What is the threat model, permission model, and sandbox design? | [ADR 0008](../adr/0008-security-and-sandboxing.md) |
 | [rig-evaluation.md](rig-evaluation.md) | Is `rig-core` sufficient as the LLM wire layer, or should we publish our own? | [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md) |
+| [compaction-methods.md](compaction-methods.md) | What modern compaction methods exist and how do they compare? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
 
 ## Additional research points
 
