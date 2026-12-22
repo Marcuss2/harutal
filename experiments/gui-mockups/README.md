@@ -74,7 +74,7 @@ Production recommendation (framework-independent): put themes in `~/.harutal/the
 
 ## Component scope — v1 vs later
 
-Terminal is dropped permanently. "Everything else eventually" breaks down as follows (recommended scope; primary-framework choice is still pending):
+Terminal is dropped permanently. "Everything else eventually" breaks down as follows for the accepted egui/eframe stack:
 
 ### v1
 
@@ -97,11 +97,11 @@ Terminal is dropped permanently. "Everything else eventually" breaks down as fol
 - Rich board interactions (drag/drop, advanced lease/scheduling UI) and richer trajectory visualizations.
 - Plugin/extension UI, onboarding/tour, localization UI, advanced motion polish, remote sessions.
 
-## Decision needed
+## Outcome
 
-**Primary GUI framework:** choose egui/eframe or GPUI. The evidence favors **egui/eframe** for v1 if footprint, raw speed, fast headless testing and lower dependency risk dominate: 88.4 vs 114.0 MiB RSS, 21.9 vs 65.9 MiB binary, much lower raw frame cost, comparable visual fidelity. Choose **GPUI + gpui-component** if the stronger native text/editor stack and first-class accessibility from Zed's ecosystem are worth the larger binary/memory, pre-1.0 API churn and fewer per-component theming knobs. A fallback second framework adds little unless a concrete stop condition is agreed.
+**Decided 2026-12-22:** **egui/eframe 0.38.x** is the single primary GUI framework; **egui-wgpu/wgpu** is the renderer; performance budgets are deferred to implementation. [ADR 0002](../../docs/adr/0002-gui-framework.md) is Accepted. The component scope above is folded into [docs/design/gui.md](../../docs/design/gui.md#component-scope). GPUI is documented contingency only and is not maintained as a parallel UI. Android is technically supported by eframe (winit Android backend) but is outside v1's desktop scope and would need its own mobile/runtime design.
 
-Once chosen, [ADR 0002](../../docs/adr/0002-gui-framework.md) can be accepted/superseded and the component scope above folded into the GUI spec/roadmap. The mockups are prototype visual evidence, not production UI code; both crates are standalone and do not touch the root workspace.
+The mockups are prototype visual evidence, not production UI code; both crates are standalone and do not touch the root workspace.
 
 ## Reproduce
 

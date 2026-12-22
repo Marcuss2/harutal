@@ -14,7 +14,7 @@ The GUI is a native desktop window. It renders projections of app state and sess
 │ Sessions      │  assistant message (Markdown, reasoning)     │ Changes       │
 │ Search        │  run_code card (code, logs, nested calls)    │ Agent tree    │
 │               │  approval card (when needed)                 │ Task board    │
-│               │  compaction marker                           │ Terminal      │
+│               │  compaction marker                           │ Memory        │
 │               │                                              │ Preview       │
 │               ├──────────────────────────────────────────────┤               │
 │               │ Composer: text, attachments, send/stop       │               │
@@ -23,7 +23,7 @@ The GUI is a native desktop window. It renders projections of app state and sess
 
 - **Left sidebar:** workspace switcher, new session, session list with title/workspace/updated/status, search, settings entry.
 - **Center:** virtualized conversation timeline and composer. Streaming text, reasoning (collapsible), code blocks, tool/program cards, diffs, errors, compaction markers, and approval cards appear in chronological order.
-- **Right inspector:** tabs or stacked panels for files, changes/diff, agent tree, task board, memory, terminal, and preview (Markdown, image, video, PDF, file metadata). Panels are collapsible; the layout persists in `state/gui.toml`.
+- **Right inspector:** tabs or stacked panels for files, changes/diff, agent tree, task board, memory, and preview (Markdown, image, video, PDF, file metadata). Panels are collapsible; the layout persists in `state/gui.toml`.
 - **Top bar:** workspace path, active agent, model, reasoning effort, permission mode, context pressure indicator, and a global stop button.
 
 ## Conversation timeline
@@ -135,6 +135,31 @@ Settings changes apply live where marked; restart-required fields show a banner.
 - **MCP errors:** server card shows last error, reconnect status, and logs.
 - **Crash recovery:** interrupted sessions are marked; user can inspect the valid prefix or export it.
 
-## Framework requirements (for ADR 0002)
+## Component scope
 
-The selected framework must support: native rendering without a web engine; Linux/macOS/Windows; custom widgets for a virtualized timeline and code editor; Unicode/IME text input; image/video display; theming; keyboard shortcuts; accessible labels; async integration with a Rust backend; and a test strategy. It must not require a web server or embedded browser.
+The terminal is permanently dropped. The rest is split between v1 and later work:
+
+### v1
+
+- App shell: native resizable three-pane window, top bar, sidebar, right inspector; keyboard shortcuts and command palette.
+- Sidebar: workspaces, sessions, new session, search, recents.
+- Transcript: virtualized timeline; streaming Markdown (headings, paragraphs, lists, GFM tables, inline code, bold); syntax-highlighted code blocks; collapsible reasoning; user/assistant messages, timestamps, status line, errors.
+- Composer: multiline input, send/stop/queue, attachments, agent/model/reasoning/permission selectors, context meter, runtime/language indicator.
+- Agent/tool UI: `run_code` program cards, tool cards, approval cards (allow once/session/always, deny), notifications.
+- Agent features UI: agent tree, task board, compaction markers with trajectory/shadowed-event view, skill suggestion widget and pending queue, memory browser.
+- Inspector: files tree, file viewer (Markdown/code/text), image preview, read-only diff view.
+- Settings: generated from config schema with provenance, reset-to-default, and restart badges for every setting.
+- Themes: built-in DSH dark and WAGECAGE.WTF dark/light; configurable design-language tokens; external theme files loaded at runtime with schema validation and a GUI selector/editor.
+- Usage: token/cost/tree rollups, stop reasons, basic export.
+
+### Later (post-v1)
+
+- Dockable/tabbed multi-panel layouts, layout presets, multi-window.
+- Editable code/IDE editor (LSP, tree-sitter, inline diff editing).
+- PDF preview (native pdfium dependency), audio/video playback, image/video generation outputs.
+- Rich task-board interactions (drag/drop, advanced lease/scheduling UI) and richer trajectory visualizations.
+- Plugin/extension UI, onboarding/tour, localization UI, advanced motion polish, remote sessions.
+
+## Framework requirements (ADR 0002)
+
+The selected stack is **egui / eframe 0.38.x** with **egui-wgpu / wgpu** (ADR 0002), without a web engine. Performance budgets are deferred to implementation and will be set from measured feature slices. The framework supports custom widgets for a virtualized timeline and code editor, Unicode/IME text input, image display, theming, keyboard shortcuts, accessible labels, async integration with the Rust backend, and headless tests; video/PDF remain later components.

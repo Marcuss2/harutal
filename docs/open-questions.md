@@ -6,7 +6,7 @@ These are the decisions that still need the user (or a later eval). Proposed def
 
 | # | Question | Recommended | Why it matters |
 |---|---|---|---|
-| 1 | GUI framework: egui/eframe 0.38 or GPUI 0.3? | **egui** with GPUI as fallback | egui has the lowest risk, AccessKit, IME/CJK work, and headless tests; GPUI has better native text/editor polish but is pre-1.0. |
+| 1 | **Resolved 2026-12-22:** GUI framework — egui/eframe 0.38.x as single primary ([ADR 0002](adr/0002-gui-framework.md); [mockup receipts](../experiments/gui-mockups/README.md)); GPUI not maintained as a parallel fallback | **Decided: egui/eframe 0.38.x** | Lower footprint, far lower raw render cost, comparable visual fidelity and fast headless tests; GPUI is contingency only if a hard gate fails. |
 | 2 | Code-mode language/runtime: Python/Monty default, CPython fallback, QuickJS optional? | **Yes** | Monty is fast and a language-level sandbox; CPython covers full stdlib/packages; JS is optional. |
 | 3 | Should the code runtime be persistent per agent or fresh per call? | **Persistent per agent** (idle-evicted), fresh per call as an option | Persistent enables context-as-variable RLM; fresh is the safest for one-shot untrusted work. |
 | 4 | Support trust-gated project `.harutal/` (config, agents, MCP, skills) or only user `~/.harutal` + project `.agents/skills`? | **Trust-gated project `.harutal/`** | Team-shareable agents/MCP; never loads from a cloned repo until trusted. |
@@ -58,7 +58,7 @@ These are the decisions that still need the user (or a later eval). Proposed def
 - **Agent/team semantics:** child sandbox inheritance (recommend inherit/narrow), task lease TTL, wake-on-assignment opt-in.
 - **Continual harness:** persistent goals, schedules, heartbeats, memory, rollback — future research; not v1.
 - **Extension model:** plugin API vs. MCP/skills/agents only; A2A export/interop.
-- **GUI:** binary/RSS budgets, Linux AT-SPI coverage, GPUI switch trigger, terminal/diff/PDF components.
+- **GUI:** binary/RSS budgets, Linux AT-SPI coverage, GPUI contingency trigger, diff/PDF components.
 - **Model probing:** opt-in active capability tests; when to run them; cache identity.
 - **Opaque provider items:** retention/export/redaction rules for encrypted reasoning, compaction items, and `reasoning_content`; how long to keep invalidated items after a model-family switch.
 - **Provider-side state:** whether `store:true`/`previous_response_id`/Conversations should ever be offered, given retention and portability tradeoffs. Provider-side compaction is out of scope.

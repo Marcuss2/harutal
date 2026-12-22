@@ -174,13 +174,13 @@ See [design/agent-runtime.md](design/agent-runtime.md).
 
 The GUI is a projection of session and app state. It sends commands and renders events; it holds no authority over policy or session history.
 
-- **Main window.** Workspace/session sidebar, conversation timeline, composer, right inspector (files, previews, changes, agent tree, task board, terminal).
+- **Main window.** Workspace/session sidebar, conversation timeline, composer, right inspector (files, previews, changes, agent tree, task board, memory).
 - **Settings.** Generated from the config schema: providers and credentials, models and capability overrides, agents, MCP servers, skills, runtime, permissions, compaction, appearance, data. Every value shows its provenance and can be reset.
 - **Approvals.** A modal card shows the tool, program, arguments, path/command, sandbox mode, and risk; choices are allow once, allow for session, always, or deny. A denied call returns a binding error.
 - **Streaming.** Virtualized timeline; incremental Markdown and syntax highlighting; in-flight reasoning and program output.
 - **Accessibility and i18n.** Keyboard-first navigation, screen-reader labels where the framework supports them, IME/CJK input, high-DPI, and theme tokens.
 
-[ADR 0002](adr/0002-gui-framework.md) selects the framework (proposed). The view-model boundary is framework-independent so the UI can be replaced without moving domain logic.
+[ADR 0002](adr/0002-gui-framework.md) selects **egui / eframe 0.38.x** with **egui-wgpu / wgpu** (accepted). The view-model boundary is framework-independent so the UI can be replaced without moving domain logic.
 
 See [design/gui.md](design/gui.md).
 
