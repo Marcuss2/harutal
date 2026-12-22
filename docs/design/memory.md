@@ -21,6 +21,7 @@ Harutal ships a built-in, local-first memory server. It lets the model persist d
   - `projects`: project id to canonical root hash; `shared_scopes` and `shared_memberships` with read/write permission and revocation.
 - **No embeddings in v1.** FTS5 is sufficient for short curated entries. Semantic retrieval is deferred and, if added, must be opt-in because embeddings either call a provider or need a local model.
 - **Rust crates:** `rusqlite` with the bundled SQLite build (FTS5 included); optional `sqlite-vec` only after v1; UUIDv7 and time for ids/timestamps. All are in [deny.toml](../../deny.toml)'s allow list.
+- **Pure-Rust alternative (evaluated 2026-12-22):** Turso Database (formerly Limbo, `turso 0.8.4`, MIT) is the closest pure-Rust SQLite-compatible engine, but it is pre-1.0 and its FTS index method is experimental (`index_method`), uses Tantivy rather than FTS5, has no `snippet()`, needs manual `OPTIMIZE INDEX`, and does not support mixed SQLite/Turso multi-process access. `redb` + `tantivy` is the stable pure-Rust fallback if SQL is not required. Keep the store behind a narrow internal trait so the engine can change without touching the MCP adapter, scopes, validation, or compaction hooks. See [pure-rust-sqlite-alternatives.md](../research/pure-rust-sqlite-alternatives.md) and [open question #31](../open-questions.md).
 
 ## Modes and scope resolution
 

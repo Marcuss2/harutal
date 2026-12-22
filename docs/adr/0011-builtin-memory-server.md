@@ -27,6 +27,7 @@ Research compared the official MCP memory server, Mem0, Zep/Graphiti, Letta/MemG
 - Memory works identically across all OpenAI-compatible providers and is fully local, auditable, and replayable.
 - Model-driven writes avoid extra model calls and reduce memory poisoning, but require reminders and GUI review to keep memory useful.
 - FTS5 provides offline search; semantic retrieval, background consolidation, and encryption at rest remain deferred.
+- **Storage-engine revisit:** Turso Database (`turso 0.8.4`, MIT) is the closest pure-Rust SQLite-compatible engine, but it is pre-1.0 and its FTS index method is experimental, so v1 keeps `rusqlite`/SQLite FTS5. Isolate storage behind an internal trait; revisit when Turso reaches 1.0 or FTS stabilizes, or use `redb` + `tantivy` if a stable pure-Rust stack without SQL is preferred. See [pure-rust-sqlite-alternatives.md](../research/pure-rust-sqlite-alternatives.md).
 - The built-in server adds one crate and a small MCP surface; third-party memory MCP servers remain supported as ordinary servers.
 - Every memory write/update/forget and reminder interaction is visible in the append-only session log and trajectory.
 
@@ -41,6 +42,7 @@ Research compared the official MCP memory server, Mem0, Zep/Graphiti, Letta/MemG
 | Automatic LLM extraction in v1 | Extra model calls, non-determinism, and memory poisoning; defer until evals show model-driven writes are insufficient. |
 | Provider embeddings / vector search in v1 | Sends memory content off-device or requires a local model download; `sqlite-vec` is pre-v1. Defer as opt-in. |
 | Provider-side memory | Not portable across OpenAI-compatible providers; Harutal owns its context and compaction. |
+| Turso Database as the v1 engine | Pure-Rust SQLite-compatible alternative, but pre-1.0 and its FTS `index_method` is experimental; revisit behind the storage trait. |
 
 ## References
 

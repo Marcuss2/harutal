@@ -36,6 +36,7 @@ These are the decisions that still need the user (or a later eval). Proposed def
 | 28 | Shared-memory writes: per-write approval or first-write approval plus a standing grant? | **First write approval, then standing grant with revocation/audit** | Avoids repeated prompts without granting silent cross-project writes. |
 | 29 | Before complete compaction, should the host run a bounded model turn to flush memory? | **No in v1** | Soft/hard reminders give the model its window; measure whether that is enough before adding a call. |
 | 30 | Untrusted workspace: force memory `off` or allow a fresh `session` scope? | **Allow session scope only; no project/shared** | Keeps memory useful without exposing persisted project or shared data. |
+| 31 | Memory storage engine: keep SQLite/`rusqlite` (mature FTS5) or switch to pure-Rust Turso (pre-1.0, experimental FTS) or `redb` + `tantivy`? | **Keep SQLite/`rusqlite` for v1 behind a storage trait; prototype Turso if pure Rust is a hard requirement** | Turso is the closest pure-Rust SQLite replacement, but its FTS index method is experimental and not FTS5-compatible; `redb` + `tantivy` is stable but gives up SQL. See [pure-rust-sqlite-alternatives.md](research/pure-rust-sqlite-alternatives.md). |
 
 ## Deferred research / later decisions
 
