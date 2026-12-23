@@ -1,8 +1,3 @@
-//! Discovery, validation, rendering, and suggestion staging for .agents-style skills and AGENTS.md instruction chains.
+//! **Post-v1 scaffold (not a v1 workspace member):** Agent Skills discovery, validation, suggestions/authoring, and rendering (ADR 0013).
 //!
-//! Agent-originated suggestions carry only a name and description under the XDG data
-//! root (`pending/skills`); the user edits/accepts them in the GUI, and only then does an
-//! internal authoring subagent write a staging bundle for host promotion (ADR 0013).
-//! Explicit user-requested direct skill writes follow the normal permission/sandbox rules.
-//!
-//! Scaffolding only: implementation begins after the ADRs in `docs/adr` are accepted.
+//! V1 does not load skills; its only instructions mechanism is the `AGENTS.md` chain owned by `harutal-config`. Do not add this crate to the v1 build.

@@ -1,8 +1,3 @@
-//! Host-side web fetch and search providers (ADR 0016).
+//! **Post-v1 scaffold (not a v1 workspace member):** host-side web fetch, `SearchProvider` trait, and Exa adapter (ADR 0016).
 //!
-//! Owns the canonical `SearchRequest`/`SearchResponse` types, the `SearchProvider` trait,
-//! the Exa adapter (first implementation), and the local fetch service with SSRF/network
-//! policy. `harutal-agent` registers the code-mode bindings; `harutal-app` renders settings.
-//! Provider-hosted/server-side search tools are never used.
-//!
-//! Scaffolding only: implementation begins after the ADRs in `docs/adr` are accepted.
+//! Web search/fetch is deferred by ADR 0017. Do not add this crate to the v1 build.

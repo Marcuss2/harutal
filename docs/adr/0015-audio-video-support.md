@@ -1,6 +1,8 @@
 # ADR-0015: Audio and video support
 
 - **Status:** Accepted
+
+> **Post-v1 (ADR 0017):** audio, video, and all non-text attachments are not implemented in v1.
 - **Date:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none; amends the multimodal portion of [ADR 0004](0004-openai-wire-protocol.md)

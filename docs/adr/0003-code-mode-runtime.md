@@ -1,6 +1,8 @@
 # ADR-0003: Code-mode language and runtime
 
 - **Status:** Accepted
+
+> **V1 scope (ADR 0017):** Python + Monty, persistent worker per session in the single-agent v1 build; nested tool calls sequential, 16 MiB control messages, no approval timeout, no OS process sandbox yet.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-22
 - **Deciders:** Harutal maintainers

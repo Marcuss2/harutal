@@ -1,39 +1,42 @@
 # Harutal agent guide
 
-Harutal is a Rust desktop AI agent harness: native non-web GUI, code mode only, OpenAI-compatible Chat Completions and Responses, MITNC-1.0 (Anthropic excluded).
+Harutal is a Rust native desktop coding-agent harness: non-web GUI, Python/Monty code mode only, OpenAI-compatible Chat Completions and Responses, MITNC-1.0 (Anthropic excluded).
+
+## Current milestone: v1 only
+
+[ADR 0017](docs/adr/0017-v1-bootstrap-scope.md) defines the v1 scope, and [roadmap.md](docs/roadmap.md) lists the six v1 milestones. V1 is a **single-agent, Linux desktop, text-only coding harness** that can be used to work on Harutal itself.
+
+Do not implement post-v1 features (MCP, skills, Agent Plugins/hooks, memory server, web search/fetch, audio/video/attachments, named agents, RLM, teammates, task board, OS sandboxing, cost analytics) before v1 exit criteria pass. They remain specified for later in ADRs and research notes but are not v1 work.
 
 ## Invariants
 
-These hold in every branch; the reasoning is in [docs/vision.md](docs/vision.md).
-
-- **Desktop GUI only.** Headless and CI use belongs to `pi`; do not add a CLI runner, server mode, or automation endpoint.
-- **Code mode only.** The model runs Python through the generated tool API in Monty. Every host or MCP tool call passes through the same policy, approval, and session log.
-- **OpenAI-compatible APIs only.** Chat Completions and Responses. No Anthropic API or SDK.
-- **The session log is append-only.** Compaction, pruning, and edits are new events that shadow earlier ones.
-- **Stop always works.** Any active work can be interrupted from the GUI; cancellation covers retry waits, streams, programs, tools, approvals, compaction, authoring, and network waits, and is covered by tests.
-- **Every user-facing setting has a schema and a GUI control.** Discovery fills defaults; the user can override every value and see its provenance.
-- **Secrets stay out of config, logs, session events, and rendered tool output.** Use credential references and redact resolved values.
+- **Desktop GUI only.** No headless/CI runner or automation server (ADR 0009).
+- **Code mode only.** The model's only top-level tool is `run_code`, running Python in Monty via the generated host-tool SDK. Every host tool call passes through host policy, approval, and logging.
+- **OpenAI-compatible APIs only.** Chat Completions and Responses; no Anthropic API or SDK and no provider-hosted tools.
+- **The session log is append-only.** Compaction and corrections are new events that shadow earlier ones.
+- **Stop always works.** Any active wait or work can be cancelled immediately from the GUI; cancellation never auto-retries and kills child processes.
+- **Every v1 user-facing setting has a schema and a GUI control.** Discovery fills defaults; the user can override every value and see its provenance.
+- **Secrets stay out of config, logs, session events, and rendered tool output.** Persistent credentials live only in the OS keychain (or explicit `env:<VAR>` references); redact resolved values.
 
 ## Find the owning document before editing
 
 | If you are changing... | Read first |
 |---|---|
+| V1 scope or whether a feature belongs in v1 | [ADR 0017](docs/adr/0017-v1-bootstrap-scope.md), [roadmap.md](docs/roadmap.md) |
 | Crate boundaries, event flow, dependency direction | [docs/architecture.md](docs/architecture.md) |
 | A decision that was already made | [docs/adr/README.md](docs/adr/README.md) and the relevant ADR |
-| A user-visible behavior | The matching spec in [docs/design/README.md](docs/design/README.md) |
-| Config, skills, sessions, security, or GUI details | [docs/agent-handbook.md](docs/agent-handbook.md) |
+| A user-visible v1 behavior | [docs/design/README.md](docs/design/README.md); post-v1 specs are marked |
+| Config, sessions, security, or GUI details | [docs/agent-handbook.md](docs/agent-handbook.md) and v1 design specs |
 | Something unresolved | [docs/open-questions.md](docs/open-questions.md); ask the user before guessing |
 
-If no ADR or spec owns the change, write the decision first, then implement it.
+If no ADR or v1 spec owns the change, write the decision first, then implement it.
 
 ## Workflow
 
-1. **Orient.** Read the owning ADR/spec. Done when you can name the crate, the event(s), and the setting(s) affected.
-2. **Implement.** Put the change in its owning crate and follow the dependency direction in the architecture doc. Done when the change has no cross-layer shortcut.
-3. **Verify.** Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. Done when all three pass and new behavior has a test.
-4. **Record.** Update the spec or README that describes changed behavior; add or supersede an ADR when a decision changes. Done when docs and code agree.
+1. **Orient.** Read the owning ADR or v1 spec. Name the crate, events, and settings affected.
+2. **Implement.** Put the change in its owning crate and follow the dependency direction in the architecture doc; no cross-layer shortcuts.
+3. **Verify.** Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. New behavior needs a test using recorded fixtures or a fake provider.
+4. **Record.** Update the v1 spec or README describing changed behavior; add/supersede an ADR when a decision changes.
 5. **Commit.** Commit to `main` and push to `origin` unless this is an explicit experiment.
 
-## Deep rules
-
-Security, event-log, config-write, dependency, and test conventions live in [docs/agent-handbook.md](docs/agent-handbook.md). Read it before touching those areas.
+Deep rules (event log, config writes, security, tests) are in [docs/agent-handbook.md](docs/agent-handbook.md).

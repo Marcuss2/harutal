@@ -1,12 +1,12 @@
 # Contributing to Harutal
 
-Harutal is in research/scaffolding. Read [AGENTS.md](AGENTS.md) first; it routes to the architecture, ADRs, and design specs. The same rules apply to humans and coding agents.
+Harutal's v1 scope is fixed ([ADR 0017](docs/adr/0017-v1-bootstrap-scope.md)) and implementation is starting from the scaffold. Read [AGENTS.md](AGENTS.md) first; it routes to the roadmap, architecture, ADRs, and v1 design specs. The same rules apply to humans and coding agents.
 
 ## Before you start
 
 - Check [docs/open-questions.md](docs/open-questions.md) for decisions that need the user.
 - Read the owning ADR/spec for the area you are changing. If none exists, write the decision first.
-- Keep the scope explicit: desktop GUI only, code mode only, OpenAI-compatible APIs only, MITNC-1.0.
+- Keep the scope explicit: v1 is a single-agent Linux desktop text-only coding harness; desktop GUI only, code mode only, OpenAI-compatible APIs only, MITNC-1.0. Post-v1 features (MCP, skills, plugins/hooks, memory, web, media, named agents/RLM/teams, OS sandboxing) must not enter the v1 milestones.
 
 ## Development
 
@@ -17,14 +17,14 @@ cargo test --workspace
 cargo deny check
 ```
 
-The workspace is empty of dependencies while the first implementation lands. When adding a dependency, justify it and check its license against MITNC-1.0.
+The workspace currently contains only the `rig-core` pin in `harutal-llm`. When adding a dependency, justify it and check its license against MITNC-1.0.
 
 ## Pull requests
 
 - One logical change per PR.
 - Include tests for behavior, not just types.
 - Update the relevant spec/README and add or supersede an ADR if a decision changes.
-- Do not commit secrets, sessions, caches, or local XDG Harutal data (`~/.config/harutal`, `~/.local/share/harutal`, `~/.local/state/harutal`, `~/.cache/harutal`). Project `.agents/` content is tracked, but plugin hooks require explicit approval and never run in CI.
+- Do not commit secrets, sessions, caches, or local XDG Harutal data (`~/.config/harutal`, `~/.local/share/harutal`, `~/.local/state/harutal`, `~/.cache/harutal`). Project integration in v1 is only `AGENTS.md`/`AGENTS.local.md`; no project config files, skills, or plugin packages are loaded in v1.
 - Explain any new permission, network, or sandbox capability in the PR description.
 
 ## License

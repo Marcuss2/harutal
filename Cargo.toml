@@ -1,6 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "crates/harutal-core",
+    "crates/harutal-config",
+    "crates/harutal-store",
+    "crates/harutal-llm",
+    "crates/harutal-runtime",
+    "crates/harutal-agent",
+    "crates/harutal-app",
+]
+# Post-v1 scaffolds retained for later work; not part of the v1 workspace build (ADR 0017):
+# crates/harutal-skills, crates/harutal-mcp, crates/harutal-memory, crates/harutal-web
 
 [workspace.package]
 version = "0.0.0"

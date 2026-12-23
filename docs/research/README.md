@@ -2,6 +2,8 @@
 
 Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, pure-Rust SQLite alternatives, skill handling, Agent Plugins and hooks, web search providers, and media support: 2026-12-22), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
 
+> **V1 scope note (2026-12-23):** Notes record the full-target research that informed the ADRs. [ADR 0017](../adr/0017-v1-bootstrap-scope.md) cuts v1 to a single-agent Linux desktop coding harness. MCP, skills, Agent Plugins/hooks, memory, media, web search/fetch, named agents/RLM/teams, and OS sandboxing are post-v1; “in scope” wording in notes below refers to the full target unless it says v1.
+
 | Note | Question | Decision |
 |---|---|---|
 | [rust-gui-frameworks.md](rust-gui-frameworks.md) | Which native Rust GUI framework fits a streaming agent harness? | [ADR 0002](../adr/0002-gui-framework.md) |
@@ -19,7 +21,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [pure-rust-sqlite-alternatives.md](pure-rust-sqlite-alternatives.md) | Is there a SQLite-like database written completely in Rust, and should the memory server use it? | [ADR 0012](../adr/0012-memory-storage-engine.md), [ADR 0011](../adr/0011-builtin-memory-server.md) |
 | [skill-handling.md](skill-handling.md) | How do harnesses auto-load skills and push agents to author their own? | [ADR 0013](../adr/0013-skill-suggestions-and-browser.md) |
 | [web-search-providers.md](web-search-providers.md) | Which host-side web search APIs/providers can Harutal use, and what should be configured by default? | [ADR 0016](../adr/0016-web-search-provider-trait.md): Exa first behind a `SearchProvider` trait; `fetch` required |
-| [media-support.md](media-support.md) | How much work is audio/video support, and what belongs in v1? | [ADR 0015](../adr/0015-audio-video-support.md): audio input/mic/Chat audio output/video frame sampling in scope; endpoints/hosted video/playback out |
+| [media-support.md](media-support.md) | How much work is audio/video support, and what belongs in v1? | [ADR 0015](../adr/0015-audio-video-support.md): audio input/mic/Chat audio output/video frame sampling in target scope; deferred from v1; endpoints/hosted video/playback out |
 
 ## Additional research points
 
@@ -30,11 +32,11 @@ The user asked for additional research points beyond the initial list. These wer
 - **Testing strategy**: deterministic recorded-LLM fixtures, replay tests, sandbox escape/canary tests, GUI snapshot tests.
 - **Accessibility and i18n**: screen readers on Linux AT-SPI, CJK/IME matrix, keyboard-first navigation.
 - **Data lifecycle**: session export/import, backups, retention, rebuildable indexes, search.
-- **Self-improving/continual harness**: agent-suggested skills with on-approval authoring subagents (v1), persistent goals, schedules, memory — only skill suggestions/authoring are in v1 scope; the rest is future research.
-- **Extension model**: MCP + skills + named agents cover extensibility for v1; a plugin API is deferred.
+- **Self-improving/continual harness**: agent-suggested skills with on-approval authoring subagents (post-v1), persistent goals, schedules, memory — all deferred from v1.
+- **Extension model**: MCP + skills + named agents cover extensibility post-v1; v1 ships built-in fs/shell/context tools only.
 - **Provider compatibility probes**: optional active capability probing and safe mismatch handling.
-- **Web search providers**: researched in [web-search-providers.md](web-search-providers.md); `web.fetch` is required, Exa is the first host-side `SearchProvider` adapter, and provider-hosted/server-side search stays disabled (ADR 0016).
-- **Audio/video support**: researched in [media-support.md](media-support.md); audio input, microphone capture, Chat audio output playback, and video frame sampling are in scope (ADR 0015); capability fields default off until user-enabled.
+- **Web search providers**: researched in [web-search-providers.md](web-search-providers.md); post-v1 target: `web.fetch`, Exa as first host-side `SearchProvider` adapter, provider-hosted/server-side search disabled (ADR 0016).
+- **Audio/video support**: researched in [media-support.md](media-support.md); post-v1 target: audio input, microphone capture, Chat audio output playback, and video frame sampling (ADR 0015); not in v1.
 - **Model catalog**: resolved as live discovery only — no bundled presets or rig catalog lookup; provider metadata prefills, the user fills missing details, and overrides win (ADR 0004).
 - **Cross-platform sandbox maturity**: Windows MXC, macOS sandbox-exec deprecation, Linux user namespaces/AppArmor.
 - **License compatibility**: MITNC-1.0 and third-party dependencies (e.g., Monty MIT, Slint royalty-free terms, rig-core MIT).

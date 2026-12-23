@@ -1,6 +1,8 @@
 # ADR-0008: Security, permissions, and sandboxing
 
 - **Status:** Proposed
+
+> **V1 scope (ADR 0017):** only permission modes, workspace path containment, approval-gated shell, minimal env, and credential redaction are in v1. OS sandbox backends, network policy/proxy, audit hardening, and supply-chain/signing work are post-v1.
 - **Date:** 2026-12-21
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none

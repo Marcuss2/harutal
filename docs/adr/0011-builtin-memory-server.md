@@ -1,6 +1,8 @@
 # ADR-0011: Built-in local-first memory server
 
 - **Status:** Accepted (storage engine amended by [ADR 0012](0012-memory-storage-engine.md))
+
+> **Post-v1 (ADR 0017):** the built-in memory server is not implemented in v1.
 - **Date:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Research:** [memory-server.md](../research/memory-server.md)

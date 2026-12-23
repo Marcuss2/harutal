@@ -1,6 +1,8 @@
 # ADR-0013: Agent-suggested skills, authoring subagents, and the skill browser
 
 - **Status:** Accepted
+
+> **Post-v1 (ADR 0017):** skills, suggestions, authoring, and the skill browser are not implemented in v1.
 - **Date:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Amends:** the self-authored-skills portion of [ADR 0005](0005-config-and-home-layout.md)

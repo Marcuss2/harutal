@@ -1,6 +1,8 @@
 # ADR-0014: Agent Plugins, the `.agents` project root, and portable hooks
 
 - **Status:** Accepted
+
+> **Post-v1 (ADR 0017):** Agent Plugins, hooks, and the workspace trust ledger are not implemented in v1.
 - **Date:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none; amends the project-layout and skill-root decisions in [ADR 0005](0005-config-and-home-layout.md) and the trust/security expectations in [ADR 0008](0008-security-and-sandboxing.md)

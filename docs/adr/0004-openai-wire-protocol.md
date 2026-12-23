@@ -1,6 +1,8 @@
 # ADR-0004: OpenAI Chat Completions and Responses layer
 
 - **Status:** Accepted (wire-layer implementation amended by [ADR 0010](0010-rig-as-llm-wire-layer.md))
+
+> **V1 scope (ADR 0017):** both protocols via `rig-core`; explicit protocol per provider (default `responses`), stateless full-history, reasoning replay, streaming, Stop, basic retries (default 3) and explicit discovery/capability overrides. No provider-specific `prompt_cache_key` or strict-schema mode in v1. Automatic protocol fallback, 10-retry/Resume UX, raw wire capture, cost/pricing, model aliases, provider-specific discovery adapters, modalities, structured-output handling, and advanced compatibility flags are post-v1.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-22
 - **Deciders:** Harutal maintainers

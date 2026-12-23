@@ -1,6 +1,8 @@
 # ADR-0006: MCP integration and code-mode projection
 
 - **Status:** Proposed
+
+> **Post-v1 (ADR 0017):** MCP is not implemented in v1. Remote Streamable HTTP/HTTPS and OAuth 2.1 are required later, not v1; CIMD vs pre-registration vs deprecated DCR fallback remains a future decision.
 - **Date:** 2026-12-21
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none

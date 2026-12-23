@@ -1,6 +1,8 @@
 # ADR-0007: Named agents, RLM, teammates, and compaction
 
 - **Status:** Proposed
+
+> **V1 scope (ADR 0017):** only the simplified compaction subset is in v1 (agent-driven per-block `context.compact` + complete-summary fallback, thresholds/ratios per ADR 0017). Named agent files, RLM, teammates, task board, Handoff, hard-push enforcement, archive/progressive tiers, and memory notes are post-v1.
 - **Date:** 2026-12-21
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none

@@ -1,41 +1,46 @@
 # Harutal
 
-Harutal is a local-first desktop AI agent harness written in Rust. It runs agents that work primarily by **writing and executing code** (Python, via Monty) against a host-provided tool API, rather than by emitting one native tool call at a time.
+Harutal is a local-first desktop AI-agent harness written in Rust. Models work in **code mode**: they write Python (via Pydantic Monty) against a generated host-tool SDK instead of emitting native JSON tool calls.
 
-> **Status: research and scaffolding.** There is no runnable harness yet. The research notes under [`docs/research`](docs/research/README.md) and the decisions under [`docs/adr`](docs/adr/README.md) are being written before implementation starts.
+> **Status: v1 scope defined; no runnable harness yet.** The v1 deliverable is a minimal self-hosting coding agent defined in [ADR 0017](docs/adr/0017-v1-bootstrap-scope.md) and the [roadmap](docs/roadmap.md). Research notes and later ADRs remain in the repository as the post-v1 target.
 
-## Scope
+## V1 scope
 
-### In scope
+V1 is a **single-agent, Linux desktop, code-mode coding harness**. It is done when a user can use it to read, modify, build, and test the Harutal repository itself.
 
-- **Native desktop GUI** — no Electron, no WebView, no browser-based UI. The GUI is the primary way people use Harutal.
-- **Code mode only** — the model's execution surface is a code runtime with generated bindings for host tools and MCP tools. There is no separate native JSON tool-calling mode.
-- **OpenAI-compatible APIs only** — Chat Completions and Responses. No Anthropic API.
-- **Skills and plugins** — Agent Skills in `.agents` format, Agent Plugins 1.1 packages (skills, MCP definitions, opt-in sandboxed hooks), and `AGENTS.md` workspace instructions. Harutal follows Linux XDG base directories and keeps project integration in `AGENTS.md` plus `.agents/` (no `.harutal/` project directory).
-- **MCP servers** — configured in the GUI or config or supplied by Agent Plugins packages, projected into the code-mode API.
-- **Named agents** — each agent is a named combination of a model, prompt, tools, skills, and limits.
-- **Recursive delegation and teammates** — RLM-style recursive subcalls, named teammates that can message one another, and a shared task board.
-- **Agent-driven compaction** — the model decides which parts of the context are no longer relevant when reminded, with an append-only session log and deterministic projections.
-- **Multimodal** — image input, audio input/microphone capture, Chat audio output playback, and video input via sampled frames (optional system FFmpeg, no bundling); provider-hosted video tools and speech/transcription endpoints are not used (ADR 0015).
-- **Host-side web** — required `web.fetch` and a `SearchProvider` trait with Exa as the first adapter; provider-hosted/server-side search tools are disabled (ADR 0016).
-- **Full user control** — every variable is visible and editable in the GUI, including model discovery and overrides for reasoning levels, image/audio/video capability, context size, and other metadata that providers do not expose reliably.
-- **Local-first state** — sessions, configuration, skills, and caches live on disk and can be inspected, backed up, and versioned.
+- **Native desktop GUI (egui/eframe):** workspace/session list, streaming transcript, composer with Send/Stop, approvals, errors, and Settings for every v1 field. Text only.
+- **OpenAI-compatible LLM layer:** Chat Completions and Responses through `rig-core`; stateless full-history requests with stable prefix; explicit protocol choice; streaming, reasoning replay, and model capability overrides. No provider-hosted tools.
+- **Code mode:** Python/Monty persistent worker per session, generated SDK, and built-in tools `fs.read/list/glob/grep/write/edit`, `shell.exec`, and `context.stats/compact`.
+- **Agent loop and compaction:** one default agent, append-only sessions, agent-driven per-block compaction with a complete-summary fallback, Stop at any time.
+- **Configuration and instructions:** XDG roots, TOML config edited through the GUI with provenance, OS-keychain or explicit `env:` credentials, and an `AGENTS.md` chain.
+- **Permissions:** `read-only`, `workspace-write` (default), and `danger-full-access`; workspace-confined file tools and approval-gated shell execution.
 
-### Explicitly out of scope
+## Deferred to post-v1
 
-- **Headless / CI mode** — dropped. [`pi`](https://github.com/badlogic/pi-mono) already serves that use case well; Harutal is a GUI application.
-- **Web-based GUI** — no Electron, Tauri/WebView, or browser UI.
-- **Anthropic API** — not supported, consistent with the project license.
-- **Native JSON tool-calling mode** — code mode is the only tool-execution mode.
+- MCP servers (stdio, remote HTTPS, OAuth) and Agent MCP support
+- Skills (`.agents` format), skill suggestions/authoring, bundled skills
+- Agent Plugins 1.1 and hooks
+- Built-in memory server
+- Audio, video, images, and other non-text attachments
+- Web search and host-side web fetch
+- Named agents, RLM recursive calls, teammates, and task board
+- OS sandboxing/network proxy/security hardening, macOS/Windows targets, installers, theming/accessibility polish, analytics/cost, provider-specific discovery adapters
 
-## Design principles
+## Explicitly out of scope
 
-1. **The session log is the source of truth.** Turns, messages, tool calls, program runs, compactions, and model selections are durable events. The UI and model history are projections of that log.
-2. **One execution surface.** Host tools and MCP tools are exposed as functions inside the code runtime. Every call still passes through the same policy, approval, logging, and result pipeline.
-3. **The user owns the configuration.** Auto-discovery fills in defaults, but every value can be overridden in the GUI, with provenance visible (schema default/fallback, discovered, or user override). Model capabilities come from live provider discovery and user entries, not a bundled preset catalog.
-4. **Safe by default, explicit when not.** Workspace-scoped access and sandboxed execution are the default; broader access is a deliberate, auditable choice.
-5. **Context is a budget.** Skills load on demand, MCP tools are described compactly, and compaction is an explicit, logged operation rather than silent truncation.
-6. **Boringly inspectable.** Plain files (TOML, Markdown, JSONL) where possible; no opaque database that users cannot inspect or migrate.
+- Headless/CI mode — [`pi`](https://github.com/badlogic/pi-mono) covers that use case (ADR 0009).
+- Browser/WebView-based GUI.
+- Anthropic APIs.
+- Native JSON tool-calling mode.
+
+## V1 design principles
+
+1. **The session log is the source of truth.** Turns, messages, tool calls, programs, compactions, and errors are append-only events; the UI and model history are projections.
+2. **One execution surface.** Every host tool call is made from model-written Python and passes through the same host policy, approval, logging, and error pipeline.
+3. **The user owns the configuration.** Discovery only prefills fields; every v1 value can be overridden in the GUI with provenance.
+4. **Stop always works.** Stop cancels streams, retry waits, programs, shell processes, approvals, compaction, and discovery immediately.
+5. **Context is a budget.** The model is reminded to compact blocks; a host-owned summary fallback prevents silent overflow.
+6. **Keep v1 small.** Post-v1 features must not leak into v1 before the dogfood milestone is met (ADR 0017).
 
 ## Repository layout
 
@@ -43,38 +48,37 @@ Harutal is a local-first desktop AI agent harness written in Rust. It runs agent
 .
 ├── Cargo.toml                 Rust workspace (edition 2024)
 ├── crates/
-│   ├── harutal-core/          Domain vocabulary, IDs, events, errors
-│   ├── harutal-config/        Config schema, precedence, migrations, GUI-safe writes
-│   ├── harutal-skills/        Agent Skills, Agent Plugins package discovery, AGENTS.md validation
-│   ├── harutal-llm/           OpenAI Chat Completions / Responses, model discovery
-│   ├── harutal-runtime/       Python/Monty code-mode runtime, bindings, limits, sandbox policy
-│   ├── harutal-web/           Host-side web fetch, SearchProvider trait, Exa adapter
-│   ├── harutal-mcp/           MCP client lifecycle and code-mode projection
-│   ├── harutal-memory/        Built-in local-first memory server (Turso/FTS)
-│   ├── harutal-agent/         Agent loop, named agents, RLM, teammates, compaction
-│   ├── harutal-store/         Append-only session log, projections, search
-│   └── harutal-app/           Desktop GUI shell (egui/eframe)
+│   ├── harutal-core/          Domain vocabulary, events, errors, capability types
+│   ├── harutal-config/        XDG config schema, validation, GUI-safe writes, credential refs, AGENTS.md chain
+│   ├── harutal-store/         Append-only session log and projections
+│   ├── harutal-llm/           OpenAI Chat Completions/Responses via rig-core, model discovery
+│   ├── harutal-runtime/       Python/Monty code-mode runtime and generated SDK
+│   ├── harutal-agent/         Agent loop, tools, policy, approvals, compaction
+│   ├── harutal-app/           Minimal egui/eframe desktop GUI
+│   └── harutal-{skills,mcp,memory,web}/  Post-v1 scaffolds (excluded from the v1 workspace)
 ├── docs/
+│   ├── adr/                   Architecture Decision Records (0017 controls v1 scope)
+│   ├── design/                v1 specs; post-v1 specs are marked
 │   ├── research/              Source-cited research notes
-│   ├── adr/                   Architecture Decision Records
-│   ├── design/                Concrete specs: config, sessions, tools, GUI, security
 │   ├── vision.md              Product vision and vocabulary
-│   ├── architecture.md        System architecture
-│   ├── agent-handbook.md      Deep rules for agents (security, events, config, tests)
-│   ├── roadmap.md             Implementation phases
-│   └── open-questions.md      Decisions still needed from the user
-├── examples/                  Example config, agents, MCP, skills, and AGENTS.md
+│   ├── architecture.md        v1 system architecture
+│   ├── roadmap.md             v1 milestones
+│   ├── agent-handbook.md      Engineering rules for agents
+│   └── open-questions.md      V1 decisions to confirm
+├── examples/                  Example v1 config and AGENTS.md
+└── AGENTS.md                  Repository agent instructions
 ```
 
 ## Documentation map
 
+- [V1 scope ADR](docs/adr/0017-v1-bootstrap-scope.md)
 - [Vision and vocabulary](docs/vision.md)
 - [Architecture](docs/architecture.md)
-- [Agent handbook](docs/agent-handbook.md)
-- [Research index](docs/research/README.md)
-- [Architecture Decision Records](docs/adr/README.md)
-- [Design specifications](docs/design/README.md)
 - [Roadmap](docs/roadmap.md)
+- [Agent handbook](docs/agent-handbook.md)
+- [Design specifications](docs/design/README.md)
+- [ADRs](docs/adr/README.md)
+- [Research index](docs/research/README.md)
 - [Open questions](docs/open-questions.md)
 - [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
 
@@ -88,7 +92,7 @@ cargo test --workspace
 cargo deny check
 ```
 
-The workspace is intentionally empty of dependencies while the framework and runtime decisions are being made. See [`AGENTS.md`](AGENTS.md) for contribution rules that apply to both humans and coding agents.
+See [AGENTS.md](AGENTS.md) for the rules that apply to coding agents and contributors.
 
 ## License
 

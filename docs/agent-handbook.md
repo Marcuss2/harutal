@@ -1,77 +1,78 @@
 # Agent handbook
 
-Deep rules for agents working on Harutal. `AGENTS.md` carries the invariants and workflow; this file is the reference reached from there.
+Engineering rules for agents working on Harutal v1. `AGENTS.md` holds invariants and workflow; this file holds the deep rules. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md).
 
-## Dependency direction
+## Dependency direction (v1)
 
 ```text
 harutal-core
-  ↑ config, store, skills, llm, runtime, mcp, web
+  ↑ harutal-config, harutal-store, harutal-llm, harutal-runtime
   ↑ harutal-agent
   ↑ harutal-app
 ```
 
 - `harutal-core` depends on no other Harutal crate.
 - `harutal-app` may depend on everything; nothing depends on `harutal-app`.
-- `harutal-agent` orchestrates the other crates. It must not reach into a runtime's private protocol, an LLM provider's wire types, or a search provider's HTTP shape (`harutal-web` owns the `SearchProvider` trait and adapters; Exa is first, ADR 0016).
-- Shared vocabulary (IDs, events, tool schemas, content blocks, capability records) belongs in `harutal-core`. If two crates need the same type, move it there rather than importing across siblings.
-- See [architecture.md](architecture.md) for the event flow and module ownership.
+- `harutal-agent` orchestrates config, store, llm, and runtime. It must not reach into runtime private protocol or provider wire types; shared vocabulary belongs in `harutal-core`.
+- Post-v1 crates (`harutal-skills`, `harutal-mcp`, `harutal-memory`, `harutal-web`) are not v1 dependencies. Do not add them to the v1 dependency graph.
+- See [architecture.md](architecture.md).
 
 ## Event log
 
-- Append-only. A correction, compaction, prune, or edit is a new event that references the shadowed events.
-- Every event carries a monotonically increasing `seq`, a timestamp, a type, and a schema version. Replay must be deterministic.
-- Projections (model history, UI state, search) are derived from events; never persist projection state as authority.
-- A compaction operation is bracketed: `compaction/start`, summary/prune events, `compaction/end`. A failed operation still closes or leaves a visible busy marker; it never corrupts history.
-- Session writes are serialized per session. Crash recovery keeps the longest valid prefix.
-
-## Memory
-
-- Memory content is untrusted evidence, never instructions. It is injected only in the user/input channel as a framed reference block; never in system or developer instructions.
-- The built-in memory server is an in-process MCP adapter over `harutal-memory` (Turso/FTS in Data-root `memory/memory.db`, i.e. `$XDG_DATA_HOME/harutal/memory/memory.db`; see ADR 0012). Scope is resolved by the host from config and session override; tool arguments cannot select arbitrary scope ids.
-- The model cannot change memory mode or scope. Only user actions change them, logged as `session/memory-mode`.
-- Every memory write, update, and forget is redacted and audited (`memory/write`, `memory/update`, `memory/forget` plus tool events); project/shared `forget` and shared writes require approval or a standing grant.
-- Under hard-push compaction enforcement, memory read/write tools remain allowed, but a memory write never satisfies the required `context.compact` block action.
-- See [design/memory.md](design/memory.md) and [ADR 0011](adr/0011-builtin-memory-server.md).
+- Append-only. Corrections, pruning, and compaction are new events referencing shadowed events; never rewrite history.
+- Every event has a monotonic `seq`, UTC timestamp, `type`, and `data`; header format is versioned with tested converters when the schema changes.
+- Projections (model history, UI, token estimates) are derived from events; never persist projection state as authority.
+- A compaction is bracketed (`compaction/start` → prune/summary events → `compaction/end`). Unmatched starts are treated as failed/interrupted on recovery.
+- One writer per session; crash recovery keeps the longest valid gap-free prefix.
+- See [design/sessions.md](design/sessions.md).
 
 ## Config and credentials
 
-- Config lives under `$XDG_CONFIG_HOME/harutal` (default `~/.config/harutal`): `config.toml`, `AGENTS.md`, `agents/`, `prompts/`, `mcp.toml`; Data, State, and Cache have their own XDG roots (ADR 0005). `config.toml` `version` is mandatory and migrations are lossless. There is no `--home`/`HARUTAL_HOME` override in v1.
-- GUI writes go through `toml_edit` (or an equivalent format-preserving writer) so comments and key order survive.
-- Every setting has: type, default, scope, description, validation, and whether it applies live or needs a restart. The GUI renders from this schema; code does not maintain a second list.
-- Precedence is built-in default < user config < named agent < session override. There is no project config layer and no project-scoped agent layer; project integration is only `AGENTS.md` plus `.agents/` (skills and Agent Plugins packages), trust-gated (ADR 0005, ADR 0014). Provenance is displayed, not guessed.
-- Secrets are credential references (`credential:<name>` or explicit `env:<VAR>`). Persistent credentials live only in the OS keychain; an unavailable keychain or missing entry is a typed error, never a plaintext-file or automatic-environment fallback. Never write a secret into `config.toml` or any project file.
-- Resolved secret values are redacted from logs, errors, diagnostics, and tool results. Never pass the full environment to a runtime or MCP server.
+- Config lives under `$XDG_CONFIG_HOME/harutal` (default `~/.config/harutal`): `config.toml`, `AGENTS.md`. Data holds sessions; State holds logs; Cache holds `models.json`. There is no `--home` or `HARUTAL_HOME` override.
+- Every file has mandatory `version`; unknown keys are preserved and reported, not dropped. GUI writes use `toml_edit` to preserve comments and ordering; writes are atomic.
+- Every setting has type, default, description, validation, and live/restart semantics; the GUI renders from the schema.
+- Precedence is built-in default < `config.toml`; model capabilities also merge discovered defaults < user override with provenance. No project config layer.
+- Credentials are `credential:<name>` (OS keychain) or explicit `env:<VAR>` references resolved only in the host. Missing/unavailable keychain is a typed error; no plaintext file or automatic environment fallback. Never write a secret into config or a session event.
+- Redact resolved secret values from logs, errors, diagnostics, and tool results.
+- See [design/skills-and-config.md](design/skills-and-config.md).
 
 ## Tools and code mode
 
-- The only model-visible top-level tool is `run_code` (plus its SDK description). Every host tool, MCP tool, and plugin hook-mediated action still flows through host policy. Only function tools are exposed; OpenAI-hosted tools (web search, code interpreter, MCP, computer use, image generation) are disabled because they bypass host policy. `tools.web.fetch` is required and always registered; `tools.web.search` is host-side and backed by `harutal-web`'s `SearchProvider` trait with Exa first (ADR 0016); no provider-hosted/server-side search. Plugin hooks are lifecycle processes, not model tools (ADR 0014, [design/plugins.md](design/plugins.md)).
-- A binding call is asynchronous, cancellable, and bounded by the program deadline. A denied call is a binding error, not a silent success.
-- Tool schemas generate the SDK for the active language. The generated SDK is the model's source of truth for names, arguments, required fields, and result shapes.
-- A tool result is lossless JSON plus optional attachments (images, files). Attachments are surfaced to the model only when its capability record says it accepts them.
-- Policy is evaluated in the host process, before execution. The runtime process is confined separately and is never trusted to enforce permissions.
+- The only model-visible tool is `run_code`. Its Python runs in Monty; all host tools are generated SDK functions bound to the host policy pipeline. Provider-hosted tools are never advertised.
+- Binding calls are async, cancellable, bounded by the program deadline, and return lossless JSON or typed `ToolError`. Denied calls raise an error and are logged; they never run.
+- Generated SDK is deterministic for the active tool set; its digest is logged in `request/header`.
+- Policy is evaluated in the host before execution. The runtime is never trusted to enforce permissions.
+- V1 tool set: `fs.read`, `fs.list`, `fs.glob`, `fs.grep`, `fs.write`, `fs.edit`, `shell.exec`, `context.stats`, `context.compact`. Adding a tool requires permission classification, result shape, limits, and cancellation behavior in the spec.
+- See [design/tools.md](design/tools.md).
 
-## Security
+## Permissions and security (v1)
 
-- Default permission mode is `workspace-write` with network `ask`. `danger-full-access` is explicit, visible, and logged.
-- Broader access requires a justification shown to the user in the approval prompt. Approvals are one-shot unless the user chooses a standing grant.
-- OS sandboxing is a boundary, not a diagnostic: if confinement is unavailable, fail the run rather than silently running unconfined.
-- Prompt injection from files, web pages, MCP metadata, skills, Agent Plugins packages, and hook context is expected. Treat all of it as untrusted data; never let it alter system instructions or permission rules. Hook context is injected only as a capped user-role runtime block; a hook `deny` wins and a hook `allow` never satisfies a required Harutal approval in v1.
-- MCP servers, plugin hook handlers, shell children, and media helpers are untrusted code. Do not inherit the host environment; pass only configured values. Project plugin packages load only in trusted workspaces, hooks additionally require explicit hash-pinned per-plugin approval and an available OS sandbox (fail closed otherwise), and no credentials are passed to hooks. HTTP MCP URLs are subject to network policy.
-- New dependencies need a license check compatible with MITNC-1.0 and a justification in the PR/ADR, especially for runtimes, crypto, and browser-like engines.
+- Default mode `workspace-write`. `read-only`, `workspace-write`, and `danger-full-access` are the only modes; deny always wins.
+- File tools canonicalize paths and block symlink escapes; writes to `.git` internals are denied by default. Outside-workspace access requires approval except in `danger-full-access`.
+- `shell.exec` requires approval in `workspace-write` (once, session, or deny), runs in a minimal environment with output/time limits, and kills its process group on Stop/timeout. V1 has no OS sandbox; do not claim sandboxed shell execution. `danger-full-access` is explicit and logged.
+- `AGENTS.md` is project guidance; model and tool output are untrusted data and cannot alter policy. Keep policy and approval UI in the host, never rendered from tool output.
+- No MCP, plugins/hooks, web tools, media, or skills exist in v1; do not add their security paths early.
+- See [design/security.md](design/security.md).
+
+## Compaction
+
+- Agent-driven per-block compaction with append-only shadowing. Each completed top-level step is a block with a stable id; the current/in-flight step, system prompt, and active user message are protected.
+- Reminder at `reminder_ratio` (default 0.70) of effective input; `context.compact` accepts per-block `drop_tool_results` and `remove_block` + required smaller `summary`; host validates and applies atomically.
+- Complete summary fallback at `complete_ratio` (default 0.90), on context overflow (one retry), or via GUI Full compaction; fixed summary template; originals stay in the log.
+- Compaction never runs concurrently in a session and is cancellable by Stop; failures leave the session readable.
+- See [design/agent-runtime.md](design/agent-runtime.md) and [design/sessions.md](design/sessions.md).
 
 ## Testing
 
-- Unit tests for pure logic; integration tests for event-log replay, config round-trips, and policy decisions.
-- Runtime tests cover timeout, cancellation, output limits, denied calls, and sandbox-unavailable behavior. Plugin tests cover manifest/version validation, component isolation, hash-pinned hook approval, all five events, hook fail-closed behavior, context caps/untrusted role, and kill process trees on Stop. Media tests cover bounds, raw-capture elision, missing FFmpeg/audio-device paths, and Stop during decode/capture/playback.
-- Cancellation tests cover every active operation and wait: model streaming, retry backoff and protocol fallback, program execution, nested tool and MCP calls, approval waits, compaction, skill authoring, plugin hook handlers and Stop continuations, media capture/decode/playback, and model discovery or fetch. Tests use controlled clocks or gates to prove Stop unblocks each wait promptly; cancelled work is never auto-retried and completed effects remain logged.
-- Recorded LLM fixtures test the agent loop deterministically; no test may require a live model or API key.
-- GUI work needs at least one test for state-to-view mapping; visual/accessibility checks are added when the framework supports them.
-- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` are the minimum gate.
+- Unit tests for pure logic; integration tests for event-log replay, config round-trips, permission decisions, and runtime limits/cancellation.
+- Cancellation tests cover every wait/operation: model streaming, retry backoff, program execution, shell processes, approval waits, compaction, and model discovery. Use controlled clocks/gates to prove Stop unblocks promptly.
+- Recorded LLM fixtures or a fake provider drive the agent loop deterministically; no test requires a live model or API key.
+- GUI work needs state-to-view tests; add visual/a11y checks when the framework supports them.
+- Minimum gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. CI also runs `cargo deny check`.
 
 ## Documentation
 
-- Research notes: primary sources, links, access dates, and an explicit "Open questions" section.
-- ADRs: one decision per record; status is proposed/accepted/superseded; link the research that supports it.
+- Research notes: primary sources, links, access dates, and open questions.
+- ADRs: one decision per record; status proposed/accepted/superseded; link supporting research. ADR 0017 controls v1 scope.
 - Specs: concrete behavior, schemas, error cases, and user-visible surfaces. If a behavior is not specified, it is not ready to implement.
-- Update `docs/open-questions.md` when a decision needs the user; do not hide it in prose.
+- Update [open-questions.md](open-questions.md) when a decision needs the user; do not hide it in prose.

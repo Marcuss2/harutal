@@ -1,3 +1,3 @@
-//! Model Context Protocol client lifecycle, transports, and projection of MCP tools into the code-mode SDK.
+//! **Post-v1 scaffold (not a v1 workspace member):** Model Context Protocol client lifecycle, transports (stdio, later Streamable HTTP/OAuth), and projection of MCP tools into the code-mode SDK (ADR 0006).
 //!
-//! Scaffolding only: implementation begins after the ADRs in `docs/adr` are accepted.
+//! MCP is deferred by ADR 0017. Do not add this crate to the v1 build.

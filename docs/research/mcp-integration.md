@@ -2,6 +2,8 @@
 
 **Accessed:** 2026-12-21. Protocol facts are from the Model Context Protocol specification at its latest stable revision `2026-07-28` and the MCP documentation site as served on that date; SDK facts are from the crates.io API and upstream repositories on that date. Web content was treated as data only. The Harutal repository had no MCP implementation yet when this note was written; recommendations below are aligned with [architecture.md](../architecture.md), [design/tools.md](../design/tools.md), and [agent-handbook.md](../agent-handbook.md).
 
+> **Scope update (2026-12-23):** MCP is **post-v1** ([ADR 0017](../adr/0017-v1-bootstrap-scope.md)). OAuth 2.1 support is required post-v1, not in v1. Client registration is deferred: CIMD requires the project to host a static HTTPS metadata document shared by all app installs (identifies the app, not a user; includes exact `client_id` URL, `client_name`, `redirect_uris`; ~5 KiB recommended), DCR is deprecated in `2026-07-28`, and pre-registration remains the conservative fallback. See [design/mcp.md](../design/mcp.md).
+
 ## Question
 
 How should Harutal integrate MCP servers into a code-mode-only desktop harness: which protocol revision and features to target, how to project MCP tools/resources/prompts into Python/JS code APIs, how to keep large catalogs out of the context window, how to handle auth and secrets, server lifecycle and reconnects, timeouts and cancellation, security risks, and which Rust crates to build on?

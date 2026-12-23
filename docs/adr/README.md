@@ -2,23 +2,26 @@
 
 One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR-NNNN`. A changed decision gets a new ADR; the old one stays for history.
 
-| ADR | Title | Status |
-|---|---|---|
-| [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.0 | Accepted |
-| [0002](0002-gui-framework.md) | Native GUI framework | Accepted (egui/eframe 0.38.x) |
-| [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker) |
-| [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0010, ADR 0015, ADR 0016) |
-| [0005](0005-config-and-home-layout.md) | Configuration, XDG home layout, skills, and instructions | Accepted (amended by ADR 0013, ADR 0014) |
-| [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Proposed |
-| [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Proposed |
-| [0008](0008-security-and-sandboxing.md) | Security, permissions, and sandboxing | Proposed |
-| [0009](0009-no-headless-mode.md) | Headless mode dropped in favor of `pi` | Accepted |
-| [0010](0010-rig-as-llm-wire-layer.md) | `rig-core` as the LLM wire layer behind `harutal-llm` | Accepted |
-| [0011](0011-builtin-memory-server.md) | Built-in local-first memory server | Accepted (storage engine amended by ADR 0012) |
-| [0012](0012-memory-storage-engine.md) | Memory storage engine: Turso with the native crate | Accepted |
-| [0013](0013-skill-suggestions-and-browser.md) | Agent-suggested skills, authoring subagents, and skill browser | Accepted (amends ADR 0005; compaction timing unchanged; project root updated by ADR 0014) |
-| [0014](0014-agent-plugins-and-hooks.md) | Agent Plugins 1.1, `.agents` project root, and portable hooks | Accepted (amends ADR 0005/0008) |
-| [0015](0015-audio-video-support.md) | Audio and video support | Accepted (amends multimodal scope of ADR 0004) |
-| [0016](0016-web-search-provider-trait.md) | Host-side web search provider trait with Exa first | Accepted (amends web-search portion of ADR 0004) |
+**[ADR 0017](0017-v1-bootstrap-scope.md) controls v1 scope.** Other records describe the full target architecture; the **V1 role** column shows whether a record is implemented in v1, only partly, or deferred. Post-v1 designs remain valid but must not leak into v1 milestones.
+
+| ADR | Title | Status | V1 role |
+|---|---|---|---|
+| [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.0 | Accepted | Core |
+| [0002](0002-gui-framework.md) | Native GUI framework | Accepted (egui/eframe 0.38.x) | Core (minimal shell) |
+| [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker) | Core |
+| [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0010, ADR 0015, ADR 0016) | Core subset (ADR 0017) |
+| [0005](0005-config-and-home-layout.md) | Configuration, XDG home layout, skills, and instructions | Accepted (amended by ADR 0013, ADR 0014) | Config/AGENTS.md subset (ADR 0017) |
+| [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Proposed | Deferred |
+| [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Proposed | Compaction subset only (ADR 0017); rest deferred |
+| [0008](0008-security-and-sandboxing.md) | Security, permissions, and sandboxing | Proposed | Basic permission subset in ADR 0017; sandbox/most security deferred |
+| [0009](0009-no-headless-mode.md) | Headless mode dropped in favor of `pi` | Accepted | Core boundary |
+| [0010](0010-rig-as-llm-wire-layer.md) | `rig-core` as the LLM wire layer behind `harutal-llm` | Accepted | Core |
+| [0011](0011-builtin-memory-server.md) | Built-in local-first memory server | Accepted (storage engine amended by ADR 0012) | Deferred |
+| [0012](0012-memory-storage-engine.md) | Memory storage engine: Turso with the native crate | Accepted | Deferred |
+| [0013](0013-skill-suggestions-and-browser.md) | Agent-suggested skills, authoring subagents, and skill browser | Accepted | Deferred |
+| [0014](0014-agent-plugins-and-hooks.md) | Agent Plugins 1.1, `.agents` project root, and portable hooks | Accepted | Deferred |
+| [0015](0015-audio-video-support.md) | Audio and video support | Accepted | Deferred |
+| [0016](0016-web-search-provider-trait.md) | Host-side web search provider trait with Exa first | Accepted | Deferred |
+| [0017](0017-v1-bootstrap-scope.md) | V1 bootstrap scope — minimal self-hosting coding harness | Accepted | V1 scope |
 
 Use [TEMPLATE.md](TEMPLATE.md) for new records.

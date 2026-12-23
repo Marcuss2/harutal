@@ -1,248 +1,116 @@
-# Agent runtime, RLM, teammates, and compaction
+# Agent runtime, agent loop, and compaction (v1)
 
-## Named agents
+Implements the v1 scope in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), the runtime decisions in [ADR 0003](../adr/0003-code-mode-runtime.md), and the reduced compaction policy in ADR 0017. RLM, teammates, named agent files, Handoff, and the advanced compaction cascade are post-v1 (ADR 0007) and are not implemented in v1.
 
-An agent is a named configuration record. It is not a process; a live execution of an agent is an **agent run** with its own session and id.
+## Default agent and prompt
 
-```toml
-[agents.default]
-display_name = "Default"
-model = "openai/gpt-5.2"
-reasoning = "medium"
-prompt = "You are a careful coding agent."
-prompt_file = ""                 # mutually exclusive with prompt; relative to $XDG_CONFIG_HOME/harutal/prompts or absolute
-tools = ["*"]                    # canonical names or namespace patterns; "*" means all registered
-skills = ["*"]                   # skill name patterns
-mcp = ["*"]                      # MCP server names
-permission_mode = "inherit"      # inherit | read-only | workspace-write | danger-full-access
-max_steps = 100
-max_depth = 2                    # teammate / RLM recursion depth
-max_children = 8                 # live children per agent tree
-```
+V1 has one default agent configured in `config.toml`: `provider`, `model`, optional `reasoning` level, `system_prompt`, `output_limit_tokens`, and `max_steps_per_turn`. There are no per-agent or per-session agent files.
 
-- The root agent of a session is selected from `agents`. Changing it mid-session appends `session/agent-selected`.
-- A child can select a different named agent when spawned or when making an RLM call, subject to an allowlist in its definition. Model and reasoning overrides are optional.
-- **Internal skill-author subagent.** Accepting a skill suggestion spawns a host-owned internal subagent that is not a named teammate or task-board member. It is not messageable and cannot spawn agents; it receives the suggestion-time context snapshot, read-only session/workspace skills access, the approved name/description, and the pinned bundled `writing-for-agents` skill, and may write only its staging bundle. Its token use counts against the session budget. See [skills-and-config.md](skills-and-config.md#skill-authoring). Separately, the GUI's **Write AGENTS.md** / **Rewrite AGENTS.md** offers start normal visible user sessions (not hidden agents) with the same bundled skill pinned; those sessions edit only the target file under normal permissions and user approval.
-- **Plugins and hooks.** Agent Plugins packages contribute skills, MCP servers, and opt-in hooks per [plugins.md](plugins.md). Project packages are trust-gated; hook approvals are separate and hash-pinned. Hook `additional_context` enters the model request as capped, untrusted user-role runtime context; hook `PreToolUse` denies block calls; hook `Stop` continuations are bounded steps; none of these modify agent definitions.
-- The system prompt is assembled from stable sections: harness core instructions, agent prompt, `AGENTS.md` chain, skill catalog, generated SDK, runtime instructions, and compaction instructions. Stable sections come first for provider prompt caching. The rendered prompt digest is logged in `request/header`.
+The system prompt is assembled in a stable order:
+
+1. Harutal harness instructions: code mode, `run_code`, the generated SDK, block ids for compaction, and tool-use rules.
+2. The configured agent `system_prompt`.
+3. The `AGENTS.md` chain (user config root, then workspace root to cwd, plus optional `AGENTS.local.md`), wrapped with clear headings and marked as project guidance.
+4. The generated Python SDK and runtime notes for the active tools.
+
+Everything after the history boundary is volatile runtime content. `request/header` records the prompt and SDK digests; a `system/message` event is appended whenever the rendered system prompt changes. Tools are never listed as native function schemas except `run_code`.
 
 ## Session actor and step lifecycle
 
-Each live agent run is driven by a session actor. Commands (send message, cancel, change model/agent, approve) are serialized; events are appended in order and broadcast to the GUI.
+One session actor serializes commands for a session: send user message, Stop, approve/deny a pending call, change settings, and close. Only one turn runs at a time per session. A turn runs steps until completion, cancellation, a limit, or an error.
 
 ```text
-Idle
-  └─ user/team input arrives → append user/message, turn/start
-      → before step: measure context, compact if needed, render prompt + SDK
-      → stream model response → append assistant/message
-          ├─ no run_code call → turn/end
-          └─ run_code call → append tool/call
-              → start worker, run program, route nested calls through policy
-              → append tool/result, program/end
-              → next step (or turn/end on limit/cancel/error)
+idle
+  user message → turn/start, user/message
+  → compaction check on projection
+  → request/header + request/attempt
+  → stream model response
+      → text/reasoning deltas → UI only
+      → complete final text → assistant/message
+      → final tool call (run_code) → tool/call
+      → execute Python in Monty worker
+           nested binding call → policy → approval? → host tool → tool/result
+      → program/end, top-level tool/result
+  → after-step context check (reminder or complete compaction)
+  → tool call present? next step : assistant/message and turn/end(complete)
 ```
 
-- **Queued input.** Messages that arrive while a turn is running are queued for the next step. The GUI can offer "send now" as a separate interrupt action.
-- **Retries.** Transient network/timeout, 408, 429, and 5xx errors are retried before any content or tool call is emitted. The default is **10 retries (11 attempts)** per request, configurable per provider; delay for retry `n` is `2s × n²` plus random jitter, with `Retry-After` taking precedence. The waiting attempt is visible inline (attempt, delay, failure reason, Cancel) and Stop interrupts the wait. Never retry auth, not-found, invalid-request, policy, refusal, partial-output, or tool-call failures. After exhaustion, append `request/failed` and show the failure with a safe **Resume** action. The session never contains a half-written assistant message as a durable fact. After partial content, the attempt is aborted and reported; Resume discards or shadows provisional text and starts a fresh attempt with a fresh budget and no new user message.
-- **Model selection snapshot.** The provider/model/reasoning choice is snapshotted at step start and applies to the next model request; in-flight requests keep their snapshot. Mid-conversation changes are allowed: prefix-affecting changes (model, protocol, instructions, tools, skills, reasoning) warn that the prompt cache is invalidated and are logged. A model change shows a confirmation recommending compaction, warns about reasoning-replay incompatibility and the destination context limit, and offers Compact and switch / Switch anyway / Cancel.
-- **Context overflow.** A confirmed context-length error triggers one compaction and retry when auto-compaction is enabled. A second failure ends the turn with a typed error.
-- **Cancellation.** The GUI Stop action is available whenever any work is active and cancels the focused session's active work at any moment: it interrupts retry/backoff sleeps and protocol fallback, aborts the model stream, kills the runtime process tree, cancels pending tool and MCP calls, approval waits, compaction, skill authoring, owned child work, and model discovery/fetch, then appends `turn/end` with reason `cancelled`. Completed effects remain; uncommitted partial output is discarded; cancelled work is never auto-retried. The same cancellation contract is enforceable in tests via controlled clocks and gates.
+- **Streaming:** text and reasoning deltas update the GUI provisionally; only completed content is appended. Tool arguments are assembled at the stream's done event; malformed JSON is a typed error.
+- **Tool loop:** after a `run_code` result the loop appends the result and starts the next step. The loop stops when the model returns no tool call, `max_steps_per_turn` is reached (`limit`), the user stops (`cancelled`), or a failure ends the turn (`error`).
+- **Settings changes:** config changes apply to the next request; the in-flight request keeps its snapshot. Changing provider, model, protocol, system prompt, or tools invalidates cached prompt state and opaque provider reasoning items from earlier origins; the change is logged and the GUI warns.
+- **Model selection:** the agent's configured model/reasoning is snapshotted at step start. There is no per-session agent/model override in v1.
 
-## Recursive Language Models (RLM)
+## Cancellation (Stop)
 
-RLM has two layers: a **persistent code environment** that can hold large context as variables, and a **bounded recursive call** that gives a subproblem a fresh model context. The RLM paper requires the prompt/context to live outside the model context behind a symbolic handle (for example a Python variable), with code able to inspect, slice, and recursively query it. A scaffold that puts the whole context in the model window and adds a "sub-LLM" action is not a full RLM.
+Stop is always available while any work is active. It interrupts retry/backoff sleeps, the in-flight model stream, the running Monty program (kill its process tree), pending host tool calls and shell process groups, approval waits, compaction/summarization calls, and model discovery/fetch. It appends `turn/end` with reason `cancelled` (or the operation's cancelled/failed event), discards uncommitted partial output, and never auto-retries. Completed effects remain in the log.
 
-Harutal therefore supports:
+## Context measurement
 
-- **Prompt/context as variables.** The runtime keeps state per agent (ADR 0003). Large inputs can be bound as variables (for example `context`, `files`) with only metadata in the model context; the model writes code to inspect and chunk them. This is the full RLM pattern from the paper and Prime Agent.
-- **Recursive calls.** `tools.agents.rlm(...)` makes a bounded one-shot call with a fresh context; the parent can fan out with `asyncio.gather` and aggregate results. Prime Agent's `rlm.spawn` + `rlm.collect` show the async-handle alternative; Harutal's persistent teammates cover that role (below).
+Before each request the host estimates projected input tokens from the system prompt, SDK, projected history, and any injected reminders. Provider-reported usage anchors the estimate when available; otherwise a deterministic heuristic is used and the estimate is labelled approximate.
 
-```python
-result = await tools.agents.rlm({
-    "prompt": "Find the security-relevant config keys in this chunk and return JSON.",
-    "context": chunk_text,          # optional string or attachment ref
-    "agent": "default",             # optional named agent
-    "model": "openai/gpt-5.2",      # optional override
-    "reasoning": "medium",
-    "max_steps": 20,
-    "timeout_ms": 300000,
-})
-# result: { "result": "...", "usage": {...}, "agent_id": "...", "stop_reason": "..." }
-```
-
-Rules:
-
-- The child starts with a fresh message history, its own system prompt, the selected agent's tools/skills, and the provided context as a user message. It does not inherit the parent's conversation.
-- The child returns only its final answer plus usage metadata. Its intermediate tool calls are visible in its own session (linked by `parent`), not in the parent's context.
-- Recursion is allowed only while `depth < max_depth` (default 2, matching Prime Agent). The root's remaining token/cost/wall-clock budget is shared; a child cannot exceed it.
-- An RLM child cannot message teammates and is not listed as a teammate. It appears in the agent tree as an RLM node; its own session is linked by `parent`.
-- A durable `rlm/call` event records depth, agent, model, usage, stop reason, and duration so the tree can roll up cost and tokens. The prompt tells the model to chunk-and-query; the host enforces every limit.
-- Failure returns a typed error to the parent program; the parent may catch it and adapt. Cancellation propagates to all descendants.
-- The parent can write code to chunk a large file and call RLM on each chunk in parallel (within the parallel-call cap), then aggregate the JSON results. This is the primary RLM pattern.
-
-## Teammates and the shared task board
-
-Teammates are **persistent, named child agents** in the same agent tree. They can message their parent and siblings, work asynchronously, and claim tasks.
-
-```python
-await tools.agents.spawn({"name": "reviewer", "agent": "review", "prompt": "Review the current diff."})
-await tools.agents.message({"to": "reviewer", "content": "Focus on the config migration."})
-members = await tools.agents.list()
-await tools.agents.wait({"timeout_ms": 30000})
-```
-
-### Names and tree
-
-- The root is `lead`. A child name is 1–32 lowercase letters, digits, or hyphens, starting with a letter, and not `lead`. Names are unique among siblings; the full name is the slash-separated path (`reviewer/checker`).
-- `agents.list` returns the root and all reachable members in stable pre-order with live status and description.
-- `agents.message` accepts a full name or session id. A working target receives the message at its next step; an inactive target resumes a turn. Success means inbox acceptance, not a reply.
-- `agents.wait` waits for the exact caller's inbox. Pending input returns immediately; task changes and status changes do not wake it. Use `agents.message` when another agent needs to act.
-- `agents.interrupt` stops a descendant's current turn; queued messages stay parked and the child remains resumable.
-- Siblings may message each other; unrelated trees may not. The tree root owns capacity and shared budget.
-- Defaults: `max_depth = 2`, `max_children = 8` live children per tree. Exceeding a limit returns a typed error; it does not queue.
-
-### Shared task board
-
-- The root session log owns `team/task` events. Every mutation is compare-and-set on `revision`.
-- Fields: `task_id` (`task-1`), `revision`, `title`, `description`, `status` (`pending` | `in_progress` | `completed`), `owner`, `blocked_by`, `write_scopes`, `created_by`.
-- A task is claimable only when all blockers are complete. Any member can create, claim, complete, release, or reopen; the lead may reassign to itself or any reachable descendant.
-- `write_scopes` are advisory path prefixes. Overlapping in-progress tasks produce a warning in the GUI; they never block.
-- Claims carry a renewable lease (default 300 s). The owner renews while working; completion, failure, interrupt, or expiry releases the task and marks it stale in the GUI. The lead may reclaim or reassign. This fixes DSH's orphaned-owner limitation while keeping explicit release as the normal path.
-- Task changes are durable facts but do not wake waiting agents; the GUI and agent tree reflect them immediately. A member that must act sends a message.
-- Completed tasks stay in history. A deleted task is a tombstone event and disappears from the active list. The board is capped at 256 active tasks.
-- Team mode is a per-root-session toggle (default off for ordinary sessions), inherited by descendants. RLM remains available independently.
-
-### Budgets
-
-| Budget | Default | Scope |
-|---|---|---|
-| `max_depth` | 2 | Agent tree / RLM recursion |
-| `max_children` | 8 | Live children per tree |
-| `max_tasks` | 256 | Active tasks on the shared board |
-| `task_lease_s` | 300 | Claim lease TTL |
-| `max_steps` | 100 | Per agent turn |
-| `max_tokens` / `max_cost` | unset | Shared across the tree |
-| `max_wall_ms` | unset | Shared across the tree |
-| `max_tool_calls_per_program` | 2048 | Per program |
-| `max_parallel_tool_calls` | 10 | Per program |
-
-When a budget is exhausted, the affected agent stops with a typed reason. The parent receives an error or completion notice and can decide what to do. Budgets are visible in the agent tree and Settings.
-
-## Compaction
-
-### Measurement
-
-Before each request, the token meter estimates input tokens from the projected history, system prompt, SDK, and skill catalog. The model's `context_window` and advertised maximum output capability are known from live discovery or user override; the user fills unknown details, otherwise conservative fallbacks apply.
+Let:
 
 ```text
-W     = context_window
-O_cap = advertised max output capability (a ceiling, not a reservation)
-O_req = max_output_tokens requested for this call
-        (or the configured output_reserve_tokens default), bounded by O_cap
-B     = headroom_tokens
-effective_input = W - O_req - B
-complete_compact_tokens = min(floor(W * threshold_ratio), effective_input)
-retain = retain_tokens, or floor((W - O_req) * retain_ratio)
+W      = model context_window (user-set or discovered; fallback 128,000)
+O      = agent output_limit_tokens (default 8,192; clamped to model max_output_tokens)
+B      = compaction safety_margin_tokens (default 2,048)
+E      = max(0, W - O - B)                  # effective input budget
 ```
 
-Do not subtract the advertised output capability directly. A model with a 1,000,000-token window and a 512,000-token advertised output maximum still has roughly 926,000 tokens of effective input when the call requests the 64,000-token output reserve; the 350k/500k reminders and the derived complete-compact threshold remain valid. If a call genuinely requests 512,000 output tokens, effective input is about 480,000 tokens, and the resolver warns and clamps reminder and complete-compact thresholds to the effective input. The model editor shows both the output capability and the output reservation separately.
+Defaults: `reminder_ratio = 0.70`, `complete_ratio = 0.90`, `retain_ratio = 0.20`, `max_summary_tokens = 4096`. If a threshold is invalid for the model window, the GUI warns and the host clamps it to `E`. The token meter and block index are available to the model through `context.stats()`.
 
-Defaults: `threshold_ratio = 0.8`, `retain_ratio = 0.16`, `headroom_tokens = 8192`, `output_reserve_tokens = 65536`. Invalid combinations (retain ≥ complete threshold, non-positive effective input, reminder thresholds above effective input without an override) fail validation or warn with a clear message.
+## Blocks
 
-### Triggers and schedule
+A **block** is one completed top-level step: the assistant message, its `run_code` call, the program run, and all nested tool calls/results produced in that step. Completed blocks get sequential ids `b1`, `b2`, ... in completion order; ids are stable for the session and recorded on events. A block in progress, the active user message, and the system prompt are protected and cannot be compacted.
 
-- **Reminders (SelfCompact).** After each tool-call step, the token meter measures the projected context. A reminder is due at `reminder_start_tokens` (default 350,000), then at each multiple of `reminder_step_tokens` (default 50,000). `tokens < soft_until_tokens` (default 500,000) uses the soft template; `tokens >= soft_until_tokens` uses the hard-push template. Reminder thresholds are absolute token counts, configurable per agent and per model, and validated against the model's effective input budget. The reminder is log-only (`compaction/reminder`) and injected into the next request's projection; it is not stored as a user message.
-- **Suggestions never alter compaction.** A pending skill suggestion is a small durable record with a frozen `snapshot_seq`/context snapshot; no authoring subagent runs until the user clicks Add as project or Add as global. Reminders, hard-push enforcement, complete compaction at `complete_compact_tokens`, overflow recovery, and manual `/compact` / `/compact override` all proceed normally whether a suggestion is pending or an accepted skill is being authored. An accepted authoring subagent holds its own snapshot, so compaction in the main session cannot disturb it. There is no compaction deferral. If the next request would exceed `effective_input`, the host compacts or ends the turn with a typed error rather than sending an oversized request.
-- **Model-driven per-block compaction.** In its next program the model may call `context.compact({ blocks: [...] })`. Each entry selects a named block and booleans: `drop_tool_results`, `drop_images`, `drop_audio`, `drop_video`, `remove_block`; `summary` is required if and only if `remove_block` is true. Host validation and effects are in SelfCompact below. The model may also call this tool without a reminder.
-- **Complete compaction (last resort).** At `complete_compact_tokens` (user-set; default derived as `min(floor(W * threshold_ratio), W - O_req - B)`), on `/compact override` (alias `/compact-hard`) or GUI "Full compaction", or after a context-overflow error, the host runs complete compaction without waiting for the model: it summarizes the oldest eligible balanced span with the configured summarizer (default current model), keeping the retained tail, using the fixed summary template; it retries once on truncation and fails with a typed error rather than truncating silently. Overflow recovery allows one compaction and retry. Complete compaction may run cheap pruning/offload first.
-- **Cheap-first cascade.** For complete compaction and oversized outputs, stages run in order: cache-disciplined request shape → tool-result clearing/pruning → offload → image offload → optional archive tier → optional progressive section summaries → summary. Per-block drop actions are the model's cheap path; complete compaction is the host's backstop.
-- **Cache discipline.** Keep a stable prefix, append-only history, and volatile content at the end. Mask tools instead of removing them from the tool list. Before a cache-invalidating edit, require a minimum number of tokens freed (a `clear_at_least`-style check) so the edit is worth the cache write; a summary call reuses the warm prefix.
-- **Tool-result clearing.** Above a configurable threshold, clear the oldest tool results, keep the last N tool uses (default 3), exclude configured tools (memory, read), optionally clear tool inputs, and never clear a running async call. Record a `compaction/prune` event with shadowed seqs; originals stay in the log.
-- **Offload and pruning.** Oversized tool results are pruned to head + marker + tail (defaults 8192/4096/1024 chars), huge outputs are written to a readable file with a preview and path (the agent can read the file back), and old images/audio/video are offloaded to placeholders naming the attachment path. Pruning events shadow only the affected items and keep originals in the log. Offloads are logged and restorable or explicitly marked permanent.
-- **Archive tier (optional).** When pressure remains, the host may move the oldest eligible spans to an archive store and replace them with a lightweight marker plus a retrieval pointer, with no model call (Claude Code snip / OpenHands forgotten-ids pattern).
-- **Progressive degradation (optional).** For large windows, logical sections can be summarized at staged thresholds (e.g. 0.75/0.85/0.9) instead of one cliff; behind a setting, off by default.
-- **Recoverable by default.** Offloaded payloads keep a path; summaries include retrieval pointers for offloaded files, archived spans, subagents, background jobs, and goals. A redacted session-history export is searchable by the agent and the shadowed-event viewer shows originals in the GUI.
-- **Harutal-owned only.** Harutal supports only OpenAI-compatible Chat Completions and Responses and does not use provider-side compaction features. Every compaction step is local, logged, and replayable; provider-emitted unknown items are never relied on.
-- **Handoff (user action).** A user-triggered Handoff extracts goal-relevant context from the current session into a new session draft with relevant files, user-editable and linked to the parent. It complements compaction for task boundaries.
-- **Summary template.** Fallback summaries use fixed sections: Goal; Constraints & Preferences; Progress (Done / In Progress / Blocked); Outstanding Work with recovery pointers for subagents, background jobs, and goals; Key Decisions; Next Steps; Critical Context. A short Codex-style handoff variant (progress and decisions; constraints/preferences; next steps; critical references) is allowed for short compactions. Preserve exact paths, commands, errors, identifiers, numbers, and user corrections. Do not inject the summarizer's analysis scratchpad; only the final summary enters history. A summary must shrink its source and fit the remaining budget. On an output-cap truncation, retry once with a shorter instruction; mark a twice-capped summary with a truncation disclosure.
-- **Measurement anchors.** Prefer provider-reported usage for an identical request envelope; fall back to heuristics and show uncertainty (CJK and JSON schemas are under-priced by simple character ratios). Replacing history invalidates the cached suffix, so smaller context is not automatically cheaper; prefer head-anchored replacement and warm-prefix summarizer calls.
+`context.stats()` returns `{ estimated_tokens, context_window, output_limit_tokens, effective_input_tokens, reminder_ratio, complete_ratio, blocks: [{ id, tokens, tool_results }] }`. The block list includes only compactable completed blocks.
 
-### SelfCompact (per-block compaction and reminders)
+## Agent-driven per-block compaction
 
-SelfCompact is the model-driven path. Instead of summarizing the whole conversation, the model acts on named blocks. A **named block** is the complete assistant message produced by one top-level `run_code` call plus all of its tool results and attachments; the block id comes from the call description `[block: <ids>] <goal>`.
+- **Reminder.** After a completed step, if `auto = true`, `estimated_tokens >= reminder_ratio * E`, and the model has not already been reminded since the last compaction, the host appends a `compaction/reminder` event and injects its message into the next request. The reminder includes estimated tokens, the effective input budget, the complete-compaction ratio, and the block index. It is advisory.
+- **Tool.** At any time the model may call `context.compact({ blocks: [...] })` from a program. Each entry names one compactable block `id` and sets at least one action:
+  - `drop_tool_results = true`: replace every tool result (including nested results) in that block with a recoverable placeholder naming the dropped call id/seq in the model projection.
+  - `remove_block = true` with `summary = "..."`: replace the whole block with `summary`. The summary is required when `remove_block` is true, forbidden otherwise, non-empty, at most `max_summary_tokens`, and must be estimated smaller than the block it replaces.
+  - `drop_tool_results` and `remove_block` may be combined; `remove_block` takes precedence for projection.
+- **Validation.** The host rejects unknown ids, protected blocks, the in-flight block, invalid action combinations, oversized/non-shrinking summaries, or a batch that would remove the active user message. Rejection returns a typed `ToolError` and changes nothing.
+- **Application.** Accepted batches apply atomically. The host appends one bracketed transaction: `compaction/start { trigger: "model_blocks" }`, then for each block a `compaction/prune` (for dropped tool results) and/or `compaction/summary` (for a removed block) with the shadowed seqs and replacement content, then `compaction/end { status: "ok" }`. Originals remain in the log. Recompute tokens afterward; reset the reminder flag.
+- **Uncompacted reminder state:** a reminder is logged at most once between compactions per threshold crossing. If the projected tokens drop below `reminder_ratio * E` after compaction, the reminder state resets; otherwise the next step may remind again.
 
-#### Block action schema
+## Complete compaction (fallback and manual)
 
-```json
-context.compact({
-  blocks: [
-    {
-      "id": "b12",
-      "drop_tool_results": true,
-      "drop_images": false,
-      "drop_audio": false,
-      "drop_video": false,
-      "remove_block": false,
-      "summary": null
-    },
-    {
-      "id": "b07",
-      "drop_tool_results": false,
-      "drop_images": true,
-      "drop_audio": false,
-      "drop_video": false,
-      "remove_block": true,
-      "summary": "..."
-    }
-  ]
-})
-```
+Complete compaction is host-driven. It triggers when:
 
-- `id`: a named block in the current projection. Unknown ids, protected blocks (system prompt, active user message, in-flight/current block), and non-block seqs are rejected.
-- `drop_tool_results`: boolean. Replace every tool result in the block with a placeholder naming the block id, original seq, and tool call id; the tool call message stays so pairs remain balanced.
-- `drop_images`: boolean. Replace every image part in the block (including sampled video frames) with a placeholder naming the attachment id and path.
-- `drop_audio`: boolean. Replace every audio block/part in the block with a placeholder naming the attachment id and path.
-- `drop_video`: boolean. Replace every video block in the block and its derived frame images with a placeholder naming the attachment id and path.
-- `remove_block`: boolean. Replace the whole block with `summary`: a compaction summary anchored at the block's first seq; all block seqs are shadowed.
-- `summary`: required non-empty string if and only if `remove_block` is true; forbidden otherwise. It must fit `max_summary_tokens` and the remaining budget; by default it must also be smaller than the block it replaces.
-- At least one boolean must be true. `remove_block: true` combined with any drop boolean (`drop_tool_results`, `drop_images`, `drop_audio`, `drop_video`) is rejected as ambiguous. A drop flag on a block with nothing to drop is reported as a no-op.
-- Multiple blocks are validated and applied atomically. Originals stay in the append-only log; placeholders and summaries are projection replacements. The host appends one bracketed transaction (`compaction/start { trigger: "model_blocks" }` → per-block `compaction/prune` for drops or `compaction/summary` for removals → `compaction/end`); each event carries `block_id` and the shadowed seqs.
+- after a completed step, `auto = true` and `estimated_tokens >= complete_ratio * E`;
+- a model request returns a context-overflow error (one compaction retry per request); or
+- the user invokes **Full compaction** from the GUI context meter.
 
-#### Reminder behavior
+Algorithm:
 
-- Check at each tool-call boundary after results are appended. Token occupancy is the projected context size; it is not reset by tool calls.
-- First reminder at `reminder_start_tokens` (default 350,000), then every `reminder_step_tokens` (default 50,000). If a single step jumps across several boundaries, emit one reminder at the current occupancy and schedule the next boundary above it.
-- Message class by current occupancy: **soft** while `tokens < soft_until_tokens` (default 500,000); **hard push** from `soft_until_tokens` onward. Templates are configurable and include current tokens, the next reminder point, the complete-compact threshold, and a block index (id, token estimate, tool-result count, image count).
-- Soft reminder: advisory; it lists the per-block options. Hard push: an explicit instruction to compact at least one block now and names the complete-compact threshold that will fire if ignored. When the built-in memory server is enabled for the session, both templates include a memory note: save durable facts, decisions, constraints, paths, or user preferences that are not already in memory before dropping or removing content; name the writable scopes; state that memory writes are allowed before compaction (including under hard enforcement); forbid secrets, raw tool output, and transient task state; and state that a memory write does not replace the required `context.compact` block action. Default per-turn caps: 10 writes, 2,000 chars per entry, 4,000 chars total. Pinned memory is re-rendered per request outside the compacted span as untrusted reference data in the user/input channel (see [memory.md](memory.md)). With `hard_push_enforcement = false` (default), the host does not block a turn for ignoring a hard push; it keeps reminding and complete compaction at the threshold is the enforcement.
-- **Hard enforcement (`hard_push_enforcement`, default off).** When enabled, a hard push puts the next program in compaction-required mode: nested tool calls other than `context.compact`, read-only `context.stats`, and the built-in memory server's read/write tools are denied with a typed `compaction_required` error, and the program must still commit at least one valid block action. Memory writes are explicitly allowed beforehand — the model may save durable facts or decisions before compacting — but a memory write does not satisfy the block-action requirement. If the program ends without a valid block action, the host appends `compaction/violation`, returns a typed error to the model, and allows one retry; if the next program still has no valid block action, the host runs complete compaction (or ends the turn with a typed error if complete compaction is disabled or fails). Every violation is in the append-only trajectory.
-- **User commands.** `/compact` appends a hard-push reminder with enforcement for the next step (even when `hard_push_enforcement` is off globally), so the model performs per-block compaction. `/compact override` (alias `/compact-hard`) bypasses the model and runs complete compaction immediately. The GUI "Compact" action mirrors `/compact`; "Full compaction" mirrors `/compact override`.
-- After any successful block compaction, recompute tokens. If below `reminder_start_tokens`, reset the schedule; otherwise schedule the next 50k boundary above the new occupancy.
-- The reminder is a log-only `compaction/reminder` event plus an injected runtime message in the next request projection; it never becomes a user message.
+1. Select the oldest balanced complete blocks to summarize, leaving the most recent retained tail of complete blocks whose estimated tokens are at most `retain_ratio * E` (keep at least the newest complete block, never the active step, active user message, or system prompt). If no complete block is eligible, fail with a typed error; never truncate history silently.
+2. Build a bounded summarization request from the selected span plus the fixed template: Goal; Constraints & Preferences; Progress; Outstanding Work; Key Decisions; Next Steps; Critical Context. Preserve exact paths, commands, errors, identifiers, numbers, and user corrections. The summarizer sees no tools and its output is capped at `max_summary_tokens`; Stop cancels it.
+3. Append `compaction/start { trigger: "threshold" | "overflow" | "manual_complete" }`, then `compaction/summary { compaction_id, anchor_seq, shadowed_seqs, content: [{ type: "summary", text }], tokens_freed, model }`, then `compaction/end { status: "ok" }`. If the summary is empty or fails, append `compaction/end { status: "failed", error }` and leave history unchanged; the turn ends with a typed error (or, for the overflow path, fails after the existing request error).
+4. The projection emits the summary once at `anchor_seq` and skips shadowed events. Originals remain inspectable in the event log.
+5. For overflow recovery, retry the failed request once after successful compaction. A second overflow or a failed compaction ends the turn with a typed error.
 
-#### Complete compaction vs per-block compaction
+## Model history projection
 
-| | Per-block (SelfCompact) | Complete compaction |
-|---|---|---|
-| Trigger | Reminder, `/compact`, or model calls `context.compact` | `complete_compact_tokens`, `/compact override` (alias `/compact-hard`), GUI "Full compaction", overflow |
-| Who acts | Model chooses blocks and options | Host summarizer over the oldest eligible span |
-| Summary | Only for `remove_block`, written by the model | Fixed template, written by the summarizer model |
-| Granularity | Named block; tool results/images can be dropped without a summary | Oldest balanced span; retained tail kept verbatim |
-| Result | Cheap cleanup or block replacement | Backstop that guarantees room under the threshold |
+The model sees the system prompt, projected history, and any active reminder. Projection rules:
 
-#### Settings
+- Walk events in `seq` order. A `compaction/summary` shadows its `shadowed_seqs` and emits its content at `anchor_seq`; a `compaction/prune` replaces `target_seq` content with its placeholder. Newest active replacement wins; originals are skipped.
+- `user/message` becomes a user message. `assistant/message` becomes an assistant message; its `tool/call` and `tool/result` events become the protocol's function call and tool result. Only the outer `run_code` call/result is model-visible; nested host tool calls stay inside the program result and the session log.
+- `compaction/reminder` is injected as a runtime message at its position. `system/message` is not part of history; the current rendered system prompt is sent separately at the start.
+- `tool/call`, `tool/result`, and `assistant/message` carry opaque provider items tagged with origin `{provider, base_url, model, api, prefix_digest}`. They are replayed in order only when origin and prefix match; on provider/model/protocol/prefix change or when a compaction invalidates the prefix, they are dropped and a warning is logged. Never send a provider item across origins.
+- The projection is deterministic for a given log and format. The GUI's read-only event view may show shadowed events.
 
-`selfcompact_enabled`, `reminder_start_tokens`, `reminder_step_tokens`, `soft_until_tokens`, `reminder_soft_template`, `reminder_hard_template`, `hard_push_enforcement` (default false), `complete_compact_tokens` (0 = derive from the model window), `threshold_ratio`, `retain_ratio`, `headroom_tokens`, `output_reserve_tokens`, `max_summary_tokens`, `summarizer_provider`, `summarizer_model`, plus the prune/offload settings. All are schema-defined, GUI-editable, and provenance-tagged. Per-model overrides are supported; if `reminder_start_tokens` is at or above the model's effective input budget, the host warns and either clamps it or falls back to the derived complete-compact threshold.
+## Errors and limits
 
-### Invariants
+- A failed model request is shown inline; the turn ends with `error` unless a retry is pending. Retries follow [llm.md](llm.md). A failed program is a `run_code` error result returned to the model when the worker remains healthy; a dead worker is restarted on the next step.
+- `max_steps_per_turn` ends the turn with reason `limit`. Runtime/tool limits and their error codes are in [tools.md](tools.md).
+- No skill suggestions, memory writes, RLM calls, teammates, or background jobs run in v1.
 
-- The original events are never deleted or rewritten.
-- The active user message and system prompt are never shadowed.
-- The most recent `retain` tokens remain verbatim.
-- Compaction never runs concurrently with another compaction on the same session.
-- Stop cancels an in-flight compaction (marking it failed/cancelled without shadowing further events) or skill authoring; a later compaction or authoring run starts fresh.
-- Skill suggestions never suspend or modify compaction; they rely on durable pending records and the authoring subagent's snapshot.
-- A compaction failure leaves the log readable and the session usable.
-- The GUI shows compaction markers; clicking one reveals the shadowed events and summary. The model sees only the summary and retained tail.
-- Every reminder, enforcement violation, block action, placeholder, summary, and complete compaction is part of the append-only trajectory and audit log (see [gui.md](gui.md#trajectory-and-audit-view) and [sessions.md](sessions.md#compaction)).
+## Tests
 
-Exact event shapes are in [sessions.md](sessions.md#compaction).
+- Turn/step lifecycle with a fake provider: text-only turn, multi-step tool loop, max-step limit, error, Stop during stream/retry/program/tool/approval/compaction.
+- Compaction: reminder threshold crossing, block protection, drop tool results, remove block with summary, invalid summaries, atomic batch failure, complete summary threshold, overflow retry once, projection shadowing, and replay after restart.
+- Opaque provider item replay within origin/prefix and invalidation on model/protocol/change; system prompt change events.
+- Deterministic token-estimate tests and no state leakage between sessions.

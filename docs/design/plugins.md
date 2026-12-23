@@ -1,6 +1,8 @@
 # Plugins and portable hooks
 
-Implements [ADR 0014](../adr/0014-agent-plugins-and-hooks.md). Research: [agent-plugins-and-hooks.md](../research/agent-plugins-and-hooks.md). Skills discovery itself is specified in [skills-and-config.md](skills-and-config.md); MCP transports in [mcp.md](mcp.md); sandboxing in [security.md](security.md).
+> **Post-v1 (not implemented in v1):** Agent Plugins 1.1, hooks, and workspace trust are deferred by [ADR 0017](../adr/0017-v1-bootstrap-scope.md). This document remains the target design for ADR 0014. In Harutal v1 the only project integration is `AGENTS.md`. References to “v1” inside this document mean the plugin feature's first release.
+
+Implements [ADR 0014](../adr/0014-agent-plugins-and-hooks.md). Research: [agent-plugins-and-hooks.md](../research/agent-plugins-and-hooks.md). This is a post-v1 target design; the v1 specs in [skills-and-config.md](skills-and-config.md), [security.md](security.md), and [gui.md](gui.md) cover only the v1 subset. Skills discovery is post-v1 (ADRs 0005/0013); MCP transports are in [mcp.md](mcp.md).
 
 ## Roots and package discovery
 
@@ -27,7 +29,7 @@ Component catalog changes use the existing skill/MCP catalog refresh rules. Pack
 
 ### Skills
 
-Plugin skills are ordinary Agent Skills under `<plugin>/skills/<name>/SKILL.md`. They are read-only, tagged with plugin name/version/source, and ranked as specified in [skills-and-config.md](skills-and-config.md): after direct skills in the same scope. The Skills browser shows a **Plugin** badge and provenance; plugin skills cannot be edited in place. Copying a plugin skill to user/project skills is an explicit action.
+Plugin skills are ordinary Agent Skills under `<plugin>/skills/<name>/SKILL.md`. They are read-only, tagged with plugin name/version/source, and ranked after direct skills in the same scope (post-v1 ranking; ADR 0005/0013). The Skills browser shows a **Plugin** badge and provenance; plugin skills cannot be edited in place. Copying a plugin skill to user/project skills is an explicit action.
 
 ### MCP servers
 

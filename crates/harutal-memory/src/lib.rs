@@ -1,7 +1,3 @@
-//! Built-in local-first memory server: Turso/FTS store, scopes, redaction,
-//! export, deletion, and the in-process MCP adapter.
+//! **Post-v1 scaffold (not a v1 workspace member):** built-in local-first memory server (Turso/FTS store, scopes, redaction, MCP adapter; ADRs 0011/0012).
 //!
-//! Scaffolding only: implementation begins after the ADRs in `docs/adr` are accepted.
-//! Planned dependency: `turso` pinned to `=0.8.4` with the `fts` feature, native crate
-//! (no SQLx; see ADR 0012). Keep storage access behind an internal trait so the engine
-//! can change.
+//! Memory is deferred by ADR 0017. Do not add this crate to the v1 build.

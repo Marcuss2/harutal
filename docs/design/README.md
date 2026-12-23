@@ -1,16 +1,23 @@
 # Design specifications
 
-Concrete behavior and schemas. If a behavior is not specified here (or in an accepted ADR), it is not ready to implement.
+Concrete behavior and schemas. If a behavior is not specified here (or in an accepted ADR), it is not ready to implement. [ADR 0017](../adr/0017-v1-bootstrap-scope.md) controls what is v1; files marked **Post-v1** are target designs, not v1 deliverables.
+
+## V1 specifications
 
 | Spec | Covers |
 |---|---|
-| [sessions.md](sessions.md) | Event envelope, event types, append-only log, projections, compaction shadowing, recovery |
-| [tools.md](tools.md) | Tool descriptors, generated SDK, code-mode bindings, limits, policy, built-in tools |
-| [llm.md](llm.md) | Canonical LLM types, Chat Completions/Responses adapters, streaming, replay, discovery |
-| [skills-and-config.md](skills-and-config.md) | XDG home/config/data/state/cache layout, config schema, precedence, credentials, skills, `AGENTS.md` |
+| [sessions.md](sessions.md) | Event envelope, v1 event types, append-only log, projections, compaction shadowing, recovery |
+| [tools.md](tools.md) | Tool descriptors, generated SDK, code-mode runtime, limits, v1 policy/approvals, built-in tools |
+| [llm.md](llm.md) | Canonical LLM types, Chat Completions/Responses adapters, streaming, reasoning replay, discovery, retries |
+| [skills-and-config.md](skills-and-config.md) | XDG layout, v1 config schema, provenance, credentials, `AGENTS.md` instructions (skills are post-v1) |
+| [agent-runtime.md](agent-runtime.md) | Default agent loop, Stop/cancellation, v1 per-block and complete compaction |
+| [gui.md](gui.md) | Minimal egui layout, timeline, composer/Stop, approvals, settings, states |
+| [security.md](security.md) | V1 trust model, permission modes, path policy, shell approvals, credentials/redaction |
+
+## Post-v1 specifications (not in v1)
+
+| Spec | Covers |
+|---|---|
 | [plugins.md](plugins.md) | Agent Plugins 1.1 packages, `.agents/plugins`, hooks, approvals, sandbox and audit |
-| [agent-runtime.md](agent-runtime.md) | Agent loop, named agents, RLM, teammates, task board, compaction |
-| [mcp.md](mcp.md) | MCP transports, lifecycle, tool projection, security |
+| [mcp.md](mcp.md) | MCP transports, lifecycle, tool projection, security, OAuth (deferred) |
 | [memory.md](memory.md) | Built-in memory server: storage, scopes, tools, injection, compaction, security |
-| [gui.md](gui.md) | Views, settings forms, approvals, streaming, accessibility |
-| [security.md](security.md) | Threat model, permission modes, sandbox, secrets, audit |

@@ -1,94 +1,81 @@
 # Roadmap
 
-Phase 0 is complete when this document and the research/ADRs exist. Implementation begins with Phase 1. Each phase ends with a demoable or testable result; no phase starts with an unresolved ADR that blocks it.
+V1 is a single-agent Linux desktop coding harness (see [ADR 0017](adr/0017-v1-bootstrap-scope.md)). Every v1 milestone ends with tests that pass on recorded fixtures or a fake provider; no test requires a live API key. The v1 scope is the only implementation work until all six milestones are complete.
 
-## Phase 0 — Research and scaffolding (current)
+## Milestone 1 — Core, store, config, instructions
 
-**Deliverables:** source-cited research notes, ADRs, architecture, design specs, repository scaffold, license, AGENTS.md, examples.
+**Goal:** typed foundations and durable local state with no GUI or live model.
 
-**Exit criteria:** the framework, runtime, config, MCP, agent/RLM/compaction, and security decisions are recorded; the workspace builds; open questions are visible.
+- `harutal-core`: IDs, message/content blocks, tool descriptors, events, errors, model capability records, permission types.
+- `harutal-store`: append-only session JSONL log, event envelope, projections, crash recovery, session locking.
+- `harutal-config`: XDG roots, `config.toml` schema/load/validate and `toml_edit` writes, credential references (`credential:`/`env:`), and the `AGENTS.md` chain loader (user + project root to cwd, size cap).
+- Tests: TOML round-trips and unknown-key preservation, keychain-unavailable typed error, `AGENTS.md` chain ordering/caps, event replay and malformed-tail recovery.
 
-## Phase 1 — Foundations
+**Exit:** a recorded event log replays deterministically to model history and transcript state; config round-trips without losing comments; no GUI dependency.
 
-**Goal:** a typed, testable core with no GUI dependency.
+## Milestone 2 — LLM layer
 
-- `harutal-core`: IDs, messages, content blocks, session events, tool descriptors, capability records, errors.
-- `harutal-config`: schema, defaults, TOML load/merge/validate, `toml_edit` writes, migrations, provenance.
-- `harutal-store`: JSONL framing, crash recovery, projections, blobs.
-- `harutal-skills`: Agent Skills discovery/validation, AGENTS.md chain, watcher, suggestion staging/validation (no live-root agent writes).
-- `harutal-llm`: provider trait, `rig-core` 0.47.2 boundary, model capability merge, Chat Completions and Responses wire adapters, streaming normalization, recording HTTP transport, model discovery, retry/backoff with cancellation, cache-token usage.
-- `rig-core` integration spike: wrap `OpenAIConfig` / `CompletionRequest` / stream events, record raw SSE through a custom transport, pin the exact version, and map `ErrorReport` to Harutal's taxonomy.
-- `harutal-runtime`: generated Python SDK, Monty persistent-worker integration, limits/cancellation.
-- `harutal-mcp`: `rmcp` wrapper, server supervisor skeleton, descriptor types.
-- `harutal-memory`: Turso/FTS schema, scope resolution, write validation/redaction, in-process MCP adapter.
+**Goal:** stream real model responses against OpenAI-compatible endpoints with deterministic fixtures.
 
-**Exit criteria:** `cargo test --workspace` covers config round-trips/migrations, event replay/compaction shadowing, skill discovery precedence, SDK generation, model capability resolution, session-log version conversions, and retry/Stop behavior with controlled clocks. A recorded LLM fixture drives a tool-call loop with a fake runtime.
+- `harutal-llm`: `rig-core` 0.47.2 boundary, canonical requests/events, Chat Completions and Responses adapters, stateless full-history requests, stable prefix, streaming text/reasoning and tool calls.
+- Reasoning replay for same-origin Responses/Chat providers; invalidation on model/protocol/prefix change.
+- Error taxonomy, bounded retries (default 3, exponential 2 s base + jitter, `Retry-After` precedence), cancellation via Stop, context-overflow classification.
+- Explicit model discovery (`GET /models`), manual models, capability records (`context_window`, `max_output_tokens`, `tool_calling`, reasoning levels/default) with discovered/user/default provenance; cache under `$XDG_CACHE_HOME/harutal/models.json`.
+- Recorded SSE fixtures for both protocols, reasoning replay, unknown events, interrupted streams, retry/cancel, and discovery parsing.
 
-## Phase 2 — Minimal vertical slice (basics running)
+**Exit:** a fake provider drives one request/stream/tool-call step; recorded fixtures cover both protocols and all retry/cancel paths deterministically.
 
-**Goal:** a user can open the GUI, configure a provider, send a message, and watch an agent run Python against files.
+## Milestone 3 — Runtime, tools, permissions
 
-- egui shell: workspace/session sidebar, conversation, composer, streaming text, approval card, settings.
-- Provider setup: base URL, API key (keychain), model discovery, capability editor, rig-core Chat/Responses route working end-to-end.
-- Agent loop: turn/step, `run_code` only, Monty runtime with fs tools (read/write/edit/list/glob/grep), session log, cancel.
-- Permission engine v1: `read-only`/`workspace-write`/`danger-full-access`, ask/deny/allow, path policy.
-- Session persistence and crash recovery; versioned log format and conversion fixtures (exports deferred).
-- Inline retry/failure entries with Stop/Cancel, Resume after retry exhaustion, DSH-style error copy, optional cost/pricing analytics, and local model aliases.
+**Goal:** model-written Python can read/edit files and run approved shell commands safely within the v1 boundary.
 
-**Exit criteria:** an end-to-end scripted test and a manual demo: user message → model writes Python → `tools.fs.read` → result → final answer, with the session log replaying exactly and cancellation working for streaming, retry waits, programs, tools, and approvals.
+- `harutal-runtime`: persistent Python/Monty worker per session, generated typed SDK, host-call suspend/resume, typed errors, limits, cancellation and process cleanup.
+- `harutal-agent` tool pipeline: `fs.read`, `fs.list`, `fs.glob`, `fs.grep`, `fs.write`, `fs.edit`, `shell.exec`, `context.stats`.
+- Policy: read-only / workspace-write / danger-full-access, workspace confinement, symlink escape checks, protected `.git` writes, shell approval (once/session/deny), minimal shell environment, output/time limits, process-group kill on Stop/timeout.
+- Tests: SDK generation, tool validation, each fs tool, path/symlink escapes, shell approval flow, Stop during program/approval/shell, timeout/output limits, worker crash recovery.
 
-## Phase 3 — Code-mode completeness
+**Exit:** a fake model program reads, edits, and runs tests in a temp repository; denied calls are typed errors and never execute; Stop leaves no child process.
 
-**Goal:** Harutal is useful on real repositories.
+## Milestone 4 — Agent loop and compaction
 
-- Monty compatibility hardening: typed unsupported-feature errors (no fallback runtime), persistent-worker lifecycle edge cases, and OS-sandbox launch verification.
-- Shell tool with process supervision, background jobs, output limits, sandbox launch (Linux bubblewrap+seccomp first).
-- Host-side web: required `tools.web.fetch` (SSRF/network/caps/redaction) and `harutal-web` `SearchProvider` trait with Exa first (ADR 0016); search registers only when enabled with a resolved keychain credential; no provider-hosted/server-side search. Attachments and capability gating for images, audio, and video frames (ADR 0015).
-- MCP hybrid projection: stdio + Streamable HTTP, server supervisor, tool search/describe/call, definition pinning, approvals.
-- XDG config/data/state/cache roots and no project-specific config files (ADR 0005). Skills catalog/load, AGENTS.md chain with missing/large/`CLAUDE.md` warning offers (new-session `writing-for-agents`), agent skill suggestions (name/description widget with editable fields, Reject / Add as project / Add as global, authoring subagent only after acceptance, approval ledger), explicit direct writes under normal permissions, skill browser (Global / Project / Discover / Trash, pending queue, plugin badges), bundled `writing-for-agents` covering AGENTS.md and skill bundles with progressive-disclosure emphasis (ADR 0013, ADR 0005).
-- Agent Plugins 1.1 loader: `.agents/plugins` (project, trusted only) and `~/.agents/plugins`; manifest/schema validation, skills, `mcp.json` mapping, package hash pinning and component isolation; optional hooks (all five events, global opt-in default off, per-plugin hash-pinned approval, sandboxed handlers, Stop cancellation/caps, audit events) (ADR 0014).
-- Media: audio input (WAV/MP3 inline Chat; Responses when wired), microphone capture, Chat audio output playback from raw SSE, and video input via sampled frames with optional system FFmpeg (no bundling); capability/settings gating, blob/raw-capture elision, bounded workers, Stop cancellation (ADR 0015).
-- Compaction v1: pruner/image offload, per-block `context.compact`, 350k/50k reminders with soft/hard messages, complete-compaction threshold, fallback summarizer, trajectory audit view.
-- Memory server v1: Turso/FTS store, `off`/`session`/`project`/`shared` modes, session override, `mcp__memory__*` tools, pinned untrusted injection, memory notes in compaction reminders, memory writes allowed under hard enforcement.
-- Model capability editor with provenance, fetch adapters, search, and local aliases; per-agent overrides; credential redaction.
+**Goal:** a complete coding turn with session events and working context compression.
 
-**Exit criteria:** a real coding task in a test repo with MCP and a skill; sandbox escape tests pass on Linux; compaction replay test passes; no secrets in logs/session.
+- Agent loop: user message → step → `run_code` → program/tool results → next step → finished `assistant/message`; model streaming, persistent worker reuse, Stop at every wait; error display and resend (no Resume UI).
+- Session events for turns, requests/attempts/retries/usage, assistant messages, tool calls/results, programs, approvals, compaction, errors.
+- Compaction: token estimation, effective input `context_window − output_limit_tokens − safety_margin_tokens`, reminder at 0.70 with compactable block index; `context.compact` with `drop_tool_results` and/or `remove_block` + smaller summary; atomic application and shadow projection; complete summarization at 0.90, overflow retry once, and manual Full compaction; append-only compaction bracketing.
+- Context meter and summary events exposed for the GUI.
+- Tests: multi-step loop with fake provider, block/reminder/compact/complete flows, overflow retry, Stop during stream/retry/tool/approval/compaction, session replay after crash.
 
-## Phase 4 — Agents, RLM, and teammates
+**Exit:** a long synthetic conversation triggers reminders, model-driven compaction, and complete fallback; projected history never exceeds the model window; replay matches the live transcript.
 
-**Goal:** multi-agent work is first-class and bounded.
+## Milestone 5 — Minimal GUI
 
-- Named agent files and selection; per-agent limits/policy.
-- RLM: persistent context variables, `agents.rlm`, fan-out, `rlm/call` telemetry, tree budgets.
-- Teammates: spawn/message/list/wait/interrupt, inbox, shared task board with CAS + leases, agent tree GUI.
-- Budgets and observability: tokens/cost/wall-clock, cache-hit rates, stop reasons, tree rollups.
-- Team mode toggle, task board view, compaction for child sessions.
+**Goal:** a usable egui/eframe desktop app for coding sessions.
 
-**Exit criteria:** a demo where a lead spawns two teammates, they coordinate on tasks, one uses RLM over a large file, and the tree stays within budget and cancels cleanly.
+- Main window: workspace open, session list/new/resume, transcript (text, collapsible reasoning, program cards, tool cards, approval cards, compaction markers), context meter, composer + Send/Stop, error/retry status.
+- Settings: provider/endpoint/protocol/credential, model discovery/manual model/capability editor, agent model/reasoning/system prompt/max steps/output limit, permission mode, compaction ratios, about/data roots.
+- Every config field has a schema-generated control with validation, reset-to-default, and provenance; GUI writes preserve comments via `toml_edit`.
+- State-to-view tests, headless egui smoke test, approval/keyboard/Stop interaction tests where supported.
 
-## Phase 5 — Hardening and release
+**Exit:** manual demo and scripted smoke run: configure a provider, open the Harutal repo, send a request, stream a response, approve a shell command, edit a file, trigger compaction, Stop mid-run, and resume the session after restart.
 
-**Goal:** safe, accessible, installable.
+## Milestone 6 — Dogfood and v1 hardening
 
-- macOS Seatbelt profile + canaries; Windows Job Objects + MXC/legacy/WSL2 plan; Linux AppArmor/user-namespace diagnostics.
-- Network allowlist proxy; deny-read/protected paths; audit stream; redaction canaries.
-- Full settings coverage (every schema field reachable), accessibility (AccessKit/Linux AT-SPI), CJK/IME matrix, themes.
-- Packaging: per-platform installers, Monty worker binaries, code signing/notarization, update check.
-- CI: fmt, clippy, tests, cargo deny/audit, SBOM, license checks, GUI snapshots.
-- Documentation: user guide, security guide, troubleshooting, migration notes.
+**Goal:** use Harutal to work on Harutal and fix what breaks.
 
-**Exit criteria:** signed installers on target platforms; security checklist and accessibility smoke tests pass; no P0/P1 bugs; docs match behavior.
+- Run real coding tasks against this repository (read, edit, build, test, commit) and fix loop, compaction, prompt, and tool issues found.
+- Verify secret redaction, path containment, shell approval, crash recovery, long-session compaction, and bounded outputs with integration tests.
+- Keep CI gates green: fmt, clippy, tests, `cargo deny check`; no dead post-v1 feature in the v1 path.
 
-## Phase 6 — Future research (not v1)
+**Exit criteria:** in a real session, Harutal modifies a Rust source file, runs `cargo test`, observes failures, iterates, and finishes a task within the configured context budget using compaction; Stop cancels any active wait and leaves the session replayable.
 
-- Windows MXC maturity / VM fallback; macOS post-sandbox-exec path.
-- Continual harness: persistent goals, schedules, heartbeats, background memory consolidation/dreaming (Prime Agent/Letta-style), with rollback and least privilege.
-- Audio/video follow-ups out of v1: speech/transcription endpoints and Realtime need a separate endpoint ADR exception; provider-native video content parts, in-app video playback, and bundled FFmpeg remain later slices (ADR 0015).
-- Plugin extension namespaces, marketplace/discovery UX updates, and A2A export/interop; more search/MCP/model providers behind existing traits/catalogs.
-- Evals: Monty subset failure rates, compaction quality, RLM depth/cost.
+## Post-v1 backlog (do not start before v1 exit)
 
-## Sequencing notes
-
-- Linux is the first sandbox target; macOS/Windows can ship with a documented fail-closed or explicit unsandboxed choice.
-- The GUI can be developed against a fake backend from Phase 1; do not couple domain logic to egui.
-- Every phase updates the relevant spec/ADR and adds tests; a feature without a spec is not done.
+- MCP servers over stdio and HTTPS/OAuth; OAuth support is required post-v1 (CIMD/DCR registration decision pending).
+- Skills (`.agents` format), suggestions/authoring, skill browser, bundled skills.
+- Agent Plugins 1.1 packages and hooks; workspace trust ledger.
+- Built-in memory server (Turso/FTS) and memory scopes.
+- Audio/video support (ADR 0015); images/attachments.
+- Host-side web search (Exa first) and `web.fetch` (ADR 0016).
+- Named agents, RLM, teammates, task board; Handoff; advanced compaction cascade and hard-push enforcement.
+- OS sandbox backends, network allowlist proxy, audit stream, supply-chain hardening; macOS/Windows; installers; accessibility/i18n/theme work; cost analytics; raw wire capture; provider-specific discovery adapters; model aliases; session search/export.

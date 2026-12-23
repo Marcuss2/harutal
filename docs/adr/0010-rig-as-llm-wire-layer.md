@@ -1,6 +1,8 @@
 # ADR-0010: Use `rig-core` as the LLM wire layer behind `harutal-llm`
 
 - **Status:** Accepted
+
+> **V1 scope (ADR 0017):** wire layer only. Raw HTTP/SSE capture through the custom recording transport, cost/token analytics beyond reported usage, and rig catalog use are not v1. Capabilities remain live-discovery/manual per ADR 0004 as amended.
 - **Date:** 2026-12-21
 - **Deciders:** Harutal maintainers
 - **Supersedes:** part of [ADR 0004](0004-openai-wire-protocol.md) — the "hand-roll the wire layer" implementation choice only; ADR 0004's protocol, state, replay, tools, error, and discovery decisions stand

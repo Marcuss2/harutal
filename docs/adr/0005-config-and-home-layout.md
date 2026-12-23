@@ -1,6 +1,8 @@
 # ADR-0005: Configuration, XDG home layout, skills, and instructions
 
 - **Status:** Accepted
+
+> **V1 scope (ADR 0017):** only XDG config/data/state/cache roots with `config.toml`, user/project `AGENTS.md`, sessions, logs, and `models.json`; OS-keychain/`env:` credentials. Skills, Agent Plugins, trust ledger, MCP config, shared roots, named agent files, UI state file, backups, and migrations beyond version refusal are post-v1.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-22
 - **Deciders:** Harutal maintainers

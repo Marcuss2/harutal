@@ -1,8 +1,6 @@
-//! OpenAI-compatible Chat Completions and Responses clients, streaming normalization, and model discovery.
+//! V1 OpenAI-compatible Chat Completions and Responses clients: stateless full-history requests, streaming normalization, reasoning replay, bounded retries, and explicit model discovery/capabilities.
 //!
-//! The wire layer wraps `rig-core` 0.47.x behind Harutal's own canonical types
-//! (ADR 0010). Only this crate imports rig types; `harutal-core` and
-//! `harutal-agent` never see them.
+//! The wire layer wraps `rig-core` 0.47.2 behind Harutal's own canonical types (ADRs 0004/0010/0017). Only this crate imports rig types; `harutal-core` and `harutal-agent` never see them. No automatic protocol fallback, raw wire capture, cost analytics, or provider-specific discovery adapters in v1.
 
 #[cfg(test)]
 mod tests {

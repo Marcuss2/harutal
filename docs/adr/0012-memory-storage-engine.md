@@ -1,6 +1,8 @@
 # ADR-0012: Memory storage engine — Turso with the native crate
 
 - **Status:** Accepted
+
+> **Post-v1 (ADR 0017):** Turso and the memory store are not implemented in v1.
 - **Date:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none; amends the storage-engine portion of [ADR 0011](0011-builtin-memory-server.md)

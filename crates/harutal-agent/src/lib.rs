@@ -1,3 +1,4 @@
-//! Agent loop, named agents, recursive delegation (RLM), teammates, and agent-driven compaction.
+//! V1 single-agent loop, built-in tools (fs/shell/context), policy/approvals, Stop/cancellation, and agent-driven compaction (ADR 0017).
 //!
-//! Scaffolding only: implementation begins after the ADRs in `docs/adr` are accepted.
+//! Post-v1: named agents, RLM, teammates, task board, memory, skills, MCP, web, media.
+//! Scaffolding only: v1 implementation follows the milestones in `docs/roadmap.md`.

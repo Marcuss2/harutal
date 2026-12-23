@@ -533,27 +533,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "harutal-mcp"
-version = "0.0.0"
-
-[[package]]
-name = "harutal-memory"
-version = "0.0.0"
-
-[[package]]
 name = "harutal-runtime"
 version = "0.0.0"
 
 [[package]]
-name = "harutal-skills"
-version = "0.0.0"
-
-[[package]]
 name = "harutal-store"
-version = "0.0.0"
-
-[[package]]
-name = "harutal-web"
 version = "0.0.0"
 
 [[package]]

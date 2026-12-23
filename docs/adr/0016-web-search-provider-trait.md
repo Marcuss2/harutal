@@ -1,6 +1,8 @@
 # ADR-0016: Host-side search provider trait with Exa first
 
 - **Status:** Accepted
+
+> **Post-v1 (ADR 0017):** host-side search/`web.fetch` and the Exa adapter are not implemented in v1.
 - **Date:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none; amends the tools/web-search portion of [ADR 0004](0004-openai-wire-protocol.md)

@@ -1,5 +1,7 @@
 # Memory server
 
+> **Post-v1 (not implemented in v1):** the built-in memory server and Turso storage are deferred by [ADR 0017](../adr/0017-v1-bootstrap-scope.md). This document remains the target design for ADRs 0011/0012. References to “v1” inside this document mean the memory feature's first release, not Harutal v1.
+
 Harutal ships a built-in, local-first memory server. It lets the model persist durable facts, preferences, decisions, and constraints across compaction and across sessions without depending on a provider-side memory feature or an external service. Research and comparisons are in [memory-server.md](../research/memory-server.md); the decision is [ADR 0011](../adr/0011-builtin-memory-server.md).
 
 ## Architecture
@@ -68,7 +70,7 @@ The model-facing surface is small and typed; code mode calls it through the MCP 
 ## Compaction interaction
 
 - **Memory is outside the compacted span.** Pinned memory is re-rendered from the DB on each request as ephemeral runtime context; it is not a message that can be summarized or shadowed. Search results that were in a compacted block can be re-fetched by id or query.
-- **Reminder wording.** Both reminder templates, only when memory is enabled, tell the model to save durable facts before dropping or removing content, name the writable scopes, state that memory writes are allowed before compaction (including under hard enforcement), state that memory writes do not satisfy the block-action requirement, and forbid secrets, raw tool output, and transient state. See [agent-runtime.md](agent-runtime.md#selfcompact-per-block-compaction-and-reminders).
+- **Reminder wording.** In the post-v1 full compaction design (ADR 0007), both reminder templates, only when memory is enabled, tell the model to save durable facts before dropping or removing content, name the writable scopes, state that memory writes are allowed before compaction (including under hard enforcement), state that memory writes do not satisfy the block-action requirement, and forbid secrets, raw tool output, and transient state. V1 does not implement memory or hard enforcement.
 - **Enforcement exception.** In compaction-required mode allow `context.compact`, read-only `context.stats`, and the built-in memory server's read/write tools (`write`, `search`, `get`, `update`, `stats`); `forget` stays approval-gated. Cap memory activity per turn (default 10 writes; 2,000 chars per entry; 4,000 chars total) so memory cannot become a context dump. The program must still commit at least one valid block action; otherwise the `compaction/violation` → retry → complete-compaction path applies.
 - **Complete compaction bypasses the model.** The host summarizer does not write memory in v1. The soft reminder (default 350k) and hard push (default 500k) are the model's window to save; if it ignores them, complete compaction summarizes and the original events remain in the append-only log. A bounded pre-compaction memory flush turn is a possible future setting, not a default.
 - **Block summaries.** The host records memory ids written from a block in compaction metadata/audit, and the model may mention them; generated memory text is not injected into the summary. Tool-result clearing already excludes memory/read tools.

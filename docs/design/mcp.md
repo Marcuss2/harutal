@@ -1,5 +1,7 @@
 # MCP integration
 
+> **Post-v1 (not implemented in v1):** MCP (stdio and Streamable HTTP), OAuth, MRTR/elicitation, resources/prompts, tasks, and the built-in memory MCP server are deferred by [ADR 0017](../adr/0017-v1-bootstrap-scope.md). OAuth is required post-v1; its client-registration choice (CIMD/pre-registration vs deprecated DCR compatibility) is still open. This document remains the target design for ADR 0006.
+
 Implements [ADR 0006](../adr/0006-mcp-and-code-mode.md). Research: [mcp-integration.md](../research/mcp-integration.md).
 
 ## Protocol baseline
@@ -83,7 +85,7 @@ Two layers:
 ## Auth and secrets
 
 - Host holds all credentials; the code runtime has no network and never sees tokens.
-- OAuth 2.1 for Streamable HTTP where required, with PRM/RFC 8707/RFC 9207, CIMD → pre-registration → DCR priority, and `OAuthAddressPolicy` SSRF checks. Tokens stored in the OS credential store, keyed by issuer/server.
+- OAuth 2.1 for Streamable HTTP where required, with PRM/RFC 8707/RFC 9207 and `OAuthAddressPolicy` SSRF checks. Client registration is deferred for decision: CIMD uses a project-hosted static HTTPS metadata document shared by all app installs (no per-user secret); DCR is deprecated in `2026-07-28` and is only a compatibility option if explicitly approved; pre-registration remains the conservative fallback. Tokens stored in the OS credential store, keyed by issuer/server.
 - Never pass a token issued for one server to another server (no token passthrough/confused deputy).
 - stdio env values use `credential:<name>` or `env:<VAR>` references, resolved host-side; redact resolved values from diagnostics and tool results.
 - Custom headers may contain secrets; mark and mask them. Warn on raw key-looking values.

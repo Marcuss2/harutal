@@ -1,6 +1,6 @@
 # Security
 
-Harutal executes model-written code and connects to MCP servers. Treat every workspace, web page, MCP server, skill, and model output as untrusted input.
+Harutal executes model-written Python and host tools. In v1 there is no MCP, web, memory, skill, plugin, or media service; treat every workspace file, tool output, `AGENTS.md` instruction, and model output as untrusted input within the v1 boundary.
 
 ## Reporting a vulnerability
 
@@ -15,14 +15,15 @@ We will acknowledge, investigate, and coordinate disclosure. Please do not inclu
 
 ## Security model
 
-See [docs/design/security.md](docs/design/security.md) and [ADR 0008](docs/adr/0008-security-and-sandboxing.md). Key properties:
+See [docs/design/security.md](docs/design/security.md) and [ADR 0017](docs/adr/0017-v1-bootstrap-scope.md). The full target (OS sandboxing, network policy, MCP/plugin controls, audit) is deferred in [ADR 0008](docs/adr/0008-security-and-sandboxing.md) and is not a v1 promise.
 
-- The host process owns credentials, policy, and session writes; code workers and stdio MCP servers are untrusted and run under an OS sandbox.
-- The code worker has no network; host tools and shell/MCP egress are policy-gated.
-- Permission modes and sandbox policy are separate; deny wins over ask, ask beats allow.
-- Sandbox unavailability fails closed; `danger-full-access` is explicit, visible, and logged.
-- Secrets never enter config, logs, session events, tool results, or the sandbox environment; a redaction choke point runs at every write boundary.
-- MCP tool metadata and annotations are untrusted; definitions are pinned and re-approved on change.
+Key v1 properties:
+
+- The host process owns credentials, policy, approvals, and session writes. The Monty worker has no ambient host filesystem, process, or network access; only generated host-tool bindings reach tools.
+- File tools are confined to the workspace by default with symlink-escape checks and protected `.git` writes; permission modes are `read-only`, `workspace-write` (default), and `danger-full-access`.
+- `shell.exec` requires explicit approval in `workspace-write` and runs as the user with a minimal environment and no OS sandbox in v1. Approved shell commands can access the host user's files and network; `danger-full-access` removes approvals and is explicit, visible, and logged.
+- Secrets live only in the OS keychain (`credential:<name>`) or explicit `env:<VAR>` references; an unavailable keychain is an error with no plaintext fallback. Resolved values are redacted from logs, session events, errors, and tool results.
+- There is no OS process sandbox, network proxy, MCP, plugin/hook execution, web fetching, or media helper in v1.
 
 ## Supported versions
 
