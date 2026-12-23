@@ -1,6 +1,6 @@
 # Security and permissions (v1)
 
-This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](../adr/0018-v1-image-input.md) for image input. The full target (OS sandbox backends, network proxy, audit stream, hooks/plugins, MCP, multi-platform hardening) is in [ADR 0008](../adr/0008-security-and-sandboxing.md) and is post-v1.
+This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](../adr/0018-v1-image-input.md) for image input and [ADR 0021](../adr/0021-credential-fallback.md) for credential fallback. The full target (OS sandbox backends, network proxy, audit stream, hooks/plugins, MCP, multi-platform hardening) is in [ADR 0008](../adr/0008-security-and-sandboxing.md) and is post-v1.
 
 ## Trust model
 
@@ -10,7 +10,7 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md),
 - **Repository/tool output (untrusted data):** file contents, shell output, and project `AGENTS.md` guidance may contain prompt injection. `AGENTS.md` is explicit project guidance; everything else is data. None can modify policy or approvals.
 - **Image attachments (untrusted data):** user-selected images are bounded local files validated by the host. They are data for the model, never instructions or code, and cannot alter policy, approvals, or tool results.
 - **Shell child processes (approved, otherwise unconfined):** in v1 `shell.exec` runs as the user under the same OS account, with no OS sandbox; the user's explicit approval is the boundary. This is a documented v1 limitation, not a hidden promise.
-- **No other untrusted services in v1:** no MCP, plugins/hooks, web tools, audio/video media helpers, skills, memory server, or background agents run.
+- **No other untrusted services in v1:** no MCP, plugins/hooks, web tools, audio/video media helpers, skills, memory tools, or background agents run.
 
 ## Permission modes
 
@@ -27,7 +27,7 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md),
 
 - The workspace root is canonicalized when opened. Every path argument is resolved relative to the workspace and canonicalized; `..` components are handled before resolution and symlinks are resolved before the containment check (symlink escapes are rejected).
 - Inside the workspace, read tools are allowed in all modes; write tools are allowed in `workspace-write`/`danger-full-access` and denied in `read-only`.
-- Writes to `.git` internals are denied by default in all modes. Reads are allowed. Other protected paths are post-v1.
+- Writes to `.git` internals are denied by default in all modes. Reads are allowed. The host-owned fallback credentials file (`$XDG_DATA_HOME/harutal/credentials.toml`) is protected from file-tool reads and writes even when a path would otherwise be allowed; other protected paths are post-v1.
 - Outside-workspace reads/writes require an approval in `workspace-write` (Allow once / Allow for session / Deny), are denied in `read-only`, and allowed in `danger-full-access`.
 - File writes use temp-file + rename in the same directory where possible so a crash does not leave a partial file; the session log records the tool call and result.
 
@@ -53,14 +53,14 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md),
 
 ## Credentials and redaction
 
-- Persistent credentials live only in the OS keychain via `credential:<name>`; explicit `env:<VAR>` is the only environment mechanism. An unavailable keychain or missing entry is a typed error; never fall back to a plaintext file or automatically to another source.
-- The GUI stores credentials write-only and shows a host-generated masked preview; resolved values never reach view models, logs, errors, or session events.
+- Persistent credentials are referenced as `credential:<name>`. Resolution uses the OS keychain first; when the keychain is unavailable/unsupported/fails or holds no entry, it falls back to the host-owned user-only file `$XDG_DATA_HOME/harutal/credentials.toml` (TOML `version = 1`, `[credentials]`, mode `0600`; symlinks and group/other permissions are rejected; atomic writes). The file is unencrypted and protected only by user-account permissions; the GUI shows the effective source (`keychain`, `file`, or `env`) and warns whenever the file is used. Explicit `env:<VAR>` is the only environment mechanism; there is no automatic environment fallback; a missing entry in both stores is a typed error (ADR 0021).
+- The GUI stores credentials write-only and shows a host-generated masked preview; resolved values never reach view models, logs, errors, or session events. File tools must not read or write the credentials file; v1 has no OS sandbox, so an approved shell command running as the user could technically read it and the GUI warns about that limitation.
 - A single host redaction pass covers provider error bodies, tool results, shell output, diagnostics, and logs. Secrets are never included in prompts or argv to tools.
 - Sensitive values are zeroized where practical; dependency review applies to crypto/secret crates.
 
 ## Not in v1 (post-v1, ADR 0008)
 
-OS process sandbox backends (bubblewrap/seccomp, Seatbelt, Job Objects/MXC), network allowlist proxy/SSRF fetch layer, protected/deny-read path lists beyond `.git` writes, persistent standing grants, audit hash chain, MCP/plugin/hook threat controls, audio/video media safety, image editing/generation pipelines, full supply-chain/signing/SBOM release process. These must be added before claiming sandboxed confinement.
+OS process sandbox backends (bubblewrap/seccomp, Seatbelt, Job Objects/MXC), network allowlist proxy/SSRF fetch layer, protected/deny-read path lists beyond `.git` writes and the credentials file, persistent standing grants, encrypted local credential vault, audit hash chain, MCP/plugin/hook threat controls, audio/video media safety, image editing/generation pipelines, full supply-chain/signing/SBOM release process. These must be added before claiming sandboxed confinement.
 
 ## Tests
 
@@ -68,5 +68,5 @@ OS process sandbox backends (bubblewrap/seccomp, Seatbelt, Job Objects/MXC), net
 - Path containment: `..` traversal, absolute paths, symlink/file escapes, `.git` write block, nonexistent paths, windows-style separators ignored on Linux.
 - Shell: approval flow, session grant, minimal env (credential env absent), wrong cwd rejection, timeout/output caps, process-group kill on Stop, redaction in captured output.
 - Approval UI not injectable from tool/model strings; Stop cancels pending approval and no tool runs.
-- Credential resolution errors, write-only mask, redaction canaries in logs/events/errors.
+- Credentials: keychain preferred; unavailable/unsupported keychain and missing entry fall back to 0600 `credentials.toml`; symlink/group-readable file rejected; atomic writes; missing in both stores typed error; explicit env resolution; write-only mask; source warning; redaction canaries in logs/events/errors; file tools denied access to the credentials file.
 - Image validation: magic-byte/dimension checks, SVG/GIF/remote-URL rejection, per-image/count/total limits, capability gating, blob hash/dedup, missing/corrupt blob errors, no base64 in events, and no image bytes reaching the Monty worker.

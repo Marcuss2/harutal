@@ -36,7 +36,7 @@ image_token_estimate = 1024          # approximate context tokens per projected 
 display_name = "OpenAI"
 base_url = "https://api.openai.com/v1"
 api = "responses"                    # responses | chat_completions; explicit, no automatic fallback
-credential = "credential:openai"     # OS keychain reference, or "env:OPENAI_API_KEY"
+credential = "credential:openai"     # OS keychain reference (0600 fallback file if unavailable), or "env:OPENAI_API_KEY"
 timeout_ms = 600000
 max_retries = 3
 

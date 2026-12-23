@@ -1,6 +1,6 @@
 # Tools and code mode (v1)
 
-Code mode is Harutal's only tool-execution mode. The model does not receive native schemas for host tools; it receives one function tool, `run_code`, plus a generated Python SDK describing the functions available inside the program. MCP, web, skills, memory, agents, task, and UI tools are post-v1 and are not registered in v1.
+Code mode is Harutal's only tool-execution mode. The model does not receive native schemas for host tools; it receives one function tool, `run_code`, plus a generated Python SDK describing the functions available inside the program. MCP, web, skills, memory tools, agents, task, and UI tools are post-v1 and are not registered in v1.
 
 ## Tool descriptor
 
@@ -51,31 +51,27 @@ The program timeout defaults to 120,000 ms and is capped at 600,000 ms. The full
 
 ## Generated SDK
 
-`harutal-runtime` generates deterministic Python declarations from the active descriptors. Bindings are async and take a single typed object argument matching the tool schema:
+`harutal-runtime` generates deterministic Python declarations from the active descriptors. Bindings are async and take **keyword arguments** matching the tool's input properties — not a single dict argument and not positional arguments (ADR 0020):
 
 ```python
-from typing import TypedDict, NotRequired, Literal
-
-class FsReadArgs(TypedDict):
-    path: str
-    offset: NotRequired[int]
-    limit: NotRequired[int]
+from typing import TypedDict
 
 class FsReadResult(TypedDict):
     content: str
     total_lines: int
     truncated: bool
 
-async def read(args: FsReadArgs) -> FsReadResult: ...
+async def read(*, path: str, offset: int | None = None, limit: int | None = None) -> FsReadResult: ...
 ```
 
-Inside a program, tools are accessed through the `tools` namespace:
+Inside a program, tools are accessed through the `tools` namespace and called with keywords:
 
 ```python
-result = await tools.fs.read({"path": "src/lib.rs", "limit": 200})
+result = await tools.fs.read(path="src/lib.rs", limit=200)
 ```
 
 - Canonical names use `namespace.name`; bindings use `tools.<namespace>.<name>` when both are safe Python identifiers, otherwise subscript form `tools["ns"]["name"]`. V1 built-ins are all safe identifiers.
+- Required schema properties are required keyword-only parameters; optional properties have defaults (`None` meaning omitted). Unknown, missing, or positional dict arguments fail validation with a typed `ToolError` before the tool runs.
 - The SDK is deterministic for a given tool set; its digest is recorded in `request/header`. The SDK is the model's source of truth for names, arguments, required fields, and result shapes.
 - A successful call resolves to the JSON value matching the output schema. A failed call throws a typed `ToolError(code, message, details)`; the program may catch normal tool errors. Permission denials (`PERMISSION_DENIED`, `APPROVAL_DENIED`) never executed the tool and remain logged. Exceeding the tool-call budget raises `TOOL_CALL_LIMIT` and cannot be caught.
 
@@ -105,7 +101,7 @@ pub enum RunOutcome {
 ### Persistent worker
 
 - Python via Pydantic Monty (`monty`/`monty-pool`) is the only runtime and language (ADR 0003). There is no fallback runtime and no selector.
-- One worker is owned by one session and reused across steps so variables survive. It is idle-evicted and discarded on stop, worker failure, tool-set change, or session end. Persistent state is untrusted and never restored from the event log.
+- One worker is owned by one session and reused across steps so variables survive. It is idle-evicted and discarded on stop, worker failure, tool-set change, or session end. Persistent state is untrusted and never restored from the event log. When a worker with prior program state is discarded/replaced, or on app restart when the log holds prior program state, the host appends `runtime/reset { reason }` and the next request receives a short host runtime notice that variables/imports are gone (ADR 0020).
 - Monty has no ambient host filesystem, process, or network access. The only host effects are through `tools.*` bindings using Monty's async host-call suspend/resume protocol; stdout/stderr are captured separately from control traffic.
 - The worker runs in a child process for crash isolation. It does not receive host environment variables or credentials. V1 does not add an OS process sandbox around the worker.
 - On timeout, cancel, output limit, or tool-call limit, the host rejects new calls, requests cooperative stop, waits briefly, then kills the worker process tree and settles pending calls as cancelled.
@@ -126,7 +122,7 @@ Defaults are user-configurable within the maxima:
 | Shell output | 1 MiB | Captured head/tail; excess truncated with a marker |
 | Model-visible tool result | 64 KiB | Larger values are head+tail truncated in the model projection; log retains up to 1 MiB |
 
-Nested tool calls are executed sequentially in v1 (no parallel host-call execution).
+The host executes binding calls one at a time in v1. Python programs may still start multiple calls concurrently with `asyncio.gather`, `asyncio.create_task`, or `TaskGroup`: the host queues them in initiation order, executes them serially, and resolves each awaitable normally. `asyncio.gather` returns results in input order and propagates exceptions per normal Python semantics; it is never rejected merely for concurrency. An approval wait blocks the queue while the program clock pauses.
 
 ## Policy and approvals
 
@@ -176,8 +172,8 @@ Tools are added only when policy, result shape, limits, and cancellation are spe
 
 ## Tests
 
-- SDK generation snapshots and naming; typed error throwing; tool-call limit cannot be caught.
+- SDK generation snapshots and naming with keyword-only signatures; positional/dict arguments rejected; typed error throwing; tool-call limit cannot be caught; `asyncio.gather`/task fan-out serialized by the host with ordered results and normal exception propagation.
 - Each fs tool: relative/absolute paths, `..` and symlink escapes, `.git` protection, read-only mode, workspace-write/outside approval, edit non-unique/absent strings, truncation.
 - Shell: approval flow (once/session/deny), minimal env (no credentials), cwd containment, timeout/exit codes, output cap, process-group kill on Stop.
-- Runtime: persistence across steps, worker crash/restart, timeout, output limit, memory/tool-call limits, approval wait pauses clock, cancellation settles pending calls.
+- Runtime: persistence across steps, worker crash/restart, timeout, output limit, memory/tool-call limits, approval wait pauses clock, cancellation settles pending calls, and `runtime/reset` notices with reasons (including app restart and eviction).
 - Context tools: stats aggregate and range detail, image counts/bytes, `drop_images_before` validation/protection, inclusive range operations, gap/overlap/reversed/empty range rejection, valid/invalid compact batches, atomic failure, zero-tool-call blocks.

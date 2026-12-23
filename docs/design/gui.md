@@ -49,7 +49,7 @@ Settings are generated from the config schema. Every row shows label, help text,
 
 Sections:
 
-1. **Provider & model** — provider selector/add/edit/delete, `display_name`; `base_url`, `api` (`responses` default / `chat_completions`), `credential` (write-only key entry, masked preview, source; or explicit `env:VAR`), `timeout_ms`, `max_retries`; model list with **Refresh models** / manual model add, model ID, `context_window`, `max_output_tokens`, `tool_calling` (required true), `image_input` (default off for unknown models), reasoning `supported`/ordered levels/default. Discovered/metadata fields show a `discovered` badge; overrides show `user`; resets remove the override.
+1. **Provider & model** — provider selector/add/edit/delete, `display_name`; `base_url`, `api` (`responses` default / `chat_completions`), `credential` (write-only key entry, masked preview, effective source `keychain`/`file`/`env`, fallback warning; or explicit `env:VAR`), `timeout_ms`, `max_retries`; model list with **Refresh models** / manual model add, model ID, `context_window`, `max_output_tokens`, `tool_calling` (required true), `image_input` (default off for unknown models), reasoning `supported`/ordered levels/default. Discovered/metadata fields show a `discovered` badge; overrides show `user`; resets remove the override.
 2. **Agent** — `provider`/`model`, `reasoning`, `system_prompt` (multi-line), `output_limit_tokens`, `max_steps_per_turn`.
 3. **Permissions** — `mode` (`read-only` / `workspace-write` / `danger-full-access`) with a clear warning for `danger-full-access`.
 4. **Compaction** — `auto`, `reminder_ratio`, `complete_ratio`, `retain_ratio`, `safety_margin_tokens`, `max_summary_tokens`, with validation and small-window warnings.

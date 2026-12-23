@@ -42,7 +42,13 @@ idle
 
 ## Cancellation (Stop)
 
-Stop is always available while any work is active. It interrupts retry/backoff sleeps, the in-flight model stream, the running Monty program (kill its process tree), pending host tool calls and shell process groups, approval waits, compaction/summarization calls, and model discovery/fetch. It appends `turn/end` with reason `cancelled` (or the operation's cancelled/failed event), discards uncommitted partial output, and never auto-retries. Completed effects remain in the log.
+Stop is always available while any work is active. It interrupts retry/backoff sleeps, the in-flight model stream, the running Monty program (kill its process tree), pending host tool calls and shell process groups, approval waits, compaction/summarization calls, and model discovery/fetch. It appends `turn/end` with reason `cancelled` (or the operation's cancelled/failed event), discards uncommitted partial output, and never auto-retries. Completed effects remain in the log. If the killed worker held prior program state, its replacement adds a `runtime/reset` event (reason `stop`) and the next request includes the reset notice.
+
+## Runtime resets
+
+Python worker state is never restored from the event log. Whenever a worker with prior program state is discarded or replaced — Stop, timeout, output/tool-call limit, worker crash/exit, idle eviction, or tool-set change — or when an app restart finds prior program state in the log since the last reset, the host appends one `runtime/reset { reason }` event (reasons: `stop`, `timeout`, `output_limit`, `tool_call_limit`, `worker_exit`, `idle_eviction`, `tool_set_change`, `app_restart`). A fresh worker with no prior program state and an already-recorded reset are not duplicated.
+
+The projection injects a short host runtime message at the reset event's position in the next request (same runtime-content channel as compaction reminders; never a `user/message` or system-prompt edit). It names the reason and says variables, functions, and imports from earlier programs are gone while files and session history remain, so the model must re-read files or recreate state before continuing. The notice does not change files or history and is not compacted away as a block.
 
 ## Context measurement
 
@@ -67,7 +73,7 @@ Completed blocks get sequential ids `b1`, `b2`, ... in completion order; ids are
 
 Ranges are inclusive intervals in block-number order: `from` and `to` are block ids whose numeric suffixes satisfy `from_n` ≤ `to_n`. A range selects the currently compactable blocks whose ids fall inside the interval; blocks already removed by an earlier compaction are skipped. A range that selects no blocks, has a malformed or reversed endpoint, or overlaps another range in the same call is rejected.
 
-`context.stats({ range? })` returns the token/budget state plus an aggregate compactable index:
+`context.stats(range=...)` returns the token/budget state plus an aggregate compactable index:
 
 ```json
 {
@@ -87,7 +93,7 @@ With no `range`, no per-block rows are returned. With `range: { from, to }`, it 
 ## Agent-driven block-range compaction
 
 - **Reminder.** After a completed step, if `auto = true`, `estimated_tokens >= reminder_ratio * E`, and the model has not already been reminded since the last compaction, the host appends a `compaction/reminder` event and injects its message into the next request. The reminder includes estimated tokens, the effective input budget, the complete-compaction ratio, projected image count/bytes, and the compactable block summary (`from`, `to`, `count`, `tokens`, `tool_results`) with a hint to use `context.stats` for a range or `context.compact` with ranges or `drop_images_before`. It does not enumerate every block. It is advisory.
-- **Tool.** At any time the model may call `context.compact({ ranges: [...], drop_images_before: "bN" })` from a program (at least one of `ranges` and `drop_images_before` is required).
+- **Tool.** At any time the model may call `context.compact(ranges=[...], drop_images_before="bN")` from a program (at least one of `ranges` and `drop_images_before` is required).
   - Each range selects compactable blocks by inclusive ids `{ from, to }` and sets at least one action:
     - `drop_tool_results = true`: replace every tool result in every selected block with a recoverable placeholder naming the dropped call id/seq in the model projection; selected blocks without tool results are unchanged.
     - `remove_block = true` with `summary = "..."`: replace the selected blocks with one summary anchored at the first selected block's first seq, shadowing all their seqs. The summary is required when `remove_block` is true, forbidden otherwise, non-empty, at most `max_summary_tokens`, and must be estimated smaller than the total tokens of the selected blocks.
@@ -119,13 +125,13 @@ The model sees the system prompt, projected history, and any active reminder. Pr
 
 - Walk events in `seq` order. A `compaction/summary` shadows its `shadowed_seqs` and emits its content at `anchor_seq`; a `compaction/prune` replaces `target_seq` content with its placeholder. Newest active replacement wins; originals are skipped.
 - `user/message` becomes a user message, with image blocks resolved to session blobs and sent as inline image content parts. If any projected image is present and the current model's `image_input` capability is false, request assembly fails with typed `CAPABILITY_UNSUPPORTED`; images are never silently omitted. `assistant/message` becomes an assistant message; its `tool/call` and `tool/result` events become the protocol's function call and tool result. Only the outer `run_code` call/result is model-visible; nested host tool calls stay inside the program result and the session log.
-- `compaction/reminder` is injected as a runtime message at its position. `system/message` is not part of history; the current rendered system prompt is sent separately at the start.
+- `compaction/reminder` is injected as a runtime message at its position. A `runtime/reset` event similarly injects its host runtime notice at its position; neither is a `user/message`. `system/message` is not part of history; the current rendered system prompt is sent separately at the start.
 - `tool/call`, `tool/result`, and `assistant/message` carry opaque provider items tagged with origin `{provider, base_url, model, api, prefix_digest}`. They are replayed in order only when origin and prefix match; on provider/model/protocol/prefix change or when a compaction invalidates the prefix, they are dropped and a warning is logged. Never send a provider item across origins.
 - The projection is deterministic for a given log and format. The GUI's read-only event view may show shadowed events.
 
 ## Errors and limits
 
-- A failed model request is shown inline; the turn ends with `error` unless a retry is pending. Retries follow [llm.md](llm.md). A failed program is a `run_code` error result returned to the model when the worker remains healthy; a dead worker is restarted on the next step.
+- A failed model request is shown inline; the turn ends with `error` unless a retry is pending. Retries follow [llm.md](llm.md). A failed program is a `run_code` error result returned to the model when the worker remains healthy; a dead worker is restarted on the next step with a `runtime/reset` notice when it held prior state.
 - `max_steps_per_turn` ends the turn with reason `limit`. Runtime/tool limits and their error codes are in [tools.md](tools.md).
 - No skill suggestions, memory writes, RLM calls, teammates, or background jobs run in v1.
 
@@ -135,4 +141,5 @@ The model sees the system prompt, projected history, and any active reminder. Pr
 - Image input: `image_input` capability gating (no silent drop), data-URL assembly, `image_token_estimate` accounting, missing/corrupt blob error, and replay.
 - Compaction: reminder threshold crossing, aggregate block summary, image counts/bytes, stats range detail, block protection, range drops and removes, `drop_images_before` validation/protection/atomic prune, image placeholders and replays, single-block `from == to`, zero-tool-call blocks, removed-block gaps, malformed/reversed/empty/overlapping ranges, invalid summaries, atomic batch failure, complete summary threshold with old image pruning and text-only summarizer input, overflow retry once, projection shadowing, and replay after restart.
 - Opaque provider item replay within origin/prefix and invalidation on model/protocol/change; system prompt change events.
+- Runtime reset: Stop/timeout/crash/eviction/tool-set-change/app-restart produce one reset event with reason; notice injected at its position; first program and no-state resets do not emit notices; no duplicate reset for same lost state; files and history remain unchanged.
 - Deterministic token-estimate tests and no state leakage between sessions.

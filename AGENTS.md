@@ -4,9 +4,9 @@ Harutal is a Rust native desktop coding-agent harness: non-web GUI, Python/Monty
 
 ## Current milestone: v1 only
 
-[ADR 0017](docs/adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](docs/adr/0018-v1-image-input.md), defines the v1 scope, and [roadmap.md](docs/roadmap.md) lists the six v1 milestones. V1 is a **single-agent, Linux desktop coding harness with text and user-attached image input** that can be used to work on Harutal itself.
+[ADR 0017](docs/adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](docs/adr/0018-v1-image-input.md), [ADR 0020](docs/adr/0020-code-mode-runtime-refinements.md), and [ADR 0021](docs/adr/0021-credential-fallback.md), defines the v1 scope, and [roadmap.md](docs/roadmap.md) lists the six v1 milestones. V1 is a **single-agent, Linux desktop coding harness with text and user-attached image input** that can be used to work on Harutal itself.
 
-Do not implement post-v1 features (MCP, skills, Agent Plugins/hooks, memory server, web search/fetch, audio/video and other non-image attachments, image output/tools, named agents, RLM, teammates, task board, OS sandboxing, cost analytics) before v1 exit criteria pass. They remain specified for later in ADRs and research notes but are not v1 work.
+Do not implement post-v1 features (MCP, skills, Agent Plugins/hooks, memory tools, web search/fetch, audio/video and other non-image attachments, image output/tools, named agents, RLM, teammates, task board, OS sandboxing, cost analytics) before v1 exit criteria pass. They remain specified for later in ADRs and research notes but are not v1 work.
 
 ## Invariants
 
@@ -16,7 +16,7 @@ Do not implement post-v1 features (MCP, skills, Agent Plugins/hooks, memory serv
 - **The session log is append-only.** Compaction and corrections are new events that shadow earlier ones.
 - **Stop always works.** Any active wait or work can be cancelled immediately from the GUI; cancellation never auto-retries and kills child processes.
 - **Every v1 user-facing setting has a schema and a GUI control.** Discovery fills defaults; the user can override every value and see its provenance.
-- **Secrets stay out of config, logs, session events, and rendered tool output.** Persistent credentials live only in the OS keychain (or explicit `env:<VAR>` references); redact resolved values.
+- **Secrets stay out of config, logs, session events, and rendered tool output.** `credential:<name>` resolves from the OS keychain first, then a user-only 0600 fallback file when the keychain is unavailable or has no entry; explicit `env:<VAR>` references are the only environment source. Redact resolved values.
 
 ## Find the owning document before editing
 

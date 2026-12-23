@@ -6,6 +6,8 @@
 
 > **Decision update (2026-12-22):** `rig-core` 0.47.2 is adopted behind `harutal-llm` ([ADR 0010](../adr/0010-rig-as-llm-wire-layer.md)), but its bundled model catalog is **not used**. Harutal ships no bundled model presets: capabilities come only from live discovery metadata and user entries, and the user fills missing details (ADR 0004).
 
+> **Wire-layer update (2026-12-23):** [ADR 0019](../adr/0019-own-openai-wire-crate.md) supersedes [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md) and removes `rig-core` because it includes Anthropic API/provider support and an unwanted catalog. Harutal's own `harutal-llm` uses `reqwest` + `serde_json`. The evaluation below is retained as history.
+
 ## Bottom line
 
 - **`rig-core` 0.47.2 is sufficient as Harutal's wire layer if wrapped behind `harutal-llm`.** It already implements both OpenAI routes (`client.chat(model)` and `client.responses(model)`), lenient Responses/Chat decoders, streaming events for text/reasoning/tool arguments, opaque provider items with origin tags and replay rules, caller-built Responses input items (`OpenAiResponsesOptions::input`), `store: false` on either route, raw terminal response documents, typed errors with retry metadata, raw JSON-Schema function tools, and a bundled model catalog with limits/reasoning/modalities.

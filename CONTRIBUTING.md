@@ -17,7 +17,7 @@ cargo test --workspace
 cargo deny check
 ```
 
-The workspace currently contains only the `rig-core` pin in `harutal-llm`. When adding a dependency, justify it and check its license against MITNC-1.0.
+The workspace's only direct dependencies for `harutal-llm` are `reqwest` and `serde_json` (own wire layer; ADR 0019). When adding a dependency, justify it and check its license against MITNC-1.0. Never add `rig-core` or any crate/SDK that includes Anthropic API code.
 
 ## Pull requests
 

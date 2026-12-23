@@ -23,7 +23,7 @@ V1 is deliberately small: a Linux desktop, single-agent coding harness with text
 
 ## Long-term direction (post-v1)
 
-After the v1 coding loop works, the target architecture adds: named agents, RLM recursive calls and teammates with a shared task board; `.agents` skills and Agent Plugins with opt-in hooks; MCP over stdio and HTTPS with OAuth; a built-in local memory server; host-side web search/fetch; audio/video support; OS sandboxing and cross-platform packaging. Those decisions are recorded in the ADRs and research notes and are not v1 requirements.
+After the v1 coding loop works, the target architecture adds: named agents, RLM recursive calls and teammates with a shared task board; `.agents` skills and Agent Plugins with opt-in hooks; MCP over stdio and HTTPS with OAuth; built-in local memory tools; host-side web search/fetch; audio/video support; OS sandboxing and cross-platform packaging. Those decisions are recorded in the ADRs and research notes and are not v1 requirements.
 
 ## Vocabulary
 
@@ -43,7 +43,7 @@ After the v1 coding loop works, the target architecture adds: named agents, RLM 
 | **Model** | A model ID on a provider plus user overrides for capabilities such as context window, max output tokens, tool calling, image input, and reasoning levels. |
 | **Image attachment** | A user-selected PNG/JPEG/WebP image stored as a session blob and sent as inline image content to a model with `image_input` enabled. |
 | **Permission mode** | Standing session authority: `read-only`, `workspace-write`, or `danger-full-access`. |
-| **Credential reference** | A reference such as `credential:<name>` (OS keychain) or `env:<VAR>` resolved only in the host. |
+| **Credential reference** | A reference such as `credential:<name>` (OS keychain first, then user-only 0600 fallback file) or `env:<VAR>` resolved only in the host. |
 | **Post-v1 terms** | Skills, MCP servers, plugins/hooks, memory entries, teammates, RLM, and audio/video media are described in their ADRs and research notes; they are not part of v1. |
 
 ## User promises in v1

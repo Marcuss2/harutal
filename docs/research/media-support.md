@@ -4,6 +4,8 @@
 
 > **V1 update (2026-12-23):** [ADR 0018](../adr/0018-v1-image-input.md) puts user-attached image input back in v1 (PNG/JPEG/WebP user messages) for UI screenshots; audio and video remain post-v1. The image-attachment baseline described below is part of the v1 work, while the audio/video slices remain post-v1.
 
+> **Wire-layer update (2026-12-23):** [ADR 0019](../adr/0019-own-openai-wire-crate.md) drops `rig-core`; wire-layer estimates and notes marked against `rig-core` are historical and now target Harutal's own `harutal-llm` crate (`reqwest` + `serde_json`).
+
 - **Question:** What audio and video can OpenAI-compatible Chat Completions and Responses APIs actually accept and return as of late 2026, what do common providers support, and how much work would each modality cost in Harutal?
 - **Researched:** 2026-12-22 (all sources accessed 2026-12-22 unless noted).
 - **Status:** Research note. Informs [open question 11](../open-questions.md) and the multimodal line in [ADR 0004](../adr/0004-openai-wire-protocol.md). Does not decide scope.

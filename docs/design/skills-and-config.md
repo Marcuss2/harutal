@@ -1,6 +1,6 @@
 # Config, home layout, and instructions (v1)
 
-Implements [ADR 0005](../adr/0005-config-and-home-layout.md) with the v1 reductions in [ADR 0017](../adr/0017-v1-bootstrap-scope.md) and image input in [ADR 0018](../adr/0018-v1-image-input.md). Skills, Agent Plugins, trust ledgers, MCP config, and post-v1 instructions features are not part of v1; the post-v1 target remains in ADRs 0005, 0013, and 0014.
+Implements [ADR 0005](../adr/0005-config-and-home-layout.md) with the v1 reductions in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), image input in [ADR 0018](../adr/0018-v1-image-input.md), and credential fallback in [ADR 0021](../adr/0021-credential-fallback.md). Skills, Agent Plugins, trust ledgers, MCP config, and post-v1 instructions features are not part of v1; the post-v1 target remains in ADRs 0005, 0013, and 0014.
 
 ## Home and workspace layout
 
@@ -12,6 +12,7 @@ $XDG_CONFIG_HOME/harutal/          # default ~/.config/harutal
 └── AGENTS.md                      # optional user-global instructions
 
 $XDG_DATA_HOME/harutal/            # default ~/.local/share/harutal
+├── credentials.toml               # fallback credential store when OS keychain is unavailable (0600)
 └── sessions/<session-id>/
     ├── events.jsonl               # header + append-only events
     ├── session.lock               # single-writer lock
@@ -121,9 +122,10 @@ Each resolved field records its source. Fallback values are clearly labelled `de
 
 ## Credentials
 
-- Persistent credentials live only in the OS keychain, referenced as `credential:<name>` (keychain service `harutal`, account `<name>`). An unavailable keychain or missing entry is a typed error; there is no plaintext `secrets/` fallback and no automatic environment fallback.
-- Explicit `env:<VAR>` references are an intentional user-selected source. They are resolved only in the host at use time and reported as that source.
-- The GUI's credential field is write-only: saved values show a host-generated masked preview (configured, source, last 4 characters/length) and are never read back into the UI. Typing replaces the value; a clear action deletes the stored entry only when Harutal owns it.
+- Persistent credentials are referenced as `credential:<name>`. Resolution checks the OS keychain first (service `harutal`, account `<name>`); when the keychain is unavailable/unsupported/fails, or when the keychain has no entry, it falls back to the host-owned file `$XDG_DATA_HOME/harutal/credentials.toml` (`version = 1`, `[credentials]` map, mode `0600`, atomic writes; symlinks and group/other permissions are refused). If neither store has the entry, resolution fails with a typed error (ADR 0021).
+- The fallback file is unencrypted and relies on user-account/file permissions. The GUI shows the effective source (`keychain`, `file`, or `env`) and a visible warning when the file is used. Clearing a credential removes Harutal-owned entries from both stores. File tools must deny reading or writing the credentials file; an approved shell command running as the user can still technically access user files.
+- Explicit `env:<VAR>` references are an intentional user-selected source. They are resolved only in the host at use time and reported as that source; there is no automatic environment fallback.
+- The GUI's credential field is write-only: saved values show a host-generated masked preview (configured, source, last 4 characters/length) and are never read back into the UI. Typing replaces the value; a clear action deletes stored entries only when Harutal owns them.
 - Resolved credential values are redacted from logs, errors, tool results, and session events. Never write a secret into `config.toml` or a project file.
 
 ## Instructions: `AGENTS.md`
@@ -139,6 +141,6 @@ Each resolved field records its source. Fallback values are clearly labelled `de
 - XDG resolution (unset/empty/relative fallback, absolute overrides), layout paths, no project writes.
 - TOML parse/round-trip preserving comments/unknown keys; validation failures; version/newer-version handling; atomic write failure leaves original intact.
 - Precedence and provenance for defaults, discovery, and user overrides, including `image_input` and image limits; reset removes key.
-- Credential references: keychain unavailable/missing typed error, explicit env resolution, write-only mask, redaction, no plaintext fallback.
+- Credential references: OS keychain preferred; unavailable/unsupported keychain or missing keychain entry falls back to 0600 `credentials.toml`; file permission/symlink rejection and atomic writes; source provenance and warning; missing in both stores typed error; explicit env resolution; write-only mask; redaction; no secrets in `config.toml`/logs/session events; file tools denied access to the credentials file.
 - `AGENTS.md` chain order, local overlay, byte cap/truncation warning, invalid UTF-8 skip, placement in system prompt, no `CLAUDE.md`/skills/plugins reads.
 - State-to-view mapping of schema fields to GUI controls.

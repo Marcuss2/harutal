@@ -1,6 +1,8 @@
 # ADR-0010: Use `rig-core` as the LLM wire layer behind `harutal-llm`
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR 0019](0019-own-openai-wire-crate.md) (2026-12-23)
+
+> **Superseded:** `rig-core` is removed because it includes Anthropic API/provider support and an unwanted catalog. Harutal implements its own OpenAI-compatible wire crate in `harutal-llm` using `reqwest` + `serde_json` ([ADR 0019](0019-own-openai-wire-crate.md)). The material below is retained for history.
 
 > **V1 scope (ADR 0017):** wire layer only. Raw HTTP/SSE capture through the custom recording transport, cost/token analytics beyond reported usage, and rig catalog use are not v1. Capabilities remain live-discovery/manual per ADR 0004 as amended.
 - **Date:** 2026-12-21

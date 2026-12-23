@@ -36,7 +36,7 @@ ADR 0004 kept `tools.web.search` optional and configured no provider by default.
 ## Consequences
 
 - The model-facing search API does not change when adapters are added; adding a provider means implementing `SearchProvider` and its config fields, with recorded tests.
-- Default configuration names Exa, but search remains inert until a credential is stored in the OS keychain (or explicitly referenced from the environment). `web.fetch` stays obligatory and available on first run.
+- Default configuration names Exa, but search remains inert until a credential is stored in the OS keychain or fallback credential file, or explicitly referenced from the environment. `web.fetch` stays obligatory and available on first run.
 - Server-side/hosted search remains off by design; provider features that bypass policy are not adopted even when they look uniform across vendors.
 - `harutal-web` is added to the workspace so fetch/search policy and provider adapters do not leak into `harutal-llm` or the GUI.
 

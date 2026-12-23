@@ -1,10 +1,10 @@
 # LLM wire layer (v1)
 
-Implements [ADR 0004](../adr/0004-openai-wire-protocol.md) and [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md) with the v1 reductions in [ADR 0017](../adr/0017-v1-bootstrap-scope.md) and image input in [ADR 0018](../adr/0018-v1-image-input.md). Research: [openai-api.md](../research/openai-api.md), [rig-evaluation.md](../research/rig-evaluation.md), [model-discovery-capabilities-settings.md](../research/model-discovery-capabilities-settings.md).
+Implements [ADR 0004](../adr/0004-openai-wire-protocol.md) and [ADR 0019](../adr/0019-own-openai-wire-crate.md) with the v1 reductions in [ADR 0017](../adr/0017-v1-bootstrap-scope.md) (amended by [ADR 0018](../adr/0018-v1-image-input.md)). Research: [openai-api.md](../research/openai-api.md), [rig-evaluation.md](../research/rig-evaluation.md) (historical; superseded), [model-discovery-capabilities-settings.md](../research/model-discovery-capabilities-settings.md).
 
 ## Canonical types and boundary
 
-`harutal-core` owns canonical requests, events, content blocks, tool specs, usage, capability records, and errors. `harutal-llm` wraps `rig-core` 0.47.2 (pinned exactly behind features `reqwest`, `rustls`, `derive`) and is the only crate that imports rig types. Only OpenAI-shaped clients are constructed; rig's Anthropic, ChatGPT, and Copilot providers are never used or re-exported.
+`harutal-core` owns canonical requests, events, content blocks, tool specs, usage, capability records, and errors. `harutal-llm` is Harutal's own separate OpenAI-compatible wire crate ([ADR 0019](../adr/0019-own-openai-wire-crate.md)), implemented with `reqwest` (rustls, json, stream), `serde_json`, and a hand-rolled SSE parser. It is the only crate that owns HTTP and wire JSON/SSE handling; Chat Completions and Responses are the only providers implemented. It contains API handling only: no model catalog or presets, no provider modules, and no Anthropic endpoints or SDKs.
 
 ```rust
 pub struct ModelRef { pub provider: String, pub model: String }
@@ -87,7 +87,7 @@ Normalize HTTP errors and provider error bodies into: `auth`, `not_found`, `inva
 - **Explicit discovery only:** `GET {base_url}/models` with the provider's resolved credential. Never fetched automatically in v1; the GUI provides a Refresh models button. Timeout 15 s, response cap 4 MiB, max 5,000 models.
 - Parse standard `{data:[{id,...}]}` lists and tolerate unknown/missing fields. If the response includes recognizable capability fields (for example context length, max output tokens, reasoning levels, tool support), show them as discovered defaults; otherwise only model IDs are known. Provider-specific enrichment adapters are post-v1.
 - Manual model entry is always available. Discovery results are cached in `$XDG_CACHE_HOME/harutal/models.json`; the cache is rebuildable and never authoritative.
-- **No bundled presets/catalog** and no `rig-core` catalog lookup. Only models the user adds or discovers exist as model records.
+- **No bundled presets/catalog** and no catalog dependency. Only models the user adds or discovers exist as model records, with capability metadata taken only from explicit discovery responses and user entries.
 - **Resolution:** `conservative fallback < provider-reported discovery < user override`. User overrides always win; only overrides are stored in `config.toml`. Every resolved field shows provenance in the GUI.
 - **V1 capability fields:** `context_window`, `max_output_tokens`, `tool_calling`, `image_input`, and reasoning (`supported`, ordered `levels`, optional `default`). Defaults for unknown models: 128,000 context, 16,384 max output, reasoning off, tool calling on (required by code mode), image input off. If discovery metadata explicitly reports image capability it may prefill `image_input`; the user override wins.
 - On a model or protocol change, the host warns that old opaque reasoning items are invalidated and logs the change.
@@ -100,4 +100,4 @@ Normalize HTTP errors and provider error bodies into: `auth`, `not_found`, `inva
 - Protocol selection and unsupported-protocol error; no automatic fallback; settings snapshot for in-flight requests.
 - Retry schedule, `Retry-After`, no retry after content, cancellation during backoff/stream, overflow compaction retry.
 - Discovery parsing/caching/caps, manual model entry, capability precedence overrides, no bundled catalog, credential redaction.
-- `rig-core` boundary tests with no rig types in `harutal-core`/`harutal-agent` public APIs.
+- Own wire-crate boundary tests: no `reqwest`/`serde_json` wire types leak into `harutal-core`/`harutal-agent` public APIs; dependency/license checks keep `rig-core` and Anthropic SDKs out; protocol tests use recorded fixtures or a fake HTTP transport.

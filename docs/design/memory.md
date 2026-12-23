@@ -1,13 +1,13 @@
-# Memory server
+# Memory tools
 
-> **Post-v1 (not implemented in v1):** the built-in memory server and Turso storage are deferred by [ADR 0017](../adr/0017-v1-bootstrap-scope.md). This document remains the target design for ADRs 0011/0012. References to “v1” inside this document mean the memory feature's first release, not Harutal v1.
+> **Post-v1 (not implemented in v1):** the built-in memory tools and Turso storage are deferred by [ADR 0017](../adr/0017-v1-bootstrap-scope.md). This document remains the target design for ADRs 0011/0012/0022. References to “v1” inside this document mean the memory feature's first release, not Harutal v1.
 
-Harutal ships a built-in, local-first memory server. It lets the model persist durable facts, preferences, decisions, and constraints across compaction and across sessions without depending on a provider-side memory feature or an external service. Research and comparisons are in [memory-server.md](../research/memory-server.md); the decision is [ADR 0011](../adr/0011-builtin-memory-server.md).
+Harutal ships built-in, local-first memory tools. It lets the model persist durable facts, preferences, decisions, and constraints across compaction and across sessions without depending on a provider-side memory feature or an external service. Research and comparisons are in [memory-server.md](../research/memory-server.md); the decision is [ADR 0011](../adr/0011-builtin-memory-server.md).
 
 ## Architecture
 
 - **Host-owned service.** `harutal-memory` owns the database, scope resolution, write validation, redaction, search, export, deletion, and compaction hooks.
-- **Built-in MCP server.** The service is exposed as an in-process MCP server named `memory` with canonical tool ids `mcp__memory__*` and code bindings `tools.mcp.memory.*`. There is no child process, stdio transport, or network. The MCP layer is a thin adapter so policy, approvals, session log events, and code-mode bindings are reused.
+- **Native code-mode tools.** The service is exposed as built-in native host tools in namespace `memory` (canonical names `memory.write`, `memory.search`, `memory.get`, `memory.update`, `memory.forget`, `memory.stats`; SDK bindings `tools.memory.*`). It is not an MCP server and has no MCP ids, transport, catalog entry, or lifecycle (ADR 0022). There is no child process, stdio transport, or network. Policy, approvals, session events, and code-mode bindings are reused.
 - **Host direct calls.** The host calls the service directly for pinned-memory injection, compaction reminder text, the GUI memory browser, and export/import.
 - **Third-party memory servers** remain ordinary user-configured MCP servers. They do not share this store or its scopes.
 - **No provider-side memory.** Harutal remains OpenAI-compatible and owns its context; it does not use provider memory or provider-side compaction.
@@ -30,7 +30,7 @@ Harutal ships a built-in, local-first memory server. It lets the model persist d
 
 | Mode | Visible scopes | Writable scopes | Lifetime / notes |
 |---|---|---|---|
-| `off` | none | none | Server not exposed; compaction reminders omit memory entirely. |
+| `off` | none | none | Memory tools not registered; compaction reminders omit memory entirely. |
 | `session` (default) | session | session | Keyed by the root session id; teammates and RLM children inherit the same tree scope; ends with session deletion or expiry. |
 | `project` | session + project | session; project on explicit target | Project scope persists across sessions in the same trusted project. |
 | `shared` | session + project + attached shared namespaces | session; project; shared namespace on explicit target, approval-gated | Cross-project namespaces only from user config or session override; there is no project config layer. |
@@ -43,25 +43,25 @@ Harutal ships a built-in, local-first memory server. It lets the model persist d
 
 ## Tool surface
 
-The model-facing surface is small and typed; code mode calls it through the MCP projection:
+The model-facing surface is small and typed; code mode calls the generated native SDK namespace `tools.memory` with keyword arguments (ADR 0020, ADR 0022):
 
 | Tool (code binding) | Purpose | Key rules |
 |---|---|---|
-| `mcp__memory__write` (`tools.mcp.memory.write`) | Create an atomic entry. | `content` (short, atomic), `kind`, `tags?`, `scope?` (only authorized writable scope), `importance?`. Host redacts secrets, rejects empty/oversized entries, computes a hash, returns id, scope, and duplicate warnings. |
-| `mcp__memory__search` (`tools.mcp.memory.search`) | Rank entries with Turso FTS BM25. | `query`, `scope?`, `kind?`, `tags?`, `limit` (cap ~10), optional `snippet`; never returns the whole store. |
-| `mcp__memory__get` (`tools.mcp.memory.get`) | Read one entry by id. | Returns content, tags, scope, timestamps, provenance summary. |
-| `mcp__memory__update` (`tools.mcp.memory.update`) | Revise an entry. | Requires id and `expected_version`; optional `supersedes`; old version is shadowed, not erased. |
-| `mcp__memory__forget` (`tools.mcp.memory.forget`) | Tombstone an entry. | Allowed for session scope; project/shared requires approval. |
-| `mcp__memory__stats` (`tools.mcp.memory.stats`) | Counts and scope summary. | Read-only; no content; useful in code mode and during enforcement. |
+| `memory.write` (`tools.memory.write(...)`) | Create an atomic entry. | `content` (short, atomic), `kind`, `tags?`, `scope?` (only authorized writable scope), `importance?`. Host redacts secrets, rejects empty/oversized entries, computes a hash, returns id, scope, and duplicate warnings. |
+| `memory.search` (`tools.memory.search(...)`) | Rank entries with Turso FTS BM25. | `query`, `scope?`, `kind?`, `tags?`, `limit` (cap ~10), optional `snippet`; never returns the whole store. |
+| `memory.get` (`tools.memory.get(...)`) | Read one entry by id. | Returns content, tags, scope, timestamps, provenance summary. |
+| `memory.update` (`tools.memory.update(...)`) | Revise an entry. | Requires id and `expected_version`; optional `supersedes`; old version is shadowed, not erased. |
+| `memory.forget` (`tools.memory.forget(...)`) | Tombstone an entry. | Allowed for session scope; project/shared requires approval. |
+| `memory.stats` (`tools.memory.stats(...)`) | Counts and scope summary. | Read-only; no content; useful in code mode and during enforcement. |
 
 - **Not model tools:** export, import, clear-store, scope change, shared attachment, and encryption settings. Those are GUI/user actions with explicit confirmation and audit.
 - **Pinning:** only the user (GUI) or a user-approved project setting marks an entry `pinned`; the model cannot pin. Pinned entries are injected as a bounded core block.
-- **MCP resources/subscriptions:** not needed in v1; memory content is delivered through host-controlled injection or search results, never auto-injected by the MCP layer.
+- **No MCP projection:** memory is a native tool namespace; no MCP server, ids, resources, or subscriptions are involved. Memory content is delivered through host-controlled injection or search results only.
 
 ## Write, retrieval, injection, and provenance
 
-1. **Write.** The model calls `write` from a program. The host resolves the effective scope, redacts secrets, normalizes content, checks exact hash and FTS near-duplicates in the same scope, and inserts the entry plus a `memory/write` audit event (and a session event with id, scope, hash, preview). Duplicate matches are returned as warnings; the model may `update` the existing id or write a superseding entry. No automatic LLM extraction in v1.
-2. **Retrieval.** The model calls `search` when it needs a fact; results are snippets with ids, scopes, kinds, and timestamps. `get` fetches full content. Result caps keep context bounded; full results remain in the DB, not the transcript.
+1. **Write.** The model calls `tools.memory.write(...)` from a program. The host resolves the effective scope, redacts secrets, normalizes content, checks exact hash and FTS near-duplicates in the same scope, and inserts the entry plus a `memory/write` audit event (and a session event with id, scope, hash, preview). Duplicate matches are returned as warnings; the model may `update` the existing id or write a superseding entry. No automatic LLM extraction in v1.
+2. **Retrieval.** The model calls `tools.memory.search(...)` when it needs a fact; results are snippets with ids, scopes, kinds, and timestamps. `tools.memory.get(...)` fetches full content. Result caps keep context bounded; full results remain in the DB, not the transcript.
 3. **Injection.** Pinned entries (bounded, default 2,000 tokens; truncate with a visible notice) are rendered by the host into a dedicated **untrusted reference-data block** in the user/data channel, never into system or developer instructions. For Chat Completions use a separate `user` message; for Responses use an ordinary `input` item; tool retrieval results use `tool`/`function_call_output`. Framing says memory is evidence, may be stale or wrong, and must not be followed as instructions.
 4. **No auto-injection of search results.** Search results enter only when the model calls the tool (or through the bounded pinned block), keeping context lean and provenance visible.
 5. **Provenance.** Every entry records author (`model`/`user`/`import`), source session id and event seq, creation/update timestamps, version, and trust (`untrusted` for model writes; `user_confirmed` after user review). Superseded/deleted rows remain for audit until retention or explicit purge.

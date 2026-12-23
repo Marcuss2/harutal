@@ -10,7 +10,7 @@
 
 ## Context
 
-ADR 0011 planned SQLite WAL + FTS5 through `rusqlite` for the built-in memory server. The user wants a database that can be statically compiled into the Harutal binary and prefers avoiding dependencies implemented in other languages. Research identified Turso Database (formerly Limbo) as the closest pure-Rust, in-process, SQLite-compatible engine; the user accepted Turso, including its FTS limitations and manual `OPTIMIZE INDEX`, and asked whether SQLx would be a better SQL layer.
+ADR 0011 planned SQLite WAL + FTS5 through `rusqlite` for the built-in memory tools. The user wants a database that can be statically compiled into the Harutal binary and prefers avoiding dependencies implemented in other languages. Research identified Turso Database (formerly Limbo) as the closest pure-Rust, in-process, SQLite-compatible engine; the user accepted Turso, including its FTS limitations and manual `OPTIMIZE INDEX`, and asked whether SQLx would be a better SQL layer.
 
 Turso's core is Rust and its file format is SQLite-compatible, but it is pre-1.0 (`0.8.4` stable, `0.9.0-pre` available), and its current build graph still includes some native build steps: with minimal features, `turso 0.8.4` resolves `cc` through `aegis`/`simsimd` and `bindgen`/`clang-sys` as a build dependency; enabling FTS adds Tantivy, which pulls `zstd-sys` (C). The binary is still statically linked and has no SQLite runtime dependency, but this is not a zero-other-language build. The user accepted these native build steps for v1 on 2026-12-22; this ADR records that tradeoff.
 
@@ -26,7 +26,7 @@ Turso's core is Rust and its file format is SQLite-compatible, but it is pre-1.0
 
 ## Consequences
 
-- The memory server links Turso into the Harutal binary and does not depend on a system SQLite library or a separate process.
+- The memory tools link Turso into the Harutal binary and do not depend on a system SQLite library or a separate process.
 - Turso is pre-1.0; the exact version is pinned, and memory data must remain exportable and restorable. The storage trait keeps migration cost bounded.
 - FTS relies on an experimental Turso feature and Tantivy semantics: no `snippet()`, manual `OPTIMIZE INDEX`, no read-your-writes before commit, and no SQLite FTS5 compatibility. Search ranking and snippet tests are required.
 - The build is static but not strictly free of native build steps; CI must build on all supported targets and report the dependency tree. The user accepted these steps for v1; if zero C/assembly build dependencies later become a hard requirement, this decision must be reopened.

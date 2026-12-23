@@ -6,6 +6,8 @@
 
 > **Decision update (2026-12-22):** [ADR 0004](../adr/0004-openai-wire-protocol.md) is accepted as amended by [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md). The `auto` protocol selector, exponential retry backoff, and provider-hosted/provider-side options discussed below are superseded: explicit `responses` (default) or `chat_completions`, Chat fallback only on an unsupported protocol before output, 10 quadratic retries with jitter and a 2s base, stateless stable-prefix requests with cache accounting, Stop/Resume, and host-side-only web search. Model capabilities come only from live provider discovery metadata and user entries—no bundled model presets or rig catalog; missing details are user-filled. See the ADR and [docs/design/llm.md](../design/llm.md). Audio/video wire facts and effort are revised in [media-support.md](media-support.md).
 
+> **Wire-layer update (2026-12-23):** [ADR 0019](../adr/0019-own-openai-wire-crate.md) supersedes [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md). `rig-core` is rejected because it includes Anthropic API/provider support; Harutal implements its own API-only wire crate (`reqwest` + `serde_json`, no catalog).
+
 > **Naming note.** OpenAI's docs moved from `platform.openai.com` to `developers.openai.com`; documentation pages have Markdown twins by appending `.md` to the page URL. Current flagship model in examples is `gpt-6.3-astra`; the API also exposes `gpt-6.2-sol`, `gpt-6-luna`, and the `gpt-5.6` family. The Assistants API was sunset on 2026-08-26 ([migration guide](https://developers.openai.com/api/docs/guides/migrate-to-responses)).
 
 ---

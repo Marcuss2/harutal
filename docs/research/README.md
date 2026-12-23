@@ -7,7 +7,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | Note | Question | Decision |
 |---|---|---|
 | [rust-gui-frameworks.md](rust-gui-frameworks.md) | Which native Rust GUI framework fits a streaming agent harness? | [ADR 0002](../adr/0002-gui-framework.md) |
-| [code-mode-runtime.md](code-mode-runtime.md) | Which code-mode language and Rust runtime? (Python/Monty chosen) | [ADR 0003](../adr/0003-code-mode-runtime.md) |
+| [code-mode-runtime.md](code-mode-runtime.md) | Which code-mode language and Rust runtime? (Python/Monty chosen) | [ADR 0003](../adr/0003-code-mode-runtime.md), [ADR 0020](../adr/0020-code-mode-runtime-refinements.md) |
 | [openai-api.md](openai-api.md) | How should Harutal speak Chat Completions and Responses? | [ADR 0004](../adr/0004-openai-wire-protocol.md) |
 | [skills-agents-config.md](skills-agents-config.md) | What is the skill format, home layout, config precedence, and trust model? | [ADR 0005](../adr/0005-config-and-home-layout.md) |
 | [agent-plugins-and-hooks.md](agent-plugins-and-hooks.md) | What does the `.agents` ecosystem specify, and can Harutal support portable hooks? | [ADR 0014](../adr/0014-agent-plugins-and-hooks.md), amending [ADR 0005](../adr/0005-config-and-home-layout.md) / [ADR 0008](../adr/0008-security-and-sandboxing.md) |
@@ -15,11 +15,11 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [rlm-teams-compaction.md](rlm-teams-compaction.md) | How should RLM, teammates, and compaction work? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
 | [model-discovery-capabilities-settings.md](model-discovery-capabilities-settings.md) | How should models be discovered and every capability overridden? | [ADR 0004](../adr/0004-openai-wire-protocol.md), [ADR 0005](../adr/0005-config-and-home-layout.md) |
 | [security-sandboxing.md](security-sandboxing.md) | What is the threat model, permission model, and sandbox design? | [ADR 0008](../adr/0008-security-and-sandboxing.md) |
-| [rig-evaluation.md](rig-evaluation.md) | Is `rig-core` sufficient as the LLM wire layer, or should we publish our own? | [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md) |
+| [rig-evaluation.md](rig-evaluation.md) | Is `rig-core` sufficient as the LLM wire layer, or should we publish our own? | [ADR 0019](../adr/0019-own-openai-wire-crate.md): own wire crate; [ADR 0010](../adr/0010-rig-as-llm-wire-layer.md) superseded |
 | [compaction-methods.md](compaction-methods.md) | What modern compaction methods exist and how do they compare? | [ADR 0007](../adr/0007-agents-rlm-teams-compaction.md) |
-| [memory-server.md](memory-server.md) | Which memory server design should Harutal's built-in memory be inspired by? | [ADR 0011](../adr/0011-builtin-memory-server.md) |
+| [memory-server.md](memory-server.md) | Which memory server design should Harutal's built-in memory be inspired by? | [ADR 0011](../adr/0011-builtin-memory-server.md), [ADR 0022](../adr/0022-native-memory-tools.md): native tools, not MCP |
 | [pure-rust-sqlite-alternatives.md](pure-rust-sqlite-alternatives.md) | Is there a SQLite-like database written completely in Rust, and should the memory server use it? | [ADR 0012](../adr/0012-memory-storage-engine.md), [ADR 0011](../adr/0011-builtin-memory-server.md) |
-| [skill-handling.md](skill-handling.md) | How do harnesses auto-load skills and push agents to author their own? | [ADR 0013](../adr/0013-skill-suggestions-and-browser.md) |
+| [skill-handling.md](skill-handling.md) | How do harnesses auto-load skills and push agents to author their own? | [ADR 0013](../adr/0013-skill-suggestions-and-browser.md), [ADR 0023](../adr/0023-skill-name-collision-warning.md) |
 | [web-search-providers.md](web-search-providers.md) | Which host-side web search APIs/providers can Harutal use, and what should be configured by default? | [ADR 0016](../adr/0016-web-search-provider-trait.md): Exa first behind a `SearchProvider` trait; `fetch` required |
 | [media-support.md](media-support.md) | How much work is audio/video support, and what belongs in v1? | [ADR 0015](../adr/0015-audio-video-support.md): audio input/mic/Chat audio output/video frame sampling in target scope; deferred from v1; endpoints/hosted video/playback out. [ADR 0018](../adr/0018-v1-image-input.md): user-attached image input is in v1 |
 | [git-repositories-and-workspaces.md](git-repositories-and-workspaces.md) | How do harnesses model Git repositories, workspaces, sessions, and worktrees, and what should Harutal do post-v1? | Proposed post-v1 design (workspace/repository/checkout/session-cwd separation, host Git service, writer leases); stale-worktree space warnings, user-initiated cleanup, opt-in auto-reap (off by default); ADR pending discussion |
@@ -38,10 +38,10 @@ The user asked for additional research points beyond the initial list. These wer
 - **Provider compatibility probes**: optional active capability probing and safe mismatch handling.
 - **Web search providers**: researched in [web-search-providers.md](web-search-providers.md); post-v1 target: `web.fetch`, Exa as first host-side `SearchProvider` adapter, provider-hosted/server-side search disabled (ADR 0016).
 - **Audio/video support**: researched in [media-support.md](media-support.md); post-v1 target: audio input, microphone capture, Chat audio output playback, and video frame sampling (ADR 0015); not in v1.
-- **Model catalog**: resolved as live discovery only — no bundled presets or rig catalog lookup; provider metadata prefills, the user fills missing details, and overrides win (ADR 0004).
+- **Model catalog**: resolved as live discovery only — no bundled presets or catalog lookup; provider metadata prefills, the user fills missing details, and overrides win (ADR 0004).
 - **Cross-platform sandbox maturity**: Windows MXC, macOS sandbox-exec deprecation, Linux user namespaces/AppArmor.
-- **License compatibility**: MITNC-1.0 and third-party dependencies (e.g., Monty MIT, Slint royalty-free terms, rig-core MIT).
-- **LLM wire crate lifecycle**: rig-core pinning/upgrades, binary-level exclusion of its non-OpenAI providers (rig#2237), and the trigger for publishing Harutal's own wire crate — see [rig-evaluation.md](rig-evaluation.md).
+- **License compatibility**: MITNC-1.0 and third-party dependencies (e.g., Monty MIT, Slint royalty-free terms, reqwest/serde_json MIT & Apache-2.0); `rig-core` excluded (Anthropic provider support).
+- **LLM wire crate lifecycle**: third-party wire SDKs (rig-core, async-openai) rejected; Harutal owns the API-only wire crate `harutal-llm` (ADR 0019) — see [rig-evaluation.md](rig-evaluation.md).
 - **Interoperability**: A2A vocabulary for future export, .agents skill sharing, AGENTS.md, MCP.
 
 ## Method

@@ -2,11 +2,12 @@
 
 - **Status:** Accepted
 
-> **V1 scope (ADR 0017):** Python + Monty, persistent worker per session in the single-agent v1 build; nested tool calls sequential, 16 MiB control messages, no approval timeout, no OS process sandbox yet.
+> **V1 scope (ADR 0017, amended by ADR 0020):** Python + Monty, persistent worker per session in the single-agent v1 build; program state never restored, with a `runtime/reset` notice when it is lost; keyword-argument SDK; host-serialized nested calls that still accept `asyncio.gather`; 16 MiB control messages, no approval timeout, no OS process sandbox yet.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
+- **Amended by:** [ADR 0020](0020-code-mode-runtime-refinements.md) — reset notices, keyword-argument SDK, asyncio.gather support
 
 ## Context
 
@@ -19,7 +20,7 @@ Use **Python as the only code-mode language**, executed by **Pydantic Monty** (`
 - **Only language: Python.** The generated SDK and `run_code` expose Python only. JavaScript/TypeScript, Node, QuickJS, and other languages are out of scope; there is no language setting or second SDK.
 - **Only runtime: Monty.** Monty is a language-level sandbox: no filesystem, network, environment, process, FFI, or C-extension access unless the host explicitly exposes a function or mount. Host tools are async host functions; the host dispatches every call through policy, approval, logging, and the session log. Harutal pins the Monty crates and ships the Monty worker binary for each target platform.
 - **No fallback runtime and no silent fallback.** If Monty rejects unsupported Python syntax, stdlib, packages, or features, the runtime returns a typed error naming the missing capability; it never retries the program in CPython or another runtime. CPython, PyO3-embedded CPython, QuickJS, Node/V8, RustPython, and Wasmtime tiers are out of scope; there is no backend selector or opt-in fallback setting.
-- **Persistent worker per agent is the only state model.** Each live agent owns one Monty worker whose variables (including RLM context) survive across steps. A worker is never shared between agents, is idle-evicted after a timeout, and is discarded/replaced on cancellation, sandbox-policy change, tool-set change, worker failure, or session end. There is no fresh-per-call mode. Persistent state is untrusted and is never restored from a session log.
+- **Persistent worker per agent is the only state model.** Each live agent owns one Monty worker whose variables (including RLM context) survive across steps. A worker is never shared between agents, is idle-evicted after a timeout, and is discarded/replaced on cancellation, sandbox-policy change, tool-set change, worker failure, or session end. There is no fresh-per-call mode. Persistent state is untrusted and is never restored from a session log. Whenever a worker with prior program state is discarded or replaced (including app restart), record a `runtime/reset` event and inject a short runtime notice into the next request so the model knows its variables/imports are gone (ADR 0020).
 - **Worker launch and process isolation.** The worker runs under the OS sandbox. Verify that `monty-pool`'s worker launch can run inside Harutal's OS-sandbox wrapper; if not, run the `monty` crate inside a Harutal-managed sandboxed worker process.
 - **Execution contract.** A streaming event sink carries logs, tool-call start/settle, approval waits, and suspension points; the final result stays bounded. Approval waits pause the program clock and have a separate approval timeout; session token/cost/wall-clock budgets still apply. Failure kinds are orthogonal: `exception`, `timeout`, `abort`, `worker_exit`, `invalid_output`, `output_limit`, `protocol`, and `sandbox_unavailable`. Defaults: 120 s timeout (600 s ceiling), 64 MiB combined output, 512 MiB memory, 2048 tool calls per program, 10 parallel tool calls, and 128 MiB control message.
 

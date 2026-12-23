@@ -4,13 +4,14 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** the v1 scope in [ADR 0017](0017-v1-bootstrap-scope.md); clarifies image input in [ADR 0004](0004-openai-wire-protocol.md) and [ADR 0015](0015-audio-video-support.md) for v1
+- **Amended by:** [ADR 0019](0019-own-openai-wire-crate.md) — the wire layer is Harutal's own crate, not `rig-core`
 - **Research:** [media-support.md](../research/media-support.md)
 
 ## Context
 
 ADR 0017 scoped v1 as text-only to keep the first coding loop small. Harutal will be used to build its own native GUI; while developing that UI, the model needs to see screenshots and other images. Text alone cannot provide that feedback.
 
-Both supported OpenAI-compatible protocols carry user images: Chat Completions uses `image_url` content parts and Responses uses `input_image` parts. `rig-core` 0.47.2, already the pinned wire layer (ADR 0010), maps a user `Image` with typed base64 data to both shapes. User image attachments are therefore a narrow extension of the existing user-message path, not a general media pipeline.
+Both supported OpenAI-compatible protocols carry user images: Chat Completions uses `image_url` content parts and Responses uses `input_image` parts. Harutal's own wire crate `harutal-llm` (ADR 0019) serializes each user image with typed base64 data to both shapes. User image attachments are therefore a narrow extension of the existing user-message path, not a general media pipeline.
 
 ## Decision
 
@@ -39,7 +40,7 @@ Both supported OpenAI-compatible protocols carry user images: Chat Completions u
 | Keep v1 text-only | Blocks visual feedback while developing the native GUI; the user requires seeing the UI. |
 | Add an autonomous screenshot or image-read tool to v1 | Adds a second image path while user attachments are enough for UI review; can be considered later as an explicit tool/feature. |
 | Store base64 in `events.jsonl` | Bloats append-only logs, duplicates bytes in every replay, and makes redaction/streaming harder. |
-| Remote image URLs or provider Files API | Adds network/SSRF/file lifecycle dependencies and provider-specific behavior; inline data URLs work across both protocols and rig-core. |
+| Remote image URLs or provider Files API | Adds network/SSRF/file lifecycle dependencies and provider-specific behavior; inline data URLs work across both protocols and our own wire crate. |
 | Support every image format (SVG, GIF, etc.) | SVG is active-content risk and GIF/animation adds decoder/complexity for little UI value; PNG/JPEG/WebP cover screenshots. |
 | Auto-resize/recompress images | Changes bytes silently and needs more image-pipeline work; v1 preserves originals and exposes an editable token estimate. |
 | Image output/generation or tool-result images | Separate workflow and provider/tool surface; deferred with audio/video and hosted tools. |
@@ -51,4 +52,3 @@ Both supported OpenAI-compatible protocols carry user images: Chat Completions u
 - [ADR 0004](0004-openai-wire-protocol.md) — OpenAI multimodal protocol layer
 - [media-support.md](../research/media-support.md) — media cost/work research
 - [design/sessions.md](../design/sessions.md), [design/llm.md](../design/llm.md), [design/gui.md](../design/gui.md), [design/agent-runtime.md](../design/agent-runtime.md), [design/skills-and-config.md](../design/skills-and-config.md), [design/security.md](../design/security.md)
-- `rig-core` 0.47.2 source inspected 2026-12-23: `src/providers/openai/wire/chat.rs`, `src/providers/openai/responses_api/mod.rs`, `src/completion/message.rs`.

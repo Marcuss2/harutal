@@ -2,13 +2,15 @@
 
 - **Status:** Accepted
 
-> **V1 scope (ADR 0017):** only XDG config/data/state/cache roots with `config.toml`, user/project `AGENTS.md`, sessions, logs, and `models.json`; OS-keychain/`env:` credentials. Skills, Agent Plugins, trust ledger, MCP config, shared roots, named agent files, UI state file, backups, and migrations beyond version refusal are post-v1.
+> **V1 scope (ADR 0017; credentials amended by ADR 0021):** only XDG config/data/state/cache roots with `config.toml`, user/project `AGENTS.md`, sessions, logs, and `models.json`; OS-keychain / user-only fallback file / `env:` credentials. Skills, Agent Plugins, trust ledger, MCP config, shared roots, named agent files, UI state file, backups, and migrations beyond version refusal are post-v1.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
-- **Amended by:** [ADR 0013](0013-skill-suggestions-and-browser.md) (self-authored skills), [ADR 0014](0014-agent-plugins-and-hooks.md) (Agent Plugins, project `.agents` root, hooks)
+- **Amended by:** [ADR 0013](0013-skill-suggestions-and-browser.md) (self-authored skills), [ADR 0014](0014-agent-plugins-and-hooks.md) (Agent Plugins, project `.agents` root, hooks), [ADR 0021](0021-credential-fallback.md) (credential fallback)
 - **Research:** [skills-agents-config.md](../research/skills-agents-config.md), [agent-plugins-and-hooks.md](../research/agent-plugins-and-hooks.md), [model-discovery-capabilities-settings.md](../research/model-discovery-capabilities-settings.md)
+
+> **Update 2026-12-23:** the keychain-only rule is amended by [ADR 0021](0021-credential-fallback.md). The OS keychain stays primary; when it is unavailable, a host-owned user-only file under Data provides the fallback, with explicit warnings and no automatic environment fallback.
 
 ## Context
 
@@ -22,14 +24,14 @@ On 2026-12-22 the user decided: use XDG base directories on Linux; keep project 
 
 - **Linux home uses XDG base directories** (absolute environment paths; unset, empty, or relative values fall back to the documented default):
   - **Config root** `$XDG_CONFIG_HOME/harutal` (default `~/.config/harutal`): `config.toml`, `AGENTS.md`, `agents/<name>.toml`, `prompts/<name>.md`, `mcp.toml`.
-  - **Data root** `$XDG_DATA_HOME/harutal` (default `~/.local/share/harutal`): `skills/` (Harutal-native user skills), `pending/skills/<suggestion-id>/`, `sessions/<session-id>/`, `memory/memory.db`, `projects/trusted-workspaces.toml`, `plugin-data/<plugin-id>/`, `backups/`.
+  - **Data root** `$XDG_DATA_HOME/harutal` (default `~/.local/share/harutal`): `skills/` (Harutal-native user skills), `pending/skills/<suggestion-id>/`, `sessions/<session-id>/`, `credentials.toml` (fallback credential store), `memory/memory.db`, `projects/trusted-workspaces.toml`, `plugin-data/<plugin-id>/`, `backups/`.
   - **State root** `$XDG_STATE_HOME/harutal` (default `~/.local/state/harutal`): `gui.toml`, `skill-approvals.jsonl`, `skill-installs.jsonl`, `plugin-approvals.jsonl`, `logs/`.
   - **Cache root** `$XDG_CACHE_HOME/harutal` (default `~/.cache/harutal`): `models.json`, search index, temp files.
   - All resolved paths are shown in Settings. There is no `--home` CLI override in v1 and no `HARUTAL_HOME` variable; tests override the XDG variables. Non-Linux home mapping is decided separately when those targets are supported.
   - Project trust and session data live under the Data root. Build caches and model metadata live under Cache and are rebuildable; state ledgers and logs live under State.
 - **TOML is the single config format.** Files carry a mandatory `version` per file kind (`config.toml`, `agents/<name>.toml`, `mcp.toml`). GUI writes use `toml_edit` with atomic replacement, content-hash conflict detection, unknown-key preservation, and no default materialization. Migrations run on read, back up the original under Data `backups/`, and are lossless; files from a newer version open read-only.
 - **Precedence:** built-in default < user config < named agent record < session override. There is no project config layer. Every resolved value carries provenance (`default`, `user`, `agent`, or `session`). Environment variables are limited to the XDG base directories and explicit `env:<VAR>` credential references.
-- **Credentials are keychain-only.** Persistent credentials live in the OS keychain and are referenced as `credential:<name>`; there is no plaintext `secrets/` fallback. An unavailable keychain or missing credential is a typed error, never a silent fallback to files or environment. Explicit `env:<VAR>` references remain an intentional source choice. The GUI shows the effective source and never reads keys back.
+- **Credentials use the OS keychain with a user-only fallback file.** `credential:<name>` resolves from the OS keychain first; when the keychain is unavailable/unsupported/fails or has no entry, it falls back to `$XDG_DATA_HOME/harutal/credentials.toml` (mode 0600, host-owned, atomic writes; see ADR 0021). A missing entry in both is a typed error; there is no automatic environment fallback. Explicit `env:<VAR>` references remain an intentional source choice. The GUI shows the effective source, warns when the fallback file is used, and never reads keys back.
 
 ### Projects, instructions, and trust
 
@@ -55,7 +57,7 @@ On 2026-12-22 the user decided: use XDG base directories on Linux; keep project 
 - Projects stay clean: portable content lives under `.agents/` and instructions in `AGENTS.md`. There is no project-level Harutal config or agent definition; teams that need those keep them at user scope or in Agent Plugins packages.
 - Trust is explicit and revocable, with a warning before any project content loads; executable hooks remain separately opt-in.
 - Instruction guidance helps avoid stale or monolithic `AGENTS.md` files without reading `CLAUDE.md` or touching it unless the user confirms a move.
-- Credentials are unavailable rather than weak when the OS keychain is missing.
+- When the OS keychain is missing, credentials still work through a permission-checked fallback file, at the cost of storing them unencrypted under user-only file permissions.
 
 ## Alternatives considered
 
@@ -66,7 +68,7 @@ On 2026-12-22 the user decided: use XDG base directories on Linux; keep project 
 | Project `.harutal/` directory or `.harutal.toml` | Duplicates `.agents/` and the user explicitly rejected project-specific files. |
 | YAML/JSON config | Comments/formatting and hand-edit ergonomics; TOML with `toml_edit` fits better. |
 | Reading `CLAUDE.md` as a fallback | User directive: never read/load it; detect only and offer an explicit move. |
-| Plaintext secrets fallback | User directive: missing OS keychain is an error. |
+| Plaintext secrets in `config.toml` or an open-ended `secrets/` tree | Keeps secrets out of config and avoids a hidden secrets directory; the keychain remains primary, with one explicit fallback file when no keychain is available (ADR 0021). |
 | Auto-trusting cloned repositories | A repository could inject instructions, MCP definitions, or executable plugins. |
 | Flat `<name>.md` skills | Not part of Agent Skills; directory bundles keep resource paths and provenance consistent. |
 

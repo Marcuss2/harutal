@@ -10,4 +10,4 @@ Runtime data lives under `$XDG_DATA_HOME/harutal/sessions/`, diagnostics under `
 
 V1 has no skills, Agent Plugins/hooks, MCP config, named agent files, memory, web-search, audio/video or other non-image media, image tools/output, or project `.harutal/` files. User image attachments are part of v1 (ADR 0018) and need no extra config beyond model `image_input` and `[limits]`. Audio/video and the rest are post-v1; see the [ADRs](../docs/adr/README.md) and [design index](../docs/design/README.md).
 
-Never put API keys in these files. Use `credential:<name>` (OS keychain; an unavailable keychain is an error) or an explicit `env:<VAR>` reference, and save credentials through Settings.
+Never put API keys in these files. Use `credential:<name>` (OS keychain first, with a user-only 0600 fallback file when the keychain is unavailable) or an explicit `env:<VAR>` reference, and save credentials through Settings.

@@ -26,7 +26,7 @@ repeat
   else (no)
     if (Reminder due?\n(tokens >= next_reminder_at)\nAND tokens >= reminder_start_tokens) then (yes)
       :Append log-only compaction/reminder\n+ injected runtime message\nsoft >= reminder_start_tokens\nhard push >= hard_push_tokens (harsher message)\nenforced >= enforcement_tokens (same message)\ninclude token counts, next point, aggregate block index\nunder enforcement: tool calls run normally;\noutput is accepted only if a valid compaction commits;
-      :Model's next program may call\ncontext.compact({ ranges: [...] });
+      :Model's next program may call\ncontext.compact(ranges=[...]);
       if (Model calls context.compact?) then (yes)
         :Validate each range action:\nrange exists, not protected\nremove_block true => non-empty summary\nremove_block false => no summary\nat least one action; non-overlapping; atomic batch;
         if (Valid?) then (yes)

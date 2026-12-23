@@ -85,6 +85,7 @@ Data fields are illustrative but names are stable once implemented. V1 message c
 | `program/start` | `{ call_id, code, timeout_ms }` |
 | `program/output` | `{ call_id, stream: "stdout" \| "stderr", text }` — coalesced chunks |
 | `program/end` | `{ call_id, outcome: "ok" \| "error" \| "timeout" \| "abort" \| "output-limit" \| "worker-exit", duration_ms, value?, error? }` |
+| `runtime/reset` | `{ reason: "stop" \| "timeout" \| "output_limit" \| "tool_call_limit" \| "worker_exit" \| "idle_eviction" \| "tool_set_change" \| "app_restart" }` — log-only; one event per lost worker state; projection injects a host runtime notice at its position |
 | `approval/requested` | `{ approval_id, call_id, tool, args, reason? }` |
 | `approval/decided` | `{ approval_id, decision: "once" \| "session" \| "deny", decided_by: "user" \| "policy" \| "cancelled" }` |
 
@@ -126,6 +127,7 @@ Diagnostics never contain resolved secret values. `error`/`warning` fields are s
 3. The newest `system/message` supplies the current system prompt; an older prompt is not replayed as history.
 4. Provider items are replayed in order only when `origin` matches the current request's provider/base URL/model/protocol and `prefix_digest`; otherwise they are dropped and a warning is logged. `origin.prefix_digest` changes on any history edit (compaction/prune, prompt/tool change) and on model/protocol changes.
 5. User image blocks resolve to their session blobs and are sent as inline base64 image content when the current model's `image_input` capability is true. If any projected image exists and `image_input` is false, request assembly fails with typed `CAPABILITY_UNSUPPORTED`; images are never silently omitted. A `compaction/prune` with `reason: "images-dropped"` replaces image blocks with their text placeholder, and the blob is no longer included in requests.
+6. A `runtime/reset` event emits a short host runtime notice at its position (runtime content, never a `user/message` or system instructions); it explains that Python variables/imports were lost for the recorded reason, while files and the event log remain.
 
 The projection is deterministic for the same log and format version. The GUI may show shadowed events separately without changing the model projection.
 

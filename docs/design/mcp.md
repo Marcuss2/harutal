@@ -1,6 +1,6 @@
 # MCP integration
 
-> **Post-v1 (not implemented in v1):** MCP (stdio and Streamable HTTP), OAuth, MRTR/elicitation, resources/prompts, subscriptions, caching, and the built-in memory MCP server are deferred by [ADR 0017](../adr/0017-v1-bootstrap-scope.md). OAuth is required post-v1. Client registration uses CIMD (one project-hosted static public HTTPS metadata document shared by all installs) and pre-registration; DCR is not implemented. Tasks, Sampling, Roots, Logging, Server Cards, Skills over MCP, and DCR are out of scope. This document is the target design for accepted [ADR 0006](../adr/0006-mcp-and-code-mode.md).
+> **Post-v1 (not implemented in v1):** MCP (stdio and Streamable HTTP), OAuth, MRTR/elicitation, resources/prompts, subscriptions, and caching are deferred by [ADR 0017](../adr/0017-v1-bootstrap-scope.md). Built-in memory is native code-mode tools, not MCP ([memory.md](memory.md), ADR 0022). OAuth is required post-v1. Client registration uses CIMD (one project-hosted static public HTTPS metadata document shared by all installs) and pre-registration; DCR is not implemented. Tasks, Sampling, Roots, Logging, Server Cards, Skills over MCP, and DCR are out of scope. This document is the target design for accepted [ADR 0006](../adr/0006-mcp-and-code-mode.md).
 
 Implements [ADR 0006](../adr/0006-mcp-and-code-mode.md). Research: [mcp-integration.md](../research/mcp-integration.md).
 
@@ -43,9 +43,9 @@ disabled → starting → discovering → ready → backoff → failed
 - Streamable HTTP: handle 401 (OAuth), 403 `insufficient_scope`, 400 `HeaderMismatch` (refresh tools), 400 `UnsupportedProtocolVersion` (switch version), 404 with JSON-RPC `-32601`, 429/5xx (bounded backoff honoring `Retry-After`). Per-server concurrency cap (4–8 default).
 - Subscriptions: one `subscriptions/listen` per server with the relevant filter; verify the acknowledged filter; demultiplex on `io.modelcontextprotocol/subscriptionId`; on notification invalidate cache, refresh the list, recompute definition hashes, and re-prompt on changed definitions. Ignore SSE keep-alives.
 
-## Built-in memory server
+## Built-in memory is not MCP
 
-The built-in `memory` server is an in-process MCP server adapter over `harutal-memory` ([memory.md](memory.md), [ADR 0011](../adr/0011-builtin-memory-server.md)). It has no child process, stdio/HTTP transport, or network. Canonical ids are `mcp__memory__*` and code bindings are `tools.mcp.memory.*`; tools are `write`, `search`, `get`, `update`, `forget`, and `stats`. Its lifecycle follows the session's effective memory mode (`off` removes it from the catalog). Definitions are built-in and pinned; writes and deletes still follow policy, and `forget` is approval-gated for project/shared scopes. It never auto-injects resources; pinned-memory injection is host-controlled and placed in the user/input channel, never system instructions.
+Built-in memory is a native code-mode tool namespace (`memory.*`, `tools.memory.*`) over `harutal-memory`, not an MCP server (ADR 0022, [memory.md](memory.md)). It has no MCP ids, transport, catalog entry, or lifecycle and is not listed as an MCP server. Pinned-memory injection is host-controlled and placed in the user/input channel, never system instructions.
 
 ## Tools, resources, prompts
 
@@ -64,9 +64,9 @@ Two layers:
 
 1. **Authority broker (always present):**
    - `tools.mcp.servers()` — server names, status, tool counts.
-   - `tools.mcp.search({ query, server?, limit? })` — search names/descriptions across enabled servers.
-   - `tools.mcp.describe({ server, tool })` — live descriptor (input/output schema, annotations, definition hash).
-   - `tools.mcp.call({ server, tool, args })` — validate, authorize, execute, normalize.
+   - `tools.mcp.search(query=..., server=..., limit=...)` — search names/descriptions across enabled servers.
+   - `tools.mcp.describe(server=..., tool=...)` — live descriptor (input/output schema, annotations, definition hash).
+   - `tools.mcp.call(server=..., tool=..., args=...)` — validate, authorize, execute, normalize.
    - `tools.mcp.resources.list/read` — allowlisted resources.
 2. **Ergonomics (advisory):** deterministic typed stubs and an index generated from the current catalog for enabled/allowlisted tools. Stubs are regenerated when the catalog changes; the host never trusts them. The SDK includes stubs only for allowlisted or recently used tools.
 

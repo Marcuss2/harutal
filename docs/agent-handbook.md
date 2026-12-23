@@ -1,6 +1,6 @@
 # Agent handbook
 
-Engineering rules for agents working on Harutal v1. `AGENTS.md` holds invariants and workflow; this file holds the deep rules. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](adr/0018-v1-image-input.md).
+Engineering rules for agents working on Harutal v1. `AGENTS.md` holds invariants and workflow; this file holds the deep rules. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](adr/0018-v1-image-input.md), [ADR 0020](adr/0020-code-mode-runtime-refinements.md), and [ADR 0021](adr/0021-credential-fallback.md).
 
 ## Dependency direction (v1)
 
@@ -28,11 +28,11 @@ harutal-core
 
 ## Config and credentials
 
-- Config lives under `$XDG_CONFIG_HOME/harutal` (default `~/.config/harutal`): `config.toml`, `AGENTS.md`. Data holds sessions and their content-addressed image blobs; State holds logs; Cache holds `models.json`. There is no `--home` or `HARUTAL_HOME` override.
+- Config lives under `$XDG_CONFIG_HOME/harutal` (default `~/.config/harutal`): `config.toml`, `AGENTS.md`. Data holds sessions, their content-addressed image blobs, and the fallback `credentials.toml`; State holds logs; Cache holds `models.json`. There is no `--home` or `HARUTAL_HOME` override.
 - Every file has mandatory `version`; unknown keys are preserved and reported, not dropped. GUI writes use `toml_edit` to preserve comments and ordering; writes are atomic.
 - Every setting has type, default, description, validation, and live/restart semantics; the GUI renders from the schema.
 - Precedence is built-in default < `config.toml`; model capabilities also merge discovered defaults < user override with provenance. No project config layer.
-- Credentials are `credential:<name>` (OS keychain) or explicit `env:<VAR>` references resolved only in the host. Missing/unavailable keychain is a typed error; no plaintext file or automatic environment fallback. Never write a secret into config or a session event.
+- Credentials are `credential:<name>` or explicit `env:<VAR>` references resolved only in the host. `credential:<name>` resolves from the OS keychain first, then the host-owned 0600 fallback file `$XDG_DATA_HOME/harutal/credentials.toml` when the keychain is unavailable/unsupported or has no entry; symlinks/broad permissions are refused, the GUI shows the source and warns when the file is used, and missing in both stores is a typed error (ADR 0021). There is no automatic environment fallback. Never write a secret into `config.toml` or a session event; file tools must not read or write the credentials file.
 - Redact resolved secret values from logs, errors, diagnostics, and tool results.
 - See [design/skills-and-config.md](design/skills-and-config.md).
 
@@ -40,7 +40,8 @@ harutal-core
 
 - The only model-visible tool is `run_code`. Its Python runs in Monty; all host tools are generated SDK functions bound to the host policy pipeline. Provider-hosted tools are never advertised.
 - Binding calls are async, cancellable, bounded by the program deadline, and return lossless JSON or typed `ToolError`. Denied calls raise an error and are logged; they never run.
-- Generated SDK is deterministic for the active tool set; its digest is logged in `request/header`.
+- Generated SDK is deterministic for the active tool set; its digest is logged in `request/header`. Bindings take keyword-only arguments matching schema properties (no positional dicts); host-call concurrency is serialized, while `asyncio.gather`/task fan-out is accepted and resolved normally (ADR 0020).
+- Worker Python state is never restored from logs. When prior worker state is lost (Stop, timeout/limit, worker exit, idle eviction, tool-set change, or app restart), append one `runtime/reset { reason }` event and inject the short host runtime notice into the next request (ADR 0020).
 - Policy is evaluated in the host before execution. The runtime is never trusted to enforce permissions.
 - V1 tool set: `fs.read`, `fs.list`, `fs.glob`, `fs.grep`, `fs.write`, `fs.edit`, `shell.exec`, `context.stats`, `context.compact`. Adding a tool requires permission classification, result shape, limits, and cancellation behavior in the spec.
 - See [design/tools.md](design/tools.md).
@@ -58,7 +59,7 @@ harutal-core
 ## Compaction
 
 - Agent-driven block-range compaction with append-only shadowing. Each completed top-level step is a block (including text-only steps with no tool call) with a stable id; nested tool calls share their step's block. The current/in-flight step, system prompt, and active user message are protected. User images live in user messages (not blocks) and are dropped only via `drop_images_before` or complete compaction, replaced by recoverable placeholders.
-- Reminder at `reminder_ratio` (default 0.70) of effective input carries an aggregate compactable summary (id span, count, tokens, tool results) plus projected image count/bytes, never a full block listing. `context.compact({ ranges?: [...], drop_images_before?: "bN" })` accepts inclusive block-id ranges with `drop_tool_results` and/or `remove_block` + required smaller per-range `summary`, and/or the image cutoff; host validates atomically. `context.stats` returns per-block rows only for a requested range and reports projected image count/bytes.
+- Reminder at `reminder_ratio` (default 0.70) of effective input carries an aggregate compactable summary (id span, count, tokens, tool results) plus projected image count/bytes, never a full block listing. `context.compact(ranges=[...], drop_images_before="bN")` (either part optional) accepts inclusive block-id ranges with `drop_tool_results` and/or `remove_block` + required smaller per-range `summary`, and/or the image cutoff; host validates atomically. `context.stats` returns per-block rows only for a requested range and reports projected image count/bytes.
 - Complete summary fallback at `complete_ratio` (default 0.90), on context overflow (one retry), or via GUI Full compaction; fixed summary template; image placeholders only in summarizer input; old user images pruned in the same transaction; originals stay in the log.
 - Compaction never runs concurrently in a session and is cancellable by Stop; failures leave the session readable.
 - See [design/agent-runtime.md](design/agent-runtime.md) and [design/sessions.md](design/sessions.md).
@@ -70,12 +71,14 @@ harutal-core
 - Recorded LLM fixtures or a fake provider drive the agent loop deterministically; no test requires a live model or API key.
 - Compaction tests cover aggregate reminders, stats range queries, image counts and `drop_images_before`, range drops/removes, removed-block gaps, zero-tool-call blocks, malformed/overlapping ranges, and atomic rejection.
 - Image tests cover PNG/JPEG/WebP validation, magic-byte/dimension/pixel/size/count limits, blob hashing/dedupe/atomic write, missing/corrupt blobs, capability gating (`CAPABILITY_UNSUPPORTED`), protocol data-URL assembly, and no base64 in events/logs.
+- Runtime/code-mode tests cover keyword-only SDK signatures, positional/dict rejection, `asyncio.gather` ordered results/normal exceptions, `runtime/reset` event reasons and projection notices, and no duplicate resets.
+- Credential tests cover keychain-first resolution, fallback file mode/atomic writes/symlink and permission rejection, typed missing-in-both errors, explicit env, source warning, host-only file policy, and redaction canaries.
 - GUI work needs state-to-view tests; add visual/a11y checks when the framework supports them.
 - Minimum gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. CI also runs `cargo deny check`.
 
 ## Documentation
 
 - Research notes: primary sources, links, access dates, and open questions.
-- ADRs: one decision per record; status proposed/accepted/superseded; link supporting research. ADR 0017 controls v1 scope.
+- ADRs: one decision per record; status proposed/accepted/superseded; link supporting research. ADR 0017 controls v1 scope (amended by ADRs 0018, 0020, 0021).
 - Specs: concrete behavior, schemas, error cases, and user-visible surfaces. If a behavior is not specified, it is not ready to implement.
 - Update [open-questions.md](open-questions.md) when a decision needs the user; do not hide it in prose.

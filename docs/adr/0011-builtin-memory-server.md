@@ -1,23 +1,25 @@
-# ADR-0011: Built-in local-first memory server
+# ADR-0011: Built-in local-first memory tools
 
-- **Status:** Accepted (storage engine amended by [ADR 0012](0012-memory-storage-engine.md))
+- **Status:** Accepted (storage engine amended by [ADR 0012](0012-memory-storage-engine.md); native tool surface amended by [ADR 0022](0022-native-memory-tools.md))
 
-> **Post-v1 (ADR 0017):** the built-in memory server is not implemented in v1.
+> **Post-v1 (ADR 0017):** the built-in memory tools are not implemented in v1.
 - **Date:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Research:** [memory-server.md](../research/memory-server.md)
 
-> **Update 2026-12-22:** The storage-engine portion of this decision (SQLite WAL + FTS5 via `rusqlite`) is amended by [ADR 0012](0012-memory-storage-engine.md), which adopts Turso Database with the native `turso` crate. The memory-server scope, tools, injection, compaction, security, and config decisions below still stand.
+> **Update 2026-12-22:** The storage-engine portion of this decision (SQLite WAL + FTS5 via `rusqlite`) is amended by [ADR 0012](0012-memory-storage-engine.md), which adopts Turso Database with the native `turso` crate. The memory scope, tools, injection, compaction, security, and config decisions below still stand.
+>
+> **Update 2026-12-23:** The MCP exposure is amended by [ADR 0022](0022-native-memory-tools.md): built-in memory is a **native code-mode tool namespace** (`memory.*` / `tools.memory.*`), not an in-process MCP server. It has no `mcp__memory__*` ids or MCP lifecycle; scope, tools, injection, compaction, and storage decisions stand.
 
 ## Context
 
-Harutal needs a built-in memory server so the model can preserve durable facts, preferences, decisions, and constraints across compaction and across sessions. The user requires modes `off`, `session`, `project`, and `shared` (shared memory between projects), with a per-session override, and requires that during enforced compaction the model may write memory before compacting. The memory server must work with OpenAI-compatible APIs only, code mode, MCP, the append-only session log, and MITNC-1.0; no Anthropic API/SDK and no provider-side memory.
+Harutal needs built-in memory tools so the model can preserve durable facts, preferences, decisions, and constraints across compaction and across sessions. The user requires modes `off`, `session`, `project`, and `shared` (shared memory between projects), with a per-session override, and requires that during enforced compaction the model may write memory before compacting. The memory service must work with OpenAI-compatible APIs only, code mode, the append-only session log, and MITNC-1.0; no Anthropic API/SDK and no provider-side memory.
 
 Research compared the official MCP memory server, Mem0, Zep/Graphiti, Letta/MemGPT/MemFS, the Claude memory tool (ideas only), OpenAI/ChatGPT memory, Basic Memory, LangMem, Cognee, and SQLite FTS5/vector options. The high-recall systems are LLM-extraction pipelines with Python/Node services and external vector/graph stores; the official MCP memory server is a minimal JSONL graph without scopes, ranking, or provenance; Basic Memory is AGPL-3.0; SQLite FTS5 is the only fully offline, permissive, in-process retrieval stack that fits a Rust desktop app.
 
 ## Decision
 
-- **Host-owned service plus built-in MCP server.** Add `harutal-memory` for storage, scope resolution, validation, redaction, search, export, deletion, and compaction hooks. Expose it as an in-process MCP server named `memory` with canonical tool ids `mcp__memory__*` and code bindings `tools.mcp.memory.*`. No child process, stdio transport, or network. Policy, approvals, audit, and code-mode bindings are reused.
+- **Host-owned service plus native tools.** Add `harutal-memory` for storage, scope resolution, validation, redaction, search, export, deletion, and compaction hooks. Expose it as a built-in native code-mode tool namespace with canonical names `memory.write`, `memory.search`, `memory.get`, `memory.update`, `memory.forget`, and `memory.stats` and SDK bindings `tools.memory.write(...)`, etc. (ADR 0022). No MCP server, child process, stdio transport, or network. Policy, approvals, audit, and code-mode bindings are reused.
 - **Storage (amended by [ADR 0012](0012-memory-storage-engine.md)).** Turso Database with the native `turso` crate at `$XDG_DATA_HOME/harutal/memory/memory.db` (default `~/.local/share/harutal/memory/memory.db`; never inside the repository); tables for entries, FTS index, append-only audit events, projects, and shared scopes. Turso FTS BM25 only in v1; no embeddings or automatic LLM extraction. Model writes are atomic, deduplicated by exact hash and near-duplicate warnings, versioned, and supersede rather than overwrite. See ADR 0012 for the engine, FTS limitations, build caveat, and fallbacks.
 - **Modes and scopes.** `off`, `session` (default), `project`, `shared`. Precedence: built-in default < user config < per-session override (user action, logged as `session/memory-mode`). Session scope is keyed by the root session id and inherited by teammates/RLM children; project scope is keyed by canonical project id in the user-home store; shared namespaces are attached only from user config or session override, never project config. Project/shared scopes require a trusted workspace. The model cannot choose arbitrary scope ids or change the mode.
 - **Tools.** `write`, `search`, `get`, `update`, `forget`, `stats`. Default write scope is the narrowest enabled scope (session); project writes require naming the scope; shared writes require a namespace, attachment grant, and approval or standing grant. `forget` is approval-gated for project/shared. Export, import, clear-store, scope changes, and shared attachment are user/GUI actions, not model tools.
@@ -32,7 +34,7 @@ Research compared the official MCP memory server, Mem0, Zep/Graphiti, Letta/MemG
 - Model-driven writes avoid extra model calls and reduce memory poisoning, but require reminders and GUI review to keep memory useful.
 - Turso FTS provides offline search; semantic retrieval, background consolidation, and encryption at rest remain deferred.
 - The storage engine is isolated behind an internal trait so SQLite/`rusqlite` or `redb` + `tantivy` remain fallbacks; see [ADR 0012](0012-memory-storage-engine.md).
-- The built-in server adds one crate and a small MCP surface; third-party memory MCP servers remain supported as ordinary servers.
+- The built-in service adds one crate and a small native-tool surface; third-party memory MCP servers remain supported as ordinary MCP servers and are unrelated to this store.
 - Every memory write/update/forget and reminder interaction is visible in the append-only session log and trajectory.
 
 ## Alternatives considered
@@ -52,4 +54,4 @@ Research compared the official MCP memory server, Mem0, Zep/Graphiti, Letta/MemG
 
 - [memory-server.md](../research/memory-server.md) — accessed 2026-12-22
 - [design/memory.md](../design/memory.md)
-- [ADR 0006](0006-mcp-and-code-mode.md), [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0008](0008-security-and-sandboxing.md)
+- [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0008](0008-security-and-sandboxing.md), [ADR 0022](0022-native-memory-tools.md)
