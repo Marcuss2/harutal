@@ -25,7 +25,7 @@ repeat
     endif
   else (no)
     if (Reminder due?\n(tokens >= next_reminder_at)\nAND tokens >= reminder_start_tokens) then (yes)
-      :Append log-only compaction/reminder\n+ injected runtime message\nsoft (< hard_push_tokens) or hard push (>= hard_push_tokens)\ninclude token counts, next point, aggregate block index\nat >= enforcement_tokens restrict next program\nto context.compact / context.stats /\nmemory read-write tools (memory writes allowed;\nthey do not satisfy the block action);
+      :Append log-only compaction/reminder\n+ injected runtime message\nsoft >= reminder_start_tokens\nhard push >= hard_push_tokens (harsher message)\nenforced >= enforcement_tokens (same message)\ninclude token counts, next point, aggregate block index\nunder enforcement: only context.compact and memory writes execute;\nother tool calls fail automatically; output discarded without valid compaction;
       :Model's next program may call\ncontext.compact({ ranges: [...] });
       if (Model calls context.compact?) then (yes)
         :Validate each range action:\nrange exists, not protected\nremove_block true => non-empty summary\nremove_block false => no summary\nat least one action; non-overlapping; atomic batch;
@@ -35,9 +35,10 @@ repeat
           :Recompute tokens; reset or\nreschedule next_reminder_at;
         else (no)
           :Reject with typed error; no changes;
+          :Under enforcement: discard output,\nlog compaction/violation, one retry,\nthen complete compaction fallback;
         endif
       else (no)
-        :No block action: continue;\n(enforcement: log compaction/violation,\nreturn typed error, allow one retry;\nthen complete compaction fallback)
+        :No compaction action: continue;\n(under enforcement: discard output,\nlog compaction/violation, return typed error,\nallow one retry, then complete compaction fallback)
       endif
     else (no)
     endif
@@ -46,17 +47,22 @@ repeat while (Task still running?) is (yes) not (no)
 :Return final answer;
 stop
 legend right
-  Reminder defaults:
-  start 400k tokens, then every 50k tokens
-  hard push from 500k; enforcement from 600k
+  Reminder levels:
+  soft from 400k tokens, then every 50k tokens
+  hard push from 500k (harsher injected message)
+  enforced from 600k:
+  only context.compact and memory writes (write/update) execute;
+  all other tool calls fail automatically;
+  output is discarded unless a valid compaction commits;
+  memory writes do not satisfy the block action
   complete_compact_tokens: user-set
   (default derived from the model window)
   /compact = enforced block-range compaction
   /compact override (alias /compact-hard)
   and GUI "Full compaction" = complete compaction
-  at >= enforcement_tokens:
-  next program restricted to context.compact/context.stats;
-  violation -> one retry -> complete compaction fallback
+  under enforcement:
+  no block action -> compaction/violation;
+  one retry -> complete compaction fallback
   Per-range actions:
   drop_tool_results | drop_images | drop_audio | drop_video | remove_block
   summary required iff remove_block = true
