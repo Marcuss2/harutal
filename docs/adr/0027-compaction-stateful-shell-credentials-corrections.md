@@ -4,6 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0018](0018-v1-image-input.md), [ADR 0021](0021-credential-fallback.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](0026-stateful-responses.md); corrects the MSRV consequence in [ADR 0019](0019-own-openai-wire-crate.md) and the history policy in [docs/adr/README.md](README.md)
+- **Amended by:** [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — valid compaction for enforcement requires a committed effect; no-op/rejected calls never reset chains or clear violations
 - **Related:** [design/agent-runtime.md](../design/agent-runtime.md), [design/sessions.md](../design/sessions.md), [design/llm.md](../design/llm.md), [design/tools.md](../design/tools.md), [design/security.md](../design/security.md), [design/skills-and-config.md](../design/skills-and-config.md)
 
 ## Context
@@ -32,12 +33,12 @@ Two housekeeping findings accompanied these: ADR 0010 was intentionally removed 
 
 - Remove projection withholding and `blocked_seqs` from enforcement. A completed step's output always remains in the projection; its disk, Monty worker, history, and stateful chain state stay in sync.
 - `compaction/violation` becomes audit-only: `{ step_id, reason }` (for example `no_compaction` or `invalid_compaction`). It is never projected and never changes history.
-- At projected tokens `>= enforce_ratio * E` (0.60 default), tool calls run normally under policy. If a completed step ends without a valid committed `context.compact`:
+- At projected tokens `>= enforce_ratio * E` (0.60 default), tool calls run normally under policy. A valid committed `context.compact` for enforcement means a transaction ending in `compaction/end { status: "ok" }` that actually changes history; a rejected call or `NOOP_COMPACTION` does not count, resets no chain, and does not clear violation state (ADR 0028). If a completed step ends without a valid committed `context.compact`:
   - append `compaction/violation`;
   - before the next model request, append one enforced tail notice stating that the previous step did not commit `context.compact` and that the next step must commit a valid compaction or complete compaction will run automatically;
   - if the next non-final step still commits no valid `context.compact`, the host runs complete compaction before the following request;
   - a final-text answer ends the turn and does not trigger an extra summarization request.
-- A valid `context.compact` clears the violation state. Enforcement reapplies only if projected tokens remain at or above `enforce_ratio * E`. Because violation no longer edits the projection, it needs no stateful chain rollback.
+- A valid committed `context.compact` clears the violation state. Enforcement reapplies only if projected tokens remain at or above `enforce_ratio * E`. Because violation no longer edits the projection, it needs no stateful chain rollback.
 
 ### 3. Step ordering
 

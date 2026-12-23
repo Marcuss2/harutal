@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0004](0004-openai-wire-protocol.md), [ADR 0017](0017-v1-bootstrap-scope.md)
-- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — chain advances only on completed accepted responses; transition-only reminders
+- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — chain advances only on completed accepted responses; transition-only reminders; [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — rejected/no-op compaction never resets chains; summary re-compaction resets them
 - **Related:** [design/llm.md](../design/llm.md), [design/skills-and-config.md](../design/skills-and-config.md), [design/sessions.md](../design/sessions.md), [design/gui.md](../design/gui.md)
 
 ## Context

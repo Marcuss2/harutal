@@ -1,13 +1,13 @@
 # ADR-0004: OpenAI Chat Completions and Responses layer
 
-- **Status:** Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026)
+- **Status:** Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028)
 
-> **V1 scope (ADR 0017, amended by ADR 0018, ADR 0019, ADR 0025, ADR 0026):** both protocols through Harutal's own wire crate `harutal-llm`; explicit protocol per provider (default `responses`), per-provider `response_state` (`stateless` default or `stateful` Responses), block-scoped reasoning replay, streaming, Stop, basic retries (default 3), explicit discovery/capability overrides, and user-attached image input. No provider-specific `prompt_cache_key` or strict-schema mode in v1. Automatic protocol fallback, 10-retry/Resume UX, raw wire capture, cost/pricing, model aliases, provider-specific discovery adapters, audio/video modalities, structured-output handling, and advanced compatibility flags are post-v1.
+> **V1 scope (ADR 0017, amended by ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028):** both protocols through Harutal's own wire crate `harutal-llm`; explicit protocol per provider (default `responses`), per-provider `response_state` (`stateless` default or `stateful` Responses), block-scoped reasoning replay, streaming, Stop, basic retries (default 3), explicit discovery/capability overrides, and user-attached image input. No provider-specific `prompt_cache_key` or strict-schema mode in v1. Automatic protocol fallback, 10-retry/Resume UX, raw wire capture, cost/pricing, model aliases, provider-specific discovery adapters, audio/video modalities, structured-output handling, and advanced compatibility flags are post-v1.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
-- **Amended by:** [ADR 0015](0015-audio-video-support.md) — audio and video support scope; [ADR 0016](0016-web-search-provider-trait.md) — host-side search provider trait and Exa; [ADR 0018](0018-v1-image-input.md) — v1 user image input; [ADR 0019](0019-own-openai-wire-crate.md) — own `reqwest` + `serde_json` wire crate; [ADR 0025](0025-block-scoped-reasoning-and-reminders.md) — block-scoped reasoning replay and tail-only reminders; [ADR 0026](0026-stateful-responses.md) — stateful Responses mode; **2026-12-22:** model catalog is live discovery only—no bundled model presets or catalog lookup
+- **Amended by:** [ADR 0015](0015-audio-video-support.md) — audio and video support scope; [ADR 0016](0016-web-search-provider-trait.md) — host-side search provider trait and Exa; [ADR 0018](0018-v1-image-input.md) — v1 user image input; [ADR 0019](0019-own-openai-wire-crate.md) — own `reqwest` + `serde_json` wire crate; [ADR 0025](0025-block-scoped-reasoning-and-reminders.md) — block-scoped reasoning replay and tail-only reminders; [ADR 0026](0026-stateful-responses.md) — stateful Responses mode; [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — wire role mapping for summaries/runtime notices and `parallel_tool_calls: false`; **2026-12-22:** model catalog is live discovery only—no bundled model presets or catalog lookup
 
 ## Context
 

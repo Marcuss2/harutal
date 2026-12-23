@@ -4,6 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0003](0003-code-mode-runtime.md), [ADR 0017](0017-v1-bootstrap-scope.md)
+- **Amended by:** [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — reset events inside compacted spans are folded; cancellation/crash recovery settles outer calls and blocks
 - **Related:** [design/tools.md](../design/tools.md), [design/agent-runtime.md](../design/agent-runtime.md), [design/sessions.md](../design/sessions.md)
 
 ## Context
@@ -19,7 +20,7 @@ Review of the v1 specs found three code-mode issues:
 - **Worker-state reset event and notice.** Add a log-only `runtime/reset` event with `reason` in `stop`, `timeout`, `output_limit`, `tool_call_limit`, `worker_exit`, `idle_eviction`, `tool_set_change`, or `app_restart`.
   - The host appends one `runtime/reset` whenever it discards/replaces a worker that has completed prior program state, or on first session activation/request after an app restart when the log contains program state since the last reset. It never appends a reset for a fresh worker that has not run a program, and never duplicates a reset for the same lost state.
   - Projection emits a short host-owned runtime message at the reset event's position in the next request, never stored as a `user/message` and never as system/developer instructions. Text identifies the reason and states that variables, functions, and imports from earlier programs are gone, files and session history remain, and the model should re-read files or recreate values before continuing.
-  - Worker state is still never restored from the session log. A reset notice never changes files, history, or prior events. The GUI may show it as a subtle runtime notice.
+  - Worker state is still never restored from the session log. A reset notice never changes files, history, or prior events. The GUI may show it as a subtle runtime notice. A reset event strictly inside a compacted summary span is folded into that span; outside a span it remains, and its wire mapping is `runtime` text in a tagged suffix/user message, never a custom role (ADR 0028).
 - **Idiomatic keyword-argument SDK.** Generated Python bindings accept keyword arguments matching the tool's input properties, not a single dict and not positional arguments:
   - Example: `result = await tools.fs.read(path="src/lib.rs", limit=200)`.
   - Generated declarations use keyword-only parameters (`async def read(*, path: str, offset: int | None = None, limit: int | None = None) -> FsReadResult: ...`); optional schema properties have defaults, required properties have no default. Result types remain typed dicts.

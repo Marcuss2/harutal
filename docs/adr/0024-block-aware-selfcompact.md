@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md)
-- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — enforcement no longer withholds step output; violation is audit-only
+- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — enforcement no longer withholds step output; violation is audit-only; [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — summary selection/tags/re-compaction, current-token stats, no-op rejection, head absorption, footers after truncation, multi-call blocks
 - **Related:** [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [design/agent-runtime.md](../design/agent-runtime.md), [design/tools.md](../design/tools.md), [design/sessions.md](../design/sessions.md)
 
 ## Context
@@ -18,9 +18,9 @@ The user confirmed that as of December 2026, the target model class (DeepSeek V4
 ### Block footers and stats previews
 
 - Record one durable `block/completed` event when a top-level step completes: `block_id` (`bN`), first/last seq, frozen approximate token count at completion, counts of nested host tools by canonical name, and a one-line preview.
-- When a block's outer `run_code` result is first shown to the model, append a tiny host-owned footer to that result, for example `[block b14 · ~12.4k tok · fs.read×3 · shell.exec×1]`. The footer is included before the block is ever sent and never updated afterward, so it is KV-cache-safe. Token count is explicitly approximate and frozen; later meter changes do not rewrite it.
+- When a block's outer `run_code` result is first shown to the model, truncate the result to the 64 KiB model-visible cap first, then append a tiny host-owned footer to the final outer result (multiple outer calls in one step form one block), for example `[block b14 · ~12.4k tok · fs.read×3 · shell.exec×1]`. The footer is included before the block is ever sent, never clipped or updated afterward, so it is KV-cache-safe. Token count is explicitly approximate and frozen for display; later meter changes do not rewrite it and checks use current projected tokens.
 - A completed step with no tool call (a final-text block) has no `run_code` result to footer. Its id and preview appear in `context.stats` and reminders; no synthetic message is inserted after the final answer.
-- `context.stats(range=...)` rows include `id`, frozen tokens, tool counts, image counts/bytes where relevant, and a bounded one-line preview. Default aggregate/reminder summaries remain bounded and do not enumerate every block.
+- `context.stats(range=...)` rows include `id`, current projected tokens, tool counts, image counts/bytes where relevant, and a bounded one-line preview. Frozen `block/completed.tokens` is only for the immutable footer, never for stats, budgets, or shrink checks. Stats also expose live summaries (`summaries: {count,tokens}` aggregate and range rows by `block_range`), and summaries carry a frozen display tag `[summary b…–b… · ~tok]`; default aggregate/reminder summaries remain bounded and do not enumerate every block (ADR 0028).
 
 ### Coding SelfCompact rubric
 
@@ -48,7 +48,7 @@ The rubric is advisory; mechanical threshold rules still enforce memory bounds. 
   - **Hard push (`>= 0.50 E`):** harsher reminder text; tool calls still run normally.
   - **Enforced (`>= 0.60 E`):** tools still run under normal policy. A step satisfies enforcement by committing a valid `context.compact` somewhere in that step; its output otherwise remains visible and is never withheld (raw events and side effects stay in sync). If the step ends without a valid compaction, a `compaction/violation { step_id, reason }` is logged and one enforced tail notice is appended before the next request; if that next non-final step also commits no valid compaction, the host runs complete compaction before the following request. A final-text answer ends the turn without an extra summarization request. Enforcement reapplies only if projected tokens are still at or above the enforce threshold (ADR 0027).
   - **Complete compaction (`>= 0.80 E`), overflow, or manual Full:** host-owned complete summary as already specified.
-- Inline model-written summaries remain required for `remove_block`; the coding rubric guides selection.
+- Inline model-written summaries remain required for `remove_block`; summary spans fold non-active user messages/resets, a range including the first live block absorbs the protected-free head prefix, live summaries are re-compactable by `block_range`, partial overlap/no-op calls are rejected, and the shrink check uses current projected tokens (ADR 0028). The coding rubric guides selection.
 
 ### Deferred
 

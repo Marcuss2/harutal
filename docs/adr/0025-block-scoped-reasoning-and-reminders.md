@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0004](0004-openai-wire-protocol.md), [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md)
-- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — stateful transition-only reminders and chain-tip rules
+- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — stateful transition-only reminders and chain-tip rules; [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — summary spans fold earlier summaries/user messages; wire roles for summaries/runtime notices
 - **Related:** [ADR 0024](0024-block-aware-selfcompact.md), [design/sessions.md](../design/sessions.md), [design/llm.md](../design/llm.md), [design/agent-runtime.md](../design/agent-runtime.md)
 
 ## Context
@@ -23,7 +23,7 @@ The user accepted that compaction invalidates the provider's KV/prompt cache (a 
 - **Reasoning-item replay is anchored to origin + configuration + block, not whole-history prefix:**
   - A `ProviderItem` carries origin/configuration identity: provider, base URL, model, API protocol, rendered system/instructions digest, and tool/SDK schema digest (plus any provider-declared compatibility epoch). If any of those change, all previously stored opaque items are invalidated and omitted with a logged warning.
   - Each provider item is anchored to the assistant message/block that produced it. Items are replayed in order when the origin identity matches and their containing block remains untouched in the projected history.
-  - A block's own items are dropped only when that block is itself altered/removed by compaction (`drop_tool_results`, `remove_block`, complete summary of that block) or when a shadowed event removes the block. `drop_images_before` changes user-message content and does not invalidate later blocks' provider items. Summary text inserted from host compaction has no provider items.
+  - A block's own items are dropped only when that block is itself altered/removed by compaction (`drop_tool_results`, `remove_block`, complete summary of that block) or when a shadowed event removes the block. `drop_images_before` changes user-message content and does not invalidate later blocks' provider items. Summary text inserted from host compaction has no provider items, including re-compacted/merged summary tags (ADR 0028).
   - Compacting earlier blocks must not drop opaque items for untouched later blocks, including the active turn and retained tail. This keeps DeepSeek `reasoning_content` replay and Responses reasoning/encrypted items valid for active steps after earlier blocks are compacted.
   - `prefix_digest` is removed from ProviderItem origin/replay conditions. A provider that still rejects replay after a history edit produces a typed error; no silent global drop.
 - The stateless request still resends the full projected history. Stateful Responses chaining (ADR 0026) advances its chain tip only on a completed, accepted response; compaction/history edits reset the chain and rebuild from the same projection. Incomplete, failed, and cancelled/Stop streams never advance the chain tip (ADR 0027).
