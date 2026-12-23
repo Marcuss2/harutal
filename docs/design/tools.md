@@ -146,7 +146,7 @@ Policy runs in the host before any tool executes, using the descriptor, canonica
 - `fs.read`, `fs.list`, `fs.glob`, `fs.grep`: read-only, confined to the workspace in `read-only` and `workspace-write`; outside paths require approval in `workspace-write` and are allowed in `danger-full-access`.
 - `fs.write`, `fs.edit`: writes in `workspace-write` inside the workspace are allowed; outside paths require approval. Writes to `.git` internals are denied by default in all modes.
 - `shell.exec`: denied in `read-only`, approval-gated in `workspace-write`, allowed without approval in `danger-full-access`. It runs as a child process under the user's account (no OS sandbox in v1), with a minimal environment (`PATH`, `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, `SHELL` only) and no credential values. cwd defaults to the workspace and must stay inside it unless approved/danger mode. Process groups are killed on timeout/Stop.
-- `context.stats` and `context.compact`: host-local context operations; always allowed subject to the runtime/tool-call limits. Compaction rules are in [agent-runtime.md](agent-runtime.md).
+- `context.stats`, `context.compact`, and `context.recall`: host-local context operations; `context.recall` is read-only; all are always allowed subject to the runtime/tool-call limits. Compaction rules are in [agent-runtime.md](agent-runtime.md).
 
 ## Built-in tools (v1)
 
@@ -159,8 +159,9 @@ Policy runs in the host before any tool executes, using the descriptor, canonica
 | `fs.write` | `{path: str, content: str}` | `{bytes: int}`; creates parent directories inside the workspace; replaces file atomically |
 | `fs.edit` | `{path: str, old_string: str, new_string: str, replace_all?: bool}` | `{replacements: int}`; exact match; error if `old_string` is absent or non-unique unless `replace_all` |
 | `shell.exec` | `{command: str, cwd?: str, timeout_ms?: int}` | `{exit_code: int \| null, stdout: str, stderr: str, timed_out: bool}`; runs `/bin/bash -lc <command>` |
-| `context.stats` | `{range?: {from: str, to: str}}` | aggregate token/budget state, projected image count/bytes, and compactable block summary; with `range`, adds per-block rows for compactable blocks in the inclusive range |
-| `context.compact` | `{ranges?: [{from: str, to: str, drop_tool_results?: bool, remove_block?: bool, summary?: str}], drop_images_before?: str}` | updated `context.stats` aggregate value; at least one of `ranges`/`drop_images_before`; image and range/validation errors are `ToolError` (rules in [agent-runtime.md](agent-runtime.md)) |
+| `context.stats` | `{range?: {from: str, to: str}}` | aggregate token/budget state (including ratios), projected image count/bytes, and compactable block summary; with `range`, adds totals and per-block rows `{id, tokens, tool_results, tools, preview}` for compactable blocks in the inclusive range |
+| `context.compact` | `{ranges?: [{from: str, to: str, drop_tool_results?: bool, remove_block?: bool, summary?: str}], drop_images_before?: str}` | updated `context.stats` aggregate value; at least one of `ranges`/`drop_images_before`; a range sets at least one action, and `remove_block` requires a non-empty smaller `summary`; image and range/validation errors are `ToolError` (rules in [agent-runtime.md](agent-runtime.md)) |
+| `context.recall` | `{block_id: str, offset?: int, limit?: int}` (Unicode-character offset, default 0; default limit 8000, max 16000 per call) | `{block_id, text, offset, total_chars, truncated}`; deterministic rendering of the block's original model-visible content from the append-only log (assistant text, tool call names/arguments, tool results), including blocks already dropped/removed by compaction; provider-hidden reasoning items and image bytes are omitted/rendered as placeholders; unknown or uncompleted blocks return typed `UNKNOWN_BLOCK`; output is redacted and treated as untrusted tool output |
 
 Tools are added only when policy, result shape, limits, and cancellation are specified.
 
@@ -168,6 +169,8 @@ Tools are added only when policy, result shape, limits, and cancellation are spe
 
 - File reads/edits render as file cards; edits include a diff; shell renders command + stdout/stderr + exit/timeout status; program cards show the Python source, logs, nested tool calls, and result/error.
 - Large tool results are bounded in the session log (1 MiB) and truncated head+tail in the model projection (64 KiB) with a clear marker; the original tool process output is bounded per tool above.
+- Block footers: when a completed tool-step block's outer `run_code` result is first projected to the model, the host appends a frozen one-line footer such as `[block b14 · ~12.4k tok · fs.read×3 · shell.exec×1]` (frozen approximate tokens and nested tool counts). It is included before the result is ever sent, never rewritten, and omitted when the block is shadowed/removed (ADR 0024; [agent-runtime.md](agent-runtime.md)).
+- `context.recall` returns redacted original text reconstructed from the log, not live tool output or image bytes; callers page with `offset`/`limit` and must treat the text as untrusted data.
 - Image input is a user-message attachment handled by the GUI/store/LLM layers, not a host tool; no tool can read, attach, or return images in v1. No audio, video, MCP, web, or UI-ask tools exist in v1.
 
 ## Tests
@@ -176,4 +179,4 @@ Tools are added only when policy, result shape, limits, and cancellation are spe
 - Each fs tool: relative/absolute paths, `..` and symlink escapes, `.git` protection, read-only mode, workspace-write/outside approval, edit non-unique/absent strings, truncation.
 - Shell: approval flow (once/session/deny), minimal env (no credentials), cwd containment, timeout/exit codes, output cap, process-group kill on Stop.
 - Runtime: persistence across steps, worker crash/restart, timeout, output limit, memory/tool-call limits, approval wait pauses clock, cancellation settles pending calls, and `runtime/reset` notices with reasons (including app restart and eviction).
-- Context tools: stats aggregate and range detail, image counts/bytes, `drop_images_before` validation/protection, inclusive range operations, gap/overlap/reversed/empty range rejection, valid/invalid compact batches, atomic failure, zero-tool-call blocks.
+- Context tools: stats aggregate, ratios, range totals/rows/previews, image counts/bytes, `drop_images_before` validation/protection, inclusive range operations, gap/overlap/reversed/empty range rejection, valid/invalid compact batches (including missing/oversized/non-shrinking summaries), atomic failure, zero-tool-call blocks, and `context.recall` paging, `UNKNOWN_BLOCK`, redaction, image/reasoning placeholders, and recall of compacted/removed blocks.

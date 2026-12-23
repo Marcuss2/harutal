@@ -17,11 +17,13 @@ V1 is a single-agent Linux desktop coding harness with text and user-attached im
 
 **Goal:** stream real model responses against OpenAI-compatible endpoints with deterministic fixtures.
 
-- `harutal-llm`: own OpenAI-compatible wire crate (`reqwest` + `serde_json` + hand-rolled SSE parser; no catalog, no `rig-core`, no Anthropic code), canonical requests/events, Chat Completions and Responses adapters, stateless full-history requests, stable prefix, streaming text/reasoning and tool calls, inline user-image parts (Chat `image_url`, Responses `input_image`) from blobs.
-- Reasoning replay for same-origin Responses/Chat providers; invalidation on model/protocol/prefix change.
+- `harutal-llm`: own OpenAI-compatible wire crate (`reqwest` + `serde_json` + hand-rolled SSE parser; no catalog, no third-party provider wire code, no Anthropic code), canonical requests/events, Chat Completions and Responses adapters, per-provider `response_state` (`stateless` default full-history; opt-in `stateful` Responses with `store: true` + `previous_response_id`), stable prefix, streaming text/reasoning and tool calls, inline user-image parts (Chat `image_url`, Responses `input_image`) from blobs.
+- Reasoning replay anchored to origin/config identity (`provider`, `base_url`, `model`, `api`, prompt/SDK digests) and block: earlier-block compaction/tool-result pruning/image drops keep untouched later/active-turn items; items for altered/removed blocks or changed origin/config are dropped (ADR 0025).
+- Stateful Responses chain lifecycle: new-input-only continuation, chain reset on compaction/history/config changes, one logged full-history expiry-recovery retry, retention/privacy warning, chain ids origin-bound (ADR 0026).
+- Context baseline fallback 1,000,000; configured/discovered windows below 1M warn and recompute thresholds (ADR 0024).
 - Error taxonomy, bounded retries (default 3, exponential 2 s base + jitter, `Retry-After` precedence), cancellation via Stop, context-overflow classification.
 - Explicit model discovery (`GET /models`), manual models, capability records (`context_window`, `max_output_tokens`, `tool_calling`, `image_input`, reasoning levels/default) with discovered/user/default provenance; cache under `$XDG_CACHE_HOME/harutal/models.json`.
-- Recorded SSE fixtures for both protocols, reasoning replay, unknown events, interrupted streams, retry/cancel, image serialization/capability gating, and discovery parsing.
+- Recorded SSE fixtures for both protocols, block-scoped reasoning replay across earlier-block compaction, stateful chain continuation/reset/expiry, unknown events, interrupted streams, retry/cancel, image serialization/capability gating (stateless and stateful new-input-only), sub-1M warning, and discovery parsing.
 
 **Exit:** a fake provider drives one request/stream/tool-call step; recorded fixtures cover both protocols and all retry/cancel paths deterministically.
 
@@ -41,10 +43,10 @@ V1 is a single-agent Linux desktop coding harness with text and user-attached im
 **Goal:** a complete coding turn with session events and working context compression.
 
 - Agent loop: user message → step → `run_code` → program/tool results → next step → finished `assistant/message`; model streaming, persistent worker reuse, Stop at every wait; error display and resend (no Resume UI).
-- Session events for turns, requests/attempts/retries/usage, assistant messages, tool calls/results, programs, runtime resets, approvals, compaction, errors.
-- Compaction: token estimation including `image_token_estimate`, effective input `context_window − output_limit_tokens − safety_margin_tokens`, reminder at 0.70 with an aggregate compactable block index and image counts/bytes; `context.stats` range detail; `context.compact` with inclusive block ranges for `drop_tool_results` and/or `remove_block` + a smaller per-range summary, plus `drop_images_before` for older user images; atomic application and shadow projection; complete summarization at 0.90 with old-image pruning, overflow retry once, and manual Full compaction; append-only compaction bracketing.
-- Context meter and summary events exposed for the GUI.
-- Tests: multi-step loop with fake provider, aggregate block summary, image token/estimate and count accounting, range validation (gaps, overlap, reversed/empty), range drop/remove, `drop_images_before` validation/protection and complete-compaction image pruning, zero-tool-call blocks, complete flow, overflow retry, Stop during stream/retry/tool/approval/compaction, runtime reset notices projected at their event position, session replay after crash.
+- Session events for turns, requests/attempts/retries/usage, assistant messages, tool calls/results, programs, runtime resets, approvals, compaction, blocks, response chains, errors.
+- Blocks and compaction (ADR 0024/0025): one `block/completed` per completed top-level step with `bN` id, frozen approximate tokens, nested tool counts, and preview; frozen footer appended on first projection of a tool-step `run_code` result; coding SelfCompact rubric; token estimation including `image_token_estimate`; effective input `E = max(0, W − O − B)` with `W` fallback 1,000,000 and sub-1M warning; ratios `reminder_ratio=0.40`, `hard_push_ratio=0.50`, `enforce_ratio=0.60`, `complete_ratio=0.80`, `retain_ratio=0.20`; soft/hard/enforced tail-only reminders (never replayed historically) with aggregate compactable index and image counts/bytes; `context.stats` range rows/previews; `context.compact` with inclusive block ranges for `drop_tool_results` and/or `remove_block` + a smaller inline per-range summary, plus `drop_images_before`, atomic application and shadow projection; `context.recall` paged reconstruction of original block text (including compacted/removed blocks); enforcement tier withholding violating step output with `compaction/violation` and one retry then complete fallback; complete summarization at 0.80 with old-image pruning, overflow retry once, and manual Full compaction; append-only compaction bracketing; stateful chain resets on compaction.
+- Context meter and summary/tier events exposed for the GUI.
+- Tests: multi-step loop with fake provider, block/completed normalization and frozen footers, aggregate block summary and tail-only reminders, image token/estimate and count accounting, range validation (gaps, overlap, reversed/empty), range drop/remove, `drop_images_before` validation/protection and complete-compaction image pruning, zero-tool-call blocks, `context.recall` paging/unknown/redaction/removed blocks, enforcement success/withholding/retry/fallback, complete flow, overflow retry, Stop during stream/retry/tool/approval/compaction, runtime reset notices projected at their event position, session replay after crash.
 
 **Exit:** a long synthetic conversation triggers reminders, model-driven compaction, and complete fallback; projected history never exceeds the model window; replay matches the live transcript.
 
@@ -53,7 +55,7 @@ V1 is a single-agent Linux desktop coding harness with text and user-attached im
 **Goal:** a usable egui/eframe desktop app for coding sessions.
 
 - Main window: workspace open, session list/new/resume, transcript (text, images/thumbnails, collapsible reasoning, program cards, tool cards, approval cards, compaction markers), context meter, composer with image attach/paste/drop + Send/Stop, error/retry status.
-- Settings: provider/endpoint/protocol/credential, model discovery/manual model/capability editor (including `image_input`), agent model/reasoning/system prompt/max steps/output limit, permission mode, compaction ratios, image limits/token estimate, about/data roots.
+- Settings: provider/endpoint/protocol/`response_state` (stateful opt-in with retention warning and persistent indicator), credential, model discovery/manual model/capability editor (including `image_input` and 1M fallback/sub-1M warning), agent model/reasoning/system prompt/max attempts/output limit, permission mode, compaction ratios (`reminder_ratio`, `hard_push_ratio`, `enforce_ratio`, `complete_ratio`, `retain_ratio`, safety margin, max summary), image limits/token estimate, about/data roots.
 - Every config field has a schema-generated control with validation, reset-to-default, and provenance; GUI writes preserve comments via `toml_edit`.
 - State-to-view tests, headless egui smoke test, approval/keyboard/Stop interaction tests where supported.
 
@@ -64,7 +66,7 @@ V1 is a single-agent Linux desktop coding harness with text and user-attached im
 **Goal:** use Harutal to work on Harutal and fix what breaks.
 
 - Run real coding tasks against this repository (read, edit, build, test, inspect UI screenshots, commit) and fix loop, compaction, prompt, and tool issues found.
-- Verify secret redaction, credential fallback file permissions/warnings, path containment, shell approval, image validation/storage/capability gating, crash recovery, long-session compaction, runtime reset notices, and bounded outputs with integration tests.
+- Verify secret redaction, credential fallback file permissions/warnings, path containment, shell approval, image validation/storage/capability gating, crash recovery, long-session block-aware compaction (footers, tail reminders, enforcement, recall), stateful Responses resets/expiry, runtime reset notices, and bounded outputs with integration tests.
 - Keep CI gates green: fmt, clippy, tests, `cargo deny check`; no dead post-v1 feature in the v1 path.
 
 **Exit criteria:** in a real session, Harutal modifies a Rust source file, runs `cargo test`, observes failures, iterates, uses an attached screenshot/image to inspect UI state, and finishes a task within the configured context budget using compaction; Stop cancels any active wait and leaves the session replayable.
@@ -77,5 +79,5 @@ V1 is a single-agent Linux desktop coding harness with text and user-attached im
 - Built-in memory tools (native code-mode tools, Turso/FTS) and memory scopes.
 - Audio/video support (ADR 0015), non-image attachments, image output/generation, and image-reading tools.
 - Host-side web search (Exa first) and `web.fetch` (ADR 0016).
-- Named agents (GUI-configured, selectable), resumable RLM children, teammates, task board; Handoff; advanced compaction cascade and enforcement thresholds.
+- Named agents (GUI-configured, selectable), resumable RLM children, teammates, task board; Handoff; advanced post-v1 compaction cascade and warm-KV host summarization.
 - OS sandbox backends, explicit Full access YOLO mode, network levels/allowlist proxy, redacted audit stream, supply-chain hardening; macOS/Windows; installers; accessibility/i18n/theme work; cost analytics; raw wire capture; provider-specific discovery adapters; model aliases; session search/export.

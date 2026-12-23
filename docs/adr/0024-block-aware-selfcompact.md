@@ -1,0 +1,78 @@
+# ADR-0024: Block-aware SelfCompact refinements and v1 thresholds
+
+- **Status:** Accepted
+- **Date:** 2026-12-23
+- **Deciders:** Harutal maintainers
+- **Amends:** [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md)
+- **Related:** [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [design/agent-runtime.md](../design/agent-runtime.md), [design/tools.md](../design/tools.md), [design/sessions.md](../design/sessions.md)
+
+## Context
+
+Review of v1 compaction found that the model could not reliably map block ids (`b1`, `b2`, …) to transcript content, lacked guidance on when block-range compaction is worthwhile, could not retrieve content after dropping it, and used thresholds calibrated for smaller context windows. Block-range SelfCompact is the right v1 mechanism, but it needs observability, a compact coding rubric, recall, and thresholds suited to the current 1M-context model class.
+
+The user confirmed that as of December 2026, the target model class (DeepSeek V4.1 Flash-class and 30B–100B SOTA models) supports 1M context; smaller local models are expected to catch up within six to twelve months. V1 therefore treats 1,000,000 context as the documented baseline/fallback while still allowing smaller windows with an explicit warning.
+
+## Decision
+
+### Block footers and stats previews
+
+- Record one durable `block/completed` event when a top-level step completes: `block_id` (`bN`), first/last seq, frozen approximate token count at completion, counts of nested host tools by canonical name, and a one-line preview.
+- When a block's outer `run_code` result is first shown to the model, append a tiny host-owned footer to that result, for example `[block b14 · ~12.4k tok · fs.read×3 · shell.exec×1]`. The footer is included before the block is ever sent and never updated afterward, so it is KV-cache-safe. Token count is explicitly approximate and frozen; later meter changes do not rewrite it.
+- A completed step with no tool call (a final-text block) has no `run_code` result to footer. Its id and preview appear in `context.stats` and reminders; no synthetic message is inserted after the final answer.
+- `context.stats(range=...)` rows include `id`, frozen tokens, tool counts, image counts/bytes where relevant, and a bounded one-line preview. Default aggregate/reminder summaries remain bounded and do not enumerate every block.
+
+### Coding SelfCompact rubric
+
+The harness prompt and reminders include a compact advisory rubric:
+
+- **Compress (green light):** (C1) a subtask, exploration, or bug fix is a closed unit; (C2) bulky tool outputs or dead ends reduce cleanly to exact facts — paths, symbols, commands, decisions, errors fixed; (C3) batch enough freed tokens (roughly 50k–100k) that one cache-prefix reset is worthwhile.
+- **Suppress (red light):** (N1) mid-edit or mid-debug when recent exact lines, diffs, or stack traces are actively needed; (N2) stuck or looping — diagnose first and do not summarize away an undiagnosed failure.
+
+The rubric is advisory; mechanical threshold rules still enforce memory bounds. It never overrides user instructions or active-step protection.
+
+### Lossless recall
+
+- Add a read-only native context tool `context.recall(block_id, offset?, limit?)`, generated in the SDK as keyword arguments (`tools.context.recall(block_id="b14", offset=0, limit=8000)`).
+- It reconstructs a deterministic text rendering of the block's original model-visible content from the append-only session log, including tool results and blocks already dropped or removed by compaction. It includes assistant text, tool call names/arguments, and tool results; it does not recall provider-hidden reasoning items or inline image bytes (images render as placeholders).
+- Offsets and limits are Unicode character counts; default limit 8,000 chars, max 16,000 chars per call. Result: `{block_id, text, offset, total_chars, truncated}`. Unknown/uncompleted block ids return typed `UNKNOWN_BLOCK`; offset past end returns empty text and metadata.
+- Original content is redacted and treated as untrusted tool output; recall has no side effects, is bounded by normal tool-call/output limits, and counts as a tool call. It works for compacted blocks because originals remain in the append-only log.
+
+### Thresholds, baseline, and three tiers in v1
+
+- Effective input budget remains `E = max(0, W - O - B)` with `W` context window, `O` agent output limit (default 8,192), and `B` safety margin (default 2,048).
+- **Context window baseline/fallback:** `W = 1,000,000` for unknown/unconfigured models. Smaller configured/discovered windows are allowed; the GUI shows a visible warning when `W < 1,000,000` and recomputes/clamps thresholds. (User correction 2026-12-23: SOTA 30B–100B models target 1M; 128k should not be the baseline.)
+- **Thresholds are ratios of E:** `reminder_ratio = 0.40`, `hard_push_ratio = 0.50`, `enforce_ratio = 0.60`, `complete_ratio = 0.80`, `retain_ratio = 0.20`. On a 1M window these are about 396k, 495k, 594k, and 792k tokens. Validation requires `0 < reminder < hard_push < enforce < complete < 1`; all are GUI-editable.
+- **Three-tier escalation is in v1:**
+  - **Soft reminder (`>= 0.40 E`):** advisory reminder with aggregate blocks/images and rubric.
+  - **Hard push (`>= 0.50 E`):** harsher reminder text; tool calls still run normally.
+  - **Enforced (`>= 0.60 E`):** tools still run under normal policy. A step satisfies enforcement by committing a valid `context.compact` somewhere in that step; its output is then accepted and delivered next request under compacted context. The in-flight step itself is never shadowed. If the step ends without a valid compaction, its model-visible output is withheld from projection (raw events remain), a `compaction/violation` is logged, the host retries once, then falls back to complete compaction. Enforcement reapplies on a later step only if projected tokens are still at or above the enforce threshold.
+  - **Complete compaction (`>= 0.80 E`), overflow, or manual Full:** host-owned complete summary as already specified.
+- Inline model-written summaries remain required for `remove_block`; the coding rubric guides selection.
+
+### Deferred
+
+- `summary=None` with `focus=...` warm-KV host summarization inside `context.compact` is **deferred to post-v1**. V1 uses inline summaries, complete compaction fallback, and recall; adding a re-entrant model call inside a tool binding is not needed to validate the loop.
+
+## Consequences
+
+- Block footers add roughly 10–20 tokens per tool-step block in exchange for reliable ids and far fewer blind-compaction errors.
+- `context.recall` restores access to compacted detail at the cost of explicit tool calls and context tokens; callers must page with offset/limit.
+- Ratio thresholds keep behavior coherent from 1M down to smaller windows, with explicit warnings for sub-baseline windows.
+- Enforcement adds complexity and can withhold a step's output, so it is implemented after soft/hard reminders and complete fallback pass their tests; it remains v1 scope.
+
+## Alternatives considered
+
+| Alternative | Why not chosen |
+|---|---|
+| Fixed token thresholds (400k/500k/600k/800k) | Only make sense at 1M; ratios scale automatically and produce those values on 1M. |
+| Keep 128k fallback | Underestimates the target model class as of Dec 2026; conservative fallback caused premature compaction. Smaller windows remain supported with warning. |
+| No per-block footer | Model must blindly count or guess block ids, making block-range compaction unreliable. |
+| Recompute footers later | Rewrites model-visible history and breaks KV-cache stability. |
+| Warm-KV host summarization in v1 | Re-entrant model call/retry/Stop/cost/prefix complexity; inline summaries + complete fallback + recall cover v1. |
+| Return full block text from recall | Unbounded context growth; paged offset/limit keeps usage explicit and bounded. |
+| Footer on final-text steps via fake messages | Adds role confusion after the final answer; stats/reminders expose those ids. |
+
+## References
+
+- [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md)
+- [design/agent-runtime.md](../design/agent-runtime.md), [design/tools.md](../design/tools.md), [design/sessions.md](../design/sessions.md)

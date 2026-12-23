@@ -1,0 +1,50 @@
+# ADR-0026: Stateful Responses mode, encouraged for media-heavy use
+
+- **Status:** Accepted
+- **Date:** 2026-12-23
+- **Deciders:** Harutal maintainers
+- **Amends:** [ADR 0004](0004-openai-wire-protocol.md), [ADR 0017](0017-v1-bootstrap-scope.md)
+- **Related:** [design/llm.md](../design/llm.md), [design/skills-and-config.md](../design/skills-and-config.md), [design/sessions.md](../design/sessions.md), [design/gui.md](../design/gui.md)
+
+## Context
+
+ADR 0004 made all requests stateless (`store: false`, full projected history every request), which maximizes provider portability and local ownership. With image input in v1 and audio/video planned, resending every prior image/media blob on every step is wasteful in request payload, latency, and repeated media transport. The OpenAI Responses API supports server-held responses via `store: true` + `previous_response_id`, where only new input/items are sent for continuation. Chat Completions has no equivalent and remains stateless.
+
+Statefulness is not portable across all OpenAI-compatible providers: several are stateless-only or reject `store`/`previous_response_id`; provider retention and ZDR policies differ; and prior input tokens remain billed in the chain. Harutal's append-only session log must stay the source of truth and compaction must remain Harutal-owned.
+
+The user directed Harutal to encourage stateful Responses use because it is better for large numbers of images and future audio/video.
+
+## Decision
+
+- **Explicit per-provider `response_state` setting: `"stateless"` (default) or `"stateful"`.** It applies only when the provider's `api = "responses"`; Chat Completions is always stateless. The GUI explains that stateful Responses is recommended for supported providers and media-heavy sessions, shows provider retention implications, and allows either mode. No hidden auto-detection or silent mode fallback.
+- **Stateful Responses transport:** set `store: true`; after a successful response with an id, store that chain id locally. The next request sends `previous_response_id` plus only the new input items (new user message, function-call outputs, etc.), not the full prior history. Continue to send the current `instructions`/system prompt when required by the Responses contract; a configuration change invalidates the chain.
+- **Harutal remains the source of truth.** The full append-only session log and projected history are retained locally; provider storage is a performance layer. All provider output/opaque items are still captured in the session log for audit and full-history reconstruction. No provider-side compaction or Conversations API is used in v1.
+- **Chain resets are explicit and logged:** any compaction/history edit, model/provider/protocol/system-prompt/tool change, response_state change, manual reset, or chain-expired recovery starts a new chain by sending the full projected history with `store: true` and recording a reset event. Accepted KV-cache invalidation applies. Compacting earlier blocks always abandons the old provider chain and starts a new one with compacted context.
+- **Chain-expiry recovery:** if a provider rejects a stored `previous_response_id` as unknown/expired, log the reset, warn, and retry once with full projected history to start a new chain (Stop-cancellable; never loop). This is state recovery, not an automatic protocol fallback.
+- **Privacy and retention:** stateful mode stores provider-side response state (for example OpenAI's default retention window) and requires explicit configuration. The GUI shows a persistent/clear stateful indicator and the retention caveat; stateless mode remains available for ZDR/privacy-sensitive work. Stateful chain IDs never leave their origin provider.
+- **Billing reality:** prior input tokens in a chain are still billed as input tokens; statefulness reduces payload/media retransmission and latency, not token accounting. Harutal compaction/context budgeting remains mandatory.
+- **Reasoning items:** local recording/replay follows ADR 0025. In stateful mode the provider chain carries prior outputs; on any chain reset, the projected full history is sent and opaque items are included only under ADR 0025's origin/block rules.
+- **Session state:** record chain identity and resets in events (`response/chain`, `response/chain-reset`); the latest chain link for the current provider/origin is used. No provider state is treated as truth after restart; if chain state is unavailable, start a new chain.
+
+## Consequences
+
+- Media-heavy Responses sessions avoid resending prior images/media on each step; image/audio/video performance and payloads improve substantially.
+- Provider portability and local-first privacy are preserved by an explicit stateless mode/default and clear retention warning.
+- Stateful mode adds chain lifecycle, reset/fallback paths, and provider-specific retention behavior to the wire crate and session log; tests must cover chain reset on compaction, expiry, and toggle changes.
+- Default remains stateless for compatibility/privacy; the UI and docs encourage stateful Responses where the provider supports it.
+
+## Alternatives considered
+
+| Alternative | Why not chosen |
+|---|---|
+| Force stateful Responses everywhere | Stateless-only providers reject it; privacy/ZDR users need stateless. |
+| Keep stateless forever | Re-sends every image/media each step; poor for media-heavy workloads. |
+| Automatic fallback from stateful to stateless on any error | Hides state loss/errors; explicit setting plus one logged chain-expiry recovery is safer. |
+| Provider-side compaction / Conversations API | Harutal must own compaction and keep local state authoritative; deferred. |
+| Assume stateful reduces token billing | False: prior chain input still bills; compaction still required. |
+
+## References
+
+- [ADR 0004](0004-openai-wire-protocol.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md)
+- [design/llm.md](../design/llm.md), [design/skills-and-config.md](../design/skills-and-config.md), [design/sessions.md](../design/sessions.md), [design/gui.md](../design/gui.md)
+- [openai-api.md](../research/openai-api.md) — Responses statefulness and provider gaps (accessed 2026-12-21)

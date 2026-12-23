@@ -4,7 +4,7 @@ Harutal is a Rust native desktop coding-agent harness: non-web GUI, Python/Monty
 
 ## Current milestone: v1 only
 
-[ADR 0017](docs/adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](docs/adr/0018-v1-image-input.md), [ADR 0020](docs/adr/0020-code-mode-runtime-refinements.md), and [ADR 0021](docs/adr/0021-credential-fallback.md), defines the v1 scope, and [roadmap.md](docs/roadmap.md) lists the six v1 milestones. V1 is a **single-agent, Linux desktop coding harness with text and user-attached image input** that can be used to work on Harutal itself.
+[ADR 0017](docs/adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](docs/adr/0018-v1-image-input.md), [ADR 0020](docs/adr/0020-code-mode-runtime-refinements.md), [ADR 0021](docs/adr/0021-credential-fallback.md), [ADR 0024](docs/adr/0024-block-aware-selfcompact.md), [ADR 0025](docs/adr/0025-block-scoped-reasoning-and-reminders.md), and [ADR 0026](docs/adr/0026-stateful-responses.md), defines the v1 scope, and [roadmap.md](docs/roadmap.md) lists the six v1 milestones. V1 is a **single-agent, Linux desktop coding harness with text and user-attached image input** that can be used to work on Harutal itself.
 
 Do not implement post-v1 features (MCP, skills, Agent Plugins/hooks, memory tools, web search/fetch, audio/video and other non-image attachments, image output/tools, named agents, RLM, teammates, task board, OS sandboxing, cost analytics) before v1 exit criteria pass. They remain specified for later in ADRs and research notes but are not v1 work.
 

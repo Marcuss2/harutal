@@ -13,8 +13,10 @@ mode = "workspace-write"            # read-only | workspace-write | danger-full-
 
 [compaction]
 auto = true
-reminder_ratio = 0.70                # of effective input budget E
-complete_ratio = 0.90                # of E; triggers host complete summary
+reminder_ratio = 0.40                # soft reminder tier; ratio of effective input E
+hard_push_ratio = 0.50               # harsher reminder tier
+enforce_ratio = 0.60                 # enforcement: a valid context.compact is required in the step
+complete_ratio = 0.80                # triggers host complete summary
 retain_ratio = 0.20                  # recent tail kept verbatim by complete summary
 safety_margin_tokens = 2048          # E = max(0, context_window - output_limit - safety_margin)
 max_summary_tokens = 4096
@@ -36,15 +38,17 @@ image_token_estimate = 1024          # approximate context tokens per projected 
 display_name = "OpenAI"
 base_url = "https://api.openai.com/v1"
 api = "responses"                    # responses | chat_completions; explicit, no automatic fallback
+response_state = "stateful"         # stateless (default) | stateful; Responses only. Recommended for media-heavy use;
+                                     # stateful stores response state provider-side under its retention policy.
 credential = "credential:openai"     # OS keychain reference (0600 fallback file if unavailable), or "env:OPENAI_API_KEY"
 timeout_ms = 600000
 max_retries = 3
 
 # Optional user overrides for a model. Omitted capabilities come from live discovery (/models)
-# or conservative fallbacks (128000 context, 16384 max output, reasoning off, tool calling on, image input off).
-# There are no bundled model presets.
+# or documented fallbacks (1,000,000 context baseline, 16384 max output, reasoning off, tool calling on,
+# image input off). Windows below 1,000,000 warn and recompute thresholds. There are no bundled model presets.
 [providers.openai.models."gpt-5.2"]
-context_window = 400000
+context_window = 1000000
 max_output_tokens = 128000
 tool_calling = true                 # required true for code mode
 image_input = true                  # enable user image attachments for this model

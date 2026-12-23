@@ -1,6 +1,6 @@
 # Security and permissions (v1)
 
-This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](../adr/0018-v1-image-input.md) for image input and [ADR 0021](../adr/0021-credential-fallback.md) for credential fallback. The full target (OS sandbox backends, network proxy, audit stream, hooks/plugins, MCP, multi-platform hardening) is in [ADR 0008](../adr/0008-security-and-sandboxing.md) and is post-v1.
+This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](../adr/0018-v1-image-input.md) for image input, [ADR 0021](../adr/0021-credential-fallback.md) for credential fallback, and [ADR 0026](../adr/0026-stateful-responses.md) for opt-in stateful Responses retention. The full target (OS sandbox backends, network proxy, audit stream, hooks/plugins, MCP, multi-platform hardening) is in [ADR 0008](../adr/0008-security-and-sandboxing.md) and is post-v1.
 
 ## Trust model
 
@@ -9,6 +9,7 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md),
 - **Monty runtime worker (confined language sandbox):** no ambient host filesystem, process, or network access; only host-mediated bindings reach tools. It runs in a child process for crash isolation and receives no host environment or credentials.
 - **Repository/tool output (untrusted data):** file contents, shell output, and project `AGENTS.md` guidance may contain prompt injection. `AGENTS.md` is explicit project guidance; everything else is data. None can modify policy or approvals.
 - **Image attachments (untrusted data):** user-selected images are bounded local files validated by the host. They are data for the model, never instructions or code, and cannot alter policy, approvals, or tool results.
+- **Provider-side response state (stateful Responses, opt-in):** opaque provider state retained under the provider's policy is a performance layer, never authority. The local append-only log remains the source of truth; chain ids are origin-bound; the mode is explicit with a visible retention caveat; stateless mode remains available for privacy/ZDR-sensitive work (ADR 0026).
 - **Shell child processes (approved, otherwise unconfined):** in v1 `shell.exec` runs as the user under the same OS account, with no OS sandbox; the user's explicit approval is the boundary. This is a documented v1 limitation, not a hidden promise.
 - **No other untrusted services in v1:** no MCP, plugins/hooks, web tools, audio/video media helpers, skills, memory tools, or background agents run.
 
@@ -38,6 +39,12 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md),
 - **Storage and egress:** raw bytes live only in per-session `blobs/<sha256>` (immutable, unencrypted local files); session events store only metadata references. Images are sent as inline base64 to the configured provider only when the user sends a message, and the GUI warns that they leave the device. No remote image fetch, provider Files upload, or image tool exists in v1.
 - **Redaction limits:** secret redaction covers text; it does not inspect image pixels. The composer warns users not to put secrets in screenshots. Stop cancels pending image decode/send/request work.
 
+## Provider-side state (stateful Responses)
+
+- Stateful Responses is an explicit per-provider setting (`response_state = "stateful"` with `api = "responses"`); the default is `stateless`. Enabling it stores response state provider-side (for example, OpenAI's default retention window) and sends `store: true` with `previous_response_id`. The GUI shows a persistent stateful indicator and the retention/privacy warning; stateless remains available for ZDR/privacy-sensitive work.
+- Harutal keeps the full append-only local history as the source of truth and never uses provider-side compaction or Conversations. Chain ids are origin-bound and never sent to another provider/base URL/model/protocol. Any compaction/history edit, configuration change, manual reset, restart without usable chain state, or chain-expiry recovery starts a new chain from the full projected history and logs `response/chain-reset`.
+- Statefulness reduces repeated media payload/latency, not token billing: prior input tokens in a chain are still billed as input tokens, and compaction remains mandatory. Provider state is never trusted as instructions or truth.
+
 ## Shell execution
 
 - `shell.exec` requires approval in `workspace-write`; denied in `read-only`; allowed without approval in `danger-full-access`. Approval shows the exact command string, cwd, and that it will run with user privileges and no OS sandbox.
@@ -55,7 +62,7 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md),
 
 - Persistent credentials are referenced as `credential:<name>`. Resolution uses the OS keychain first; when the keychain is unavailable/unsupported/fails or holds no entry, it falls back to the host-owned user-only file `$XDG_DATA_HOME/harutal/credentials.toml` (TOML `version = 1`, `[credentials]`, mode `0600`; symlinks and group/other permissions are rejected; atomic writes). The file is unencrypted and protected only by user-account permissions; the GUI shows the effective source (`keychain`, `file`, or `env`) and warns whenever the file is used. Explicit `env:<VAR>` is the only environment mechanism; there is no automatic environment fallback; a missing entry in both stores is a typed error (ADR 0021).
 - The GUI stores credentials write-only and shows a host-generated masked preview; resolved values never reach view models, logs, errors, or session events. File tools must not read or write the credentials file; v1 has no OS sandbox, so an approved shell command running as the user could technically read it and the GUI warns about that limitation.
-- A single host redaction pass covers provider error bodies, tool results, shell output, diagnostics, and logs. Secrets are never included in prompts or argv to tools.
+- A single host redaction pass covers provider error bodies, tool results, shell output, diagnostics, and logs. Secrets are never included in prompts or argv to tools. `context.recall` reconstructs redacted original log text and is treated as untrusted tool output.
 - Sensitive values are zeroized where practical; dependency review applies to crypto/secret crates.
 
 ## Not in v1 (post-v1, ADR 0008)
@@ -70,3 +77,4 @@ OS process sandbox backends (bubblewrap/seccomp, Seatbelt, Job Objects/MXC), net
 - Approval UI not injectable from tool/model strings; Stop cancels pending approval and no tool runs.
 - Credentials: keychain preferred; unavailable/unsupported keychain and missing entry fall back to 0600 `credentials.toml`; symlink/group-readable file rejected; atomic writes; missing in both stores typed error; explicit env resolution; write-only mask; source warning; redaction canaries in logs/events/errors; file tools denied access to the credentials file.
 - Image validation: magic-byte/dimension checks, SVG/GIF/remote-URL rejection, per-image/count/total limits, capability gating, blob hash/dedup, missing/corrupt blob errors, no base64 in events, and no image bytes reaching the Monty worker.
+- Stateful Responses: explicit opt-in default stateless, retention/privacy warning and persistent indicator, chain id origin isolation, reset on compaction/history/config change and expiry recovery, no provider-side compaction, and local log authority after restart.

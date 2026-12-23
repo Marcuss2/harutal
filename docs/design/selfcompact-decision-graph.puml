@@ -1,19 +1,20 @@
 @startuml selfcompact-decision-graph
-title SelfCompact decision graph — Harutal code mode (block ranges + reminders)
+title SelfCompact decision graph — Harutal code mode (block ranges + tiers)
 skinparam defaultTextAlignment left
 skinparam shadowing false
 start
 repeat
-  :Agent step finishes\n(run_code result appended to projected history);
+  :Agent step finishes\n(block bN completed; outer run_code result receives a frozen footer on first projection);
   if (Task complete?) then (yes)
-    :Return final answer;
+    :Return final answer (final-text block has no inline footer);
     stop
   else (no)
   endif
-  if (Tokens >= complete_compact_tokens\nOR context-overflow error?) then (yes)
-    :Complete compaction (last resort)\nhost summarizes oldest eligible span\nfixed template, retained tail kept;
-    :Validate + commit\ncompaction/start, summary, end;
-    if (Overflow error?) then (yes)
+  :Estimate projected tokens with E = max(0, W - O - B)\nW fallback 1,000,000; windows below 1M warn and recompute thresholds;
+  if (Tokens >= complete_ratio (0.80) * E\nOR context-overflow error?) then (yes)
+    :Complete compaction (host fallback)\nsummarize oldest eligible span; keep recent tail (retain 0.20);\nfixed template; image placeholders only;
+    :Validate + commit\ncompaction/start, image prune, summary, end\n(resets any stateful Responses chain);
+    if (From context-overflow error?) then (yes)
       :Retry the failed request once;
       if (Retry succeeded?) then (yes)
         :Continue;
@@ -24,48 +25,54 @@ repeat
     else (no)
     endif
   else (no)
-    if (Reminder due?\n(tokens >= next_reminder_at)\nAND tokens >= reminder_start_tokens) then (yes)
-      :Append log-only compaction/reminder\n+ injected runtime message\nsoft >= reminder_start_tokens\nhard push >= hard_push_tokens (harsher message)\nenforced >= enforcement_tokens (same message)\ninclude token counts, next point, aggregate block index\nunder enforcement: tool calls run normally;\noutput is accepted only if a valid compaction commits;
-      :Model's next program may call\ncontext.compact(ranges=[...]);
-      if (Model calls context.compact?) then (yes)
-        :Validate each range action:\nrange exists, not protected\nremove_block true => non-empty summary\nremove_block false => no summary\nat least one action; non-overlapping; atomic batch;
-        if (Valid?) then (yes)
-          :Apply atomically:\n- drop_tool_results / drop_images / drop_audio / drop_video\n  => placeholder + original reference\n- remove_block\n  => replace selected range with one summary;
-          :Append compaction/start,\nper-range prune/summary, compaction/end;
-          :Recompute tokens; reset or\nreschedule next_reminder_at;
-          :Deliver the step's output to the model\nin the next request's newly compacted context;
-        else (no)
-          :Reject with typed error; no changes;
-          :Under enforcement: discard output,\nlog compaction/violation, one retry,\nthen complete compaction fallback;
-        endif
+    if (Tokens >= enforce_ratio (0.60) * E?) then (yes)
+      :Enforcement tier:\ntail reminder (hard/enforced text);\ntool calls including context.recall run normally;\nstep output accepted only if a valid context.compact commits in this step;
+      :Model next program may call\ncontext.compact(ranges=[...], drop_images_before="bN");
+      if (Valid context.compact committed in this step?) then (yes)
+        :Apply atomically; append compaction/start, prune/summary, end;\nrecompute tokens; reset chain; deliver step output\nin next request under compacted projection;
       else (no)
-        :No compaction action: continue;\n(under enforcement: discard output,\nlog compaction/violation, one retry,\nthen complete compaction fallback)
+        :Withhold step output from projection;\nappend compaction/violation { step_id, blocked_seqs, reason };\nretry once with hard/enforced reminder;
+        if (Retry satisfied?) then (yes)
+          :Continue under compacted/enforced state;
+        else (no)
+          :Complete compaction fallback\n(resets stateful Responses chain);
+        endif
       endif
     else (no)
+      if (Tokens >= reminder_ratio (0.40) * E?) then (yes)
+        :At request build append ONE active tail reminder (never historical):\nsoft >= 0.40 E; hard push >= 0.50 E (harsher text);\naggregate compactable index + image counts/bytes + coding rubric;
+        :Model next program may call\ncontext.compact(ranges=[...], drop_images_before="bN");
+        if (Model calls context.compact?) then (yes)
+          :Validate each range action:\nrange exists, not protected, non-overlapping, non-empty;\nremove_block => required non-empty smaller inline summary;\ndrop_tool_results / drop_images_before per rules;\nat least one range or drop_images_before;
+          if (Valid?) then (yes)
+            :Apply atomically:\ndrop_tool_results => placeholder per tool result;\nremove_block => summary anchored at first selected seq;\ndrop_images_before => image placeholders in older user messages;
+            :Append compaction/start, prune/summary events, compaction/end;\nrecompute tokens; reset reminder/enforcement state and stateful chain;\ndeliver step output in next request;
+          else (no)
+            :Reject with typed error; no changes;
+          endif
+        else (no)
+          :No compaction; continue;
+        endif
+      else (no)
+        :No reminder; continue;
+      endif
     endif
   endif
 repeat while (Task still running?) is (yes) not (no)
 :Return final answer;
 stop
 legend right
-  Reminder levels:
-  soft from 400k tokens, then every 50k tokens
-  hard push from 500k (harsher injected message)
-  enforced from 600k (same message + enforcement):
-  tool calls run normally;
-  a valid compaction in the step lets the step output be delivered
-  to the model in the next request's compacted context;
-  no valid compaction -> output discarded, compaction/violation,
-  one retry -> complete compaction fallback
-  memory reads/writes remain allowed under normal policy;
-  memory writes do not satisfy the compaction requirement
-  complete_compact_tokens: user-set
-  (default derived from the model window)
-  /compact = enforced block-range compaction
-  /compact override (alias /compact-hard)
-  and GUI "Full compaction" = complete compaction
-  Per-range actions:
-  drop_tool_results | drop_images | drop_audio | drop_video | remove_block
-  summary required iff remove_block = true
+  Tiers are ratios of effective input E; on a 1M window they are about 396k/495k/594k/792k tokens.
+  soft reminder 0.40; hard push 0.50 (harsher text); enforcement 0.60; complete 0.80; W fallback 1,000,000.
+  Block footers are frozen on the first projection of a tool-step run_code result and omitted when shadowed.
+  Final-text blocks have no inline footer; their ids appear in context.stats and reminders.
+  context.recall(block_id, offset?, limit?) is read-only and pages original text from the append-only log,
+  including compacted/removed blocks; images and provider-hidden reasoning are omitted/placeholders;
+  unknown or uncompleted block => typed UNKNOWN_BLOCK.
+  compaction/reminder events are log-only; only one current reminder is appended at the request tail.
+  Compaction always resets any stateful Responses chain.
+  Per-range actions: drop_tool_results, remove_block (+ required smaller inline summary).
+  Top-level cutoff: drop_images_before.
+  Audit events: block/completed, compaction/reminder, compaction/violation.
 endlegend
 @enduml

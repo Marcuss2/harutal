@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the **v1** architecture of Harutal. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md) and amended by [ADR 0018](adr/0018-v1-image-input.md), [ADR 0019](adr/0019-own-openai-wire-crate.md), [ADR 0020](adr/0020-code-mode-runtime-refinements.md), and [ADR 0021](adr/0021-credential-fallback.md); post-v1 designs are linked at the end and are not part of the v1 build.
+This document describes the **v1** architecture of Harutal. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md) and amended by [ADR 0018](adr/0018-v1-image-input.md), [ADR 0019](adr/0019-own-openai-wire-crate.md), [ADR 0020](adr/0020-code-mode-runtime-refinements.md), [ADR 0021](adr/0021-credential-fallback.md), [ADR 0024](adr/0024-block-aware-selfcompact.md), [ADR 0025](adr/0025-block-scoped-reasoning-and-reminders.md), and [ADR 0026](adr/0026-stateful-responses.md); post-v1 designs are linked at the end and are not part of the v1 build.
 
 ## System context
 
@@ -57,15 +57,17 @@ A **turn** starts when a user message is accepted and ends when no work remains.
 ```text
 user sends message (text + optional images; images validated and written as blobs)
   → append user/message, turn/start
-  → compaction check (reminder / complete fallback)
+  → projection + threshold tier (soft/hard reminder, enforcement, complete fallback)
   → build request: harness prompt + AGENTS.md + generated SDK + projected history
-  → append request/header, request/attempt
+      + at most one active reminder at the request tail
+  → append request/header, request/attempt (response_state; previous_response_id if chaining)
   → stream model response
   → append assistant/message and tool/call (run_code)
   → run Python in Monty worker
       → nested binding call: policy → approval? → host tool → tool/result
       → worker returns value/logs/error
-  → append program/end and tool/result
+  → append program/end and tool/result (frozen block footer on first projection)
+  → append block/completed
   → more work? next step : turn/end
 ```
 
@@ -77,10 +79,10 @@ Streaming deltas are live UI events; durable facts are appended at boundaries (c
 |---|---|
 | Session/turn | `session/title`, `turn/start`, `turn/end` |
 | Messages | `user/message`, `assistant/message`, `system/message` |
-| Requests | `request/header`, `request/attempt`, `request/retry`, `request/failed`, `usage` |
-| Programs/tools | `program/start`, `program/output`, `program/end`, `tool/call`, `tool/result`, `approval/requested`, `approval/decided` |
+| Requests | `request/header`, `request/attempt`, `request/retry`, `request/failed`, `usage`, `response/chain`, `response/chain-reset` |
+| Programs/tools | `program/start`, `program/output`, `program/end`, `tool/call`, `tool/result`, `approval/requested`, `approval/decided`, `block/completed` |
 | Runtime | `runtime/reset` (worker state loss notice source) |
-| Compaction | `compaction/reminder`, `compaction/start`, `compaction/prune`, `compaction/summary`, `compaction/end` |
+| Compaction | `compaction/reminder`, `compaction/start`, `compaction/prune`, `compaction/summary`, `compaction/violation`, `compaction/end` |
 | Diagnostics | `error`, `warning` |
 
 Exact shapes are in [design/sessions.md](design/sessions.md).
@@ -103,7 +105,7 @@ The runtime executes model-written Python through a host-mediated binding seam. 
 - **Language/runtime:** Python via Pydantic Monty (`monty`/`monty-pool`) in a crash-isolated worker, persistent per session, no fallback runtime and no other language (ADR 0003).
 - **SDK:** typed Python declarations generated deterministically from active tool descriptors; bindings take keyword-only arguments matching schema properties (ADR 0020); the SDK is the model's source of truth for names, arguments, and result shapes.
 - **Bindings:** every call carries a call id, canonical tool name, and JSON arguments; the host validates, applies policy/approval, executes, logs, and returns bounded JSON or a typed error. Nested calls are host-serialized in v1; Python may fan out with `asyncio.gather`/tasks and the host queues them in initiation order (ADR 0020).
-- **Tools (v1):** `fs.read`, `fs.list`, `fs.glob`, `fs.grep`, `fs.write`, `fs.edit`, `shell.exec`, `context.stats`, `context.compact`.
+- **Tools (v1):** `fs.read`, `fs.list`, `fs.glob`, `fs.grep`, `fs.write`, `fs.edit`, `shell.exec`, `context.stats`, `context.compact`, `context.recall`.
 - **Limits:** wall-clock deadline, output bytes, memory, tool-call count, per-call timeout; cancellation kills the worker process tree and settles calls as cancelled.
 - **Runtime resets:** worker Python state is never restored from logs; when a worker with prior state is lost or an app restart finds prior program state, `runtime/reset` is logged and a short runtime notice is injected into the next request (ADR 0020).
 
@@ -111,11 +113,11 @@ See [design/tools.md](design/tools.md).
 
 ## LLM layer
 
-`harutal-llm` is Harutal's own separate OpenAI-compatible wire crate ([ADR 0019](adr/0019-own-openai-wire-crate.md)), implemented with `reqwest` + `serde_json` and a hand-rolled SSE parser behind Harutal's canonical request/event types. It exposes two explicit protocols: **Chat Completions** and **Responses** (default `responses`). There is no automatic protocol fallback in v1. Requests are stateless (`store: false`, full projected history), keep a stable prefix, and use only function tools (`run_code`); no provider-hosted tools are sent. Streaming normalizes text/reasoning/tool-call events, detects missing terminal events, and supports Stop. Opaque provider reasoning items are stored and replayed only on the same origin/model/protocol/prefix. Transient failures before output retry up to a configurable limit; context overflow triggers one compaction retry. See [design/llm.md](design/llm.md) and ADRs [0004](adr/0004-openai-wire-protocol.md)/[0019](adr/0019-own-openai-wire-crate.md).
+`harutal-llm` is Harutal's own separate OpenAI-compatible wire crate ([ADR 0019](adr/0019-own-openai-wire-crate.md)), implemented with `reqwest` + `serde_json` and a hand-rolled SSE parser behind Harutal's canonical request/event types. It exposes two explicit protocols: **Chat Completions** and **Responses** (default `responses`). There is no automatic protocol fallback in v1. Each provider also selects `response_state`: `stateless` (default; `store: false`, full projected history) or `stateful` Responses (`store: true` + `previous_response_id`, sending only new input items; `harutal-llm` keeps the local append-only log as source of truth, resets chains on compaction/history/config changes, and performs one logged full-history recovery retry on chain expiry; ADR 0026). Chat Completions is always stateless. Requests keep a stable prefix, use only function tools (`run_code`), and send no provider-hosted tools. Streaming normalizes text/reasoning/tool-call events, detects missing terminal events, and supports Stop. Opaque provider reasoning items are stored block-anchored and replayed only under the same origin/config identity while their block is untouched; earlier-block compaction does not drop untouched later items (ADR 0025). Active reminders are appended at the request tail and never replayed historically. Transient failures before output retry up to a configurable limit; context overflow triggers one compaction retry. See [design/llm.md](design/llm.md) and ADRs [0004](adr/0004-openai-wire-protocol.md)/[0019](adr/0019-own-openai-wire-crate.md)/[0025](adr/0025-block-scoped-reasoning-and-reminders.md)/[0026](adr/0026-stateful-responses.md).
 
 ## Model capabilities
 
-A model record combines explicit `GET /models` metadata (when the endpoint reports capability fields), manual user entries, and conservative fallbacks. There is no bundled preset catalog and no catalog dependency. V1 fields are `context_window`, `max_output_tokens`, `tool_calling`, `image_input`, and reasoning (`supported`, ordered `levels`, `default`). User overrides win; every resolved field carries provenance. Unknown models use 128,000 context, 16,384 output, reasoning off, tool calling on (code mode requires it), and image input off. With `image_input` enabled, user-message images are sent as inline base64 image content in both protocols; no image tools or remote URLs exist in v1. See [design/llm.md](design/llm.md) and [ADR 0018](adr/0018-v1-image-input.md).
+A model record combines explicit `GET /models` metadata (when the endpoint reports capability fields), manual user entries, and documented fallbacks. There is no bundled preset catalog and no catalog dependency. V1 fields are `context_window`, `max_output_tokens`, `tool_calling`, `image_input`, and reasoning (`supported`, ordered `levels`, `default`). User overrides win; every resolved field carries provenance. Unknown models use a 1,000,000 context baseline (the Dec 2026 target model class), 16,384 output, reasoning off, tool calling on (code mode requires it), and image input off; windows below 1,000,000 trigger a visible warning and recomputed compaction thresholds (ADR 0024). With `image_input` enabled, user-message images are sent as inline base64 image content in stateless requests (or as new input under a stateful Responses chain); no image tools or remote URLs exist in v1. See [design/llm.md](design/llm.md), [ADR 0018](adr/0018-v1-image-input.md), and [ADR 0024](adr/0024-block-aware-selfcompact.md).
 
 ## Instructions
 
@@ -133,6 +135,7 @@ The native egui/eframe GUI renders projections of session state and sends typed 
 - Credentials are references resolved only in the host: `credential:<name>` from the OS keychain first, then a host-owned 0600 fallback file when the keychain is unavailable/unsupported or has no entry, or explicit `env:<VAR>` references; missing in both stores is a typed error. Resolved secrets are redacted from logs, errors, and tool results (ADR 0021).
 - Monty has no direct host filesystem/network/process access; only generated bindings reach host tools. Model output and tool output are untrusted data and cannot change policy.
 - User images are validated host-side (PNG/JPEG/WebP magic bytes, dimensions, size/count limits), stored as session blobs referenced by events, never executed or fetched from URLs, and sent to the configured provider only when the user sends. Redaction does not inspect pixels.
+- Stateful Responses is explicit opt-in: provider-side response state is retained under provider policy (documented caveat/indicator), local history remains authoritative, chain ids stay origin-bound, and stateless mode remains available for ZDR/privacy-sensitive work (ADR 0026).
 - See [design/security.md](design/security.md).
 
 ## Persistence layout (v1)

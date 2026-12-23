@@ -1,6 +1,6 @@
 # Config, home layout, and instructions (v1)
 
-Implements [ADR 0005](../adr/0005-config-and-home-layout.md) with the v1 reductions in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), image input in [ADR 0018](../adr/0018-v1-image-input.md), and credential fallback in [ADR 0021](../adr/0021-credential-fallback.md). Skills, Agent Plugins, trust ledgers, MCP config, and post-v1 instructions features are not part of v1; the post-v1 target remains in ADRs 0005, 0013, and 0014.
+Implements [ADR 0005](../adr/0005-config-and-home-layout.md) with the v1 reductions in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), image input in [ADR 0018](../adr/0018-v1-image-input.md), credential fallback in [ADR 0021](../adr/0021-credential-fallback.md), block-aware compaction in [ADR 0024](../adr/0024-block-aware-selfcompact.md) / [ADR 0025](../adr/0025-block-scoped-reasoning-and-reminders.md), and stateful Responses in [ADR 0026](../adr/0026-stateful-responses.md). Skills, Agent Plugins, trust ledgers, MCP config, and post-v1 instructions features are not part of v1; the post-v1 target remains in ADRs 0005, 0013, and 0014.
 
 ## Home and workspace layout
 
@@ -60,8 +60,10 @@ mode = "workspace-write"            # read-only | workspace-write | danger-full-
 
 [compaction]
 auto = true
-reminder_ratio = 0.70               # of effective input budget E
-complete_ratio = 0.90               # of E; triggers host complete summary
+reminder_ratio = 0.40               # soft reminder; ratio of effective input E
+hard_push_ratio = 0.50              # harsher reminder
+enforce_ratio = 0.60                # enforcement tier: valid context.compact required in step
+complete_ratio = 0.80               # triggers host complete summary
 retain_ratio = 0.20                 # recent tail kept verbatim by complete summary
 safety_margin_tokens = 2048         # B in E = max(0, W - O - B)
 max_summary_tokens = 4096
@@ -83,13 +85,14 @@ image_token_estimate = 1024             # budget estimate per projected image
 display_name = "OpenAI"
 base_url = "https://api.openai.com/v1"
 api = "responses"                   # responses | chat_completions
+response_state = "stateful"        # stateless (default) | stateful; Responses only, recommended for media-heavy use
 credential = "credential:openai"    # or "env:OPENAI_API_KEY"; resolved only in the host
 timeout_ms = 600000
 max_retries = 3
 
 [providers.openai.models."gpt-5.2"]
 # Optional user overrides. Omitted capabilities come from discovery or fallback; no bundled catalog.
-context_window = 400000
+context_window = 1000000            # fallback is 1,000,000; windows below 1M warn
 max_output_tokens = 128000
 tool_calling = true
 image_input = true
@@ -104,10 +107,10 @@ default = "medium"
 
 - **Agent:** `provider` and `model` select the route; `reasoning` is optional and must be one of the model's `levels`. `system_prompt` is the user agent prompt (not the harness instructions or `AGENTS.md`). `output_limit_tokens` is the requested output reserve `O`; it is clamped to `max_output_tokens` and must be > 0. `max_steps_per_turn` ends the turn with reason `limit` when reached.
 - **Permissions:** one session-wide mode; see [security.md](security.md) and [tools.md](tools.md).
-- **Compaction:** `reminder_ratio < complete_ratio`; both in `(0,1)`. `retain_ratio` in `(0,1)`. Validation rejects bad combinations and warns when thresholds are clamped for a small model window. See [agent-runtime.md](agent-runtime.md).
+- **Compaction:** `0 < reminder_ratio < hard_push_ratio < enforce_ratio < complete_ratio < 1` and `retain_ratio` in `(0,1)`. Validation rejects bad ordering/values; windows below 1,000,000 are allowed and show a visible warning with recomputed/clamped thresholds. See [agent-runtime.md](agent-runtime.md).
 - **Limits:** program timeout defaults/caps; worker output and memory caps; tool-call cap; shell timeout/output caps; image byte/count and per-message caps; per-image token estimate. Values above hard ceilings are rejected in the GUI. Image defaults are 10 MiB per image, 8 images per message, 20 MiB raw images per message, and 1,024 estimated tokens per projected image.
-- **Provider:** `base_url` must be HTTP(S); `api` is explicit; `credential` is a reference only; `timeout_ms` applies to connect/read/total request; `max_retries` is 0–10 (default 3).
-- **Models:** `models.<id>` entries are user overrides only. `context_window` and `max_output_tokens` accept positive integers; `tool_calling` must be true in v1 (code mode requires function tools; false is rejected at validation with a clear diagnostic); `image_input` is a boolean user override (default off for unknown models, enabling the composer's image attachments). `reasoning.levels` is an ordered non-empty list of unique strings when supported; `default` must be one of them. Missing fields fall back to discovery or defaults: 128,000 context, 16,384 output, reasoning off, tool calling on, image input off.
+- **Provider:** `base_url` must be HTTP(S); `api` is explicit; `response_state` is `stateless` (default) or `stateful` and is accepted only with `api = "responses"` (Chat Completions is always stateless; stateful is opt-in with a retention/privacy warning and no auto-detection or fallback; ADR 0026); `credential` is a reference only; `timeout_ms` applies to connect/read/total request; `max_retries` is 0–10 (default 3).
+- **Models:** `models.<id>` entries are user overrides only. `context_window` and `max_output_tokens` accept positive integers; a configured or discovered `context_window` below 1,000,000 is allowed but shows a visible warning and recomputed thresholds; `tool_calling` must be true in v1 (code mode requires function tools; false is rejected at validation with a clear diagnostic); `image_input` is a boolean user override (default off for unknown models, enabling the composer's image attachments). `reasoning.levels` is an ordered non-empty list of unique strings when supported; `default` must be one of them. Missing fields fall back to discovery or defaults: 1,000,000 context baseline, 16,384 output, reasoning off, tool calling on, image input off.
 - **Discovery:** explicit `Refresh models` calls `GET {base_url}/models`; recognized fields (including explicit image-modality metadata) prefill the editor with provenance `discovered`; user overrides always win. No provider-specific adapter and no automatic polling in v1.
 
 ## Model resolution and provenance
@@ -140,7 +143,8 @@ Each resolved field records its source. Fallback values are clearly labelled `de
 
 - XDG resolution (unset/empty/relative fallback, absolute overrides), layout paths, no project writes.
 - TOML parse/round-trip preserving comments/unknown keys; validation failures; version/newer-version handling; atomic write failure leaves original intact.
-- Precedence and provenance for defaults, discovery, and user overrides, including `image_input` and image limits; reset removes key.
+- Precedence and provenance for defaults, discovery, and user overrides, including `image_input`, `response_state`, image limits, and the 1,000,000 context fallback; reset removes key.
+- Compaction ratio validation ordering, sub-1M window warning with recomputed thresholds, and `response_state` validation/stateful retention warning.
 - Credential references: OS keychain preferred; unavailable/unsupported keychain or missing keychain entry falls back to 0600 `credentials.toml`; file permission/symlink rejection and atomic writes; source provenance and warning; missing in both stores typed error; explicit env resolution; write-only mask; redaction; no secrets in `config.toml`/logs/session events; file tools denied access to the credentials file.
 - `AGENTS.md` chain order, local overlay, byte cap/truncation warning, invalid UTF-8 skip, placement in system prompt, no `CLAUDE.md`/skills/plugins reads.
 - State-to-view mapping of schema fields to GUI controls.

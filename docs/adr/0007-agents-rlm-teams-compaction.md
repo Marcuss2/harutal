@@ -2,11 +2,12 @@
 
 - **Status:** Accepted
 
-> **Post-v1 (ADR 0017):** only the simplified compaction subset is in v1 (agent-driven range-based per-block `context.compact` + complete-summary fallback, thresholds/ratios per ADR 0017). All other decisions here — named agents, RLM, teammates, task board, Handoff, the advanced compaction cascade/thresholds, and memory notes — are post-v1.
+> **V1 scope (ADR 0017, amended by ADR 0024 and ADR 0025):** the compaction subset in v1 now includes block footers, stats previews, the coding rubric, `context.recall`, ratio tiers 0.40/0.50/0.60/0.80, 1M baseline, block-scoped reasoning replay, and tail-only reminders. Named agents, RLM, teammates, task board, Handoff, memory notes, and other advanced cascade features remain post-v1.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
+- **Amended by:** [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md)
 
 ## Context
 

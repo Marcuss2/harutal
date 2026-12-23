@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** the v1 scope in [ADR 0017](0017-v1-bootstrap-scope.md); clarifies image input in [ADR 0004](0004-openai-wire-protocol.md) and [ADR 0015](0015-audio-video-support.md) for v1
-- **Amended by:** [ADR 0019](0019-own-openai-wire-crate.md) — the wire layer is Harutal's own crate, not `rig-core`
+- **Amended by:** [ADR 0019](0019-own-openai-wire-crate.md) — the wire layer is Harutal's own API-only crate
 - **Research:** [media-support.md](../research/media-support.md)
 
 ## Context
