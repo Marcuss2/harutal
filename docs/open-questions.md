@@ -15,4 +15,4 @@ V1 scope is set by [ADR 0017](adr/0017-v1-bootstrap-scope.md). The v1 design doc
 
 ## Deferred questions
 
-Post-v1 open points remain in [research notes](research/README.md) and ADRs, including: sandbox backends and cross-platform minimums, memory scope/write policies, skill authoring/browser policies, RLM/teams budgets, and later MCP Tasks/Server Cards/Skills-over-MCP extensions.
+Post-v1 open points remain in [research notes](research/README.md) and ADRs, including: sandbox backends and cross-platform minimums, memory scope/write policies, skill authoring/browser policies, and later MCP Tasks/Server Cards/Skills-over-MCP extensions.

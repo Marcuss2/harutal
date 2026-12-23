@@ -23,7 +23,7 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness**. It is done wh
 - Built-in memory server
 - Audio, video, images, and other non-text attachments
 - Web search and host-side web fetch
-- Named agents, RLM recursive calls, teammates, and task board
+- Named agents (GUI-configured, selectable), resumable RLM recursive calls, teammates, and task board
 - OS sandboxing/network proxy/security hardening, macOS/Windows targets, installers, theming/accessibility polish, analytics/cost, provider-specific discovery adapters
 
 ## Explicitly out of scope

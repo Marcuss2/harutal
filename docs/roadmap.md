@@ -77,5 +77,5 @@ V1 is a single-agent Linux desktop coding harness (see [ADR 0017](adr/0017-v1-bo
 - Built-in memory server (Turso/FTS) and memory scopes.
 - Audio/video support (ADR 0015); images/attachments.
 - Host-side web search (Exa first) and `web.fetch` (ADR 0016).
-- Named agents, RLM, teammates, task board; Handoff; advanced compaction cascade and hard-push enforcement.
+- Named agents (GUI-configured, selectable), resumable RLM children, teammates, task board; Handoff; advanced compaction cascade and enforcement thresholds.
 - OS sandbox backends, network allowlist proxy, audit stream, supply-chain hardening; macOS/Windows; installers; accessibility/i18n/theme work; cost analytics; raw wire capture; provider-specific discovery adapters; model aliases; session search/export.
