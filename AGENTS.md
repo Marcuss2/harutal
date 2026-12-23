@@ -17,6 +17,7 @@ Do not implement post-v1 features (MCP, skills, Agent Plugins/hooks, memory tool
 - **Stop always works.** Any active wait or work can be cancelled immediately from the GUI; cancellation never auto-retries and kills child processes.
 - **Every v1 user-facing setting has a schema and a GUI control.** Discovery fills defaults; the user can override every value and see its provenance.
 - **Secrets stay out of config, logs, session events, and rendered tool output.** `credential:<name>` resolves from the OS keychain first, then a user-only 0600 fallback file when the keychain is unavailable or has no entry; explicit `env:<VAR>` references are the only environment source. Redact resolved values.
+- **Push back on bad ideas.** If a proposed design looks counter-productive, inconsistent with earlier decisions, or likely to hurt the product, say so directly and explain why before implementing it. Do not silently comply or bury the concern in soft caveats.
 
 ## Find the owning document before editing
 
