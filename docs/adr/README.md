@@ -1,8 +1,8 @@
 # Architecture Decision Records
 
-One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR-NNNN`. A changed decision gets a new ADR; the old one stays for history.
+One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR-NNNN`. A changed decision gets a new ADR; old records normally stay for history, except a record intentionally removed to satisfy a product constraint (noted below).
 
-**[ADR 0017](0017-v1-bootstrap-scope.md) controls v1 scope, amended by [ADR 0018](0018-v1-image-input.md), [ADR 0020](0020-code-mode-runtime-refinements.md), [ADR 0021](0021-credential-fallback.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), and [ADR 0026](0026-stateful-responses.md).** Other records describe the full target architecture; the **V1 role** column shows whether a record is implemented in v1, only partly, or deferred. Post-v1 designs remain valid but must not leak into v1 milestones.
+**[ADR 0017](0017-v1-bootstrap-scope.md) controls v1 scope, amended by [ADR 0018](0018-v1-image-input.md), [ADR 0020](0020-code-mode-runtime-refinements.md), [ADR 0021](0021-credential-fallback.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](0026-stateful-responses.md), and [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md).** Other records describe the full target architecture; the **V1 role** column shows whether a record is implemented in v1, only partly, or deferred. Post-v1 designs remain valid but must not leak into v1 milestones.
 
 | ADR | Title | Status | V1 role |
 |---|---|---|---|
@@ -21,15 +21,18 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0014](0014-agent-plugins-and-hooks.md) | Agent Plugins 1.1, `.agents` project root, and portable hooks | Accepted | Deferred |
 | [0015](0015-audio-video-support.md) | Audio and video support | Accepted | Deferred |
 | [0016](0016-web-search-provider-trait.md) | Host-side web search provider trait with Exa first | Accepted | Deferred |
-| [0017](0017-v1-bootstrap-scope.md) | V1 bootstrap scope — minimal self-hosting coding harness | Accepted (amended by ADR 0018, ADR 0020, ADR 0021, ADR 0024, ADR 0025, ADR 0026) | V1 scope |
-| [0018](0018-v1-image-input.md) | V1 image input for UI screenshots | Accepted | Core (user image attachments) |
-| [0019](0019-own-openai-wire-crate.md) | Own OpenAI-compatible wire crate | Accepted | Core |
+| [0017](0017-v1-bootstrap-scope.md) | V1 bootstrap scope — minimal self-hosting coding harness | Accepted (amended by ADR 0018, ADR 0020, ADR 0021, ADR 0024, ADR 0025, ADR 0026, ADR 0027) | V1 scope |
+| [0018](0018-v1-image-input.md) | V1 image input for UI screenshots | Accepted (amended by ADR 0019, ADR 0027) | Core (user image attachments) |
+| [0019](0019-own-openai-wire-crate.md) | Own OpenAI-compatible wire crate | Accepted (amended by ADR 0027) | Core |
 | [0020](0020-code-mode-runtime-refinements.md) | V1 code-mode refinements: reset notices, keyword-arg SDK, asyncio.gather | Accepted | Core |
-| [0021](0021-credential-fallback.md) | Credential fallback when the OS keychain is unavailable | Accepted | Core |
+| [0021](0021-credential-fallback.md) | Credential fallback when the OS keychain is unavailable | Accepted (amended by ADR 0027) | Core |
 | [0022](0022-native-memory-tools.md) | Built-in memory as native code-mode tools, not MCP | Accepted | Deferred |
 | [0023](0023-skill-name-collision-warning.md) | Skill-name collision warning in authoring UI | Accepted | Deferred |
-| [0024](0024-block-aware-selfcompact.md) | Block-aware SelfCompact: footers, rubric, recall, 1M ratios, v1 tiers | Accepted | Core |
-| [0025](0025-block-scoped-reasoning-and-reminders.md) | Block-scoped reasoning replay and ephemeral tail reminders | Accepted | Core |
-| [0026](0026-stateful-responses.md) | Stateful Responses mode, encouraged for media-heavy use | Accepted | Core (stateful opt-in; stateless default) |
+| [0024](0024-block-aware-selfcompact.md) | Block-aware SelfCompact: footers, rubric, recall, 1M ratios, v1 tiers | Accepted (amended by ADR 0027) | Core |
+| [0025](0025-block-scoped-reasoning-and-reminders.md) | Block-scoped reasoning replay and ephemeral tail reminders | Accepted (amended by ADR 0027) | Core |
+| [0026](0026-stateful-responses.md) | Stateful Responses mode, encouraged for media-heavy use | Accepted (amended by ADR 0027) | Core (stateful opt-in; stateless default) |
+| [0027](0027-compaction-stateful-shell-credentials-corrections.md) | Compaction enforcement, stateful Responses, shell, and credential corrections | Accepted | Core |
+
+**Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 
 Use [TEMPLATE.md](TEMPLATE.md) for new records.

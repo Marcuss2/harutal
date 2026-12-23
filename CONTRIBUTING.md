@@ -10,6 +10,8 @@ Harutal's v1 scope is fixed ([ADR 0017](docs/adr/0017-v1-bootstrap-scope.md)) an
 
 ## Development
 
+Requires the current stable Rust toolchain (workspace MSRV `1.100.1`; pinned eframe 0.38.1 and Monty 1.7.0 need at most 1.98).
+
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings

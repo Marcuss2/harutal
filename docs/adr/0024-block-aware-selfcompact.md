@@ -4,6 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md)
+- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — enforcement no longer withholds step output; violation is audit-only
 - **Related:** [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [design/agent-runtime.md](../design/agent-runtime.md), [design/tools.md](../design/tools.md), [design/sessions.md](../design/sessions.md)
 
 ## Context
@@ -45,7 +46,7 @@ The rubric is advisory; mechanical threshold rules still enforce memory bounds. 
 - **Three-tier escalation is in v1:**
   - **Soft reminder (`>= 0.40 E`):** advisory reminder with aggregate blocks/images and rubric.
   - **Hard push (`>= 0.50 E`):** harsher reminder text; tool calls still run normally.
-  - **Enforced (`>= 0.60 E`):** tools still run under normal policy. A step satisfies enforcement by committing a valid `context.compact` somewhere in that step; its output is then accepted and delivered next request under compacted context. The in-flight step itself is never shadowed. If the step ends without a valid compaction, its model-visible output is withheld from projection (raw events remain), a `compaction/violation` is logged, the host retries once, then falls back to complete compaction. Enforcement reapplies on a later step only if projected tokens are still at or above the enforce threshold.
+  - **Enforced (`>= 0.60 E`):** tools still run under normal policy. A step satisfies enforcement by committing a valid `context.compact` somewhere in that step; its output otherwise remains visible and is never withheld (raw events and side effects stay in sync). If the step ends without a valid compaction, a `compaction/violation { step_id, reason }` is logged and one enforced tail notice is appended before the next request; if that next non-final step also commits no valid compaction, the host runs complete compaction before the following request. A final-text answer ends the turn without an extra summarization request. Enforcement reapplies only if projected tokens are still at or above the enforce threshold (ADR 0027).
   - **Complete compaction (`>= 0.80 E`), overflow, or manual Full:** host-owned complete summary as already specified.
 - Inline model-written summaries remain required for `remove_block`; the coding rubric guides selection.
 
@@ -58,7 +59,7 @@ The rubric is advisory; mechanical threshold rules still enforce memory bounds. 
 - Block footers add roughly 10–20 tokens per tool-step block in exchange for reliable ids and far fewer blind-compaction errors.
 - `context.recall` restores access to compacted detail at the cost of explicit tool calls and context tokens; callers must page with offset/limit.
 - Ratio thresholds keep behavior coherent from 1M down to smaller windows, with explicit warnings for sub-baseline windows.
-- Enforcement adds complexity and can withhold a step's output, so it is implemented after soft/hard reminders and complete fallback pass their tests; it remains v1 scope.
+- Enforcement adds complexity and is implemented after soft/hard reminders and complete fallback pass their tests; it never withholds output, so projection, side effects, Monty state, and stateful chains stay in sync; it remains v1 scope.
 
 ## Alternatives considered
 
@@ -74,5 +75,5 @@ The rubric is advisory; mechanical threshold rules still enforce memory bounds. 
 
 ## References
 
-- [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md)
+- [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md)
 - [design/agent-runtime.md](../design/agent-runtime.md), [design/tools.md](../design/tools.md), [design/sessions.md](../design/sessions.md)

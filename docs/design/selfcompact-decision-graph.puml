@@ -4,13 +4,13 @@ skinparam defaultTextAlignment left
 skinparam shadowing false
 start
 repeat
-  :Agent step finishes\n(block bN completed; outer run_code result receives a frozen footer on first projection);
-  if (Task complete?) then (yes)
-    :Return final answer (final-text block has no inline footer);
+  :Agent step finishes; block/completed appended\n(frozen tokens/tools/preview; outer run_code result receives a frozen footer on first projection);
+  if (Task complete (final-text block)?) then (yes)
+    :Return final answer; no forced compaction request;
     stop
   else (no)
   endif
-  :Estimate projected tokens with E = max(0, W - O - B)\nW fallback 1,000,000; windows below 1M warn and recompute thresholds;
+  :After-step estimate: E = max(0, W - O - B)\nW fallback 1,000,000; windows below 1M warn and recompute thresholds;
   if (Tokens >= complete_ratio (0.80) * E\nOR context-overflow error?) then (yes)
     :Complete compaction (host fallback)\nsummarize oldest eligible span; keep recent tail (retain 0.20);\nfixed template; image placeholders only;
     :Validate + commit\ncompaction/start, image prune, summary, end\n(resets any stateful Responses chain);
@@ -26,26 +26,26 @@ repeat
     endif
   else (no)
     if (Tokens >= enforce_ratio (0.60) * E?) then (yes)
-      :Enforcement tier:\ntail reminder (hard/enforced text);\ntool calls including context.recall run normally;\nstep output accepted only if a valid context.compact commits in this step;
-      :Model next program may call\ncontext.compact(ranges=[...], drop_images_before="bN");
+      :Enforcement tier (Option A):\noutput is never withheld; tools including context.recall run normally;\ncompleted step output, files and Monty state stay in sync;
+      :Model next program may call\ncontext.compact(ranges=[...], drop_images_before="bN" | "active");
       if (Valid context.compact committed in this step?) then (yes)
-        :Apply atomically; append compaction/start, prune/summary, end;\nrecompute tokens; reset chain; deliver step output\nin next request under compacted projection;
+        :Apply atomically; append compaction/start, prune/summary, end;\nrecompute tokens; reset chain; continue with output visible;
       else (no)
-        :Withhold step output from projection;\nappend compaction/violation { step_id, blocked_seqs, reason };\nretry once with hard/enforced reminder;
-        if (Retry satisfied?) then (yes)
+        :Append audit-only compaction/violation { step_id, reason };\nnext request gets one enforced tail notice\n(no projection change; chain advances normally);
+        if (Next non-final step commits valid context.compact?) then (yes)
           :Continue under compacted/enforced state;
         else (no)
-          :Complete compaction fallback\n(resets stateful Responses chain);
+          :Complete compaction fallback before following request\n(resets stateful Responses chain);
         endif
       endif
     else (no)
       if (Tokens >= reminder_ratio (0.40) * E?) then (yes)
-        :At request build append ONE active tail reminder (never historical):\nsoft >= 0.40 E; hard push >= 0.50 E (harsher text);\naggregate compactable index + image counts/bytes + coding rubric;
-        :Model next program may call\ncontext.compact(ranges=[...], drop_images_before="bN");
+        :Tail reminder (log-only audit event):\nstateless: active reminder at request tail when due;\nstateful Responses: only on tier transition (or new chain) once;\naggregate compactable index + image counts/bytes + coding rubric;
+        :Model next program may call\ncontext.compact(ranges=[...], drop_images_before="bN" | "active");
         if (Model calls context.compact?) then (yes)
-          :Validate each range action:\nrange exists, not protected, non-overlapping, non-empty;\nremove_block => required non-empty smaller inline summary;\ndrop_tool_results / drop_images_before per rules;\nat least one range or drop_images_before;
+          :Validate each range action:\nrange exists, not protected, non-overlapping, non-empty;\nremove_block => required non-empty smaller inline summary;\ndrop_images_before "bN" (removed completed id ok) or "active";\nat least one range or drop_images_before;
           if (Valid?) then (yes)
-            :Apply atomically:\ndrop_tool_results => placeholder per tool result;\nremove_block => summary anchored at first selected seq;\ndrop_images_before => image placeholders in older user messages;
+            :Apply atomically:\ndrop_tool_results => placeholder per tool result;\nremove_block => summary anchored at first selected seq;\ndrop_images_before => placeholders in older user messages;
             :Append compaction/start, prune/summary events, compaction/end;\nrecompute tokens; reset reminder/enforcement state and stateful chain;\ndeliver step output in next request;
           else (no)
             :Reject with typed error; no changes;
@@ -64,15 +64,18 @@ stop
 legend right
   Tiers are ratios of effective input E; on a 1M window they are about 396k/495k/594k/792k tokens.
   soft reminder 0.40; hard push 0.50 (harsher text); enforcement 0.60; complete 0.80; W fallback 1,000,000.
-  Block footers are frozen on the first projection of a tool-step run_code result and omitted when shadowed.
-  Final-text blocks have no inline footer; their ids appear in context.stats and reminders.
+  block/completed is appended before after-step reminder/compaction evaluation; final-text blocks have no footer
+  and no forced compaction request.
+  Enforcement Option A: output is never withheld; missing/invalid context.compact logs audit-only
+  compaction/violation { step_id, reason } and one enforced tail notice; if the next non-final step also
+  fails to compact, complete compaction runs before the following request.
+  Stateful Responses: chain tip advances only on completed accepted responses (never incomplete/failed/
+  cancelled/Stop); reminders are transition-only; any projection edit resets the chain.
   context.recall(block_id, offset?, limit?) is read-only and pages original text from the append-only log,
   including compacted/removed blocks; images and provider-hidden reasoning are omitted/placeholders;
   unknown or uncompleted block => typed UNKNOWN_BLOCK.
-  compaction/reminder events are log-only; only one current reminder is appended at the request tail.
-  Compaction always resets any stateful Responses chain.
   Per-range actions: drop_tool_results, remove_block (+ required smaller inline summary).
-  Top-level cutoff: drop_images_before.
+  Top-level cutoff: drop_images_before="bN" (removed completed ids valid) or "active".
   Audit events: block/completed, compaction/reminder, compaction/violation.
 endlegend
 @enduml

@@ -4,6 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0004](0004-openai-wire-protocol.md), [ADR 0017](0017-v1-bootstrap-scope.md)
+- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — chain advances only on completed accepted responses; transition-only reminders
 - **Related:** [design/llm.md](../design/llm.md), [design/skills-and-config.md](../design/skills-and-config.md), [design/sessions.md](../design/sessions.md), [design/gui.md](../design/gui.md)
 
 ## Context
@@ -20,6 +21,8 @@ The user directed Harutal to encourage stateful Responses use because it is bett
 - **Stateful Responses transport:** set `store: true`; after a successful response with an id, store that chain id locally. The next request sends `previous_response_id` plus only the new input items (new user message, function-call outputs, etc.), not the full prior history. Continue to send the current `instructions`/system prompt when required by the Responses contract; a configuration change invalidates the chain.
 - **Harutal remains the source of truth.** The full append-only session log and projected history are retained locally; provider storage is a performance layer. All provider output/opaque items are still captured in the session log for audit and full-history reconstruction. No provider-side compaction or Conversations API is used in v1.
 - **Chain resets are explicit and logged:** any compaction/history edit, model/provider/protocol/system-prompt/tool change, response_state change, manual reset, or chain-expired recovery starts a new chain by sending the full projected history with `store: true` and recording a reset event. Accepted KV-cache invalidation applies. Compacting earlier blocks always abandons the old provider chain and starts a new one with compacted context.
+- **Chain tip advances only on a completed, accepted response:** store/advance the chain id after a normal `response.completed` whose output enters the projection. Never advance on failed, cancelled (including Stop mid-stream), incomplete, interrupted, or malformed responses; keep the previous usable chain tip or start a new chain from full projected history if it is unusable. Any projection edit resets the chain before the next request (ADR 0027).
+- **Reminder inputs:** in stateful mode, append an active reminder only on a tier transition or on the first request of a new chain when the tier is still due, never repeatedly on every step (ADR 0025/0027). Violation notices are sent once per violation.
 - **Chain-expiry recovery:** if a provider rejects a stored `previous_response_id` as unknown/expired, log the reset, warn, and retry once with full projected history to start a new chain (Stop-cancellable; never loop). This is state recovery, not an automatic protocol fallback.
 - **Privacy and retention:** stateful mode stores provider-side response state (for example OpenAI's default retention window) and requires explicit configuration. The GUI shows a persistent/clear stateful indicator and the retention caveat; stateless mode remains available for ZDR/privacy-sensitive work. Stateful chain IDs never leave their origin provider.
 - **Billing reality:** prior input tokens in a chain are still billed as input tokens; statefulness reduces payload/media retransmission and latency, not token accounting. Harutal compaction/context budgeting remains mandatory.
@@ -30,7 +33,7 @@ The user directed Harutal to encourage stateful Responses use because it is bett
 
 - Media-heavy Responses sessions avoid resending prior images/media on each step; image/audio/video performance and payloads improve substantially.
 - Provider portability and local-first privacy are preserved by an explicit stateless mode/default and clear retention warning.
-- Stateful mode adds chain lifecycle, reset/fallback paths, and provider-specific retention behavior to the wire crate and session log; tests must cover chain reset on compaction, expiry, and toggle changes.
+- Stateful mode adds chain lifecycle, reset/fallback paths, and provider-specific retention behavior to the wire crate and session log; tests must cover chain reset on compaction, expiry, and toggle changes, no chain advance on incomplete/failed/cancelled streams, and transition-only reminder delivery without accumulation.
 - Default remains stateless for compatibility/privacy; the UI and docs encourage stateful Responses where the provider supports it.
 
 ## Alternatives considered
@@ -45,6 +48,6 @@ The user directed Harutal to encourage stateful Responses use because it is bett
 
 ## References
 
-- [ADR 0004](0004-openai-wire-protocol.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md)
+- [ADR 0004](0004-openai-wire-protocol.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md)
 - [design/llm.md](../design/llm.md), [design/skills-and-config.md](../design/skills-and-config.md), [design/sessions.md](../design/sessions.md), [design/gui.md](../design/gui.md)
 - [openai-api.md](../research/openai-api.md) — Responses statefulness and provider gaps (accessed 2026-12-21)

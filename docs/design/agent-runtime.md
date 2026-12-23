@@ -1,6 +1,6 @@
 # Agent runtime, agent loop, and compaction (v1)
 
-Implements the v1 scope in [ADR 0017](../adr/0017-v1-bootstrap-scope.md) (amended by [ADR 0018](../adr/0018-v1-image-input.md), [ADR 0020](../adr/0020-code-mode-runtime-refinements.md), [ADR 0024](../adr/0024-block-aware-selfcompact.md), [ADR 0025](../adr/0025-block-scoped-reasoning-and-reminders.md), and [ADR 0026](../adr/0026-stateful-responses.md)), the runtime decisions in [ADR 0003](../adr/0003-code-mode-runtime.md), and the v1 compaction policy. RLM, teammates, named agent files, Handoff, memory notes, and the advanced compaction cascade are post-v1 (ADR 0007) and are not implemented in v1.
+Implements the v1 scope in [ADR 0017](../adr/0017-v1-bootstrap-scope.md) (amended by [ADR 0018](../adr/0018-v1-image-input.md), [ADR 0020](../adr/0020-code-mode-runtime-refinements.md), [ADR 0024](../adr/0024-block-aware-selfcompact.md), [ADR 0025](../adr/0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](../adr/0026-stateful-responses.md), and [ADR 0027](../adr/0027-compaction-stateful-shell-credentials-corrections.md)), the runtime decisions in [ADR 0003](../adr/0003-code-mode-runtime.md), and the v1 compaction policy. RLM, teammates, named agent files, Handoff, memory notes, and the advanced compaction cascade are post-v1 (ADR 0007) and are not implemented in v1.
 
 ## Default agent and prompt
 
@@ -31,13 +31,15 @@ idle
       → execute Python in Monty worker
            nested binding call → policy → approval? → host tool → tool/result
       → program/end, top-level tool/result
+  → block/completed for the step (always before after-step evaluation)
   → after-step context check (reminder/tier, enforcement, or complete compaction)
-  → block/completed for the step
-  → tool call present? next step : assistant/message and turn/end(complete)
+  → tool call present? next step : turn/end(complete)
 ```
 
+The block is completed and recorded before any after-step context evaluation so complete compaction's retained-tail selection and reminder/compactable summaries include the just-finished step. A final-text step appends its `assistant/message` and `block/completed`, then `turn/end(complete)` without a forced compaction because there is no next request.
+
 - **Streaming:** text and reasoning deltas update the GUI provisionally; only completed content is appended. Tool arguments are assembled at the stream's done event; malformed JSON is a typed error.
-- **Tool loop:** after a `run_code` result the loop appends the result and starts the next step. The loop stops when the model returns no tool call, `max_steps_per_turn` is reached (`limit`), the user stops (`cancelled`), or a failure ends the turn (`error`).
+- **Tool loop:** after a `run_code` result the loop appends the result, completes the block, evaluates after-step context state, and starts the next step. The loop stops when the model returns no tool call, `max_steps_per_turn` is reached (`limit`), the user stops (`cancelled`), or a failure ends the turn (`error`).
 - **Settings changes:** config changes apply to the next request; the in-flight request keeps its snapshot. Changing provider, model, protocol, system prompt, or tools invalidates the prompt cache and opaque provider reasoning items; changes also reset any stateful Responses chain (ADR 0026). The change is logged and the GUI warns.
 - **Model selection:** the agent's configured model/reasoning is snapshotted at step start. There is no per-session agent/model override in v1.
 
@@ -106,30 +108,33 @@ The rubric is advisory; mechanical thresholds still protect the window and it ne
 
 ## Agent-driven block-range compaction
 
-- **Reminders (soft/hard).** Reminder text is ephemeral: `compaction/reminder` events are log-only and are never projected at historical positions (ADR 0025). At request build, the host appends the currently due reminder at the **request tail** after projected history. A reminder event records `{ tier: "soft" | "hard" | "enforced", message, estimated_tokens, effective_input_tokens, images, compactable }`. Soft tier starts at `>= reminder_ratio * E`; hard-push tier at `>= hard_push_ratio * E` uses harsher wording. One active reminder is shown per request; it is replaced when the tier rises and clears when tokens/compaction fall below the triggering tier or a complete compaction resets state. Reminders include the aggregate block summary, image counts, the coding rubric, and hints to use `context.stats`/`context.compact`/`context.recall`.
-- **Tool.** At any time the model may call `context.compact(ranges=[...], drop_images_before="bN")` from a program (at least one of `ranges` and `drop_images_before` is required).
+- **Reminders (soft/hard).** Reminder text is ephemeral: `compaction/reminder` events are log-only and are never projected at historical positions (ADR 0025/0027). A reminder event records `{ tier: "soft" | "hard" | "enforced", message, estimated_tokens, effective_input_tokens, images, compactable }`. Soft tier starts at `>= reminder_ratio * E`; hard-push tier at `>= hard_push_ratio * E` uses harsher wording. In stateless mode the host appends the currently due reminder at the **request tail** on every request while due. In stateful Responses mode, input persists in the provider chain: send the reminder once when the tier first rises on the current chain (highest applicable tier only if a tier is skipped), or once on the first request of a new chain if the tier is still due; do not repeat an unchanged tier. Between transitions use `context.stats`/`context.recall` for fresh state. Reminders include the aggregate block summary, image counts, the coding rubric, and hints to use `context.stats`/`context.compact`/`context.recall`.
+- **Tool.** At any time the model may call `context.compact(ranges=[...], drop_images_before="bN" | "active")` from a program (at least one of `ranges` and `drop_images_before` is required).
   - Each range selects compactable blocks by inclusive ids `{ from, to }` and sets at least one action:
     - `drop_tool_results = true`: replace every tool result in every selected block with a recoverable placeholder naming the dropped call id/seq in the model projection; selected blocks without tool results are unchanged.
     - `remove_block = true` with `summary = "..."`: replace the selected blocks with one summary anchored at the first selected block's first seq, shadowing all their seqs. The summary is required when `remove_block` is true, forbidden otherwise, non-empty, at most `max_summary_tokens`, and must be estimated smaller than the total tokens of the selected blocks. V1 uses inline summaries only; no host warm-KV summarization. The summary may be a triple-quoted Python string.
     - `drop_tool_results` and `remove_block` may be combined; `remove_block` takes precedence for projection.
-  - `drop_images_before = "bN"` replaces every image block in user messages whose seq is strictly before block `bN`'s first seq with a recoverable text placeholder naming the attachment; text blocks are preserved. It never affects the active user message. The block id must exist and be completed.
+  - `drop_images_before = "bN"` replaces every image block in user messages whose seq is strictly before block `bN`'s first seq with a recoverable text placeholder naming the attachment; text blocks are preserved. It never affects the active user message. The block id must have a `block/completed` record, even if its content was later shadowed/removed by an earlier `remove_block`; the cutoff uses the immutable `first_seq` from `block/completed`.
+  - `drop_images_before = "active"` resolves at call time to the active user message's seq and replaces image blocks in every user message with seq strictly before it; the active user message's own images stay protected. It covers a cancelled turn with images and no later completed block.
   - `context.recall(block_id="b14", offset=0, limit=8000)` is a separate read-only host tool (see [tools.md](tools.md)) that reconstructs original text from the append-only log, including compacted blocks.
-- **Validation and atomic application.** The host rejects malformed or reversed ranges, ranges selecting no compactable blocks, overlapping ranges, invalid action combinations, oversized/non-shrinking summaries, an unknown/incomplete `drop_images_before` block, a `drop_images_before` that matches no undropped images, or any attempt to affect the active user message, system prompt, or in-flight step. Accepted batches apply atomically: `compaction/start { trigger: "model_blocks" }`, then `compaction/prune` events (dropped tool results with block id; dropped user images with target `user/message` seq and no block id) and/or `compaction/summary` (removed range with its `block_range` and shadowed seqs), then `compaction/end { status: "ok" }`. Originals remain in the log. Recompute tokens afterward; reset reminder/enforcement state as appropriate. Compaction always resets any stateful Responses chain (ADR 0026).
+- **Validation and atomic application.** The host rejects malformed or reversed ranges, ranges selecting no compactable blocks, overlapping ranges, invalid action combinations, oversized/non-shrinking summaries, an unknown or never-completed `drop_images_before` block, a `drop_images_before` that matches no undropped images, an invalid cutoff value (anything other than `"bN"` or `"active"`), or any attempt to affect the active user message, system prompt, or in-flight step. Accepted batches apply atomically: `compaction/start { trigger: "model_blocks" }`, then `compaction/prune` events (dropped tool results with block id; dropped user images with target `user/message` seq and no block id) and/or `compaction/summary` (removed range with its `block_range` and shadowed seqs), then `compaction/end { status: "ok" }`. Originals remain in the log. Recompute tokens afterward; reset reminder/enforcement state as appropriate. Compaction always resets any stateful Responses chain (ADR 0026).
 
 ## Enforcement tier (v1)
 
-At projected tokens `>= enforce_ratio * E` (after a completed step), the next model step runs under enforcement, in addition to the hard-push reminder text at the tail:
+At projected tokens `>= enforce_ratio * E` (after a completed step and its `block/completed`), the next model step runs under enforcement, in addition to the hard-push reminder text at the tail:
 
 - Tool calls run normally under policy, approvals, and limits (including `context.recall`); they are not blocked by enforcement.
-- A step satisfies enforcement if a valid `context.compact` commits anywhere in that step. On success, the step's output (including tool results and updated compaction state) is accepted and delivered to the model in the next request under the newly compacted projection; the in-flight step itself is never shadowed by that compaction.
-- If the step ends without a valid compaction, its model-visible output is withheld from projection (raw events remain in the log), the host appends `compaction/violation { step_id, blocked_seqs, reason }`, and retries once with the hard/enforced reminder text. If the retry also fails to satisfy enforcement, the host runs complete compaction and falls back to the compacted context. Enforcement reapplies on a later step only if projected tokens are still at or above the enforce threshold after compaction.
-- The model's filesystem/tool side effects from a violating step remain in the session and workspace; only projection of its output is withheld. Stop cancels retry/compaction as usual.
+- A completed step's output is never withheld or removed from projection. Disk, Monty worker, history, and any stateful Responses chain stay in sync with the model's visible output.
+- A step satisfies enforcement if a valid `context.compact` commits anywhere in that step. On success, the step's output (including tool results and updated compaction state) is delivered to the model in the next request under the newly compacted projection; the in-flight step itself is never shadowed by that compaction.
+- If the completed step ends without a valid compaction, append audit-only `compaction/violation { step_id, reason }` (e.g. `no_compaction`, `invalid_compaction`) and, before the next model request, append one enforced tail notice: the previous step did not commit `context.compact` and the next step must commit a valid compaction or complete compaction will run automatically.
+- If that next non-final step also commits no valid `context.compact`, the host runs complete compaction before the following request. A final-text answer ends the turn and does not trigger an extra summarization request. A valid `context.compact` clears the violation state; enforcement reapplies only if projected tokens remain at or above the enforce threshold.
+- `compaction/violation` is audit-only and never changes projection or history. Stop cancels pending compaction as usual; completed side effects and output remain consistent.
 
 ## Complete compaction (fallback and manual)
 
 Complete compaction is host-driven. It triggers when:
 
-- after a completed step, `auto = true` and `estimated_tokens >= complete_ratio * E`;
+- after a completed step (with `block/completed` already appended), `auto = true` and `estimated_tokens >= complete_ratio * E`;
 - a model request returns a context-overflow error (one compaction retry per request); or
 - the user invokes **Full compaction** from the GUI context meter.
 
@@ -143,12 +148,12 @@ Algorithm:
 
 ## Model history projection
 
-The model sees the system prompt, projected history, and the active reminder at the tail. Projection rules:
+The model sees the system prompt, projected history, and the active reminder at the tail when due. Projection rules:
 
-- Walk events in `seq` order. A `compaction/summary` shadows its `shadowed_seqs` and emits its content at `anchor_seq`; a `compaction/prune` replaces `target_seq` content with its placeholder. Newest active replacement wins; originals are skipped. A `compaction/violation` withholds its `blocked_seqs` from projection (raw events remain).
+- Walk events in `seq` order. A `compaction/summary` shadows its `shadowed_seqs` and emits its content at `anchor_seq`; a `compaction/prune` replaces `target_seq` content with its placeholder. Newest active replacement wins; originals are skipped. `compaction/violation` is audit-only and never withholds or changes projection.
 - `user/message` becomes a user message, with image blocks resolved to session blobs and sent as inline image content parts. If any projected image is present and the current model's `image_input` capability is false, request assembly fails with typed `CAPABILITY_UNSUPPORTED`; images are never silently omitted. `assistant/message` becomes an assistant message; its `tool/call` and `tool/result` events become the protocol's function call and tool result. Only the outer `run_code` call/result is model-visible; nested host tool calls stay inside the program result and the session log.
 - On the first projection of a completed tool-step block, append its frozen footer to the outer `run_code` result (ADR 0024). The footer never changes while the block remains visible and disappears when the block is shadowed/removed. No footer is synthesized for final-text blocks.
-- Reminder events are log-only; **no `compaction/reminder` is emitted at its historical position**. The host appends exactly one currently active reminder at the tail of each request, recomputed from the latest tier/state.
+- Reminder events are log-only; **no `compaction/reminder` is emitted at its historical position**. In stateless mode the host appends exactly one currently active reminder at the request tail when due. In stateful Responses mode the reminder is appended only on a tier transition or on the first request of a new chain when still due (ADR 0027).
 - A `runtime/reset` event injects its host runtime notice at its position; neither reminder nor reset is a `user/message`. `system/message` is not part of history; the current rendered system prompt is sent separately at the start (and included per stateful request as required).
 - `tool/call`, `tool/result`, and `assistant/message` carry opaque provider items tagged with origin `{provider, base_url, model, api, prompt_sha256, sdk_sha256}` and anchored to their block. Replay in order only when origin/config matches and the containing block is untouched in projection. Drop only items belonging to blocks altered/removed by compaction, or all items on provider/base URL/model/protocol/instructions/tools/SDK changes; earlier-block compaction, earlier tool-result pruning, and image drops never invalidate untouched later/active-turn items (ADR 0025). Never send a provider item across origins.
 - The projection is deterministic for a given log and format. The GUI's read-only event view may show shadowed events.
@@ -161,10 +166,11 @@ The model sees the system prompt, projected history, and the active reminder at 
 
 ## Tests
 
-- Turn/step lifecycle with a fake provider: text-only turn, user-image turn, multi-step tool loop, max-step limit, error, Stop during stream/retry/program/tool/approval/compaction.
+- Turn/step lifecycle with a fake provider: text-only turn, user-image turn, multi-step tool loop, max-step limit, error, Stop during stream/retry/program/tool/approval/compaction; `block/completed` precedes after-step evaluation and final-text blocks get no forced compaction.
 - Image input: `image_input` capability gating (no silent drop), data-URL assembly, `image_token_estimate` accounting, missing/corrupt blob error, and replay.
 - Compaction footers/previews: block/completed metadata, frozen footer first projection, no footer recomputation, final-text blocks only via stats, stats range preview/tool rows.
-- Thresholds/tiers: ratio ordering validation, 1M fallback and sub-1M warning, soft/hard/enforced reminders at tail, no historical reminder replay, enforcement success retry and complete fallback, violation projection withholding, active-step protection.
-- Context tools: range validation, summaries, `drop_images_before`, `context.recall` paging/unknown-block/redacted originals, recall of removed blocks.
+- Thresholds/tiers: ratio ordering validation, 1M fallback and sub-1M warning, soft/hard/enforced reminders at tail, no historical reminder replay, stateful transition-only reminder delivery (no repeated tier, resend on new chain when due), enforcement keeps output and side effects visible, audit-only `compaction/violation { step_id, reason }`, enforced notice once, forced complete compaction after a second failing non-final step, final-text exception, active-step protection.
+- Context tools: range validation, summaries, `drop_images_before` including previously removed block ids and `"active"` with cancelled turns/no-match rejection, `context.recall` paging/unknown-block/redacted originals, recall of removed blocks.
+- Step ordering: `block/completed` before after-step context evaluation, including final-text blocks (no forced compaction after final answer).
 - Reasoning replay: keep untouched later/active items across earlier-block compaction and dropped tool results/images; invalidate on provider/base URL/model/protocol/instructions/tools change; DeepSeek reasoning_content with tools and Responses reasoning fixtures.
 - Complete compaction threshold/overflow/manual, image pruning, text-only summarizer input, overflow retry once, stateful chain reset, runtime reset notices, deterministic token estimates, replay after restart, no state leakage between sessions.

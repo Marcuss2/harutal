@@ -2,12 +2,12 @@
 
 - **Status:** Accepted
 
-> **V1 scope (ADR 0017; credentials amended by ADR 0021):** only XDG config/data/state/cache roots with `config.toml`, user/project `AGENTS.md`, sessions, logs, and `models.json`; OS-keychain / user-only fallback file / `env:` credentials. Skills, Agent Plugins, trust ledger, MCP config, shared roots, named agent files, UI state file, backups, and migrations beyond version refusal are post-v1.
+> **V1 scope (ADR 0017; credentials amended by ADR 0021/0027):** only XDG config/data/state/cache roots with `config.toml`, user/project `AGENTS.md`, sessions, logs, and `models.json`; OS-keychain / user-only fallback file / `env:` credentials. Skills, Agent Plugins, trust ledger, MCP config, shared roots, named agent files, UI state file, backups, and migrations beyond version refusal are post-v1.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
-- **Amended by:** [ADR 0013](0013-skill-suggestions-and-browser.md) (self-authored skills), [ADR 0014](0014-agent-plugins-and-hooks.md) (Agent Plugins, project `.agents` root, hooks), [ADR 0021](0021-credential-fallback.md) (credential fallback)
+- **Amended by:** [ADR 0013](0013-skill-suggestions-and-browser.md) (self-authored skills), [ADR 0014](0014-agent-plugins-and-hooks.md) (Agent Plugins, project `.agents` root, hooks), [ADR 0021](0021-credential-fallback.md) (credential fallback), [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) (credential latest-write-wins and stale-store cleanup)
 - **Research:** [skills-agents-config.md](../research/skills-agents-config.md), [agent-plugins-and-hooks.md](../research/agent-plugins-and-hooks.md), [model-discovery-capabilities-settings.md](../research/model-discovery-capabilities-settings.md)
 
 > **Update 2026-12-23:** the keychain-only rule is amended by [ADR 0021](0021-credential-fallback.md). The OS keychain stays primary; when it is unavailable, a host-owned user-only file under Data provides the fallback, with explicit warnings and no automatic environment fallback.
@@ -31,7 +31,7 @@ On 2026-12-22 the user decided: use XDG base directories on Linux; keep project 
   - Project trust and session data live under the Data root. Build caches and model metadata live under Cache and are rebuildable; state ledgers and logs live under State.
 - **TOML is the single config format.** Files carry a mandatory `version` per file kind (`config.toml`, `agents/<name>.toml`, `mcp.toml`). GUI writes use `toml_edit` with atomic replacement, content-hash conflict detection, unknown-key preservation, and no default materialization. Migrations run on read, back up the original under Data `backups/`, and are lossless; files from a newer version open read-only.
 - **Precedence:** built-in default < user config < named agent record < session override. There is no project config layer. Every resolved value carries provenance (`default`, `user`, `agent`, or `session`). Environment variables are limited to the XDG base directories and explicit `env:<VAR>` credential references.
-- **Credentials use the OS keychain with a user-only fallback file.** `credential:<name>` resolves from the OS keychain first; when the keychain is unavailable/unsupported/fails or has no entry, it falls back to `$XDG_DATA_HOME/harutal/credentials.toml` (mode 0600, host-owned, atomic writes; see ADR 0021). A missing entry in both is a typed error; there is no automatic environment fallback. Explicit `env:<VAR>` references remain an intentional source choice. The GUI shows the effective source, warns when the fallback file is used, and never reads keys back.
+- **Credentials use the OS keychain with a user-only fallback file.** `credential:<name>` uses the OS keychain, or a host-owned `$XDG_DATA_HOME/harutal/credentials.toml` (mode 0600, atomic writes, temp file mode set at open; see ADR 0021/0027). Latest explicit save wins: a present fallback entry overrides a stale keychain entry until a later keychain save removes it; a missing entry in both is a typed error; there is no automatic environment fallback. Explicit `env:<VAR>` references remain an intentional source choice. The GUI shows the effective source, warns when the fallback file is used, and never reads keys back.
 
 ### Projects, instructions, and trust
 

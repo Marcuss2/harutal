@@ -4,6 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0004](0004-openai-wire-protocol.md) (wire-layer implementation), [ADR 0015](0015-audio-video-support.md), [ADR 0018](0018-v1-image-input.md)
+- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — workspace MSRV tracks the current stable toolchain
 - **Research:** [openai-api.md](../research/openai-api.md)
 
 ## Context
@@ -24,7 +25,7 @@ ADR 0004 chose a hand-written wire layer using `reqwest` + `serde_json` + a smal
 
 - Harutal owns more wire code and fixture tests for two protocol dialects, provider quirks, SSE edge cases, and error mapping. This is the cost of keeping third-party SDKs and non-OpenAI provider code out of the product.
 - The dependency graph stays small: `reqwest` (rustls), `serde_json`, and the standard Rust ecosystem.
-- The workspace MSRV returns to 1.88; dependency MSRV checks remain part of CI.
+- The workspace MSRV tracks the current stable Rust toolchain (`1.100.1` at this time); pinned eframe 0.38.1 needs Rust 1.95 and `monty`/`monty-pool` 1.7.0 need Rust 1.98, so older compilers are not supported. Dependency MSRV checks remain part of CI.
 - Canonical boundary stability is unchanged: swapping/expanding protocol support later does not change `harutal-core`, `harutal-agent`, or the session schema.
 
 ## Alternatives considered

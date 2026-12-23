@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the **v1** architecture of Harutal. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md) and amended by [ADR 0018](adr/0018-v1-image-input.md), [ADR 0019](adr/0019-own-openai-wire-crate.md), [ADR 0020](adr/0020-code-mode-runtime-refinements.md), [ADR 0021](adr/0021-credential-fallback.md), [ADR 0024](adr/0024-block-aware-selfcompact.md), [ADR 0025](adr/0025-block-scoped-reasoning-and-reminders.md), and [ADR 0026](adr/0026-stateful-responses.md); post-v1 designs are linked at the end and are not part of the v1 build.
+This document describes the **v1** architecture of Harutal. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md) and amended by [ADR 0018](adr/0018-v1-image-input.md), [ADR 0019](adr/0019-own-openai-wire-crate.md), [ADR 0020](adr/0020-code-mode-runtime-refinements.md), [ADR 0021](adr/0021-credential-fallback.md), [ADR 0024](adr/0024-block-aware-selfcompact.md), [ADR 0025](adr/0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](adr/0026-stateful-responses.md), and [ADR 0027](adr/0027-compaction-stateful-shell-credentials-corrections.md); post-v1 designs are linked at the end and are not part of the v1 build.
 
 ## System context
 
@@ -59,7 +59,7 @@ user sends message (text + optional images; images validated and written as blob
   → append user/message, turn/start
   → projection + threshold tier (soft/hard reminder, enforcement, complete fallback)
   → build request: harness prompt + AGENTS.md + generated SDK + projected history
-      + at most one active reminder at the request tail
+      + at most one active reminder at the request tail when due (stateful: transition-only)
   → append request/header, request/attempt (response_state; previous_response_id if chaining)
   → stream model response
   → append assistant/message and tool/call (run_code)
@@ -67,7 +67,8 @@ user sends message (text + optional images; images validated and written as blob
       → nested binding call: policy → approval? → host tool → tool/result
       → worker returns value/logs/error
   → append program/end and tool/result (frozen block footer on first projection)
-  → append block/completed
+  → append block/completed (always before after-step evaluation)
+  → after-step threshold/tier/enforcement/complete evaluation (final-text step ends turn without forced compaction)
   → more work? next step : turn/end
 ```
 
@@ -93,7 +94,7 @@ One session actor owns one live agent run for one default agent. It serializes c
 
 - **Request:** `harutal-llm` receives the projected history, the default agent's system prompt with `AGENTS.md`, and only the `run_code` function tool. Tool schemas for host tools live in the generated SDK, not as provider tools.
 - **Program execution:** `run_code` runs in the session's persistent Monty worker. Host bindings are policy-checked; results return as JSON and logs.
-- **Continuation:** after a program result, append it and start the next step, until the model answers without a call, a limit is reached, or the user stops.
+- **Continuation:** after a program result, append it, append `block/completed`, evaluate after-step context state (which thereby sees the completed block), and start the next step, until the model answers without a call, a limit is reached, or the user stops.
 - **Stop:** available whenever work is active; cancels retry waits, streams, the program worker/process tree, shell processes, approval waits, compaction, and discovery/fetch; appends a cancelled end event; never auto-retries.
 
 See [design/agent-runtime.md](design/agent-runtime.md).
@@ -113,7 +114,7 @@ See [design/tools.md](design/tools.md).
 
 ## LLM layer
 
-`harutal-llm` is Harutal's own separate OpenAI-compatible wire crate ([ADR 0019](adr/0019-own-openai-wire-crate.md)), implemented with `reqwest` + `serde_json` and a hand-rolled SSE parser behind Harutal's canonical request/event types. It exposes two explicit protocols: **Chat Completions** and **Responses** (default `responses`). There is no automatic protocol fallback in v1. Each provider also selects `response_state`: `stateless` (default; `store: false`, full projected history) or `stateful` Responses (`store: true` + `previous_response_id`, sending only new input items; `harutal-llm` keeps the local append-only log as source of truth, resets chains on compaction/history/config changes, and performs one logged full-history recovery retry on chain expiry; ADR 0026). Chat Completions is always stateless. Requests keep a stable prefix, use only function tools (`run_code`), and send no provider-hosted tools. Streaming normalizes text/reasoning/tool-call events, detects missing terminal events, and supports Stop. Opaque provider reasoning items are stored block-anchored and replayed only under the same origin/config identity while their block is untouched; earlier-block compaction does not drop untouched later items (ADR 0025). Active reminders are appended at the request tail and never replayed historically. Transient failures before output retry up to a configurable limit; context overflow triggers one compaction retry. See [design/llm.md](design/llm.md) and ADRs [0004](adr/0004-openai-wire-protocol.md)/[0019](adr/0019-own-openai-wire-crate.md)/[0025](adr/0025-block-scoped-reasoning-and-reminders.md)/[0026](adr/0026-stateful-responses.md).
+`harutal-llm` is Harutal's own separate OpenAI-compatible wire crate ([ADR 0019](adr/0019-own-openai-wire-crate.md)), implemented with `reqwest` + `serde_json` and a hand-rolled SSE parser behind Harutal's canonical request/event types. It exposes two explicit protocols: **Chat Completions** and **Responses** (default `responses`). There is no automatic protocol fallback in v1. Each provider also selects `response_state`: `stateless` (default; `store: false`, full projected history) or `stateful` Responses (`store: true` + `previous_response_id`, sending only new input items; `harutal-llm` keeps the local append-only log as source of truth, advances the chain tip only on completed accepted responses, resets chains on compaction/history/config changes, and performs one logged full-history recovery retry on chain expiry; ADR 0026/0027). Chat Completions is always stateless. Requests keep a stable prefix, use only function tools (`run_code`), and send no provider-hosted tools. Streaming normalizes text/reasoning/tool-call events, detects missing terminal events, and supports Stop. Opaque provider reasoning items are stored block-anchored and replayed only under the same origin/config identity while their block is untouched; earlier-block compaction does not drop untouched later items (ADR 0025). Active reminders are never replayed historically; in stateless mode they are appended at the request tail when due, and in stateful mode only on tier transitions or first request of a new chain (ADR 0027). Transient failures before output retry up to a configurable limit; context overflow triggers one compaction retry. See [design/llm.md](design/llm.md) and ADRs [0004](adr/0004-openai-wire-protocol.md)/[0019](adr/0019-own-openai-wire-crate.md)/[0025](adr/0025-block-scoped-reasoning-and-reminders.md)/[0026](adr/0026-stateful-responses.md)/[0027](adr/0027-compaction-stateful-shell-credentials-corrections.md).
 
 ## Model capabilities
 
@@ -131,11 +132,11 @@ The native egui/eframe GUI renders projections of session state and sends typed 
 
 - `read-only`, `workspace-write` (default), and `danger-full-access` modes; denies win.
 - File tools refuse paths outside the workspace unless the mode/approval allows them; canonicalization blocks symlink escapes; `.git` internals are write-protected by default.
-- `shell.exec` requires explicit approval by default, runs in a minimal environment with output/time limits, and is killed on Stop/timeout. V1 has no OS process sandbox and shell commands run with user privileges once approved; OS sandboxing is post-v1 (ADR 0008).
-- Credentials are references resolved only in the host: `credential:<name>` from the OS keychain first, then a host-owned 0600 fallback file when the keychain is unavailable/unsupported or has no entry, or explicit `env:<VAR>` references; missing in both stores is a typed error. Resolved secrets are redacted from logs, errors, and tool results (ADR 0021).
+- `shell.exec` requires explicit approval by default, runs `/bin/bash --noprofile --norc -c <command>` in a minimal environment with output/time limits, and is killed on Stop/timeout. A session grant matches only the exact command and cwd and never bypasses hard denials. V1 has no OS process sandbox and shell commands run with user privileges once approved; OS sandboxing is post-v1 (ADR 0008).
+- Credentials are references resolved only in the host: `credential:<name>` uses the OS keychain, or a host-owned 0600 fallback file created 0600 at open when the keychain is unavailable/unsupported or has no entry, or explicit `env:<VAR>` references; the latest explicit save wins, a keychain save removes a stale fallback entry, and missing in both stores is a typed error. Resolved secrets are redacted from logs, errors, and tool results (ADR 0021/0027).
 - Monty has no direct host filesystem/network/process access; only generated bindings reach host tools. Model output and tool output are untrusted data and cannot change policy.
 - User images are validated host-side (PNG/JPEG/WebP magic bytes, dimensions, size/count limits), stored as session blobs referenced by events, never executed or fetched from URLs, and sent to the configured provider only when the user sends. Redaction does not inspect pixels.
-- Stateful Responses is explicit opt-in: provider-side response state is retained under provider policy (documented caveat/indicator), local history remains authoritative, chain ids stay origin-bound, and stateless mode remains available for ZDR/privacy-sensitive work (ADR 0026).
+- Stateful Responses is explicit opt-in: provider-side response state is retained under provider policy (documented caveat/indicator), local history remains authoritative, chain ids stay origin-bound, the chain tip advances only on completed accepted responses, and stateless mode remains available for ZDR/privacy-sensitive work (ADR 0026/0027).
 - See [design/security.md](design/security.md).
 
 ## Persistence layout (v1)

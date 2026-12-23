@@ -43,7 +43,7 @@ After the v1 coding loop works, the target architecture adds: named agents, RLM 
 | **Model** | A model ID on a provider plus user overrides for capabilities such as context window, max output tokens, tool calling, image input, and reasoning levels. |
 | **Image attachment** | A user-selected PNG/JPEG/WebP image stored as a session blob and sent as inline image content to a model with `image_input` enabled. |
 | **Permission mode** | Standing session authority: `read-only`, `workspace-write`, or `danger-full-access`. |
-| **Credential reference** | A reference such as `credential:<name>` (OS keychain first, then user-only 0600 fallback file) or `env:<VAR>` resolved only in the host. |
+| **Credential reference** | A reference such as `credential:<name>` (OS keychain, or a user-only 0600 fallback file when the keychain is unavailable; latest explicit save wins) or `env:<VAR>` resolved only in the host. |
 | **Post-v1 terms** | Skills, MCP servers, plugins/hooks, memory entries, teammates, RLM, and audio/video media are described in their ADRs and research notes; they are not part of v1. |
 
 ## User promises in v1

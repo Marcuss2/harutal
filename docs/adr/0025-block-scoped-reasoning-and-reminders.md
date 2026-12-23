@@ -4,6 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0004](0004-openai-wire-protocol.md), [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md)
+- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — stateful transition-only reminders and chain-tip rules
 - **Related:** [ADR 0024](0024-block-aware-selfcompact.md), [design/sessions.md](../design/sessions.md), [design/llm.md](../design/llm.md), [design/agent-runtime.md](../design/agent-runtime.md)
 
 ## Context
@@ -25,14 +26,14 @@ The user accepted that compaction invalidates the provider's KV/prompt cache (a 
   - A block's own items are dropped only when that block is itself altered/removed by compaction (`drop_tool_results`, `remove_block`, complete summary of that block) or when a shadowed event removes the block. `drop_images_before` changes user-message content and does not invalidate later blocks' provider items. Summary text inserted from host compaction has no provider items.
   - Compacting earlier blocks must not drop opaque items for untouched later blocks, including the active turn and retained tail. This keeps DeepSeek `reasoning_content` replay and Responses reasoning/encrypted items valid for active steps after earlier blocks are compacted.
   - `prefix_digest` is removed from ProviderItem origin/replay conditions. A provider that still rejects replay after a history edit produces a typed error; no silent global drop.
-- The stateless request still resends the full projected history. Stateful Responses chaining (ADR 0026) resets its chain on compaction/history edits and rebuilds from the same projection.
+- The stateless request still resends the full projected history. Stateful Responses chaining (ADR 0026) advances its chain tip only on a completed, accepted response; compaction/history edits reset the chain and rebuild from the same projection. Incomplete, failed, and cancelled/Stop streams never advance the chain tip (ADR 0027).
 
 ### Ephemeral tail-only reminders
 
-- `compaction/reminder` remains a log-only event recording the reminder tier and text for audit.
-- Reminder messages are **never projected at historical event positions**. At request build, the host appends the currently due reminder (one active reminder, lowest/current tier text as appropriate) at the tail of the request after projected history.
-- Reminders do not accumulate across steps; previously logged reminders are not replayed. The active reminder clears when compaction reduces tokens below the tier/reset condition. Old reminder content remains inspectable in the event log.
-- The event stores `tier` (`soft` | `hard` | `enforced`), token estimates, image counts, and compactable summary; enforcement adds the tier text at the tail while the threshold remains met.
+- `compaction/reminder` remains a log-only event recording the delivered reminder tier and text for audit.
+- Reminder messages are **never projected at historical event positions**. In stateless mode, at request build the host appends the currently due reminder (one active reminder at the tail after projected history) on each request while due. In stateful Responses mode (`store: true` + `previous_response_id`), input persists in the provider chain, so a reminder is appended only when the active tier first rises to soft/hard/enforced on the current chain or once on the first request of a new chain if the tier is still due; an unchanged tier is not repeated (ADR 0027).
+- Reminders do not accumulate across steps; previously logged reminders are not replayed. In stateless mode the active reminder clears when compaction reduces tokens below the tier/reset condition. Old reminder content remains inspectable in the event log.
+- The event stores `tier` (`soft` | `hard` | `enforced`), token estimates, image counts, and compactable summary; the tail text is present while applicable (stateless per request; stateful on transition/new chain).
 
 ## Consequences
 
@@ -53,5 +54,5 @@ The user accepted that compaction invalidates the provider's KV/prompt cache (a 
 
 ## References
 
-- [ADR 0004](0004-openai-wire-protocol.md), [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0024](0024-block-aware-selfcompact.md)
+- [ADR 0004](0004-openai-wire-protocol.md), [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md)
 - [design/llm.md](../design/llm.md), [design/sessions.md](../design/sessions.md), [design/agent-runtime.md](../design/agent-runtime.md)

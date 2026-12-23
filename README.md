@@ -2,17 +2,17 @@
 
 Harutal is a local-first desktop AI-agent harness written in Rust. Models work in **code mode**: they write Python (via Pydantic Monty) against a generated host-tool SDK instead of emitting native JSON tool calls.
 
-> **Status: v1 scope defined; no runnable harness yet.** The v1 deliverable is a minimal self-hosting coding agent defined in [ADR 0017](docs/adr/0017-v1-bootstrap-scope.md), amended by [ADR 0024](docs/adr/0024-block-aware-selfcompact.md)/[ADR 0025](docs/adr/0025-block-scoped-reasoning-and-reminders.md)/[ADR 0026](docs/adr/0026-stateful-responses.md), and the [roadmap](docs/roadmap.md). Research notes and later ADRs remain in the repository as the post-v1 target.
+> **Status: v1 scope defined; no runnable harness yet.** The v1 deliverable is a minimal self-hosting coding agent defined in [ADR 0017](docs/adr/0017-v1-bootstrap-scope.md), amended by [ADR 0024](docs/adr/0024-block-aware-selfcompact.md)/[ADR 0025](docs/adr/0025-block-scoped-reasoning-and-reminders.md)/[ADR 0026](docs/adr/0026-stateful-responses.md)/[ADR 0027](docs/adr/0027-compaction-stateful-shell-credentials-corrections.md), and the [roadmap](docs/roadmap.md). Research notes and later ADRs remain in the repository as the post-v1 target.
 
 ## V1 scope
 
 V1 is a **single-agent, Linux desktop, code-mode coding harness with text and user-attached image input**. It is done when a user can use it to read, modify, build, and test the Harutal repository itself.
 
 - **Native desktop GUI (egui/eframe):** workspace/session list, streaming transcript with image previews, composer with Send/Stop and image attachments (picker, drag/drop, paste), approvals, errors, and Settings for every v1 field.
-- **OpenAI-compatible LLM layer:** Chat Completions and Responses through Harutal's own wire crate (`reqwest` + `serde_json`; no catalog, no third-party provider wire code, no Anthropic code); explicit protocol choice; per-provider `response_state` (`stateless` default full-history, opt-in `stateful` Responses with `store: true` + `previous_response_id` and a retention caveat, encouraged for media-heavy sessions); block-scoped reasoning replay; streaming, model capability overrides with a 1,000,000 context baseline, and no provider-hosted tools.
+- **OpenAI-compatible LLM layer:** Chat Completions and Responses through Harutal's own wire crate (`reqwest` + `serde_json`; no catalog, no third-party provider wire code, no Anthropic code); explicit protocol choice; per-provider `response_state` (`stateless` default full-history, opt-in `stateful` Responses with `store: true` + `previous_response_id` and a retention caveat, encouraged for media-heavy sessions; chain tip advances only on completed accepted responses and reminders are transition-only); block-scoped reasoning replay; streaming, model capability overrides with a 1,000,000 context baseline, and no provider-hosted tools.
 - **Image input (ADR 0018):** user-attached PNG/JPEG/WebP screenshots/images in user messages, stored as per-session content-addressed blobs, gated by the model's `image_input` capability, and sent as inline base64 image parts in both protocols. No image tools, output/generation, remote URLs, audio, or video.
 - **Code mode:** Python/Monty persistent worker per session, generated SDK, and built-in tools `fs.read/list/glob/grep/write/edit`, `shell.exec`, and `context.stats/compact/recall`.
-- **Agent loop and compaction:** one default agent, append-only sessions, block-aware SelfCompact (frozen block footers, coding rubric, three tiers: soft/hard reminder, enforcement, complete fallback; tail-only reminders; 1M-baseline ratios; `context.recall`), Stop at any time.
+- **Agent loop and compaction:** one default agent, append-only sessions, block-aware SelfCompact (frozen block footers, coding rubric, three tiers: soft/hard reminder, enforcement without withholding completed output, complete fallback; stateless tail reminders / stateful transition-only reminders; 1M-baseline ratios; `context.recall`; `drop_images_before` `"bN"` or `"active"`), Stop at any time.
 - **Configuration and instructions:** XDG roots, TOML config edited through the GUI with provenance, OS-keychain credentials with a user-only 0600 fallback file, or explicit `env:` credentials, and an `AGENTS.md` chain.
 - **Permissions:** `read-only`, `workspace-write` (default), and `danger-full-access`; workspace-confined file tools and approval-gated shell execution.
 
@@ -84,6 +84,8 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness with text and us
 - [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
 
 ## Development
+
+Requires the current stable Rust toolchain (workspace MSRV `1.100.1`; pinned eframe 0.38.1 and Monty 1.7.0 need at most 1.98).
 
 ```sh
 cargo check --workspace
