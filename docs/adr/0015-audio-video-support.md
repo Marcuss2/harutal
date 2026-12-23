@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 
-> **Post-v1 (ADR 0017):** audio, video, and all non-text attachments are not implemented in v1.
+> **Post-v1 (ADR 0017, amended by ADR 0018):** audio and video are not implemented in v1. User-attached image input is in v1 per [ADR 0018](0018-v1-image-input.md); audio/video remain post-v1.
 - **Date:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none; amends the multimodal portion of [ADR 0004](0004-openai-wire-protocol.md)
@@ -16,7 +16,7 @@ On 2026-12-22 the user decided that Harutal will support audio and video (open q
 
 ## Decision
 
-- **Audio and video are in scope.** Harutal implements the media capabilities below, staged in this order: (1) native audio input, (2) microphone recording, (3) model audio output playback, (4) video frame input. Each capability is gated by both a model capability flag and a Harutal harness-support/limit setting; images stay default-on, while audio/video model capability fields stay conservative default-off until the user enables them or accepts discovered metadata with provenance.
+- **Audio and video are in scope.** Harutal implements the media capabilities below, staged in this order: (1) native audio input, (2) microphone recording, (3) model audio output playback, (4) video frame input. Each capability is gated by both a model capability flag and a Harutal harness-support/limit setting. Image input is part of v1 under [ADR 0018](0018-v1-image-input.md); audio/video model capability fields stay conservative default-off until the user enables them or accepts discovered metadata with provenance.
 - **Audio input.** Attach WAV/MP3 clips; validate and normalize to mono PCM16 WAV (default cap 5 minutes / 25 MiB) and send inline via Chat `input_audio` base64. Responses audio input (`input_audio` data URL or file id) is gated per model and wired once the `harutal-llm` adapter supports it (including whatever beyond pinned `rig-core` is required); unsupported protocol/capability returns a typed error, never a silent format change. No remote audio URL fetching by the provider.
 - **Microphone capture.** User-initiated host capture with level meter, explicit local-retention notice, OS permissions, bounded duration, and graceful no-device errors. Stop cancels capture immediately and writes only a cancelled state. Recorded audio enters the same validation/attachment path as an uploaded clip.
 - **Audio output.** Chat Completions only: request `modalities: ["text", "audio"]` with `audio` settings where the model declares support; decode raw SSE `delta.audio` bytes (not dropped by the canonical stream), append a canonical audio event/block and blob, keep the audio transcript as text, and stream PCM16/WAV audio to a playback engine. Playback supports pause/stop/seek and releases devices on Stop or session close. No OpenAI `/v1/audio/speech` or Realtime dependency.

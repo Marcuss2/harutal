@@ -6,7 +6,7 @@ Harutal's v1 scope is fixed ([ADR 0017](docs/adr/0017-v1-bootstrap-scope.md)) an
 
 - Check [docs/open-questions.md](docs/open-questions.md) for decisions that need the user.
 - Read the owning ADR/spec for the area you are changing. If none exists, write the decision first.
-- Keep the scope explicit: v1 is a single-agent Linux desktop text-only coding harness; desktop GUI only, code mode only, OpenAI-compatible APIs only, MITNC-1.0. Post-v1 features (MCP, skills, plugins/hooks, memory, web, media, named agents/RLM/teams, OS sandboxing) must not enter the v1 milestones.
+- Keep the scope explicit: v1 is a single-agent Linux desktop coding harness with text and user-attached image input; desktop GUI only, code mode only, OpenAI-compatible APIs only, MITNC-1.0. Post-v1 features (MCP, skills, plugins/hooks, memory, web, audio/video and other non-image media, image output/tools, named agents/RLM/teams, OS sandboxing) must not enter the v1 milestones.
 
 ## Development
 

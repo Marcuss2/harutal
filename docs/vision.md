@@ -12,7 +12,7 @@ Harutal is a local-first desktop AI-agent harness written in Rust. It gives the 
 
 ## V1 focus
 
-V1 is deliberately small: a Linux desktop, single-agent coding harness that can maintain Harutal itself. See [ADR 0017](adr/0017-v1-bootstrap-scope.md) and the [roadmap](roadmap.md). It keeps the core that makes a coding agent trustworthy:
+V1 is deliberately small: a Linux desktop, single-agent coding harness with text and user-attached image input that can maintain Harutal itself. See [ADR 0017](adr/0017-v1-bootstrap-scope.md) and the [roadmap](roadmap.md). It keeps the core that makes a coding agent trustworthy:
 
 1. **Code mode only.** One model-visible tool, `run_code`; every host call still passes through policy, approval, logging, and cancellation.
 2. **Native desktop.** egui/eframe, no browser engine.
@@ -40,10 +40,11 @@ After the v1 coding loop works, the target architecture adds: named agents, RLM 
 | **Block** | A completed step's model-visible record plus its tool results; the unit of agent-driven compaction. |
 | **Compaction** | Replacing older model-visible history with a summary or shadowing dropped content while keeping originals in the log. |
 | **Provider / route** | An OpenAI-compatible endpoint, protocol, credential reference, and model list. |
-| **Model** | A model ID on a provider plus user overrides for capabilities such as context window, max output tokens, tool calling, and reasoning levels. |
+| **Model** | A model ID on a provider plus user overrides for capabilities such as context window, max output tokens, tool calling, image input, and reasoning levels. |
+| **Image attachment** | A user-selected PNG/JPEG/WebP image stored as a session blob and sent as inline image content to a model with `image_input` enabled. |
 | **Permission mode** | Standing session authority: `read-only`, `workspace-write`, or `danger-full-access`. |
 | **Credential reference** | A reference such as `credential:<name>` (OS keychain) or `env:<VAR>` resolved only in the host. |
-| **Post-v1 terms** | Skills, MCP servers, plugins/hooks, memory entries, teammates, RLM, and media are described in their ADRs and research notes; they are not part of v1. |
+| **Post-v1 terms** | Skills, MCP servers, plugins/hooks, memory entries, teammates, RLM, and audio/video media are described in their ADRs and research notes; they are not part of v1. |
 
 ## User promises in v1
 
@@ -51,4 +52,5 @@ After the v1 coding loop works, the target architecture adds: named agents, RLM 
 - **I can stop it.** A persistent Stop button interrupts any wait or work and never auto-retries cancelled work.
 - **I can change any v1 setting.** Settings are schema-defined, editable in the GUI, and show provenance.
 - **I stay in control of access.** Files are workspace-confined by default; shell commands need approval unless the mode explicitly grants them.
-- **I can leave with my data.** Config is TOML, instructions are Markdown, and sessions are JSONL.
+- **I can leave with my data.** Config is TOML, instructions are Markdown, and sessions are JSONL plus content-addressed image blobs.
+- **I can show the agent what I see.** Images attach to user messages, stay in local session blobs, are sent to the configured provider only when I send, and can be replaced by recoverable placeholders during compaction.

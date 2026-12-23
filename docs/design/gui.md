@@ -1,6 +1,6 @@
 # GUI specification (v1)
 
-The GUI is a native egui/eframe desktop window. It renders projections of app/session state and sends typed commands; it does not own policy, credentials, or session history. Post-v1 UI (skill/memory/plugin/MCP/team panels, media, themes, analytics, trajectory view) is not part of v1.
+The GUI is a native egui/eframe desktop window. It renders projections of app/session state and sends typed commands; it does not own policy, credentials, or session history. Post-v1 UI (skill/memory/plugin/MCP/team panels, audio/video media, themes, analytics, trajectory view) is not part of v1. User image attachments are part of v1.
 
 ## Window layout
 
@@ -13,7 +13,7 @@ The GUI is a native egui/eframe desktop window. It renders projections of app/se
 │  Sessions        │  assistant text + collapsible reasoning               │
 │  Settings        │  run_code / tool / approval / compaction cards        │
 │                  ├───────────────────────────────────────────────────────┤
-│                  │ Composer (multi-line text)                 Send/Stop │
+│                  │ Composer (text + image attachments)        Send/Stop │
 │                  │ Bottom bar: mode · context meter · model · status     │
 └──────────────────┴───────────────────────────────────────────────────────┘
 ```
@@ -24,7 +24,7 @@ The GUI is a native egui/eframe desktop window. It renders projections of app/se
 
 ## Conversation timeline
 
-- **User messages:** plain text/Markdown as entered; no attachments in v1.
+- **User messages:** plain text/Markdown plus attached images. Images render as bounded thumbnails/previews from session blobs (no external fetch); missing/corrupt blobs show a placeholder; captions show the untrusted filename, size, and dimensions.
 - **Assistant messages:** streamed text rendered incrementally as Markdown; code blocks are monospaced (syntax highlighting optional). Reasoning deltas stream into a collapsed section labelled "Reasoning" (expandable; not shown as answer). Only completed content is committed to the log.
 - **Program cards:** the Python source, live/complete stdout/stderr, duration, final JSON value or typed error. Expand/collapse; failures show the error kind and log excerpt.
 - **Tool cards:** nested under their parent program; name, arguments (pretty JSON), result summary or error, duration; `fs.write`/`fs.edit` show a diff when available; `shell.exec` shows the command, cwd, exit code, timeout flag, and captured output.
@@ -36,7 +36,8 @@ The GUI is a native egui/eframe desktop window. It renders projections of app/se
 
 ## Composer and bottom bar
 
-- Multi-line plain-text input; Enter sends, Shift+Enter inserts a newline; text-only in v1 (no file/image/audio/video attachments or @-mentions).
+- Multi-line input with Markdown text and user image attachments; Enter sends, Shift+Enter inserts a newline; no @-mentions, audio, or video.
+- **Image attachments:** file picker, drag-and-drop, and clipboard paste accept PNG/JPEG/WebP images; the composer shows previews with name, size, dimensions, and a remove control; an image-only message is allowed. Limits and format validation follow `[limits]`; rejection shows an inline error and never appends a message. When the active model's `image_input` capability is false, attach controls are disabled with a short reason pointing to Settings; Send validates capability and limits again. Sending images shows that they will be sent to the configured provider.
 - Send becomes **Stop** whenever any work is active (streaming, retry wait, program execution, shell process, approval wait, compaction, model discovery). Stop is enabled immediately and interrupts without confirmation. When idle, the session input is editable and Send sends a new user message.
 - Bottom bar: permission mode selector, context meter, active model/reasoning, and a short status text (`idle`, `streaming`, `running`, `awaiting approval`, `compacting`, `retrying`).
 - **Context meter:** shows estimated input tokens divided by effective input budget and percentage; clicking opens a small popover with token/model details and a **Full compaction** action (enabled when idle; it triggers complete compaction and shows progress; Stop cancels it).
@@ -48,11 +49,11 @@ Settings are generated from the config schema. Every row shows label, help text,
 
 Sections:
 
-1. **Provider & model** — provider selector/add/edit/delete, `display_name`; `base_url`, `api` (`responses` default / `chat_completions`), `credential` (write-only key entry, masked preview, source; or explicit `env:VAR`), `timeout_ms`, `max_retries`; model list with **Refresh models** / manual model add, model ID, `context_window`, `max_output_tokens`, `tool_calling` (required true), reasoning `supported`/ordered levels/default. Discovered/metadata fields show a `discovered` badge; overrides show `user`; resets remove the override.
+1. **Provider & model** — provider selector/add/edit/delete, `display_name`; `base_url`, `api` (`responses` default / `chat_completions`), `credential` (write-only key entry, masked preview, source; or explicit `env:VAR`), `timeout_ms`, `max_retries`; model list with **Refresh models** / manual model add, model ID, `context_window`, `max_output_tokens`, `tool_calling` (required true), `image_input` (default off for unknown models), reasoning `supported`/ordered levels/default. Discovered/metadata fields show a `discovered` badge; overrides show `user`; resets remove the override.
 2. **Agent** — `provider`/`model`, `reasoning`, `system_prompt` (multi-line), `output_limit_tokens`, `max_steps_per_turn`.
 3. **Permissions** — `mode` (`read-only` / `workspace-write` / `danger-full-access`) with a clear warning for `danger-full-access`.
 4. **Compaction** — `auto`, `reminder_ratio`, `complete_ratio`, `retain_ratio`, `safety_margin_tokens`, `max_summary_tokens`, with validation and small-window warnings.
-5. **Limits** — program timeout/max timeout, max output bytes, memory, tool calls, shell timeout, shell output cap.
+5. **Limits** — program timeout/max timeout, max output bytes, memory, tool calls, shell timeout, shell output cap, `max_image_bytes`, `max_images_per_message`, `max_message_image_bytes`, `image_token_estimate`.
 6. **Data & About** — resolved XDG paths, workspace session count, app version, MITNC-1.0 license, log folder. No telemetry/update checks in v1.
 
 Changing provider/model/protocol mid-session opens a confirmation warning that the prompt cache/prefix and opaque reasoning items from the old origin are invalidated; **Switch anyway / Cancel**. Settings changes never abort an in-flight request.
@@ -72,10 +73,11 @@ Changing provider/model/protocol mid-session opens a confirmation warning that t
 
 ## Not in v1
 
-Skill browser/suggestions, memory browser, MCP/plugin settings, media/attachments, agent tree/task board, trajectory/audit timeline, cost/analytics dashboards, search index, themes/docking/multi-window, and export/import are post-v1. See [ADR 0017](../adr/0017-v1-bootstrap-scope.md).
+Skill browser/suggestions, memory browser, MCP/plugin settings, audio/video and other non-image attachments, image tools/output/generation, agent tree/task board, trajectory/audit timeline, cost/analytics dashboards, search index, themes/docking/multi-window, and export/import are post-v1. See [ADR 0017](../adr/0017-v1-bootstrap-scope.md) and [ADR 0018](../adr/0018-v1-image-input.md).
 
 ## Tests
 
 - State-to-view mapping for idle/streaming/retrying/tool/approval/compacting/error states.
 - Approval card actions and Stop cancellation; Send/Stop state transitions; settings form validation, reset-to-default, provenance badges, save through `toml_edit`.
+- Image composer mapping: picker/paste/drop, preview/remove, image-only send, limit/format/capability inline errors, `image_input` toggle, provider-send notice, and timeline thumbnails/placeholders.
 - Replay/rebuild of timeline from recorded sessions; compaction marker and context meter values; empty/error states.

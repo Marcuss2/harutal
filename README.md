@@ -6,10 +6,11 @@ Harutal is a local-first desktop AI-agent harness written in Rust. Models work i
 
 ## V1 scope
 
-V1 is a **single-agent, Linux desktop, code-mode coding harness**. It is done when a user can use it to read, modify, build, and test the Harutal repository itself.
+V1 is a **single-agent, Linux desktop, code-mode coding harness with text and user-attached image input**. It is done when a user can use it to read, modify, build, and test the Harutal repository itself.
 
-- **Native desktop GUI (egui/eframe):** workspace/session list, streaming transcript, composer with Send/Stop, approvals, errors, and Settings for every v1 field. Text only.
+- **Native desktop GUI (egui/eframe):** workspace/session list, streaming transcript with image previews, composer with Send/Stop and image attachments (picker, drag/drop, paste), approvals, errors, and Settings for every v1 field.
 - **OpenAI-compatible LLM layer:** Chat Completions and Responses through `rig-core`; stateless full-history requests with stable prefix; explicit protocol choice; streaming, reasoning replay, and model capability overrides. No provider-hosted tools.
+- **Image input (ADR 0018):** user-attached PNG/JPEG/WebP screenshots/images in user messages, stored as per-session content-addressed blobs, gated by the model's `image_input` capability, and sent as inline base64 image parts in both protocols. No image tools, output/generation, remote URLs, audio, or video.
 - **Code mode:** Python/Monty persistent worker per session, generated SDK, and built-in tools `fs.read/list/glob/grep/write/edit`, `shell.exec`, and `context.stats/compact`.
 - **Agent loop and compaction:** one default agent, append-only sessions, agent-driven block-range compaction with a complete-summary fallback, Stop at any time.
 - **Configuration and instructions:** XDG roots, TOML config edited through the GUI with provenance, OS-keychain or explicit `env:` credentials, and an `AGENTS.md` chain.
@@ -21,7 +22,7 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness**. It is done wh
 - Skills (`.agents` format), skill suggestions/authoring, bundled skills
 - Agent Plugins 1.1 and hooks
 - Built-in memory server
-- Audio, video, images, and other non-text attachments
+- Audio, video, other non-image attachments, image output/generation, and image/tool-produced images
 - Web search and host-side web fetch
 - Named agents (GUI-configured, selectable), resumable RLM recursive calls, teammates, and task board
 - OS sandboxing/network proxy/security hardening, macOS/Windows targets, installers, theming/accessibility polish, analytics/cost, provider-specific discovery adapters
@@ -71,7 +72,7 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness**. It is done wh
 
 ## Documentation map
 
-- [V1 scope ADR](docs/adr/0017-v1-bootstrap-scope.md)
+- [V1 scope ADR](docs/adr/0017-v1-bootstrap-scope.md) and [image-input amendment](docs/adr/0018-v1-image-input.md)
 - [Vision and vocabulary](docs/vision.md)
 - [Architecture](docs/architecture.md)
 - [Roadmap](docs/roadmap.md)

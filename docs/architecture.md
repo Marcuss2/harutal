@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the **v1** architecture of Harutal. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md); post-v1 designs are linked at the end and are not part of the v1 build.
+This document describes the **v1** architecture of Harutal. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md) and amended by [ADR 0018](adr/0018-v1-image-input.md) for image input; post-v1 designs are linked at the end and are not part of the v1 build.
 
 ## System context
 
@@ -40,13 +40,13 @@ Harutal is one desktop process; it exposes no server or automation endpoint. The
 
 | Crate | Owns | Does not own |
 |---|---|---|
-| `harutal-core` | IDs, messages/content blocks, events, tool descriptors, capability records, permission types, errors | I/O, policy, UI |
+| `harutal-core` | IDs, messages/content blocks (including image references), events, tool descriptors, capability records, permission types, errors | I/O, policy, UI |
 | `harutal-config` | XDG roots, typed `config.toml`, defaults/provenance, validation, `toml_edit` writes, credential references, `AGENTS.md` chain loader | Secret storage, session state |
-| `harutal-store` | JSONL framing, session logs, replay/projections, locking, crash recovery | Agent logic, model calls |
+| `harutal-store` | JSONL framing, session logs, per-session image blobs, replay/projections, locking, crash recovery | Agent logic, model calls |
 | `harutal-llm` | Provider trait, `rig-core` boundary, Chat Completions/Responses adapters, streaming normalization, reasoning replay, retries, model discovery | Session history, policy, cost |
 | `harutal-runtime` | Python/Monty worker lifecycle, generated SDK, binding protocol, limits, cancellation | Tool implementations, approvals |
-| `harutal-agent` | Session actor, agent loop, built-in tool implementations, policy/approvals, compaction | Wire protocols, UI rendering |
-| `harutal-app` | egui GUI, view models, settings forms, approval UI, command dispatch | Domain logic, persistence |
+| `harutal-agent` | Session actor, agent loop, built-in tool implementations, policy/approvals, image validation/capability gating, compaction | Wire protocols, UI rendering |
+| `harutal-app` | egui GUI, view models, settings forms, image attach/paste/preview controls, approval UI, command dispatch | Domain logic, persistence |
 
 Dependency direction is acyclic: `core` at the bottom; `config`, `store`, `llm`, and `runtime` depend on `core`; `agent` orchestrates them; `app` sits on top. `harutal-skills`, `harutal-mcp`, `harutal-memory`, and `harutal-web` remain post-v1 scaffolds and must not be pulled into the v1 build.
 
@@ -55,7 +55,7 @@ Dependency direction is acyclic: `core` at the bottom; `config`, `store`, `llm`,
 A **turn** starts when a user message is accepted and ends when no work remains. A **step** is one model request plus the program/tool work it produces.
 
 ```text
-user sends message
+user sends message (text + optional images; images validated and written as blobs)
   → append user/message, turn/start
   → compaction check (reminder / complete fallback)
   → build request: harness prompt + AGENTS.md + generated SDK + projected history
@@ -113,7 +113,7 @@ See [design/tools.md](design/tools.md).
 
 ## Model capabilities
 
-A model record combines explicit `GET /models` metadata (when the endpoint reports capability fields), manual user entries, and conservative fallbacks. There is no bundled preset catalog and no rig catalog lookup. V1 fields are `context_window`, `max_output_tokens`, `tool_calling`, and reasoning (`supported`, ordered `levels`, `default`). User overrides win; every resolved field carries provenance. Unknown models use 128,000 context, 16,384 output, reasoning off, tool calling on (code mode requires it). See [design/llm.md](design/llm.md).
+A model record combines explicit `GET /models` metadata (when the endpoint reports capability fields), manual user entries, and conservative fallbacks. There is no bundled preset catalog and no rig catalog lookup. V1 fields are `context_window`, `max_output_tokens`, `tool_calling`, `image_input`, and reasoning (`supported`, ordered `levels`, `default`). User overrides win; every resolved field carries provenance. Unknown models use 128,000 context, 16,384 output, reasoning off, tool calling on (code mode requires it), and image input off. With `image_input` enabled, user-message images are sent as inline base64 image content in both protocols; no image tools or remote URLs exist in v1. See [design/llm.md](design/llm.md) and [ADR 0018](adr/0018-v1-image-input.md).
 
 ## Instructions
 
@@ -121,7 +121,7 @@ A model record combines explicit `GET /models` metadata (when the endpoint repor
 
 ## GUI
 
-The native egui/eframe GUI renders projections of session state and sends typed commands. V1 is a single-window, text-only interface: workspace/session sidebar, conversation timeline with program/tool/approval/compaction cards, composer and Stop, context meter, errors, and schema-generated Settings. It does not own policy, credentials, or session history. See [design/gui.md](design/gui.md).
+The native egui/eframe GUI renders projections of session state and sends typed commands. V1 is a single-window interface for text and user-attached images: workspace/session sidebar, conversation timeline with program/tool/approval/compaction cards and image previews, composer with image attach/paste/drop and Stop, context meter, errors, and schema-generated Settings. It does not own policy, credentials, or session history. See [design/gui.md](design/gui.md).
 
 ## Security (v1 boundary)
 
@@ -130,6 +130,7 @@ The native egui/eframe GUI renders projections of session state and sends typed 
 - `shell.exec` requires explicit approval by default, runs in a minimal environment with output/time limits, and is killed on Stop/timeout. V1 has no OS process sandbox and shell commands run with user privileges once approved; OS sandboxing is post-v1 (ADR 0008).
 - Credentials are references resolved only in the host (`credential:<name>` from the OS keychain or `env:<VAR>`); no plaintext fallback. Resolved secrets are redacted from logs, errors, and tool results.
 - Monty has no direct host filesystem/network/process access; only generated bindings reach host tools. Model output and tool output are untrusted data and cannot change policy.
+- User images are validated host-side (PNG/JPEG/WebP magic bytes, dimensions, size/count limits), stored as session blobs referenced by events, never executed or fetched from URLs, and sent to the configured provider only when the user sends. Redaction does not inspect pixels.
 - See [design/security.md](design/security.md).
 
 ## Persistence layout (v1)
@@ -142,7 +143,8 @@ $XDG_CONFIG_HOME/harutal/   # default ~/.config/harutal
 $XDG_DATA_HOME/harutal/     # default ~/.local/share/harutal
 └── sessions/<session-id>/
     ├── events.jsonl        # header + append-only events
-    └── session.lock        # single-writer lock
+    ├── session.lock        # single-writer lock
+    └── blobs/<sha256>      # immutable user-image bytes
 
 $XDG_STATE_HOME/harutal/    # default ~/.local/state/harutal
 └── logs/                   # redacted local diagnostics
@@ -155,7 +157,7 @@ Config values and session IDs are source-of-truth data; caches are rebuildable. 
 
 ## Post-v1 architecture
 
-These components/specs remain in the repository as target architecture and are not v1 builds: MCP servers and code-mode projection ([design/mcp.md](design/mcp.md), ADR 0006); named agents, RLM, teammates, task board, and advanced compaction ([design/agent-runtime.md](design/agent-runtime.md) history, ADR 0007); OS sandbox and full security hardening ([design/security.md](design/security.md), ADR 0008); memory server ([design/memory.md](design/memory.md), ADRs 0011/0012); skills/authoring ([design/skills-and-config.md](design/skills-and-config.md), ADR 0013); Agent Plugins/hooks ([design/plugins.md](design/plugins.md), ADR 0014); media (ADR 0015); web search/fetch (ADR 0016).
+These components/specs remain in the repository as target architecture and are not v1 builds: MCP servers and code-mode projection ([design/mcp.md](design/mcp.md), ADR 0006); named agents, RLM, teammates, task board, and advanced compaction ([design/agent-runtime.md](design/agent-runtime.md) history, ADR 0007); OS sandbox and full security hardening ([design/security.md](design/security.md), ADR 0008); memory server ([design/memory.md](design/memory.md), ADRs 0011/0012); skills/authoring ([design/skills-and-config.md](design/skills-and-config.md), ADR 0013); Agent Plugins/hooks ([design/plugins.md](design/plugins.md), ADR 0014); audio/video media (ADR 0015); web search/fetch (ADR 0016).
 
 ## Related documents
 

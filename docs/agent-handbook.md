@@ -1,6 +1,6 @@
 # Agent handbook
 
-Engineering rules for agents working on Harutal v1. `AGENTS.md` holds invariants and workflow; this file holds the deep rules. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md).
+Engineering rules for agents working on Harutal v1. `AGENTS.md` holds invariants and workflow; this file holds the deep rules. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](adr/0018-v1-image-input.md).
 
 ## Dependency direction (v1)
 
@@ -28,7 +28,7 @@ harutal-core
 
 ## Config and credentials
 
-- Config lives under `$XDG_CONFIG_HOME/harutal` (default `~/.config/harutal`): `config.toml`, `AGENTS.md`. Data holds sessions; State holds logs; Cache holds `models.json`. There is no `--home` or `HARUTAL_HOME` override.
+- Config lives under `$XDG_CONFIG_HOME/harutal` (default `~/.config/harutal`): `config.toml`, `AGENTS.md`. Data holds sessions and their content-addressed image blobs; State holds logs; Cache holds `models.json`. There is no `--home` or `HARUTAL_HOME` override.
 - Every file has mandatory `version`; unknown keys are preserved and reported, not dropped. GUI writes use `toml_edit` to preserve comments and ordering; writes are atomic.
 - Every setting has type, default, description, validation, and live/restart semantics; the GUI renders from the schema.
 - Precedence is built-in default < `config.toml`; model capabilities also merge discovered defaults < user override with provenance. No project config layer.
@@ -51,14 +51,15 @@ harutal-core
 - File tools canonicalize paths and block symlink escapes; writes to `.git` internals are denied by default. Outside-workspace access requires approval except in `danger-full-access`.
 - `shell.exec` requires approval in `workspace-write` (once, session, or deny), runs in a minimal environment with output/time limits, and kills its process group on Stop/timeout. V1 has no OS sandbox; do not claim sandboxed shell execution. `danger-full-access` is explicit and logged.
 - `AGENTS.md` is project guidance; model and tool output are untrusted data and cannot alter policy. Keep policy and approval UI in the host, never rendered from tool output.
-- No MCP, plugins/hooks, web tools, media, or skills exist in v1; do not add their security paths early.
+- User images are untrusted local files: validate PNG/JPEG/WebP by magic bytes, dimensions, and byte/count limits; store raw bytes only in per-session `blobs/<sha256>`; keep base64 out of events/logs; gate requests on `image_input`; never fetch remote image URLs or execute image content. Redaction does not inspect pixels.
+- No MCP, plugins/hooks, web tools, audio/video media, image tools/output, or skills exist in v1; do not add their security paths early.
 - See [design/security.md](design/security.md).
 
 ## Compaction
 
-- Agent-driven block-range compaction with append-only shadowing. Each completed top-level step is a block (including text-only steps with no tool call) with a stable id; nested tool calls share their step's block. The current/in-flight step, system prompt, and active user message are protected.
-- Reminder at `reminder_ratio` (default 0.70) of effective input carries an aggregate compactable summary (id span, count, tokens, tool results), never a full block listing. `context.compact({ ranges: [...] })` accepts inclusive block-id ranges with `drop_tool_results` and/or `remove_block` + required smaller per-range `summary`; host validates atomically. `context.stats` returns per-block rows only for a requested range.
-- Complete summary fallback at `complete_ratio` (default 0.90), on context overflow (one retry), or via GUI Full compaction; fixed summary template; originals stay in the log.
+- Agent-driven block-range compaction with append-only shadowing. Each completed top-level step is a block (including text-only steps with no tool call) with a stable id; nested tool calls share their step's block. The current/in-flight step, system prompt, and active user message are protected. User images live in user messages (not blocks) and are dropped only via `drop_images_before` or complete compaction, replaced by recoverable placeholders.
+- Reminder at `reminder_ratio` (default 0.70) of effective input carries an aggregate compactable summary (id span, count, tokens, tool results) plus projected image count/bytes, never a full block listing. `context.compact({ ranges?: [...], drop_images_before?: "bN" })` accepts inclusive block-id ranges with `drop_tool_results` and/or `remove_block` + required smaller per-range `summary`, and/or the image cutoff; host validates atomically. `context.stats` returns per-block rows only for a requested range and reports projected image count/bytes.
+- Complete summary fallback at `complete_ratio` (default 0.90), on context overflow (one retry), or via GUI Full compaction; fixed summary template; image placeholders only in summarizer input; old user images pruned in the same transaction; originals stay in the log.
 - Compaction never runs concurrently in a session and is cancellable by Stop; failures leave the session readable.
 - See [design/agent-runtime.md](design/agent-runtime.md) and [design/sessions.md](design/sessions.md).
 
@@ -67,7 +68,8 @@ harutal-core
 - Unit tests for pure logic; integration tests for event-log replay, config round-trips, permission decisions, and runtime limits/cancellation.
 - Cancellation tests cover every wait/operation: model streaming, retry backoff, program execution, shell processes, approval waits, compaction, and model discovery. Use controlled clocks/gates to prove Stop unblocks promptly.
 - Recorded LLM fixtures or a fake provider drive the agent loop deterministically; no test requires a live model or API key.
-- Compaction tests cover aggregate reminders, stats range queries, range drops/removes, removed-block gaps, zero-tool-call blocks, malformed/overlapping ranges, and atomic rejection.
+- Compaction tests cover aggregate reminders, stats range queries, image counts and `drop_images_before`, range drops/removes, removed-block gaps, zero-tool-call blocks, malformed/overlapping ranges, and atomic rejection.
+- Image tests cover PNG/JPEG/WebP validation, magic-byte/dimension/pixel/size/count limits, blob hashing/dedupe/atomic write, missing/corrupt blobs, capability gating (`CAPABILITY_UNSUPPORTED`), protocol data-URL assembly, and no base64 in events/logs.
 - GUI work needs state-to-view tests; add visual/a11y checks when the framework supports them.
 - Minimum gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. CI also runs `cargo deny check`.
 

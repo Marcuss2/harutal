@@ -1,6 +1,6 @@
 # Security and permissions (v1)
 
-This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md). The full target (OS sandbox backends, network proxy, audit stream, hooks/plugins, MCP, multi-platform hardening) is in [ADR 0008](../adr/0008-security-and-sandboxing.md) and is post-v1.
+This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](../adr/0018-v1-image-input.md) for image input. The full target (OS sandbox backends, network proxy, audit stream, hooks/plugins, MCP, multi-platform hardening) is in [ADR 0008](../adr/0008-security-and-sandboxing.md) and is post-v1.
 
 ## Trust model
 
@@ -8,8 +8,9 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md).
 - **Model output (untrusted):** model-written Python and tool arguments are untrusted input. They cannot change policy or render approval UI.
 - **Monty runtime worker (confined language sandbox):** no ambient host filesystem, process, or network access; only host-mediated bindings reach tools. It runs in a child process for crash isolation and receives no host environment or credentials.
 - **Repository/tool output (untrusted data):** file contents, shell output, and project `AGENTS.md` guidance may contain prompt injection. `AGENTS.md` is explicit project guidance; everything else is data. None can modify policy or approvals.
+- **Image attachments (untrusted data):** user-selected images are bounded local files validated by the host. They are data for the model, never instructions or code, and cannot alter policy, approvals, or tool results.
 - **Shell child processes (approved, otherwise unconfined):** in v1 `shell.exec` runs as the user under the same OS account, with no OS sandbox; the user's explicit approval is the boundary. This is a documented v1 limitation, not a hidden promise.
-- **No other untrusted services in v1:** no MCP, plugins/hooks, web tools, media helpers, skills, memory server, or background agents run.
+- **No other untrusted services in v1:** no MCP, plugins/hooks, web tools, audio/video media helpers, skills, memory server, or background agents run.
 
 ## Permission modes
 
@@ -29,6 +30,13 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md).
 - Writes to `.git` internals are denied by default in all modes. Reads are allowed. Other protected paths are post-v1.
 - Outside-workspace reads/writes require an approval in `workspace-write` (Allow once / Allow for session / Deny), are denied in `read-only`, and allowed in `danger-full-access`.
 - File writes use temp-file + rename in the same directory where possible so a crash does not leave a partial file; the session log records the tool call and result.
+
+## Image attachments
+
+- **Validation:** the host accepts only PNG, JPEG, and WebP identified by magic bytes and valid dimensions; SVG, GIF, remote URLs, malformed files, images above 40,000,000 pixels, and limit violations are rejected with typed errors. Image files are never executed; metadata is not interpreted.
+- **Bounded handling:** byte/count limits (`[limits]`) bound storage and requests; preview decoding is bounded and cancellable; raw image bytes never enter the Monty runtime or shell environment. Missing or corrupt session blobs are typed errors and visible placeholders, never silently skipped.
+- **Storage and egress:** raw bytes live only in per-session `blobs/<sha256>` (immutable, unencrypted local files); session events store only metadata references. Images are sent as inline base64 to the configured provider only when the user sends a message, and the GUI warns that they leave the device. No remote image fetch, provider Files upload, or image tool exists in v1.
+- **Redaction limits:** secret redaction covers text; it does not inspect image pixels. The composer warns users not to put secrets in screenshots. Stop cancels pending image decode/send/request work.
 
 ## Shell execution
 
@@ -52,7 +60,7 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md).
 
 ## Not in v1 (post-v1, ADR 0008)
 
-OS process sandbox backends (bubblewrap/seccomp, Seatbelt, Job Objects/MXC), network allowlist proxy/SSRF fetch layer, protected/deny-read path lists beyond `.git` writes, persistent standing grants, audit hash chain, MCP/plugin/hook threat controls, media safety, full supply-chain/signing/SBOM release process. These must be added before claiming sandboxed confinement.
+OS process sandbox backends (bubblewrap/seccomp, Seatbelt, Job Objects/MXC), network allowlist proxy/SSRF fetch layer, protected/deny-read path lists beyond `.git` writes, persistent standing grants, audit hash chain, MCP/plugin/hook threat controls, audio/video media safety, image editing/generation pipelines, full supply-chain/signing/SBOM release process. These must be added before claiming sandboxed confinement.
 
 ## Tests
 
@@ -61,3 +69,4 @@ OS process sandbox backends (bubblewrap/seccomp, Seatbelt, Job Objects/MXC), net
 - Shell: approval flow, session grant, minimal env (credential env absent), wrong cwd rejection, timeout/output caps, process-group kill on Stop, redaction in captured output.
 - Approval UI not injectable from tool/model strings; Stop cancels pending approval and no tool runs.
 - Credential resolution errors, write-only mask, redaction canaries in logs/events/errors.
+- Image validation: magic-byte/dimension checks, SVG/GIF/remote-URL rejection, per-image/count/total limits, capability gating, blob hash/dedup, missing/corrupt blob errors, no base64 in events, and no image bytes reaching the Monty worker.

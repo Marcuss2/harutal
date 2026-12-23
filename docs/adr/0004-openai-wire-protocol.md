@@ -2,12 +2,12 @@
 
 - **Status:** Accepted (wire-layer implementation amended by [ADR 0010](0010-rig-as-llm-wire-layer.md))
 
-> **V1 scope (ADR 0017):** both protocols via `rig-core`; explicit protocol per provider (default `responses`), stateless full-history, reasoning replay, streaming, Stop, basic retries (default 3) and explicit discovery/capability overrides. No provider-specific `prompt_cache_key` or strict-schema mode in v1. Automatic protocol fallback, 10-retry/Resume UX, raw wire capture, cost/pricing, model aliases, provider-specific discovery adapters, modalities, structured-output handling, and advanced compatibility flags are post-v1.
+> **V1 scope (ADR 0017, amended by ADR 0018):** both protocols via `rig-core`; explicit protocol per provider (default `responses`), stateless full-history, reasoning replay, streaming, Stop, basic retries (default 3) and explicit discovery/capability overrides; user-attached image input per ADR 0018. No provider-specific `prompt_cache_key` or strict-schema mode in v1. Automatic protocol fallback, 10-retry/Resume UX, raw wire capture, cost/pricing, model aliases, provider-specific discovery adapters, audio/video modalities, structured-output handling, and advanced compatibility flags are post-v1.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-22
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
-- **Amended by:** [ADR 0010](0010-rig-as-llm-wire-layer.md) — uses `rig-core` behind `harutal-llm` instead of a hand-rolled wire layer; [ADR 0015](0015-audio-video-support.md) — audio and video support scope; [ADR 0016](0016-web-search-provider-trait.md) — host-side search provider trait and Exa; **2026-12-22:** model catalog is live discovery only—no bundled model presets or rig catalog lookup
+- **Amended by:** [ADR 0010](0010-rig-as-llm-wire-layer.md) — uses `rig-core` behind `harutal-llm` instead of a hand-rolled wire layer; [ADR 0015](0015-audio-video-support.md) — audio and video support scope; [ADR 0016](0016-web-search-provider-trait.md) — host-side search provider trait and Exa; [ADR 0018](0018-v1-image-input.md) — v1 user image input; **2026-12-22:** model catalog is live discovery only—no bundled model presets or rig catalog lookup
 
 ## Context
 

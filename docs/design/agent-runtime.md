@@ -1,6 +1,6 @@
 # Agent runtime, agent loop, and compaction (v1)
 
-Implements the v1 scope in [ADR 0017](../adr/0017-v1-bootstrap-scope.md), the runtime decisions in [ADR 0003](../adr/0003-code-mode-runtime.md), and the reduced compaction policy in ADR 0017. RLM, teammates, named agent files, Handoff, and the advanced compaction cascade are post-v1 (ADR 0007) and are not implemented in v1.
+Implements the v1 scope in [ADR 0017](../adr/0017-v1-bootstrap-scope.md) (amended by [ADR 0018](../adr/0018-v1-image-input.md)), the runtime decisions in [ADR 0003](../adr/0003-code-mode-runtime.md), and the reduced compaction policy in ADR 0017. RLM, teammates, named agent files, Handoff, and the advanced compaction cascade are post-v1 (ADR 0007) and are not implemented in v1.
 
 ## Default agent and prompt
 
@@ -46,7 +46,7 @@ Stop is always available while any work is active. It interrupts retry/backoff s
 
 ## Context measurement
 
-Before each request the host estimates projected input tokens from the system prompt, SDK, projected history, and any injected reminders. Provider-reported usage anchors the estimate when available; otherwise a deterministic heuristic is used and the estimate is labelled approximate.
+Before each request the host estimates projected input tokens from the system prompt, SDK, projected history, and any injected reminders. Provider-reported usage anchors the estimate when available; otherwise a deterministic heuristic is used and the estimate is labelled approximate. Each projected image block counts as `image_token_estimate` tokens (default 1,024) until provider usage anchors the actual count; dropped-image placeholders count as their text only.
 
 Let:
 
@@ -63,7 +63,7 @@ Defaults: `reminder_ratio = 0.70`, `complete_ratio = 0.90`, `retain_ratio = 0.20
 
 A **block** is one completed top-level step: the assistant message, its `run_code` call, the program run, and all nested tool calls/results produced in that step. Nested tool calls inside one program are not separate blocks. A completed step with no tool call (for example a final text answer) is also a block; it has zero tool results, so `drop_tool_results` leaves it unchanged and only `remove_block` can compact it.
 
-Completed blocks get sequential ids `b1`, `b2`, ... in completion order; ids are stable for the session and recorded on events. A block in progress, the active user message, and the system prompt are protected and cannot be compacted. Blocks are step-granular rather than per-user-message because a long single turn's tool loop is exactly where context grows; per-user-message blocks would leave the active turn uncompressible.
+Completed blocks get sequential ids `b1`, `b2`, ... in completion order; ids are stable for the session and recorded on events. A block in progress, the active user message, and the system prompt are protected and cannot be compacted. User messages are not blocks: their text stays in history in v1, while their image blocks can be replaced with placeholders via `drop_images_before` or complete compaction. Blocks are step-granular rather than per-user-message because a long single turn's tool loop is exactly where context grows; per-user-message blocks would leave the active turn uncompressible.
 
 Ranges are inclusive intervals in block-number order: `from` and `to` are block ids whose numeric suffixes satisfy `from_n` ≤ `to_n`. A range selects the currently compactable blocks whose ids fall inside the interval; blocks already removed by an earlier compaction are skipped. A range that selects no blocks, has a malformed or reversed endpoint, or overlaps another range in the same call is rejected.
 
@@ -77,21 +77,24 @@ Ranges are inclusive intervals in block-number order: `from` and `to` are block 
   "effective_input_tokens": 117760,
   "reminder_ratio": 0.70,
   "complete_ratio": 0.90,
+  "images": { "count": 3, "bytes": 1830412 },
   "compactable": { "from": "b3", "to": "b87", "count": 85, "tokens": 60000, "tool_results": 140 }
 }
 ```
 
-With no `range`, no per-block rows are returned. With `range: { from, to }`, it adds `range: { from, to, tokens, tool_results, blocks: [{ id, tokens, tool_results }] }` for the currently compactable blocks in that interval. This keeps reminder and default stats output bounded regardless of how many blocks exist.
+With no `range`, no per-block rows are returned. With `range: { from, to }`, it adds `range: { from, to, tokens, tool_results, blocks: [{ id, tokens, tool_results }] }` for the currently compactable blocks in that interval. `images` counts projected user-message images that have not been replaced by placeholders and their total bytes; images are not block-scoped. This keeps reminder and default stats output bounded regardless of how many blocks exist.
 
 ## Agent-driven block-range compaction
 
-- **Reminder.** After a completed step, if `auto = true`, `estimated_tokens >= reminder_ratio * E`, and the model has not already been reminded since the last compaction, the host appends a `compaction/reminder` event and injects its message into the next request. The reminder includes estimated tokens, the effective input budget, the complete-compaction ratio, and the compactable block summary (`from`, `to`, `count`, `tokens`, `tool_results`) with a hint to use `context.stats` for a range or `context.compact` with ranges. It does not enumerate every block. It is advisory.
-- **Tool.** At any time the model may call `context.compact({ ranges: [...] })` from a program. Each range selects compactable blocks by inclusive ids `{ from, to }` and sets at least one action:
-  - `drop_tool_results = true`: replace every tool result in every selected block with a recoverable placeholder naming the dropped call id/seq in the model projection; selected blocks without tool results are unchanged.
-  - `remove_block = true` with `summary = "..."`: replace the selected blocks with one summary anchored at the first selected block's first seq, shadowing all their seqs. The summary is required when `remove_block` is true, forbidden otherwise, non-empty, at most `max_summary_tokens`, and must be estimated smaller than the total tokens of the selected blocks.
-  - `drop_tool_results` and `remove_block` may be combined; `remove_block` takes precedence for projection.
-- **Validation.** The host rejects malformed or reversed ranges, ranges selecting no compactable blocks, overlapping ranges in one batch, invalid action combinations, oversized/non-shrinking summaries, or any attempt to affect the active user message, system prompt, or in-flight step. Rejection returns a typed `ToolError` and changes nothing.
-- **Application.** Accepted batches apply atomically. The host appends one bracketed transaction: `compaction/start { trigger: "model_blocks" }`, then for each selected range `compaction/prune` events (for dropped tool results; each names the dropped result's seq and block id) and/or one `compaction/summary` (for a removed range, with its `block_range` and shadowed seqs), then `compaction/end { status: "ok" }`. Originals remain in the log. Recompute tokens afterward; reset the reminder flag.
+- **Reminder.** After a completed step, if `auto = true`, `estimated_tokens >= reminder_ratio * E`, and the model has not already been reminded since the last compaction, the host appends a `compaction/reminder` event and injects its message into the next request. The reminder includes estimated tokens, the effective input budget, the complete-compaction ratio, projected image count/bytes, and the compactable block summary (`from`, `to`, `count`, `tokens`, `tool_results`) with a hint to use `context.stats` for a range or `context.compact` with ranges or `drop_images_before`. It does not enumerate every block. It is advisory.
+- **Tool.** At any time the model may call `context.compact({ ranges: [...], drop_images_before: "bN" })` from a program (at least one of `ranges` and `drop_images_before` is required).
+  - Each range selects compactable blocks by inclusive ids `{ from, to }` and sets at least one action:
+    - `drop_tool_results = true`: replace every tool result in every selected block with a recoverable placeholder naming the dropped call id/seq in the model projection; selected blocks without tool results are unchanged.
+    - `remove_block = true` with `summary = "..."`: replace the selected blocks with one summary anchored at the first selected block's first seq, shadowing all their seqs. The summary is required when `remove_block` is true, forbidden otherwise, non-empty, at most `max_summary_tokens`, and must be estimated smaller than the total tokens of the selected blocks.
+    - `drop_tool_results` and `remove_block` may be combined; `remove_block` takes precedence for projection.
+  - `drop_images_before = "bN"` replaces every image block in user messages whose seq is strictly before block `bN`'s first seq with a recoverable text placeholder naming the attachment; text blocks are preserved. It never affects the active user message. The block id must exist and be completed.
+- **Validation.** The host rejects malformed or reversed ranges, ranges selecting no compactable blocks, overlapping ranges in one batch, invalid action combinations, oversized/non-shrinking summaries, an unknown/incomplete `drop_images_before` block, a `drop_images_before` that matches no undropped images, or any attempt to affect the active user message, system prompt, or in-flight step. Rejection returns a typed `ToolError` and changes nothing.
+- **Application.** Accepted batches apply atomically. The host appends one bracketed transaction: `compaction/start { trigger: "model_blocks" }`, then `compaction/prune` events (for dropped tool results, naming the result's seq and block id; for dropped images, naming the `user/message` seq and replacement content, with no `block_id`) and/or `compaction/summary` (for a removed range, with its `block_range` and shadowed seqs), then `compaction/end { status: "ok" }`. Originals remain in the log. Recompute tokens afterward; reset the reminder flag.
 - **Uncompacted reminder state:** a reminder is logged at most once between compactions per threshold crossing. If the projected tokens drop below `reminder_ratio * E` after compaction, the reminder state resets; otherwise the next step may remind again.
 
 ## Complete compaction (fallback and manual)
@@ -104,10 +107,10 @@ Complete compaction is host-driven. It triggers when:
 
 Algorithm:
 
-1. Select the oldest balanced complete blocks to summarize, leaving the most recent retained tail of complete blocks whose estimated tokens are at most `retain_ratio * E` (keep at least the newest complete block, never the active step, active user message, or system prompt). If no complete block is eligible, fail with a typed error; never truncate history silently.
-2. Build a bounded summarization request from the selected span plus the fixed template: Goal; Constraints & Preferences; Progress; Outstanding Work; Key Decisions; Next Steps; Critical Context. Preserve exact paths, commands, errors, identifiers, numbers, and user corrections. The summarizer sees no tools and its output is capped at `max_summary_tokens`; Stop cancels it.
-3. Append `compaction/start { trigger: "threshold" | "overflow" | "manual_complete" }`, then `compaction/summary { compaction_id, anchor_seq, shadowed_seqs, content: [{ type: "summary", text }], tokens_freed, model }`, then `compaction/end { status: "ok" }`. If the summary is empty or fails, append `compaction/end { status: "failed", error }` and leave history unchanged; the turn ends with a typed error (or, for the overflow path, fails after the existing request error).
-4. The projection emits the summary once at `anchor_seq` and skips shadowed events. Originals remain inspectable in the event log.
+1. Select the oldest balanced complete blocks to summarize, leaving the most recent retained tail of complete blocks whose estimated tokens are at most `retain_ratio * E` (keep at least the newest complete block, never the active step, active user message, or system prompt). If no complete block is eligible, fail with a typed error; never truncate history silently. The retained-tail boundary is the first seq of the oldest retained complete block (or the end of history if none).
+2. Build a bounded summarization request from the selected span plus the fixed template: Goal; Constraints & Preferences; Progress; Outstanding Work; Key Decisions; Next Steps; Critical Context. Preserve exact paths, commands, errors, identifiers, numbers, and user corrections. Image blocks in the span are represented only as short text placeholders naming the attachment, never as image bytes. The summarizer sees no tools and its output is capped at `max_summary_tokens`; Stop cancels it.
+3. Append `compaction/start { trigger: "threshold" | "overflow" | "manual_complete" }`, then `compaction/prune` events with `reason: "images-dropped"` for images in user messages before the retained-tail boundary (excluding the active user message; text blocks are preserved), then `compaction/summary { compaction_id, anchor_seq, shadowed_seqs, content: [{ type: "summary", text }], tokens_freed, model }`, then `compaction/end { status: "ok" }`. If the summary is empty or fails, append `compaction/end { status: "failed", error }` and leave history unchanged; the turn ends with a typed error (or, for the overflow path, fails after the existing request error).
+4. The projection emits the summary once at `anchor_seq`, skips shadowed events, and applies image prune replacements. Originals remain inspectable in the event log.
 5. For overflow recovery, retry the failed request once after successful compaction. A second overflow or a failed compaction ends the turn with a typed error.
 
 ## Model history projection
@@ -115,7 +118,7 @@ Algorithm:
 The model sees the system prompt, projected history, and any active reminder. Projection rules:
 
 - Walk events in `seq` order. A `compaction/summary` shadows its `shadowed_seqs` and emits its content at `anchor_seq`; a `compaction/prune` replaces `target_seq` content with its placeholder. Newest active replacement wins; originals are skipped.
-- `user/message` becomes a user message. `assistant/message` becomes an assistant message; its `tool/call` and `tool/result` events become the protocol's function call and tool result. Only the outer `run_code` call/result is model-visible; nested host tool calls stay inside the program result and the session log.
+- `user/message` becomes a user message, with image blocks resolved to session blobs and sent as inline image content parts. If any projected image is present and the current model's `image_input` capability is false, request assembly fails with typed `CAPABILITY_UNSUPPORTED`; images are never silently omitted. `assistant/message` becomes an assistant message; its `tool/call` and `tool/result` events become the protocol's function call and tool result. Only the outer `run_code` call/result is model-visible; nested host tool calls stay inside the program result and the session log.
 - `compaction/reminder` is injected as a runtime message at its position. `system/message` is not part of history; the current rendered system prompt is sent separately at the start.
 - `tool/call`, `tool/result`, and `assistant/message` carry opaque provider items tagged with origin `{provider, base_url, model, api, prefix_digest}`. They are replayed in order only when origin and prefix match; on provider/model/protocol/prefix change or when a compaction invalidates the prefix, they are dropped and a warning is logged. Never send a provider item across origins.
 - The projection is deterministic for a given log and format. The GUI's read-only event view may show shadowed events.
@@ -128,7 +131,8 @@ The model sees the system prompt, projected history, and any active reminder. Pr
 
 ## Tests
 
-- Turn/step lifecycle with a fake provider: text-only turn, multi-step tool loop, max-step limit, error, Stop during stream/retry/program/tool/approval/compaction.
-- Compaction: reminder threshold crossing, aggregate block summary, stats range detail, block protection, range drops and removes, single-block `from == to`, zero-tool-call blocks, removed-block gaps, malformed/reversed/empty/overlapping ranges, invalid summaries, atomic batch failure, complete summary threshold, overflow retry once, projection shadowing, and replay after restart.
+- Turn/step lifecycle with a fake provider: text-only turn, user-image turn, multi-step tool loop, max-step limit, error, Stop during stream/retry/program/tool/approval/compaction.
+- Image input: `image_input` capability gating (no silent drop), data-URL assembly, `image_token_estimate` accounting, missing/corrupt blob error, and replay.
+- Compaction: reminder threshold crossing, aggregate block summary, image counts/bytes, stats range detail, block protection, range drops and removes, `drop_images_before` validation/protection/atomic prune, image placeholders and replays, single-block `from == to`, zero-tool-call blocks, removed-block gaps, malformed/reversed/empty/overlapping ranges, invalid summaries, atomic batch failure, complete summary threshold with old image pruning and text-only summarizer input, overflow retry once, projection shadowing, and replay after restart.
 - Opaque provider item replay within origin/prefix and invalidation on model/protocol/change; system prompt change events.
 - Deterministic token-estimate tests and no state leakage between sessions.

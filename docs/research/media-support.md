@@ -2,6 +2,8 @@
 
 > **Decision update (2026-12-22):** Open question #36 is resolved in [ADR 0015](../adr/0015-audio-video-support.md): audio and video are in scope. Supported features are audio input (Chat native content part, Responses where wired), microphone capture, Chat audio output playback, and video input by sampled frames with optional system FFmpeg (no bundling); model capability fields remain off until enabled. Out of scope: speech/transcription endpoints, Realtime, hosted `video_read`, provider-native video parts in v1, video generation, and in-app video playback. The recommendation below to keep both out of v1 is superseded, but its cost estimates and safety constraints still apply. Model capabilities are live-discovery-only: rig's bundled model catalog is not used (ADR 0004 amendment, 2026-12-22).
 
+> **V1 update (2026-12-23):** [ADR 0018](../adr/0018-v1-image-input.md) puts user-attached image input back in v1 (PNG/JPEG/WebP user messages) for UI screenshots; audio and video remain post-v1. The image-attachment baseline described below is part of the v1 work, while the audio/video slices remain post-v1.
+
 - **Question:** What audio and video can OpenAI-compatible Chat Completions and Responses APIs actually accept and return as of late 2026, what do common providers support, and how much work would each modality cost in Harutal?
 - **Researched:** 2026-12-22 (all sources accessed 2026-12-22 unless noted).
 - **Status:** Research note. Informs [open question 11](../open-questions.md) and the multimodal line in [ADR 0004](../adr/0004-openai-wire-protocol.md). Does not decide scope.

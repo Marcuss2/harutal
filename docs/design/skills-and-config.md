@@ -1,6 +1,6 @@
 # Config, home layout, and instructions (v1)
 
-Implements [ADR 0005](../adr/0005-config-and-home-layout.md) with the v1 reductions in [ADR 0017](../adr/0017-v1-bootstrap-scope.md). Skills, Agent Plugins, trust ledgers, MCP config, and post-v1 instructions features are not part of v1; the post-v1 target remains in ADRs 0005, 0013, and 0014.
+Implements [ADR 0005](../adr/0005-config-and-home-layout.md) with the v1 reductions in [ADR 0017](../adr/0017-v1-bootstrap-scope.md) and image input in [ADR 0018](../adr/0018-v1-image-input.md). Skills, Agent Plugins, trust ledgers, MCP config, and post-v1 instructions features are not part of v1; the post-v1 target remains in ADRs 0005, 0013, and 0014.
 
 ## Home and workspace layout
 
@@ -14,7 +14,8 @@ $XDG_CONFIG_HOME/harutal/          # default ~/.config/harutal
 $XDG_DATA_HOME/harutal/            # default ~/.local/share/harutal
 └── sessions/<session-id>/
     ├── events.jsonl               # header + append-only events
-    └── session.lock               # single-writer lock
+    ├── session.lock               # single-writer lock
+    └── blobs/<sha256>             # immutable user-image bytes (PNG/JPEG/WebP)
 
 $XDG_STATE_HOME/harutal/           # default ~/.local/state/harutal
 └── logs/                          # redacted local diagnostics
@@ -72,6 +73,10 @@ max_memory_mb = 512
 max_tool_calls = 2048
 shell_timeout_ms = 120000
 max_shell_output_bytes = 1048576
+max_image_bytes = 10485760              # per user image (PNG/JPEG/WebP)
+max_images_per_message = 8
+max_message_image_bytes = 20971520      # total raw image bytes per user message
+image_token_estimate = 1024             # budget estimate per projected image
 
 [providers.openai]
 display_name = "OpenAI"
@@ -86,6 +91,7 @@ max_retries = 3
 context_window = 400000
 max_output_tokens = 128000
 tool_calling = true
+image_input = true
 
 [providers.openai.models."gpt-5.2".reasoning]
 supported = true
@@ -98,10 +104,10 @@ default = "medium"
 - **Agent:** `provider` and `model` select the route; `reasoning` is optional and must be one of the model's `levels`. `system_prompt` is the user agent prompt (not the harness instructions or `AGENTS.md`). `output_limit_tokens` is the requested output reserve `O`; it is clamped to `max_output_tokens` and must be > 0. `max_steps_per_turn` ends the turn with reason `limit` when reached.
 - **Permissions:** one session-wide mode; see [security.md](security.md) and [tools.md](tools.md).
 - **Compaction:** `reminder_ratio < complete_ratio`; both in `(0,1)`. `retain_ratio` in `(0,1)`. Validation rejects bad combinations and warns when thresholds are clamped for a small model window. See [agent-runtime.md](agent-runtime.md).
-- **Limits:** program timeout defaults/caps; worker output and memory caps; tool-call cap; shell timeout/output caps. Values above hard ceilings are rejected in the GUI.
+- **Limits:** program timeout defaults/caps; worker output and memory caps; tool-call cap; shell timeout/output caps; image byte/count and per-message caps; per-image token estimate. Values above hard ceilings are rejected in the GUI. Image defaults are 10 MiB per image, 8 images per message, 20 MiB raw images per message, and 1,024 estimated tokens per projected image.
 - **Provider:** `base_url` must be HTTP(S); `api` is explicit; `credential` is a reference only; `timeout_ms` applies to connect/read/total request; `max_retries` is 0–10 (default 3).
-- **Models:** `models.<id>` entries are user overrides only. `context_window` and `max_output_tokens` accept positive integers; `tool_calling` must be true in v1 (code mode requires function tools; false is rejected at validation with a clear diagnostic). `reasoning.levels` is an ordered non-empty list of unique strings when supported; `default` must be one of them. Missing fields fall back to discovery or defaults: 128,000 context, 16,384 output, reasoning off, tool calling on.
-- **Discovery:** explicit `Refresh models` calls `GET {base_url}/models`; recognized fields prefill the editor with provenance `discovered`; user overrides always win. No provider-specific adapter and no automatic polling in v1.
+- **Models:** `models.<id>` entries are user overrides only. `context_window` and `max_output_tokens` accept positive integers; `tool_calling` must be true in v1 (code mode requires function tools; false is rejected at validation with a clear diagnostic); `image_input` is a boolean user override (default off for unknown models, enabling the composer's image attachments). `reasoning.levels` is an ordered non-empty list of unique strings when supported; `default` must be one of them. Missing fields fall back to discovery or defaults: 128,000 context, 16,384 output, reasoning off, tool calling on, image input off.
+- **Discovery:** explicit `Refresh models` calls `GET {base_url}/models`; recognized fields (including explicit image-modality metadata) prefill the editor with provenance `discovered`; user overrides always win. No provider-specific adapter and no automatic polling in v1.
 
 ## Model resolution and provenance
 
@@ -132,7 +138,7 @@ Each resolved field records its source. Fallback values are clearly labelled `de
 
 - XDG resolution (unset/empty/relative fallback, absolute overrides), layout paths, no project writes.
 - TOML parse/round-trip preserving comments/unknown keys; validation failures; version/newer-version handling; atomic write failure leaves original intact.
-- Precedence and provenance for defaults, discovery, and user overrides; reset removes key.
+- Precedence and provenance for defaults, discovery, and user overrides, including `image_input` and image limits; reset removes key.
 - Credential references: keychain unavailable/missing typed error, explicit env resolution, write-only mask, redaction, no plaintext fallback.
 - `AGENTS.md` chain order, local overlay, byte cap/truncation warning, invalid UTF-8 skip, placement in system prompt, no `CLAUDE.md`/skills/plugins reads.
 - State-to-view mapping of schema fields to GUI controls.

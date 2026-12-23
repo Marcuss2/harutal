@@ -163,8 +163,8 @@ Policy runs in the host before any tool executes, using the descriptor, canonica
 | `fs.write` | `{path: str, content: str}` | `{bytes: int}`; creates parent directories inside the workspace; replaces file atomically |
 | `fs.edit` | `{path: str, old_string: str, new_string: str, replace_all?: bool}` | `{replacements: int}`; exact match; error if `old_string` is absent or non-unique unless `replace_all` |
 | `shell.exec` | `{command: str, cwd?: str, timeout_ms?: int}` | `{exit_code: int \| null, stdout: str, stderr: str, timed_out: bool}`; runs `/bin/bash -lc <command>` |
-| `context.stats` | `{range?: {from: str, to: str}}` | aggregate token/budget state and compactable block summary; with `range`, adds per-block rows for compactable blocks in the inclusive range |
-| `context.compact` | `{ranges: [{from: str, to: str, drop_tool_results?: bool, remove_block?: bool, summary?: str}]}` | updated `context.stats` aggregate value; range/validation errors are `ToolError` (rules in [agent-runtime.md](agent-runtime.md)) |
+| `context.stats` | `{range?: {from: str, to: str}}` | aggregate token/budget state, projected image count/bytes, and compactable block summary; with `range`, adds per-block rows for compactable blocks in the inclusive range |
+| `context.compact` | `{ranges?: [{from: str, to: str, drop_tool_results?: bool, remove_block?: bool, summary?: str}], drop_images_before?: str}` | updated `context.stats` aggregate value; at least one of `ranges`/`drop_images_before`; image and range/validation errors are `ToolError` (rules in [agent-runtime.md](agent-runtime.md)) |
 
 Tools are added only when policy, result shape, limits, and cancellation are specified.
 
@@ -172,7 +172,7 @@ Tools are added only when policy, result shape, limits, and cancellation are spe
 
 - File reads/edits render as file cards; edits include a diff; shell renders command + stdout/stderr + exit/timeout status; program cards show the Python source, logs, nested tool calls, and result/error.
 - Large tool results are bounded in the session log (1 MiB) and truncated head+tail in the model projection (64 KiB) with a clear marker; the original tool process output is bounded per tool above.
-- No attachments, images, audio, video, blobs, MCP, web, or UI-ask tools exist in v1.
+- Image input is a user-message attachment handled by the GUI/store/LLM layers, not a host tool; no tool can read, attach, or return images in v1. No audio, video, MCP, web, or UI-ask tools exist in v1.
 
 ## Tests
 
@@ -180,4 +180,4 @@ Tools are added only when policy, result shape, limits, and cancellation are spe
 - Each fs tool: relative/absolute paths, `..` and symlink escapes, `.git` protection, read-only mode, workspace-write/outside approval, edit non-unique/absent strings, truncation.
 - Shell: approval flow (once/session/deny), minimal env (no credentials), cwd containment, timeout/exit codes, output cap, process-group kill on Stop.
 - Runtime: persistence across steps, worker crash/restart, timeout, output limit, memory/tool-call limits, approval wait pauses clock, cancellation settles pending calls.
-- Context tools: stats aggregate and range detail, inclusive range operations, gap/overlap/reversed/empty range rejection, valid/invalid compact batches, atomic failure, zero-tool-call blocks.
+- Context tools: stats aggregate and range detail, image counts/bytes, `drop_images_before` validation/protection, inclusive range operations, gap/overlap/reversed/empty range rejection, valid/invalid compact batches, atomic failure, zero-tool-call blocks.
