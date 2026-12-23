@@ -42,9 +42,9 @@ V1 is a single-agent Linux desktop coding harness (see [ADR 0017](adr/0017-v1-bo
 
 - Agent loop: user message → step → `run_code` → program/tool results → next step → finished `assistant/message`; model streaming, persistent worker reuse, Stop at every wait; error display and resend (no Resume UI).
 - Session events for turns, requests/attempts/retries/usage, assistant messages, tool calls/results, programs, approvals, compaction, errors.
-- Compaction: token estimation, effective input `context_window − output_limit_tokens − safety_margin_tokens`, reminder at 0.70 with compactable block index; `context.compact` with `drop_tool_results` and/or `remove_block` + smaller summary; atomic application and shadow projection; complete summarization at 0.90, overflow retry once, and manual Full compaction; append-only compaction bracketing.
+- Compaction: token estimation, effective input `context_window − output_limit_tokens − safety_margin_tokens`, reminder at 0.70 with an aggregate compactable block index; `context.stats` range detail; `context.compact` with inclusive block ranges for `drop_tool_results` and/or `remove_block` + a smaller per-range summary; atomic application and shadow projection; complete summarization at 0.90, overflow retry once, and manual Full compaction; append-only compaction bracketing.
 - Context meter and summary events exposed for the GUI.
-- Tests: multi-step loop with fake provider, block/reminder/compact/complete flows, overflow retry, Stop during stream/retry/tool/approval/compaction, session replay after crash.
+- Tests: multi-step loop with fake provider, aggregate block summary, range validation (gaps, overlap, reversed/empty), range drop/remove, zero-tool-call blocks, complete flow, overflow retry, Stop during stream/retry/tool/approval/compaction, session replay after crash.
 
 **Exit:** a long synthetic conversation triggers reminders, model-driven compaction, and complete fallback; projected history never exceeds the model window; replay matches the live transcript.
 

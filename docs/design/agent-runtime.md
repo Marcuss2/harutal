@@ -57,23 +57,41 @@ B      = compaction safety_margin_tokens (default 2,048)
 E      = max(0, W - O - B)                  # effective input budget
 ```
 
-Defaults: `reminder_ratio = 0.70`, `complete_ratio = 0.90`, `retain_ratio = 0.20`, `max_summary_tokens = 4096`. If a threshold is invalid for the model window, the GUI warns and the host clamps it to `E`. The token meter and block index are available to the model through `context.stats()`.
+Defaults: `reminder_ratio = 0.70`, `complete_ratio = 0.90`, `retain_ratio = 0.20`, `max_summary_tokens = 4096`. If a threshold is invalid for the model window, the GUI warns and the host clamps it to `E`. `context.stats` exposes the token meter and compactable block index, with per-block detail only for a requested range.
 
 ## Blocks
 
-A **block** is one completed top-level step: the assistant message, its `run_code` call, the program run, and all nested tool calls/results produced in that step. Completed blocks get sequential ids `b1`, `b2`, ... in completion order; ids are stable for the session and recorded on events. A block in progress, the active user message, and the system prompt are protected and cannot be compacted.
+A **block** is one completed top-level step: the assistant message, its `run_code` call, the program run, and all nested tool calls/results produced in that step. Nested tool calls inside one program are not separate blocks. A completed step with no tool call (for example a final text answer) is also a block; it has zero tool results, so `drop_tool_results` leaves it unchanged and only `remove_block` can compact it.
 
-`context.stats()` returns `{ estimated_tokens, context_window, output_limit_tokens, effective_input_tokens, reminder_ratio, complete_ratio, blocks: [{ id, tokens, tool_results }] }`. The block list includes only compactable completed blocks.
+Completed blocks get sequential ids `b1`, `b2`, ... in completion order; ids are stable for the session and recorded on events. A block in progress, the active user message, and the system prompt are protected and cannot be compacted. Blocks are step-granular rather than per-user-message because a long single turn's tool loop is exactly where context grows; per-user-message blocks would leave the active turn uncompressible.
 
-## Agent-driven per-block compaction
+Ranges are inclusive intervals in block-number order: `from` and `to` are block ids whose numeric suffixes satisfy `from_n` ≤ `to_n`. A range selects the currently compactable blocks whose ids fall inside the interval; blocks already removed by an earlier compaction are skipped. A range that selects no blocks, has a malformed or reversed endpoint, or overlaps another range in the same call is rejected.
 
-- **Reminder.** After a completed step, if `auto = true`, `estimated_tokens >= reminder_ratio * E`, and the model has not already been reminded since the last compaction, the host appends a `compaction/reminder` event and injects its message into the next request. The reminder includes estimated tokens, the effective input budget, the complete-compaction ratio, and the block index. It is advisory.
-- **Tool.** At any time the model may call `context.compact({ blocks: [...] })` from a program. Each entry names one compactable block `id` and sets at least one action:
-  - `drop_tool_results = true`: replace every tool result (including nested results) in that block with a recoverable placeholder naming the dropped call id/seq in the model projection.
-  - `remove_block = true` with `summary = "..."`: replace the whole block with `summary`. The summary is required when `remove_block` is true, forbidden otherwise, non-empty, at most `max_summary_tokens`, and must be estimated smaller than the block it replaces.
+`context.stats({ range? })` returns the token/budget state plus an aggregate compactable index:
+
+```json
+{
+  "estimated_tokens": 0,
+  "context_window": 128000,
+  "output_limit_tokens": 8192,
+  "effective_input_tokens": 117760,
+  "reminder_ratio": 0.70,
+  "complete_ratio": 0.90,
+  "compactable": { "from": "b3", "to": "b87", "count": 85, "tokens": 60000, "tool_results": 140 }
+}
+```
+
+With no `range`, no per-block rows are returned. With `range: { from, to }`, it adds `range: { from, to, tokens, tool_results, blocks: [{ id, tokens, tool_results }] }` for the currently compactable blocks in that interval. This keeps reminder and default stats output bounded regardless of how many blocks exist.
+
+## Agent-driven block-range compaction
+
+- **Reminder.** After a completed step, if `auto = true`, `estimated_tokens >= reminder_ratio * E`, and the model has not already been reminded since the last compaction, the host appends a `compaction/reminder` event and injects its message into the next request. The reminder includes estimated tokens, the effective input budget, the complete-compaction ratio, and the compactable block summary (`from`, `to`, `count`, `tokens`, `tool_results`) with a hint to use `context.stats` for a range or `context.compact` with ranges. It does not enumerate every block. It is advisory.
+- **Tool.** At any time the model may call `context.compact({ ranges: [...] })` from a program. Each range selects compactable blocks by inclusive ids `{ from, to }` and sets at least one action:
+  - `drop_tool_results = true`: replace every tool result in every selected block with a recoverable placeholder naming the dropped call id/seq in the model projection; selected blocks without tool results are unchanged.
+  - `remove_block = true` with `summary = "..."`: replace the selected blocks with one summary anchored at the first selected block's first seq, shadowing all their seqs. The summary is required when `remove_block` is true, forbidden otherwise, non-empty, at most `max_summary_tokens`, and must be estimated smaller than the total tokens of the selected blocks.
   - `drop_tool_results` and `remove_block` may be combined; `remove_block` takes precedence for projection.
-- **Validation.** The host rejects unknown ids, protected blocks, the in-flight block, invalid action combinations, oversized/non-shrinking summaries, or a batch that would remove the active user message. Rejection returns a typed `ToolError` and changes nothing.
-- **Application.** Accepted batches apply atomically. The host appends one bracketed transaction: `compaction/start { trigger: "model_blocks" }`, then for each block a `compaction/prune` (for dropped tool results) and/or `compaction/summary` (for a removed block) with the shadowed seqs and replacement content, then `compaction/end { status: "ok" }`. Originals remain in the log. Recompute tokens afterward; reset the reminder flag.
+- **Validation.** The host rejects malformed or reversed ranges, ranges selecting no compactable blocks, overlapping ranges in one batch, invalid action combinations, oversized/non-shrinking summaries, or any attempt to affect the active user message, system prompt, or in-flight step. Rejection returns a typed `ToolError` and changes nothing.
+- **Application.** Accepted batches apply atomically. The host appends one bracketed transaction: `compaction/start { trigger: "model_blocks" }`, then for each selected range `compaction/prune` events (for dropped tool results; each names the dropped result's seq and block id) and/or one `compaction/summary` (for a removed range, with its `block_range` and shadowed seqs), then `compaction/end { status: "ok" }`. Originals remain in the log. Recompute tokens afterward; reset the reminder flag.
 - **Uncompacted reminder state:** a reminder is logged at most once between compactions per threshold crossing. If the projected tokens drop below `reminder_ratio * E` after compaction, the reminder state resets; otherwise the next step may remind again.
 
 ## Complete compaction (fallback and manual)
@@ -111,6 +129,6 @@ The model sees the system prompt, projected history, and any active reminder. Pr
 ## Tests
 
 - Turn/step lifecycle with a fake provider: text-only turn, multi-step tool loop, max-step limit, error, Stop during stream/retry/program/tool/approval/compaction.
-- Compaction: reminder threshold crossing, block protection, drop tool results, remove block with summary, invalid summaries, atomic batch failure, complete summary threshold, overflow retry once, projection shadowing, and replay after restart.
+- Compaction: reminder threshold crossing, aggregate block summary, stats range detail, block protection, range drops and removes, single-block `from == to`, zero-tool-call blocks, removed-block gaps, malformed/reversed/empty/overlapping ranges, invalid summaries, atomic batch failure, complete summary threshold, overflow retry once, projection shadowing, and replay after restart.
 - Opaque provider item replay within origin/prefix and invalidation on model/protocol/change; system prompt change events.
 - Deterministic token-estimate tests and no state leakage between sessions.

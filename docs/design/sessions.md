@@ -91,10 +91,10 @@ A top-level `run_code` call is a `tool/call` (`source:"model"`) whose program em
 
 | Type | Data |
 |---|---|
-| `compaction/reminder` | `{ message, estimated_tokens, effective_input_tokens, blocks: [{ id, tokens, tool_results }] }` — log-only event; its message is injected as a runtime message in the next model request |
+| `compaction/reminder` | `{ message, estimated_tokens, effective_input_tokens, compactable: { from, to, count, tokens, tool_results } }` — log-only event; its message is injected as a runtime message in the next model request |
 | `compaction/start` | `{ compaction_id, trigger: "model_blocks" \| "threshold" \| "overflow" \| "manual_complete" }` |
 | `compaction/prune` | `{ compaction_id, block_id, target_seq, replacement: ContentBlock[], reason: "tool-results-dropped" }` |
-| `compaction/summary` | `{ compaction_id, block_id?, anchor_seq, shadowed_seqs: [u64], content: ContentBlock[], tokens_freed?, model? }` |
+| `compaction/summary` | `{ compaction_id, block_range?: { from, to }, anchor_seq, shadowed_seqs: [u64], content: ContentBlock[], tokens_freed?, model? }` |
 | `compaction/end` | `{ compaction_id, status: "ok" \| "failed" \| "cancelled", error? }` |
 
 ### Diagnostics
@@ -131,8 +131,8 @@ The GUI rebuilds from the session log on open and applies live events afterward:
 
 ## Compaction semantics
 
-- **Reminders:** appended by the host after a completed step when automatic compaction is enabled and estimated tokens reach `reminder_ratio * E` (default 0.70). The message is advisory and lists compactable blocks; it is injected into the next request by projection and never stored as a user message.
-- **Model-driven per-block compaction:** the model calls `context.compact` in a program. Accepted batches append `compaction/start {trigger:"model_blocks"}` → per-block `compaction/prune` (dropped tool results → placeholder replacement shadowing the result seqs) and/or `compaction/summary` (removed block → summary anchored at the block's first seq, shadowing all block seqs) → `compaction/end {status:"ok"}`. Validation and protection rules are in [agent-runtime.md](agent-runtime.md).
+- **Reminders:** appended by the host after a completed step when automatic compaction is enabled and estimated tokens reach `reminder_ratio * E` (default 0.70). The message is advisory and summarizes compactable blocks (from/to ids, count, tokens, tool results) without listing every block; it is injected into the next request by projection and never stored as a user message.
+- **Model-driven range compaction:** the model calls `context.compact` in a program with inclusive block ranges. Accepted batches append `compaction/start {trigger:"model_blocks"}` → for each range, `compaction/prune` events (dropped tool results → placeholder replacement shadowing each result seq) and/or one `compaction/summary` (removed range → `block_range`, one summary anchored at the first selected block's first seq, shadowing all selected blocks' seqs) → `compaction/end {status:"ok"}`. Validation and protection rules are in [agent-runtime.md](agent-runtime.md).
 - **Complete compaction:** triggers are `threshold` (estimated tokens ≥ `complete_ratio * E`), `overflow` (context-overflow error), or `manual_complete` (GUI Full compaction). The host summarizes the oldest eligible span with the fixed template and keeps the recent tail; append `compaction/start` → `compaction/summary` → `compaction/end`. If summarization fails, append `failed` and leave history unchanged. Originals remain in the log.
 - **Protected content:** the active user message, system prompt, and in-flight step are never shadowed. The most recent completed blocks are retained verbatim per `retain_ratio` (at least one complete block if available).
 - **Bracketing:** every operation is bracketed by start/end. An unmatched start after a crash is treated as failed/interrupted on recovery; history stays readable.

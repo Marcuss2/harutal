@@ -56,8 +56,8 @@ harutal-core
 
 ## Compaction
 
-- Agent-driven per-block compaction with append-only shadowing. Each completed top-level step is a block with a stable id; the current/in-flight step, system prompt, and active user message are protected.
-- Reminder at `reminder_ratio` (default 0.70) of effective input; `context.compact` accepts per-block `drop_tool_results` and `remove_block` + required smaller `summary`; host validates and applies atomically.
+- Agent-driven block-range compaction with append-only shadowing. Each completed top-level step is a block (including text-only steps with no tool call) with a stable id; nested tool calls share their step's block. The current/in-flight step, system prompt, and active user message are protected.
+- Reminder at `reminder_ratio` (default 0.70) of effective input carries an aggregate compactable summary (id span, count, tokens, tool results), never a full block listing. `context.compact({ ranges: [...] })` accepts inclusive block-id ranges with `drop_tool_results` and/or `remove_block` + required smaller per-range `summary`; host validates atomically. `context.stats` returns per-block rows only for a requested range.
 - Complete summary fallback at `complete_ratio` (default 0.90), on context overflow (one retry), or via GUI Full compaction; fixed summary template; originals stay in the log.
 - Compaction never runs concurrently in a session and is cancellable by Stop; failures leave the session readable.
 - See [design/agent-runtime.md](design/agent-runtime.md) and [design/sessions.md](design/sessions.md).
@@ -67,6 +67,7 @@ harutal-core
 - Unit tests for pure logic; integration tests for event-log replay, config round-trips, permission decisions, and runtime limits/cancellation.
 - Cancellation tests cover every wait/operation: model streaming, retry backoff, program execution, shell processes, approval waits, compaction, and model discovery. Use controlled clocks/gates to prove Stop unblocks promptly.
 - Recorded LLM fixtures or a fake provider drive the agent loop deterministically; no test requires a live model or API key.
+- Compaction tests cover aggregate reminders, stats range queries, range drops/removes, removed-block gaps, zero-tool-call blocks, malformed/overlapping ranges, and atomic rejection.
 - GUI work needs state-to-view tests; add visual/a11y checks when the framework supports them.
 - Minimum gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. CI also runs `cargo deny check`.
 

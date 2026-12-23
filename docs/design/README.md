@@ -10,7 +10,7 @@ Concrete behavior and schemas. If a behavior is not specified here (or in an acc
 | [tools.md](tools.md) | Tool descriptors, generated SDK, code-mode runtime, limits, v1 policy/approvals, built-in tools |
 | [llm.md](llm.md) | Canonical LLM types, Chat Completions/Responses adapters, streaming, reasoning replay, discovery, retries |
 | [skills-and-config.md](skills-and-config.md) | XDG layout, v1 config schema, provenance, credentials, `AGENTS.md` instructions (skills are post-v1) |
-| [agent-runtime.md](agent-runtime.md) | Default agent loop, Stop/cancellation, v1 per-block and complete compaction |
+| [agent-runtime.md](agent-runtime.md) | Default agent loop, Stop/cancellation, v1 block-range and complete compaction |
 | [gui.md](gui.md) | Minimal egui layout, timeline, composer/Stop, approvals, settings, states |
 | [security.md](security.md) | V1 trust model, permission modes, path policy, shell approvals, credentials/redaction |
 

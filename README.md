@@ -11,7 +11,7 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness**. It is done wh
 - **Native desktop GUI (egui/eframe):** workspace/session list, streaming transcript, composer with Send/Stop, approvals, errors, and Settings for every v1 field. Text only.
 - **OpenAI-compatible LLM layer:** Chat Completions and Responses through `rig-core`; stateless full-history requests with stable prefix; explicit protocol choice; streaming, reasoning replay, and model capability overrides. No provider-hosted tools.
 - **Code mode:** Python/Monty persistent worker per session, generated SDK, and built-in tools `fs.read/list/glob/grep/write/edit`, `shell.exec`, and `context.stats/compact`.
-- **Agent loop and compaction:** one default agent, append-only sessions, agent-driven per-block compaction with a complete-summary fallback, Stop at any time.
+- **Agent loop and compaction:** one default agent, append-only sessions, agent-driven block-range compaction with a complete-summary fallback, Stop at any time.
 - **Configuration and instructions:** XDG roots, TOML config edited through the GUI with provenance, OS-keychain or explicit `env:` credentials, and an `AGENTS.md` chain.
 - **Permissions:** `read-only`, `workspace-write` (default), and `danger-full-access`; workspace-confined file tools and approval-gated shell execution.
 
