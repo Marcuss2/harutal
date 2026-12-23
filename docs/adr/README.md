@@ -11,7 +11,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker) | Core |
 | [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0010, ADR 0015, ADR 0016) | Core subset (ADR 0017) |
 | [0005](0005-config-and-home-layout.md) | Configuration, XDG home layout, skills, and instructions | Accepted (amended by ADR 0013, ADR 0014) | Config/AGENTS.md subset (ADR 0017) |
-| [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Proposed | Deferred |
+| [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Accepted | Deferred |
 | [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Proposed | Compaction subset only (ADR 0017); rest deferred |
 | [0008](0008-security-and-sandboxing.md) | Security, permissions, and sandboxing | Proposed | Basic permission subset in ADR 0017; sandbox/most security deferred |
 | [0009](0009-no-headless-mode.md) | Headless mode dropped in favor of `pi` | Accepted | Core boundary |

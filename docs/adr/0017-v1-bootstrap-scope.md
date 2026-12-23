@@ -37,7 +37,7 @@ Open a workspace, configure one OpenAI-compatible model endpoint, send a coding 
 ### Post-v1 (deferred, not v1 blockers)
 
 - Named agents, RLM recursive calls, teammates, shared task board ([ADR 0007](0007-agents-rlm-teams-compaction.md)).
-- MCP servers, stdio and Streamable HTTP/HTTPS, OAuth 2.1, MRTR/elicitation, tasks, resources/prompts ([ADR 0006](0006-mcp-and-code-mode.md)). OAuth is required post-v1; CIMD/DCR registration remains an open future decision (CIMD needs a project-hosted static HTTPS metadata document shared by all installs).
+- MCP servers, stdio and Streamable HTTP/HTTPS, OAuth 2.1 with CIMD and pre-registered clients (no DCR), MRTR/elicitation, resources/prompts, subscriptions, and caching ([ADR 0006](0006-mcp-and-code-mode.md)). OAuth is required post-v1; CIMD uses one project-hosted static public HTTPS metadata document shared by all installs. Tasks, Sampling, Roots, Logging, Server Cards, and Skills over MCP are deferred.
 - Skills (`.agents` format), bundled `writing-for-agents`, suggestions/authoring, skill browser/discovery providers (ADR 0013).
 - Agent Plugins 1.1, hooks, project trust ledger (ADR 0014).
 - Built-in memory server and Turso storage (ADRs 0011, 0012).

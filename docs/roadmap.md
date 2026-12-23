@@ -71,7 +71,7 @@ V1 is a single-agent Linux desktop coding harness (see [ADR 0017](adr/0017-v1-bo
 
 ## Post-v1 backlog (do not start before v1 exit)
 
-- MCP servers over stdio and HTTPS/OAuth; OAuth support is required post-v1 (CIMD/DCR registration decision pending).
+- MCP servers over stdio and HTTPS with OAuth 2.1 and CIMD (pre-registered clients supported; no DCR); first surface includes tools, resources, prompts, subscriptions, caching, MRTR, and elicitation. Tasks, Server Cards, and Skills over MCP are deferred; stdio fails closed without an OS sandbox.
 - Skills (`.agents` format), suggestions/authoring, skill browser, bundled skills.
 - Agent Plugins 1.1 packages and hooks; workspace trust ledger.
 - Built-in memory server (Turso/FTS) and memory scopes.
