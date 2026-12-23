@@ -112,7 +112,7 @@ Two layers:
 - All server strings (instructions, descriptions, schemas, annotations, results) are untrusted data; never system instructions.
 - Default MCP tools use `ask`. Users set per-tool `allow`, `ask`, or `deny` (inheriting the server default); changed definitions require re-approval. Only explicit user permission grants lower `ask`. `readOnlyHint` alone never auto-approves.
 - Server `instructions` are exposed as data via `mcp.describe`/`mcp.servers`; never injected into the system prompt.
-- stdio servers run under the OS sandbox; if none is available the server fails closed. Per-server env allowlist and network off by default.
+- stdio servers run under the OS sandbox; if none is available the server fails closed. Per-server env allowlist; network follows the agent's network level (`none` by default), and per-server policy may only narrow it.
 - Remote MCP URLs obey network policy/SSRF checks; URL elicitation opens the system browser; form elicitation cannot ask for secrets.
 - Cross-server data flow is policy-evaluated per call and visible in the GUI; open-world tools may require approval.
 - Small server roster warning; one server cannot auto-approve another's tools.
