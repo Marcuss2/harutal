@@ -22,7 +22,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [skill-handling.md](skill-handling.md) | How do harnesses auto-load skills and push agents to author their own? | [ADR 0013](../adr/0013-skill-suggestions-and-browser.md) |
 | [web-search-providers.md](web-search-providers.md) | Which host-side web search APIs/providers can Harutal use, and what should be configured by default? | [ADR 0016](../adr/0016-web-search-provider-trait.md): Exa first behind a `SearchProvider` trait; `fetch` required |
 | [media-support.md](media-support.md) | How much work is audio/video support, and what belongs in v1? | [ADR 0015](../adr/0015-audio-video-support.md): audio input/mic/Chat audio output/video frame sampling in target scope; deferred from v1; endpoints/hosted video/playback out |
-| [git-repositories-and-workspaces.md](git-repositories-and-workspaces.md) | How do harnesses model Git repositories, workspaces, sessions, and worktrees, and what should Harutal do post-v1? | Proposed post-v1 design (workspace/repository/checkout/session-cwd separation, host Git service, writer leases, conservative cleanup); ADR pending discussion |
+| [git-repositories-and-workspaces.md](git-repositories-and-workspaces.md) | How do harnesses model Git repositories, workspaces, sessions, and worktrees, and what should Harutal do post-v1? | Proposed post-v1 design (workspace/repository/checkout/session-cwd separation, host Git service, writer leases); stale-worktree space warnings, user-initiated cleanup, opt-in auto-reap (off by default); ADR pending discussion |
 
 ## Additional research points
 
