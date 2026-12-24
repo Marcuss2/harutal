@@ -1,0 +1,103 @@
+@startuml session-and-turn-state-machine
+title Harutal v1 — Session Actor, Turn Lifecycle, and Stateful Responses Chain State Machine
+
+skinparam shadowing false
+skinparam roundCorner 8
+skinparam defaultFontName "SansSerif"
+skinparam state {
+  BackgroundColor #F7FAFC
+  BorderColor #4A5568
+  ArrowColor #2D3748
+}
+
+[*] --> Closed
+
+state Closed
+state Opening {
+  state "Lock & Read Valid Prefix" as ReadPrefix
+  state "Writer Crash Recovery\n(INTERRUPTED / BlockCompleted /\nCompactionEnd(Failed) / TurnEnd /\nRuntimeReset(AppRestart))" as Recover
+  state "Read-Only Mode\n(no writes)" as ReadOnly
+
+  [*] --> ReadPrefix
+  ReadPrefix --> Recover : writer lock acquired\n& incomplete prefix
+  ReadPrefix --> ReadOnly : session locked by other process\nor newer format version
+}
+
+Closed --> Opening : open_session
+Opening --> Idle : writer ready (prefix clean or repaired)
+Opening --> Damaged : corrupt mid-log record (hard error)
+
+state Idle #F0FFF4
+
+state ManualCompacting #FFFBEB {
+  state "Complete Compaction\n(manual_complete:\nretain newest block only,\nkeep latest user prompt)" as IdleFull
+}
+
+Idle --> ManualCompacting : GUI Full compaction
+ManualCompacting --> Idle : CompactionEnd(Ok)\n[+ AGENTS.md refresh if b1 covered]
+ManualCompacting --> Idle : typed error / Stop\n(no-op or CompactionEnd(Failed/Cancelled))
+
+state RunningTurn #EBF8FF {
+  state "PreparingRequest\n(projection, token meter,\ntail/transition reminder,\nchain reset if pending)" as Prep
+  state "StreamingModel\n(provisional deltas -> UI)" as Stream
+  state "RetryingBackoff\n(2s/4s/8s + jitter or Retry-After;\nbefore any output only)" as Retry
+  state "ExecutingProgram\n(Monty worker serial outer calls)" as Exec
+  state "AwaitingApproval\n(program clock paused)" as Approve
+  state "SettlingStep\n(append BlockCompleted bN)" as Settle
+  state "EvaluatingContext\n(Option A enforcement /\n0.80 threshold / overflow)" as Eval
+  state "CompleteCompacting\n(threshold or overflow:\nsummarize protected-free spans)" as AutoComp
+  state "Cancelling\n(abort stream, kill worker/shell,\nsettle CANCELLED + BlockCompleted)" as Cancel
+
+  [*] --> Prep
+  Prep --> Stream : send HTTP request
+  Stream --> Retry : transient 408/429/5xx/net\nbefore output & attempts < max
+  Retry --> Stream : backoff elapsed
+  Stream --> AutoComp : context_overflow\n(1 retry per request)
+  AutoComp --> Prep : CompactionEnd(Ok) [overflow retry]
+  Stream --> Exec : Completed with run_code call(s)\n[atomic commit]
+  Stream --> Settle : Completed with final text only
+  Exec --> Approve : PolicyDecision::Ask
+  Approve --> Exec : Allow once / session / Deny
+  Exec --> Settle : all outer calls finished
+  Settle --> [*] : final-text block -> TurnEnd(Complete)
+  Settle --> Eval : tool-step block
+  Eval --> Prep : < 0.80 E (or enforcement notice logged)
+  Eval --> AutoComp : >= 0.80 E OR 2nd consecutive\nfailing enforcement step
+  AutoComp --> Prep : CompactionEnd(Ok) [threshold/enforce]
+  AutoComp --> [*] : CompactionEnd(Failed) -> TurnEnd(Error)
+
+  ' Stop reachable from EVERY active state
+  Prep --> Cancel : Stop
+  Stream --> Cancel : Stop
+  Retry --> Cancel : Stop
+  Exec --> Cancel : Stop
+  Approve --> Cancel : Stop
+  AutoComp --> Cancel : Stop
+  Cancel --> [*] : TurnEnd(Cancelled)
+}
+
+Idle --> RunningTurn : SendMessage
+RunningTurn --> Idle : TurnEnd (Complete | Cancelled | Limit | Error)
+Idle --> Closed : close_session
+Damaged --> Closed : close_session
+
+--
+
+state "Stateful Responses Chain (Orthogonal — api=responses, response_state=stateful)" as ChainRegion #FFFAF0 {
+  state "NoChain\n(next request: store=true,\nfull projected history)" as NoChain
+  state "ActiveChain(response_id)\n(next request: previous_response_id,\nnew input delta only,\ntransition-only reminders)" as ActiveChain
+  state "ResetPending(reason)\n(emit response/chain-reset\nbefore next request)" as ResetPending
+
+  [*] --> NoChain
+  NoChain --> ActiveChain : response.completed accepted\n-> append response/chain
+  ActiveChain --> ActiveChain : response.completed accepted\n-> advance response/chain
+  ActiveChain --> ResetPending : CompactionEnd(Ok) |\nconfig/origin/prompt/tools/state change |\nmanual reset | chain_expired | restart
+  ResetPending --> NoChain : emit response/chain-reset\n& send full history (store=true)
+
+  note right of ActiveChain
+    Never advances on incomplete, failed,
+    cancelled/Stop, or malformed streams.
+    Never resets on rejected or NOOP_COMPACTION.
+  end note
+}
+@enduml

@@ -1,0 +1,117 @@
+@startuml turn-step-and-stop-sequence
+title Harutal v1 — Turn, Step, Code Mode, Compaction, and Stop Sequence
+
+skinparam shadowing false
+skinparam roundCorner 6
+skinparam defaultFontName "SansSerif"
+skinparam sequenceMessageAlign center
+
+actor User
+participant "harutal-app\n(GUI)" as GUI
+participant "SessionActor\n(harutal-agent)" as Actor
+participant "SessionStore\n(harutal-store)" as Store
+participant "LlmClient\n(harutal-llm)" as LLM
+participant "MontyWorker\n(harutal-runtime)" as Monty
+participant "ToolPipeline\n(Policy + Tools)" as Tools
+
+User -> GUI : Send message (+ optional PNG/JPEG/WebP)
+GUI -> Actor : SessionCommand::SendMessage(text, images)
+Actor -> Store : validate images + put_blob(sha256) [atomic]
+Actor -> Store : append [TurnStart, UserMessage] (+ InstructionsSnapshot on first turn)
+
+loop Steps until final text, Stop, limit, or error
+  Actor -> Store : derive_model_history() + compute current tokens & tier
+  note right of Actor
+    Stateless: append active reminder at tail if due.
+    Stateful Responses: send reminder ONLY on tier
+    transition or first request of a new chain.
+    If chain_reset_needed -> append ResponseChainReset
+    and send full projected history (store: true).
+  end note
+
+  Actor -> Store : append [RequestHeader, RequestAttempt]
+  Actor -> LLM : stream(GenerateRequest, cancel_token)
+
+  loop SSE Stream
+    LLM --> Actor : TextDelta / ReasoningDelta (provisional)
+    Actor --> GUI : UiEvent::StreamDelta (UI only, not logged)
+  end
+
+  alt Completed response (response.completed / finish)
+    LLM --> Actor : Completed { finish_reason, response_id }
+    Actor -> Store : append_batch [AssistantMessage, ToolCall(run_code)...] [atomic]
+    opt Stateful Responses & response_id present
+      Actor -> Store : append ResponseChain(response_id)
+    end
+
+    alt Has outer run_code call(s) (executed serially in order)
+      Actor -> Store : append ProgramStart
+      Actor -> Monty : run(RunSpec, BindingHost, cancel_token)
+
+      loop Nested await tools.<ns>.<name>(**kwargs)
+        Monty -> Tools : invoke(call_id, name, args)
+        Tools -> Store : append ToolCall(source=Program, parent_call_id)
+        Tools -> Tools : evaluate Policy(mode, workspace, exact session grants)
+
+        opt PolicyDecision::Ask (e.g. shell.exec or outside workspace)
+          Tools -> Store : append ApprovalRequested
+          Tools -> Monty : pause program deadline clock
+          Tools --> GUI : UiEvent::ApprovalRequired(card)
+          User -> GUI : Allow once / Allow for session (exact args) / Deny
+          GUI -> Actor : SessionCommand::DecideApproval
+          Tools -> Store : append ApprovalDecided
+          Tools -> Monty : resume program deadline clock
+        end
+
+        opt Tool is context.compact
+          Tools -> Tools : validate ranges/summaries/shrink/NOOP/protected
+          Tools -> Store : append [CompactionStart, Prune/Summary..., CompactionEnd(Ok)]
+          opt Committed compaction replaced first compactable unit (b1)
+            Tools -> Tools : re-read AGENTS.md from disk (outside shrink check)
+            opt sha256 changed
+              Tools -> Store : append InstructionsSnapshot(new)
+            end
+          end
+          Tools -> Actor : mark stateful chain reset + recompute tokens
+        end
+
+        Tools -> Store : append ToolResult(source=Program)
+        Tools --> Monty : JSON value or typed ToolError
+      end
+
+      Monty --> Actor : RunOutcome (Success | Failure)
+      Actor -> Store : append [ProgramEnd, ToolResult(source=Model)]
+      Actor -> Store : append BlockCompleted(bN)  // ALWAYS before after-step check
+      Actor -> Actor : evaluate after-step tier / enforcement / complete compaction
+    else Final-text block (no run_code call)
+      Actor -> Store : append BlockCompleted(bN)
+      Actor -> Store : append TurnEnd(Complete)
+      note right of Actor
+        Final-text answer ends turn cleanly
+        with no inline footer and no forced
+        compaction request.
+      end note
+    end
+
+  else User clicks Stop at ANY active wait
+    User -> GUI : Click Stop / Escape
+    GUI -> Actor : SessionCommand::Stop
+    Actor -> LLM : cancel_token.cancel() (abort stream / retry backoff)
+    Actor -> Monty : kill worker process tree + shell process group
+    Actor -> Tools : cancel pending approval (ApprovalDecided: Cancelled)
+
+    alt AssistantMessage or outer ToolCall already committed
+      Actor -> Store : append ToolResult(CANCELLED) for unfinished outer calls
+      Actor -> Store : append BlockCompleted(bN)
+    else Stopped mid-stream before commit
+      note right of Actor : Discard partial stream; no message or block appended
+    end
+
+    opt Worker held prior program state
+      Actor -> Store : append RuntimeReset(Stop)
+    end
+    Actor -> Store : append TurnEnd(Cancelled)
+    note right of Actor : Never auto-retries; stateful chain tip does NOT advance
+  end
+end
+@enduml

@@ -1,0 +1,147 @@
+@startuml store-projection-and-compaction
+title harutal-store & harutal-llm — Persistence, Crash Recovery, Projection, and Wire Mapping (v1)
+
+top to bottom direction
+skinparam shadowing false
+skinparam roundCorner 6
+skinparam defaultFontName "SansSerif"
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+
+package "harutal-store::fs (Append-Only Persistence)" #F0FFF4 {
+  class SessionDir {
+    +root: PathBuf
+    +events_path(): PathBuf    // events.jsonl
+    +lock_path(): PathBuf      // session.lock
+    +blobs_dir(): PathBuf      // blobs/<sha256>
+  }
+
+  class SessionLock {
+    -pid: u32
+    -host: String
+    +acquire_writer(dir): Result<SessionLock>
+    +is_locked(dir): bool
+  }
+
+  class BlobStore {
+    +put_atomic(bytes: &[u8]): Result<String>   // temp + fsync + rename
+    +get_verified(sha256: &str): Result<Vec<u8>>
+  }
+
+  class JsonlLog {
+    +read_valid_prefix(): Result<LogPrefix>
+    +append_batch(envelopes: &[EventEnvelope]): Result<()>  // single write + flush
+  }
+}
+
+package "harutal-store::recovery (Writer-Only Idempotent Repair)" #FFF5F5 {
+  class RecoveryScanner {
+    +scan(prefix: &LogPrefix): RecoveryPlan
+  }
+
+  class RecoveryPlan {
+    +unmatched_outer_calls: Vec<CallId>         // -> ToolResult(INTERRUPTED)
+    +steps_missing_block: Vec<StepId>           // -> BlockCompleted
+    +unclosed_compactions: Vec<CompactionId>    // -> CompactionEnd(Failed)
+    +unclosed_turn: Option<TurnId>              // -> TurnEnd(Interrupted)
+    +needs_app_restart_reset: bool              // -> RuntimeReset(AppRestart)
+    +to_append_events(): Vec<SessionEvent>
+  }
+  note bottom of RecoveryPlan
+    Appended ONCE by SessionWriter on open;
+    ReadOnlyViewer inspects without writing.
+    Nested source="program" calls are never
+    given synthetic INTERRUPTED results.
+    Crash-recovered blocks drop ProviderItems.
+  end note
+}
+
+package "harutal-store::projection (Deterministic Replay)" #EBF8FF {
+  class ProjectionEngine {
+    +derive_model_history(events: &[EventEnvelope], active_turn: Option<TurnId>): ProjectedHistory
+    +derive_ui_state(events: &[EventEnvelope]): UiProjection
+  }
+
+  class CommittedTxSet {
+    +ok_compactions: HashSet<CompactionId>
+    +from_events(events: &[EventEnvelope]): Self
+  }
+
+  class ActiveCompactionMap {
+    +active_summaries: BTreeMap<Seq, ActiveSummary>   // keyed by anchor_seq
+    +shadowed_seqs: HashSet<Seq>                     // blocks, subsumed summaries, folded user/reset
+    +pruned_payloads: HashMap<Seq, Vec<ContentBlock>>
+    +apply_chronological(events: &[EventEnvelope], ok: &CommittedTxSet): Self
+  }
+  note right of ActiveCompactionMap
+    Processes committed CompactionSummary events
+    in chronological event.seq order:
+    any earlier summary whose event.seq or
+    anchor_seq is in a newer summary's
+    shadowed_seqs is superseded cleanly
+    (even when both share anchor_seq).
+  end note
+
+  class ProjectedHistory {
+    +system_prompt: Option<String>                   // newest system/message
+    +instructions_snapshot: Option<InstructionsData> // newest instructions/snapshot
+    +items: Vec<HistoryItem>
+    +compactable_units: Vec<CompactableUnit>         // partition of b1..bK
+    +live_blocks: Vec<LiveBlockInfo>
+    +live_summaries: Vec<LiveSummaryInfo>
+    +protected_user_seq: Option<Seq>
+    +chain_tip: Option<ChainTip>
+    +chain_reset_needed: Option<ChainResetReason>
+    +current_estimated_tokens: u32
+  }
+}
+
+package "harutal-agent::compaction (Validation & Execution)" #FFFBEB {
+  class CompactionValidator {
+    +validate_model_compact(history: &ProjectedHistory, req: &CompactRequest): Result<ValidatedBatch, ToolError>
+    +plan_complete_compaction(history: &ProjectedHistory, trigger: CompactionTrigger, policy: &CompactionPolicy): Result<CompletePlan, ToolError>
+  }
+  note bottom of CompactionValidator
+    Model validation (before CompactionStart):
+    - reject unknown/uncompleted/reversed/empty/overlapping ranges
+    - allow separated non-overlapping ranges
+    - reject partial summary overlap (hint start/after)
+    - reject NOOP_COMPACTION & protected boundary crossings
+    - head absorption iff remove_block selects first compactable unit (from=="b1")
+      (never silently swallows unselected live summaries)
+    - shrink check uses current projected tokens <= max_summary_tokens (32k)
+    Post-commit: if b1 unit replaced, re-read AGENTS.md -> instructions/snapshot
+  end note
+}
+
+package "harutal-llm::wire_mapper (Native Wire Projection)" #FFFAF0 {
+  class WireMapper {
+    +to_chat_messages(req: &GenerateRequest, blobs: &BlobStore): Result<Vec<ChatMessage>, ProviderError>
+    +to_responses_input(req: &GenerateRequest, blobs: &BlobStore): Result<Vec<ResponsesInputItem>, ProviderError>
+  }
+  note bottom of WireMapper
+    1. Only native roles (system/user/assistant/tool); never custom roles.
+    2. Order: 64 KiB head+tail truncation -> frozen [block bN] footer
+       (last outer call only) -> <harutal-runtime> suffix.
+    3. Coalesce adjacent user-role items (<project-instructions>,
+       <compacted-summary>, user/message, standalone <harutal-runtime>)
+       in order while preserving ordered multimodal image parts.
+    4. Reconstruct function_call wire items from committed tool/call events;
+       replay ProviderItems only if origin matches & block untouched.
+    5. Always send parallel_tool_calls: false.
+  end note
+}
+
+SessionDir *-- SessionLock
+SessionDir *-- BlobStore
+SessionDir *-- JsonlLog
+JsonlLog ..> RecoveryScanner : LogPrefix
+RecoveryScanner --> RecoveryPlan
+JsonlLog ..> ProjectionEngine : EventEnvelope[]
+ProjectionEngine --> CommittedTxSet
+ProjectionEngine --> ActiveCompactionMap
+ProjectionEngine --> ProjectedHistory
+CompactionValidator ..> ProjectedHistory
+WireMapper ..> ProjectedHistory
+WireMapper ..> BlobStore
+@enduml

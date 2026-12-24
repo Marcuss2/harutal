@@ -1,0 +1,252 @@
+@startuml core-types-and-events
+title harutal-core — IDs, Content Blocks, Provider Items, Events, and Errors (v1)
+
+top to bottom direction
+skinparam shadowing false
+skinparam roundCorner 6
+skinparam defaultFontName "SansSerif"
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+
+package "Strongly-Typed IDs (harutal_core::ids)" #FFFBEB {
+  class SessionId <<newtype>> {
+    +0: Uuid  // UUIDv7 (time-sortable)
+  }
+  class Seq <<newtype>> {
+    +0: u64   // 1-based, monotonic, gap-free
+  }
+  class BlockId <<newtype>> {
+    +0: u64   // formatted "b1", "b2", ...
+    +parse(s: &str): Result<BlockId, CoreError>
+    +number(): u64
+  }
+  class BlockRange <<value>> {
+    +from: BlockId
+    +to: BlockId
+    +new(from, to): Result<BlockRange, CoreError>
+    +contains(id: BlockId): bool
+    +contains_range(other: &BlockRange): bool
+    +intersects(other: &BlockRange): bool
+  }
+  class "TurnId / StepId / RequestId /\nCallId / ApprovalId / CompactionId / ChainId" as OtherIds <<newtype>> {
+    +0: String
+  }
+}
+
+package "Content & Provider Items (harutal_core::content)" #EBF8FF {
+  enum ContentBlock <<tagged union>> {
+    Text { text: String }
+    Reasoning { text: String }
+    Image(ImageRef)
+    ToolCall { id: CallId, name: String, arguments: JsonValue }
+    ToolResult { call_id: CallId, name: String, content: Vec<ContentBlock> }
+    Summary { text: String }
+  }
+
+  class ImageRef <<value>> {
+    +sha256: String
+    +media_type: ImageMediaType
+    +bytes: u64
+    +width: u32
+    +height: u32
+    +name: Option<String>  // untrusted display only
+  }
+
+  enum ImageMediaType {
+    Png   // image/png
+    Jpeg  // image/jpeg
+    Webp  // image/webp
+  }
+
+  class OriginIdentity <<value>> {
+    +provider: String
+    +base_url: String
+    +model: String
+    +api: ApiProtocol
+    +prompt_sha256: String
+    +sdk_sha256: String
+  }
+
+  class ProviderItem <<value>> {
+    +origin: OriginIdentity
+    +item: JsonValue  // opaque non-tool-call item (reasoning/encrypted/phase)
+  }
+  note bottom of ProviderItem
+    Anchored to containing BlockId.
+    Wire function_call items are reconstructed
+    from committed tool/call events, never
+    duplicated here (ADR 0025/0028).
+    Dropped on altered/removed/crash-recovered
+    blocks or origin mismatch.
+  end note
+}
+
+package "Append-Only Event Log (harutal_core::events)" #F0FFF4 {
+  class SessionHeader <<record>> {
+    +kind: "header"
+    +format: u32  // 1
+    +session_id: SessionId
+    +created_at: DateTime<Utc>
+    +workspace: PathBuf
+    +app_version: String
+  }
+
+  class EventEnvelope <<record>> {
+    +kind: "event"
+    +seq: Seq
+    +ts: DateTime<Utc>
+    +event: SessionEvent
+  }
+
+  enum SessionEvent <<tagged union>> {
+    ' Session, turns, messages
+    SystemMessage { content, sha256 }
+    InstructionsSnapshot { sha256, files, content }
+    TurnStart { turn_id }
+    TurnEnd { turn_id, reason: TurnEndReason }
+    UserMessage { turn_id, content }
+    AssistantMessage { turn_id, step_id, content, provider_items, finish_reason }
+    --
+    ' Requests, usage, stateful chains
+    RequestHeader { request_id, turn_id, step_id, provider, model, api, response_state, previous_response_id, reasoning, prompt_sha256, sdk_sha256, estimated_input_tokens }
+    RequestAttempt { request_id, attempt, max_attempts, provider, model, api, reasoning }
+    RequestRetry { request_id, attempt, max_attempts, delay_ms, error }
+    RequestFailed { request_id, turn_id, step_id, attempts, error }
+    Usage { request_id, attempt, input_tokens, output_tokens, reasoning_tokens, cached_input_tokens }
+    ResponseChain { chain_id, response_id, provider, model, api, request_id }
+    ResponseChainReset { reason: ChainResetReason, previous_response_id }
+    --
+    ' Programs, tools, approvals, blocks
+    ToolCall { call_id, turn_id, step_id, name, args, parent_call_id, source: ToolSource }
+    ToolResult { call_id, name, content, value, is_error, error_code, duration_ms }
+    ProgramStart { call_id, code, timeout_ms }
+    ProgramOutput { call_id, stream: OutputStream, text }
+    ProgramEnd { call_id, outcome: ProgramOutcome, duration_ms, value, error }
+    RuntimeReset { reason: ResetReason }
+    BlockCompleted { block_id, first_seq, last_seq, tokens, tool_results, tools, preview }
+    ApprovalRequested { approval_id, call_id, tool, args, reason }
+    ApprovalDecided { approval_id, decision, decided_by }
+    --
+    ' Compaction
+    CompactionReminder { tier, message, estimated_tokens, effective_input_tokens, images, compactable, summaries }
+    CompactionStart { compaction_id, trigger: CompactionTrigger }
+    CompactionPrune { compaction_id, block_id, target_seq, replacement, reason: PruneReason }
+    CompactionSummary { compaction_id, block_range, anchor_seq, shadowed_seqs, content, tokens, tokens_freed, model }
+    CompactionViolation { step_id, reason: ViolationReason }
+    CompactionEnd { compaction_id, status: CompactionStatus, error }
+    --
+    ' Diagnostics & forward compatibility
+    Error { code, message, details }
+    Warning { code, message }
+    Unknown { event_type: String, data: JsonValue }
+  }
+
+  enum TurnEndReason {
+    Complete
+    Cancelled
+    Limit
+    Error
+    Interrupted
+  }
+
+  enum ToolSource {
+    Model    // outer run_code call
+    Program  // nested SDK host call
+  }
+
+  enum ResetReason {
+    Stop
+    Timeout
+    OutputLimit
+    ToolCallLimit
+    WorkerExit
+    IdleEviction
+    ToolSetChange
+    AppRestart
+  }
+
+  enum CompactionTrigger {
+    ModelBlocks
+    Threshold
+    Overflow
+    ManualComplete
+  }
+
+  enum PruneReason {
+    ToolResultsDropped
+    ImagesDropped
+  }
+
+  enum CompactionStatus {
+    Ok
+    Failed
+    Cancelled
+  }
+
+  enum ChainResetReason {
+    Compaction
+    HistoryEdit
+    Model
+    Provider
+    Protocol
+    Prompt
+    Tools
+    ResponseState
+    Manual
+    ChainExpired
+    Restart
+  }
+}
+
+package "Canonical Errors (harutal_core::error)" #FFF5F5 {
+  class ToolError <<error>> {
+    +code: ToolErrorCode
+    +message: String
+    +details: Option<JsonValue>
+  }
+
+  enum ToolErrorCode {
+    NoopCompaction
+    UnknownBlock
+    InvalidRange
+    PartialSummaryOverlap
+    ProtectedBoundary
+    SummaryNotSmaller
+    SummaryTooLarge
+    NotText
+    PermissionDenied
+    ApprovalDenied
+    PathEscape
+    ToolCallLimit
+    CapabilityUnsupported
+    Cancelled
+    Interrupted
+    ImageUnsupportedFormat
+    ImageTooLarge
+    ImageTooMany
+    ImageMessageTooLarge
+    ImageInvalid
+    ImageMissing
+    Validation
+    Io
+  }
+}
+
+BlockRange *-- "2" BlockId
+ContentBlock *-- "0..1" ImageRef
+ImageRef --> ImageMediaType
+ProviderItem *-- OriginIdentity
+EventEnvelope *-- Seq
+EventEnvelope *-- SessionEvent
+SessionEvent ..> ContentBlock
+SessionEvent ..> ProviderItem
+SessionEvent ..> BlockRange
+SessionEvent ..> TurnEndReason
+SessionEvent ..> ToolSource
+SessionEvent ..> ResetReason
+SessionEvent ..> CompactionTrigger
+SessionEvent ..> PruneReason
+SessionEvent ..> CompactionStatus
+SessionEvent ..> ChainResetReason
+ToolError --> ToolErrorCode
+@enduml

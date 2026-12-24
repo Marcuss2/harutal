@@ -172,5 +172,6 @@ These components/specs remain in the repository as target architecture and are n
 - [ADR 0017](adr/0017-v1-bootstrap-scope.md) — v1 scope
 - [Roadmap](roadmap.md) — v1 milestones
 - [Design specs](design/README.md)
+- [PlantUML architecture & core diagrams](design/diagrams/README.md) — module, class, sequence, and state-machine diagrams
 - [Glossary](glossary.md) — canonical terminology
 - [Agent handbook](agent-handbook.md)

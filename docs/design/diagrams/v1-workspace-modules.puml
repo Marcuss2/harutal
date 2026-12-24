@@ -1,0 +1,88 @@
+@startuml v1-workspace-modules
+title Harutal v1 — Workspace Crates, Internal Modules, and Milestone Map
+
+top to bottom direction
+skinparam shadowing false
+skinparam roundCorner 8
+skinparam defaultFontName "SansSerif"
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+
+skinparam package {
+  BorderColor #4A5568
+  FontStyle bold
+}
+
+package "Layer 3 — Desktop GUI (M5)" as L3 #FFFFFF {
+  package "harutal-app  [M5]" as app #EDF2F7 {
+    component "window / layout\ntimeline & cards\ncomposer (text + images)\napproval_card\ncontext_meter & popover\nsettings_form (schema-driven)\nview_model & command_dispatch" as app_mods
+  }
+  node "egui / eframe 0.38.x\n(Linux X11 / Wayland)" as ext_gui #F7FAFC
+  app_mods .right.> ext_gui
+}
+
+package "Layer 2 — Orchestration & Built-In Tools (M3 / M4)" as L2 #FFFFFF {
+  package "harutal-agent  [M3 / M4]" as agent #EBF8FF {
+    component "session_actor\nagent_loop & step_lifecycle\ncompaction_engine (SelfCompact + Complete)\npolicy & exact_session_grants\ntool_pipeline & image_validator / redactor\nbuiltin_tools (fs.*, shell.exec, context.*)" as ag_mods
+  }
+  node "/bin/bash ~--noprofile ~--norc\n(minimal env, process group)" as ext_sh #F7FAFC
+  ag_mods .right.> ext_sh
+}
+
+package "Layer 1 — Infrastructure & Protocol Crates (M1 / M2 / M3)" as L1 #FFFFFF {
+  package "harutal-config  [M1]" as cfg #F0FFF4 {
+    component "xdg_roots\nschema & provenance\ntoml_store (toml_edit)\ncredentials (keychain + 0600 + env)\nagents_md_loader" as cfg_mods
+  }
+  package "harutal-store  [M1]" as store #F0FFF4 {
+    component "jsonl_log & framing\nsession_lock\nblob_store (blobs/sha256)\ncrash_recovery\nprojection (model + ui)" as st_mods
+  }
+  package "harutal-llm  [M2]" as llm #FFFAF0 {
+    component "http_client (reqwest + rustls)\nsse_decoder\nwire_mapper (native roles + coalescing)\nchat_completions & responses\nretry_policy & discovery" as llm_mods
+  }
+  package "harutal-runtime  [M3]" as rt #FAF5FF {
+    component "sdk_generator (Python kwargs)\nmonty_worker_mgr (monty-pool)\nbinding_protocol (suspend/resume)\nlimits & cancellation" as rt_mods
+  }
+
+  database "XDG Filesystem\nconfig.toml · credentials.toml\nevents.jsonl · blobs/ · models.json" as ext_fs #F7FAFC
+  node "OS Keychain\n(Linux Secret Service)" as ext_kc #F7FAFC
+  cloud "OpenAI-Compatible API\n/v1/responses · /v1/chat/completions\n/v1/models" as ext_api #F7FAFC
+  node "Monty Worker\n(child process, no host OS access)" as ext_monty #F7FAFC
+
+  cfg_mods .down.> ext_fs
+  cfg_mods .down.> ext_kc
+  st_mods .down.> ext_fs
+  llm_mods .down.> ext_api
+  rt_mods .down.> ext_monty
+}
+
+package "Layer 0 — Domain Core (M1 — Zero Internal Deps)" as L0 #FFFFFF {
+  package "harutal-core  [M1]" as core #FFFBEB {
+    component "ids (UUIDv7, Seq, BlockId, BlockRange)   ·   events & content_blocks\nprovider_items & origin   ·   tools & permissions\nllm_types & capabilities   ·   compaction_types & budget   ·   errors & traits" as core_mods
+  }
+  package "Post-v1 Scaffolds (Excluded from v1 Build — ADR 0017)" as postv1 #F5F5F5 {
+    component "harutal-mcp · harutal-skills · harutal-memory (Turso+FTS) · harutal-web" as postv1_mods #E2E8F0
+  }
+}
+
+' Strictly acyclic crate dependencies
+app -down-> agent
+app -down-> cfg
+app -down-> store
+app -down-> core
+
+agent -down-> cfg
+agent -down-> store
+agent -down-> llm
+agent -down-> rt
+agent -down-> core
+
+cfg -down-> core
+store -down-> core
+llm -down-> core
+rt -down-> core
+
+legend bottom
+  Dependency rule (strictly acyclic):  harutal-core  ←  {config, store, llm, runtime}  ←  harutal-agent  ←  harutal-app
+  Milestones:  M1 (core, store, config)  ·  M2 (llm)  ·  M3 (runtime + tools/policy)  ·  M4 (agent loop + SelfCompact)  ·  M5 (GUI)  ·  M6 (dogfood & hardening)
+endlegend
+@enduml
