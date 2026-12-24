@@ -15,10 +15,10 @@ package "Validated IDs & Value Newtypes (harutal_core::ids)" #FFFBEB {
     +to_hex(): String
   }
   class Seq <<Copy newtype>> {
-    +0: NonZeroU64   // >= 1, monotonic, gap-free
+    +0: u64   // monotonic, gap-free (0 is valid)
   }
   class BlockId <<Copy newtype>> {
-    +0: NonZeroU64   // "b1", "b2", ... (b0 unrepresentable)
+    +0: u64   // "b0", "b1", "b2", ... (0 is valid)
     +parse(s: &str): Result<Self, CoreError>
   }
   class BlockRange <<Copy value>> {

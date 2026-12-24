@@ -9,7 +9,7 @@ Canonical definitions for terms used across Harutal ADRs, v1 design specs, and c
 | Term | Definition |
 |---|---|
 | **Session** | A single append-only conversation stored under `$XDG_DATA_HOME/harutal/sessions/<session-id>/` containing `events.jsonl`, `session.lock`, and content-addressed image `blobs/<sha256>`. The session log is the sole authority for model history and GUI state. |
-| **Event (`seq`)** | One immutable, UTC-timestamped JSONL record in `events.jsonl` with a per-session gap-free monotonic integer `seq` starting at `1`. History is never mutated in place; compaction and corrections append new events that shadow or replace earlier ones. |
+| **Event (`seq`)** | One immutable, UTC-timestamped JSONL record in `events.jsonl` with a per-session gap-free monotonic `u64` `seq` (`seq = 0` is valid). History is never mutated in place; compaction and corrections append new events that shadow or replace earlier ones. |
 | **Turn** | One user-initiated interaction bounded by `turn/start` + `user/message` and `turn/end` (`complete`, `cancelled`, `limit`, `error`, or `interrupted`). Only one turn runs at a time per session. |
 | **Step** | One model request/response cycle inside a turn, including the completed `assistant/message`, all outer `run_code` calls/results from that response, and all nested host tool calls executed inside them. A turn consists of one or more steps. |
 | **Active turn / Idle** | A session is **active** while a turn is open (between `turn/start` and `turn/end`), and **idle** otherwise. |

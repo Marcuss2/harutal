@@ -39,7 +39,7 @@ Disjoint file paths prevent git merge conflicts, not semantic drift or double-im
 ## Hard vs. Provisional Contracts
 
 - **Hard contracts (frozen from M1 — never drift without an ADR):**
-  - Event envelope (`seq` 1-based gap-free, UTC `ts`, `type`, `data`) & append-only log authority
+  - Event envelope (`seq: u64` gap-free, `seq = 0` valid, UTC `ts`, `type`, `data`) & append-only log authority
   - Strongly-typed IDs (`SessionId` UUIDv7, `Seq`, `BlockId`, `BlockRange`), `session.lock`, atomic content-addressed `blobs/<sha256>`
   - Secret-free config/logs/events, `0600`-at-open credential fallback + latest-write-wins, path containment, exact-call session grants
   - Protected-event boundaries (system prompt, in-flight step, protected current user message), `from == "b1"` head absorption, Stop settlement, ok-only compaction transaction commit

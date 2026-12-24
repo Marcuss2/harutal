@@ -44,7 +44,7 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 }
 ```
 
-- `seq` is a per-session monotonic integer starting at 1; gaps are invalid.
+- `seq` is a per-session monotonic `u64` (`seq = 0` is valid); gaps are invalid.
 - `ts` is UTC RFC 3339 with milliseconds.
 - Unknown event types and unknown fields are preserved and skipped by projections that do not understand them.
 
@@ -54,7 +54,7 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 
 ## Event types
 
-Data fields are illustrative but names are stable once implemented. Event payloads use narrow domain types rather than one catch-all content enum: `user/message` uses `Vec<UserContentPart>` (`text` or `image`), `assistant/message` uses `Vec<AssistantPart>` (`text` or `reasoning`), and single-text events (`system/message`, `instructions/snapshot`, `compaction/summary`) carry plain `text: String`. Cryptographic hashes are `Sha256Digest([u8; 32])` (serialized as 64 lowercase hex chars), `seq` and `block_id` are `NonZeroU64`, host-generated IDs (`turn_id`, `step_id`, `request_id`, `approval_id`, `compaction_id`, `chain_id`) are UUIDv7 newtypes, provider IDs (`call_id`, `response_id`) are non-empty string newtypes, and durations (`duration_ms`, `timeout_ms`, `delay_ms`) are `std::time::Duration` serialized as integer milliseconds.
+Data fields are illustrative but names are stable once implemented. Event payloads use narrow domain types rather than one catch-all content enum: `user/message` uses `Vec<UserContentPart>` (`text` or `image`), `assistant/message` uses `Vec<AssistantPart>` (`text` or `reasoning`), and single-text events (`system/message`, `instructions/snapshot`, `compaction/summary`) carry plain `text: String`. Cryptographic hashes are `Sha256Digest([u8; 32])` (serialized as 64 lowercase hex chars), `seq` and `block_id` are `u64` (`seq = 0` and `b0` are valid), host-generated IDs (`turn_id`, `step_id`, `request_id`, `approval_id`, `compaction_id`, `chain_id`) are UUIDv7 newtypes, provider IDs (`call_id`, `response_id`) are non-empty string newtypes, and durations (`duration_ms`, `timeout_ms`, `delay_ms`) are `std::time::Duration` serialized as integer milliseconds.
 
 ### Session, turns, messages
 
@@ -89,7 +89,7 @@ Data fields are illustrative but names are stable once implemented. Event payloa
 | `program/output` | `{ call_id: CallId, stream: OutputStream, text: String }` — coalesced chunks (`stdout` \| `stderr`) |
 | `program/end` | `{ call_id: CallId, outcome: ProgramOutcome, duration_ms: Duration }` — `ProgramOutcome` carries its variant payload directly (`Ok { value }`, `Error { message }`, `Timeout`, `Abort`, `OutputLimit`, `WorkerExit { exit_code? }`) |
 | `runtime/reset` | `{ reason: ResetReason }` (`stop` \| `timeout` \| `output_limit` \| `tool_call_limit` \| `worker_exit` \| `idle_eviction` \| `tool_set_change` \| `app_restart`) — log-only; one event per lost worker state; projection injects a host runtime notice at its position unless a summary span shadows it |
-| `block/completed` | `{ block_id: BlockId, first_seq: Seq, last_seq: Seq, tokens: u32, tool_results: u32, tools: BTreeMap<ToolName, u32>, preview: String }` — one per completed top-level step, including steps settled after committed content by Stop or crash recovery; ids are sequential `b1`, `b2`, ... (`NonZeroU64`); `tokens` is a frozen approximate count for the footer only and `preview` is a bounded one-line summary |
+| `block/completed` | `{ block_id: BlockId, first_seq: Seq, last_seq: Seq, tokens: u32, tool_results: u32, tools: BTreeMap<ToolName, u32>, preview: String }` — one per completed top-level step, including steps settled after committed content by Stop or crash recovery; ids are sequential `bN` (`u64`; `b0` is valid); `tokens` is a frozen approximate count for the footer only and `preview` is a bounded one-line summary |
 | `approval/requested` | `{ approval_id: ApprovalId, call_id: CallId, tool: ToolName, args: JsonValue, grant_key: SessionGrantKey, reason?: String }` |
 | `approval/decided` | `{ approval_id: ApprovalId, decision: ApprovalDecision, decided_by: ApprovalActor }` (`once` \| `session` \| `deny`; `user` \| `policy` \| `cancelled`) |
 
