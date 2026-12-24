@@ -24,6 +24,7 @@ Do not implement post-v1 features (MCP, skills, Agent Plugins/hooks, memory tool
 | If you are changing... | Read first |
 |---|---|
 | V1 scope or whether a feature belongs in v1 | [ADR 0017](docs/adr/0017-v1-bootstrap-scope.md), [roadmap.md](docs/roadmap.md) |
+| Milestone implementation plans & subagent waves | [docs/plans/README.md](docs/plans/README.md) |
 | Crate boundaries, event flow, dependency direction | [docs/architecture.md](docs/architecture.md) |
 | A decision that was already made | [docs/adr/README.md](docs/adr/README.md) and the relevant ADR |
 | A user-visible v1 behavior | [docs/design/README.md](docs/design/README.md); post-v1 specs are marked |

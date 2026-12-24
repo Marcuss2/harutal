@@ -1,6 +1,6 @@
 # Roadmap
 
-V1 is a single-agent Linux desktop coding harness with text and user-attached image input (see [ADR 0017](adr/0017-v1-bootstrap-scope.md) and [ADR 0018](adr/0018-v1-image-input.md)). Every v1 milestone ends with tests that pass on recorded fixtures or a fake provider; no test requires a live API key. The v1 scope is the only implementation work until all six milestones are complete.
+V1 is a single-agent Linux desktop coding harness with text and user-attached image input (see [ADR 0017](adr/0017-v1-bootstrap-scope.md) and [ADR 0018](adr/0018-v1-image-input.md)). Orchestrator-ready multi-agent implementation plans for Milestones 1–6 live in [docs/plans/README.md](plans/README.md). Every v1 milestone ends with tests that pass on recorded fixtures or a fake provider; no test requires a live API key. The v1 scope is the only implementation work until all six milestones are complete.
 
 ## Milestone 1 — Core, store, config, instructions
 
