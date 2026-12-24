@@ -13,10 +13,26 @@ package "Tools & Policy (harutal_core::tools / policy)" as P_TOOLS #EBF8FF {
     +name: String
     +display_name: String
     +description: String
-    +input_schema: JsonSchema
-    +output_schema: JsonSchema
+    +params: Vec<ParamSpec>
+    +returns: ValueType
     +annotations: ToolAnnotations
     +version: String
+  }
+
+  class ParamSpec <<value>> {
+    +name: String
+    +ty: ValueType
+    +required: bool
+    +description: String
+  }
+
+  enum ValueType <<ir>> {
+    Str | Int | Float | Bool | Any
+    Literal(Vec<String>)
+    List(Box<ValueType>)
+    Dict(Box<ValueType>)
+    Object { name, fields: Vec<FieldSpec> }
+    Union(Vec<ValueType>)
   }
 
   class ToolAnnotations <<value>> {
@@ -50,6 +66,9 @@ package "Tools & Policy (harutal_core::tools / policy)" as P_TOOLS #EBF8FF {
   }
 
   ToolDescriptor *-- ToolAnnotations
+  ToolDescriptor *-- "*" ParamSpec
+  ToolDescriptor *-- ValueType
+  ParamSpec *-- ValueType
 }
 
 package "Compaction Budget & Units (harutal_core::compaction)" as P_COMP #F0FFF4 {

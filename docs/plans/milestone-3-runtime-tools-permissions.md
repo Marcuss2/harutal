@@ -28,9 +28,9 @@
 ### Subagent M3-W1A: `harutal-runtime` Deterministic Python SDK Generator
 - **Write scope:** `crates/harutal-runtime/src/sdk.rs`
 - **Implement:**
-  - Deterministic generator from `&[ToolDescriptor]` → Python stub declarations + runtime `tools.<ns>.<name>` binding definitions.
-  - Strict keyword-only signatures (`async def read(*, path: str, offset: int | None = None, limit: int | None = None) -> FsReadResult: ...`), `TypedDict` result shapes, required vs optional (`= None`) properties, identifier-safety fallback (`tools["ns"]["name"]`).
-  - Argument validator rejecting unknown kwargs, missing required kwargs, or positional/single-dict calls with typed `ToolError(Validation)` before invoking the host tool.
+  - Deterministic generator directly from `&[ToolDescriptor]`'s typed `ParamSpec`/`ValueType` IR → Python 3.12+ stub declarations (`TypedDict`, `Literal`, `list`, `dict`, unions) + runtime `tools.<ns>.<name>` binding definitions.
+  - Strict keyword-only signatures (`async def read(*, path: str, offset: int | None = None, limit: int | None = None) -> FsReadResult: ...`), required vs optional (`| None = None`) parameters, identifier-safety fallback (`tools["ns"]["name"]`).
+  - Pure-Rust `ValueType` argument validator (zero external `jsonschema` crate) rejecting unknown kwargs, missing required kwargs, mistyped values, or positional/single-dict calls with typed `ToolError(Validation)` before invoking the host tool.
   - Deterministic SHA-256 `sdk_sha256` digest.
 - **Tests:** Snapshot tests of generated SDK for the full v1 tool set (10 tools), deterministic ordering/digest, positional/dict/unknown-kwarg rejection tests.
 

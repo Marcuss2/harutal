@@ -4,17 +4,44 @@ Code mode is Harutal's only tool-execution mode. The model does not receive nati
 
 ## Tool descriptor
 
-Every v1 host tool is described in `harutal-core`:
+Every v1 host tool is described in `harutal-core` using a small typed Python-friendly schema IR (not raw JSON Schema — post-v1 MCP translates incoming JSON Schema into this IR at the `harutal-mcp` boundary, while `run_code`'s own single OpenAI wire schema stays a tiny constant in `harutal-llm`):
 
 ```rust
 pub struct ToolDescriptor {
     pub name: String,              // canonical, e.g. "fs.read"
     pub display_name: String,
     pub description: String,
-    pub input_schema: JsonSchema,
-    pub output_schema: JsonSchema,
+    pub params: Vec<ParamSpec>,    // keyword-only Python parameters
+    pub returns: ValueType,        // TypedDict / primitive / list / union
     pub annotations: ToolAnnotations,
     pub version: String,
+}
+
+pub struct ParamSpec {
+    pub name: String,
+    pub ty: ValueType,
+    pub required: bool,
+    pub description: String,
+}
+
+pub struct FieldSpec {
+    pub name: String,
+    pub ty: ValueType,
+    pub required: bool,
+    pub description: String,
+}
+
+pub enum ValueType {
+    Str,
+    Int,
+    Float,
+    Bool,
+    Any,
+    Literal(Vec<String>),                           // -> Literal["file", "dir", "symlink"]
+    List(Box<ValueType>),                           // -> list[T]
+    Dict(Box<ValueType>),                           // -> dict[str, T]
+    Object { name: String, fields: Vec<FieldSpec> },// -> TypedDict
+    Union(Vec<ValueType>),                          // -> A | B
 }
 
 pub struct ToolAnnotations {
@@ -71,7 +98,7 @@ result = await tools.fs.read(path="src/lib.rs", limit=200)
 ```
 
 - Canonical names use `namespace.name`; bindings use `tools.<namespace>.<name>` when both are safe Python identifiers, otherwise subscript form `tools["ns"]["name"]`. V1 built-ins are all safe identifiers.
-- Required schema properties are required keyword-only parameters; optional properties have defaults (`None` meaning omitted). Unknown, missing, or positional dict arguments fail validation with a typed `ToolError` before the tool runs.
+- Required `ParamSpec` entries (`required: true`) become required keyword-only parameters; optional entries (`required: false`) get `| None = None` defaults (`None` meaning omitted). Unknown, missing, mistyped, or positional dict arguments fail pure-Rust `ValueType` validation with a typed `ToolError` before the tool runs (no external JSON-Schema validator crate required).
 - The SDK is deterministic for a given tool set; its digest is recorded in `request/header`. The SDK is the model's source of truth for names, arguments, required fields, and result shapes.
 - A successful call resolves to the JSON value matching the output schema. A failed call throws a typed `ToolError(code, message, details)`; the program may catch normal tool errors. Permission denials (`PERMISSION_DENIED`, `APPROVAL_DENIED`) never executed the tool and remain logged. Exceeding the tool-call budget raises `TOOL_CALL_LIMIT` and cannot be caught.
 
