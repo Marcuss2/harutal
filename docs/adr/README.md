@@ -2,7 +2,7 @@
 
 One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR-NNNN`. A changed decision gets a new ADR; old records normally stay for history, except a record intentionally removed to satisfy a product constraint (noted below).
 
-**[ADR 0017](0017-v1-bootstrap-scope.md) controls v1 scope, amended by [ADR 0018](0018-v1-image-input.md), [ADR 0020](0020-code-mode-runtime-refinements.md), [ADR 0021](0021-credential-fallback.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](0026-stateful-responses.md), and [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md), and [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md).** Other records describe the full target architecture; the **V1 role** column shows whether a record is implemented in v1, only partly, or deferred. Post-v1 designs remain valid but must not leak into v1 milestones.
+**[ADR 0017](0017-v1-bootstrap-scope.md) controls v1 scope, amended by [ADR 0018](0018-v1-image-input.md), [ADR 0020](0020-code-mode-runtime-refinements.md), [ADR 0021](0021-credential-fallback.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](0026-stateful-responses.md), [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md), and [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md).** Other records describe the full target architecture; the **V1 role** column shows whether a record is implemented in v1, only partly, or deferred. Post-v1 designs remain valid but must not leak into v1 milestones.
 
 | ADR | Title | Status | V1 role |
 |---|---|---|---|

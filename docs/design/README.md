@@ -22,8 +22,9 @@ Concrete behavior and schemas. If a behavior is not specified here (or in an acc
 | [mcp.md](mcp.md) | MCP transports, lifecycle, tool projection, security, OAuth (deferred) |
 | [memory.md](memory.md) | Built-in memory tools: storage, scopes, native code-mode tool surface, injection, compaction, security |
 
-## Test instructions
+## Test instructions and glossary
 
 | Document | Covers |
 |---|---|
 | [compaction-behavioral-tests.md](compaction-behavioral-tests.md) | Behavioral mock-LLM-server scenarios and event-log assertions required for ADR 0028 compaction, recovery, wire-mapping, and text-tool fixes |
+| [glossary.md](../glossary.md) | Canonical definitions for session, block/summary, compaction, code-mode, LLM wire, and post-v1 terms |

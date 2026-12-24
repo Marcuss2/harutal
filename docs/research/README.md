@@ -1,6 +1,6 @@
 # Research index
 
-Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, pure-Rust SQLite alternatives, skill handling, Agent Plugins and hooks, web search providers, and media support: 2026-12-22; Git repositories and workspaces: 2026-12-23), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
+Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, pure-Rust SQLite alternatives, skill handling, Agent Plugins and hooks, web search providers, and media support: 2026-12-22; Git repositories and workspaces: 2026-12-23; session event-log format: 2026-12-24), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
 
 > **V1 scope note (2026-12-23):** Notes record the full-target research that informed the ADRs. [ADR 0017](../adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](../adr/0018-v1-image-input.md), cuts v1 to a single-agent Linux desktop coding harness with text and user-attached image input. MCP, skills, Agent Plugins/hooks, memory, audio/video and other non-image media, web search/fetch, named agents/RLM/teams, and OS sandboxing are post-v1; “in scope” wording in notes below refers to the full target unless it says v1.
 
@@ -22,6 +22,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [web-search-providers.md](web-search-providers.md) | Which host-side web search APIs/providers can Harutal use, and what should be configured by default? | [ADR 0016](../adr/0016-web-search-provider-trait.md): Exa first behind a `SearchProvider` trait; `fetch` required |
 | [media-support.md](media-support.md) | How much work is audio/video support, and what belongs in v1? | [ADR 0015](../adr/0015-audio-video-support.md): audio input/mic/Chat audio output/video frame sampling in target scope; deferred from v1; endpoints/hosted video/playback out. [ADR 0018](../adr/0018-v1-image-input.md): user-attached image input is in v1 |
 | [git-repositories-and-workspaces.md](git-repositories-and-workspaces.md) | How do harnesses model Git repositories, workspaces, sessions, and worktrees, and what should Harutal do post-v1? | Proposed post-v1 design (workspace/repository/checkout/session-cwd separation, host Git service, writer leases); stale-worktree space warnings, user-initiated cleanup, opt-in auto-reap (off by default); ADR pending discussion |
+| [session-log-format.md](session-log-format.md) | What append-only session event-log format is fast to parse in Rust while staying readable by external tools, and does compression help? | Decided 2026-12-24: keep `events.jsonl` for v1; revisit sidebar cache / text-blob spill / cold `.zst` only if it becomes a problem |
 
 ## Additional research points
 

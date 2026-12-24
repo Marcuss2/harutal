@@ -12,7 +12,7 @@ repeat
   endif
   :After-step estimate: E = max(0, W - O - B)\nW fallback 1,000,000; windows below 1M warn and recompute thresholds;
   if (Tokens >= complete_ratio (0.80) * E\nOR context-overflow error?) then (yes)
-    :Complete compaction (host fallback)\nsummarize prefix before retained tail (retain 0.20; keep newest block);\nfold prior summaries/user messages/resets; keep protected current prompt;\nfixed template; image placeholders only;
+    :Complete compaction (host fallback)\nsummarize prefix before retained tail (threshold: retain 0.20*E;\noverflow: cap to min(0.20*E, 0.20*current); manual Full: newest block only);\nfold prior summaries/user messages/resets; keep protected current prompt;\nfixed template; image placeholders only;
     :Validate + commit\ncompaction/start, summary per protected-free span, end\n(resets any stateful Responses chain);
     if (From context-overflow error?) then (yes)
       :Retry the failed request once;
@@ -43,7 +43,7 @@ repeat
         :Tail reminder (log-only audit event):\nstateless: active reminder at request tail when due;\nstateful Responses: only on tier transition (or new chain) once;\naggregate compactable index + image counts/bytes + coding rubric;
         :Model next program may call\ncontext.compact(ranges=[...], drop_images_before="bN" | "active");
         if (Model calls context.compact?) then (yes)
-          :Validate each range action:\nselects live blocks and whole live summaries; not protected/overlapping/empty;\nremove_block => required current-token-smaller inline summary;\npartial summary overlap or NOOP_COMPACTION rejected;\nfirst live block => absorb protected-free head prefix;\ndrop_images_before "bN" (removed completed block id ok) or "active";
+          :Validate each range action:\nselects live blocks and whole live summaries; not protected/overlapping/empty;\nremove_block => required current-token-smaller inline summary;\npartial summary overlap or NOOP_COMPACTION rejected;\nfirst compactable unit (from=="b1") => absorb leading non-compactable head prefix;\ndrop_images_before "bN" (removed completed block id ok) or "active";
           if (Valid?) then (yes)
             :Apply atomically:\ndrop_tool_results => placeholder per outer result (block/call/seq);\nremove_block => summary anchored at earliest shadowed seq;\ndrop_images_before => placeholders in older user messages;
             :Append compaction/start, prune/summary (block_range + tag), end ok;\nrecompute current tokens; reset reminder/enforcement/chain;\ndeliver step output in next request;
@@ -62,7 +62,7 @@ repeat while (Task still running?) is (yes) not (no)
 :Return final answer;
 stop
 legend right
-  Tiers are ratios of effective input E; on a 1M window they are about 396k/495k/594k/792k tokens.
+  Tiers are ratios of effective input E; on a 1M window (O=128k, E≈870k) they are about 348k/435k/522k/696k tokens.
   soft reminder 0.40; hard push 0.50 (harsher text); enforcement 0.60; complete 0.80; W fallback 1,000,000.
   block/completed is appended before after-step reminder/compaction evaluation; final-text blocks have no footer
   and no forced compaction request. Block/completed tokens are frozen for the footer only; budgets, stats, and
@@ -74,8 +74,9 @@ legend right
   cancelled/Stop); reminders are transition-only; any committed projection edit resets the chain; rejected or
   no-op compaction resets nothing.
   Summary spans shadow selected blocks, live summaries (closure), non-active user messages, and runtime resets;
-  images leave with shadowed messages. A model remove_block range including the first live block also absorbs
-  the protected-free head prefix (first messages, resets, prior summaries). Span never crosses protected prompt.
+  images leave with shadowed messages. A model remove_block range selecting the first compactable unit (from=="b1")
+  also absorbs leading non-compactable head messages/resets (never silently swallowing an unselected summary).
+  Replacing the first compactable unit also refreshes pinned AGENTS.md (<project-instructions>) if changed on disk.
   Wire content: summaries => native user message <compacted-summary>; runtime/reset/reminder =>
   <harutal-runtime> suffix on trailing tool result or tagged user text; no custom roles; parallel_tool_calls:false.
   context.recall(block_id, offset?, limit?) is read-only and pages original text from the append-only log,

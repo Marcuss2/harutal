@@ -52,7 +52,7 @@ provider = "openai"                 # key in [providers]
 model = "gpt-5.2"                   # wire model id (discovered or manual)
 reasoning = "medium"                # optional; omit or "" to use the model default
 system_prompt = "You are a careful coding agent working in the current workspace."
-output_limit_tokens = 8192          # requested output per request; also compaction reserve O
+output_limit_tokens = 128000        # requested output per request; also compaction reserve O
 max_steps_per_turn = 100
 
 [permissions]
@@ -66,7 +66,7 @@ enforce_ratio = 0.60                # enforcement tier: valid context.compact re
 complete_ratio = 0.80               # triggers host complete summary
 retain_ratio = 0.20                 # recent tail kept verbatim by complete summary
 safety_margin_tokens = 2048         # B in E = max(0, W - O - B)
-max_summary_tokens = 4096
+max_summary_tokens = 32768
 
 [limits]
 program_timeout_ms = 120000
@@ -110,7 +110,7 @@ default = "medium"
 - **Compaction:** `0 < reminder_ratio < hard_push_ratio < enforce_ratio < complete_ratio < 1` and `retain_ratio` in `(0,1)`. Validation rejects bad ordering/values; windows below 1,000,000 are allowed and show a visible warning with recomputed/clamped thresholds. See [agent-runtime.md](agent-runtime.md).
 - **Limits:** program timeout defaults/caps; worker output and memory caps; tool-call cap; shell timeout/output caps; image byte/count and per-message caps; per-image token estimate. Values above hard ceilings are rejected in the GUI. Image defaults are 10 MiB per image, 8 images per message, 20 MiB raw images per message, and 1,024 estimated tokens per projected image.
 - **Provider:** `base_url` must be HTTP(S); `api` is explicit; `response_state` is `stateless` (default) or `stateful` and is accepted only with `api = "responses"` (Chat Completions is always stateless; stateful is opt-in with a retention/privacy warning and no auto-detection or fallback; ADR 0026); `credential` is a reference only; `timeout_ms` applies to connect/read/total request; `max_retries` is 0–10 (default 3).
-- **Models:** `models.<id>` entries are user overrides only. `context_window` and `max_output_tokens` accept positive integers; a configured or discovered `context_window` below 1,000,000 is allowed but shows a visible warning and recomputed thresholds; `tool_calling` must be true in v1 (code mode requires function tools; false is rejected at validation with a clear diagnostic); `image_input` is a boolean user override (default off for unknown models, enabling the composer's image attachments). `reasoning.levels` is an ordered non-empty list of unique strings when supported; `default` must be one of them. Missing fields fall back to discovery or defaults: 1,000,000 context baseline, 16,384 output, reasoning off, tool calling on, image input off.
+- **Models:** `models.<id>` entries are user overrides only. `context_window` and `max_output_tokens` accept positive integers; a configured or discovered `context_window` below 1,000,000 is allowed but shows a visible warning and recomputed thresholds; `tool_calling` must be true in v1 (code mode requires function tools; false is rejected at validation with a clear diagnostic); `image_input` is a boolean user override (default off for unknown models, enabling the composer's image attachments). `reasoning.levels` is an ordered non-empty list of unique strings when supported; `default` must be one of them. Missing fields fall back to discovery or defaults: 1,000,000 context baseline, 128,000 max output, reasoning off, tool calling on, image input off.
 - **Discovery:** explicit `Refresh models` calls `GET {base_url}/models`; recognized fields (including explicit image-modality metadata) prefill the editor with provenance `discovered`; user overrides always win. No provider-specific adapter and no automatic polling in v1.
 
 ## Model resolution and provenance
@@ -135,9 +135,9 @@ Each resolved field records its source. Fallback values are clearly labelled `de
 
 - **Chain:** `$XDG_CONFIG_HOME/harutal/AGENTS.md` (if present), then `AGENTS.md` in each directory from the workspace root down to the working directory (in v1 the working directory is the workspace root), plus a sibling `AGENTS.local.md` beside a project `AGENTS.md` if present.
 - **Bound:** read at most 64 KiB total (4096 bytes per included file minimum may be truncated only at a line boundary; excess produces a visible warning naming the file). Files must be valid UTF-8; invalid files produce a warning and are skipped. Missing files are normal.
-- **Placement:** included in the system prompt after the agent prompt, wrapped in a clearly labeled project-guidance section. It is project instructions and may direct the agent; model/tool output cannot modify it. On opening a session whose workspace supplies project instruction files, the GUI shows a non-blocking notice naming the loaded files.
+- **Placement:** injected immediately **after** the system prompt and tools (`run_code` + generated SDK) as a host-pinned leading `<project-instructions>...</project-instructions>` context block (recorded durably in `instructions/snapshot` at session start; omitted when empty). It is project instructions and may direct the agent; model/tool output cannot modify it. On opening a session whose workspace supplies project instruction files, the GUI shows a non-blocking notice naming the loaded files.
 - **No other instruction files:** `CLAUDE.md`, `.cursorrules`, `.agents/skills`, and Agent Plugins are not read or modified in v1. The post-v1 warning/rewrite and skill offers remain in ADRs 0005/0013.
-- Changing an `AGENTS.md` file on disk does not rewrite the current request's stable prefix; the new content is picked up at the next request. A `system/message` event records the new rendered prompt digest.
+- **Pinning and refresh on head replacement:** once `b1` exists, the `AGENTS.md` snapshot stays pinned across normal steps so editing `AGENTS.md` on disk does not gratuitously bust the KV cache, invalidate `ProviderItem`s, or reset stateful chains mid-session. Whenever a committed compaction replaces the **first compactable unit** (`b1` or the leading summary starting at `b1`, via model `remove_block` with `from == "b1"` or complete compaction covering `b1`), the host re-reads the `AGENTS.md` chain from disk after commit; if its digest (`sha256`) changed (modified, added, or removed), it appends a new `instructions/snapshot` event and projection replaces the pinned block with the newer version (without changing `prompt_sha256` or invalidating untouched later blocks' `ProviderItem`s). Before `b1` exists (e.g. a fresh session or retry after an errored initial turn with no block), disk changes are picked up on the next request.
 
 ## Tests
 
@@ -146,5 +146,5 @@ Each resolved field records its source. Fallback values are clearly labelled `de
 - Precedence and provenance for defaults, discovery, and user overrides, including `image_input`, `response_state`, image limits, and the 1,000,000 context fallback; reset removes key.
 - Compaction ratio validation ordering, sub-1M window warning with recomputed thresholds, and `response_state` validation/stateful retention warning.
 - Credential references: OS keychain preferred; unavailable/unsupported keychain or missing keychain entry falls back to 0600 `credentials.toml`; keychain save removes the fallback entry and cleanup failure is reported; a fallback entry overrides a stale keychain entry until a later keychain save; temp file opened at mode 0600; file permission/symlink rejection and atomic writes; source provenance and warning; missing in both stores typed error; explicit env resolution; write-only mask; redaction; no secrets in `config.toml`/logs/session events; file tools denied access to the credentials file.
-- `AGENTS.md` chain order, local overlay, byte cap/truncation warning, invalid UTF-8 skip, placement in system prompt, no `CLAUDE.md`/skills/plugins reads.
+- `AGENTS.md` chain order, local overlay, byte cap/truncation warning, invalid UTF-8 skip, placement right after system+tools (`instructions/snapshot`), pinning across normal mid-session edits, refresh when the first compactable unit is replaced, no `CLAUDE.md`/skills/plugins reads.
 - State-to-view mapping of schema fields to GUI controls.

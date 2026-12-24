@@ -28,6 +28,7 @@ Do not implement post-v1 features (MCP, skills, Agent Plugins/hooks, memory tool
 | A decision that was already made | [docs/adr/README.md](docs/adr/README.md) and the relevant ADR |
 | A user-visible v1 behavior | [docs/design/README.md](docs/design/README.md); post-v1 specs are marked |
 | Config, sessions, security, or GUI details | [docs/agent-handbook.md](docs/agent-handbook.md) and v1 design specs |
+| Canonical terms and definitions | [docs/glossary.md](docs/glossary.md) |
 | Something unresolved | [docs/open-questions.md](docs/open-questions.md); ask the user before guessing |
 
 If no ADR or v1 spec owns the change, write the decision first, then implement it.

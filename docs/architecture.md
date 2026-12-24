@@ -58,7 +58,8 @@ A **turn** starts when a user message is accepted and ends when no work remains.
 user sends message (text + optional images; images validated and written as blobs)
   → append user/message, turn/start
   → projection + threshold tier (soft/hard reminder, enforcement, complete fallback)
-  → build request: harness prompt + AGENTS.md + generated SDK + projected history
+  → build request: harness prompt + agent prompt + generated SDK + run_code tool
+      + pinned AGENTS.md (<project-instructions>) + projected history
       + at most one active reminder at the request tail when due (stateful: transition-only)
   → append request/header, request/attempt (response_state; previous_response_id if chaining)
   → stream model response
@@ -79,7 +80,7 @@ Streaming deltas are live UI events; durable facts are appended at boundaries (c
 | Category | Examples |
 |---|---|
 | Session/turn | `session/title`, `turn/start`, `turn/end` |
-| Messages | `user/message`, `assistant/message`, `system/message` |
+| Messages | `user/message`, `assistant/message`, `system/message`, `instructions/snapshot` |
 | Requests | `request/header`, `request/attempt`, `request/retry`, `request/failed`, `usage`, `response/chain`, `response/chain-reset` |
 | Programs/tools | `program/start`, `program/output`, `program/end`, `tool/call`, `tool/result`, `approval/requested`, `approval/decided`, `block/completed` |
 | Runtime | `runtime/reset` (worker state loss notice source) |
@@ -92,7 +93,7 @@ Exact shapes are in [design/sessions.md](design/sessions.md).
 
 One session actor owns one live agent run for one default agent. It serializes commands (send, stop, approve/deny, settings changes), builds requests from the projection, and executes tool calls through the pipeline.
 
-- **Request:** `harutal-llm` receives the projected history, the default agent's system prompt with `AGENTS.md`, and only the `run_code` function tool. Requests send `parallel_tool_calls: false`; multiple outer calls returned by a provider stay in one step/block (ADR 0028). Tool schemas for host tools live in the generated SDK, not as provider tools.
+- **Request:** `harutal-llm` receives the default agent's system prompt + generated SDK, only the `run_code` function tool, the pinned `AGENTS.md` snapshot right after system+tools, and the projected history. Requests send `parallel_tool_calls: false`; multiple outer calls returned by a provider stay in one step/block (ADR 0028). Tool schemas for host tools live in the generated SDK, not as provider tools.
 - **Program execution:** `run_code` runs in the session's persistent Monty worker. Host bindings are policy-checked; results return as JSON and logs.
 - **Continuation:** after a program result, append it, append `block/completed`, evaluate after-step context state (which thereby sees the completed block), and start the next step, until the model answers without a call, a limit is reached, or the user stops.
 - **Stop:** available whenever work is active; cancels retry waits, streams, the program worker/process tree, shell processes, approval waits, compaction, and discovery/fetch; a step that committed assistant/tool-call content settles every outer call (`CANCELLED`) and completes its block before `turn/end`; never auto-retries. Crash recovery appends host `INTERRUPTED` results, missing blocks, and an interrupted turn (ADR 0028).
@@ -118,11 +119,11 @@ See [design/tools.md](design/tools.md).
 
 ## Model capabilities
 
-A model record combines explicit `GET /models` metadata (when the endpoint reports capability fields), manual user entries, and documented fallbacks. There is no bundled preset catalog and no catalog dependency. V1 fields are `context_window`, `max_output_tokens`, `tool_calling`, `image_input`, and reasoning (`supported`, ordered `levels`, `default`). User overrides win; every resolved field carries provenance. Unknown models use a 1,000,000 context baseline (the Dec 2026 target model class), 16,384 output, reasoning off, tool calling on (code mode requires it), and image input off; windows below 1,000,000 trigger a visible warning and recomputed compaction thresholds (ADR 0024). With `image_input` enabled, user-message images are sent as inline base64 image content in stateless requests (or as new input under a stateful Responses chain); no image tools or remote URLs exist in v1. See [design/llm.md](design/llm.md), [ADR 0018](adr/0018-v1-image-input.md), and [ADR 0024](adr/0024-block-aware-selfcompact.md).
+A model record combines explicit `GET /models` metadata (when the endpoint reports capability fields), manual user entries, and documented fallbacks. There is no bundled preset catalog and no catalog dependency. V1 fields are `context_window`, `max_output_tokens`, `tool_calling`, `image_input`, and reasoning (`supported`, ordered `levels`, `default`). User overrides win; every resolved field carries provenance. Unknown models use a 1,000,000 context baseline (the Dec 2026 target model class), 128,000 max output, reasoning off, tool calling on (code mode requires it), and image input off; windows below 1,000,000 trigger a visible warning and recomputed compaction thresholds (ADR 0024). With `image_input` enabled, user-message images are sent as inline base64 image content in stateless requests (or as new input under a stateful Responses chain); no image tools or remote URLs exist in v1. See [design/llm.md](design/llm.md), [ADR 0018](adr/0018-v1-image-input.md), and [ADR 0024](adr/0024-block-aware-selfcompact.md).
 
 ## Instructions
 
-`AGENTS.md` is loaded from the user config root and from the workspace root down to the working directory; an optional `AGENTS.local.md` beside a project file is included. Content is size-capped and included in the system prompt as project guidance; Harutal never creates a `.harutal/` directory or project config file. Skills, plugins, and trust-ledger loading do not exist in v1. See [design/skills-and-config.md](design/skills-and-config.md).
+`AGENTS.md` is loaded from the user config root and from the workspace root down to the working directory; an optional `AGENTS.local.md` beside a project file is included. Content is size-capped, recorded as `instructions/snapshot`, and placed immediately after the system prompt and tools as `<project-instructions>` project guidance; once `b1` exists it stays pinned across normal steps and refreshes to the newer on-disk version whenever a committed compaction replaces the first compactable unit (`b1` or leading `[summary b1–bN]`). Harutal never creates a `.harutal/` directory or project config file. Skills, plugins, and trust-ledger loading do not exist in v1. See [design/skills-and-config.md](design/skills-and-config.md).
 
 ## GUI
 
@@ -171,4 +172,5 @@ These components/specs remain in the repository as target architecture and are n
 - [ADR 0017](adr/0017-v1-bootstrap-scope.md) — v1 scope
 - [Roadmap](roadmap.md) — v1 milestones
 - [Design specs](design/README.md)
+- [Glossary](glossary.md) — canonical terminology
 - [Agent handbook](agent-handbook.md)
