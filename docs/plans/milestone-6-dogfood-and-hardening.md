@@ -1,6 +1,6 @@
 # Milestone 6 — Dogfooding and v1 Hardening
 
-- **Goal:** Use Harutal itself to work on the Harutal repository, fix every real-world rough edge uncovered, audit security/reliability/dependencies, and sign off on v1 exit criteria ([roadmap.md](../roadmap.md#L65-L73)).
+- **Goal:** Use Harutal itself to work on the Harutal repository, fix every real-world rough edge uncovered, audit security/reliability/dependencies, and sign off on v1 exit criteria ([roadmap.md](../roadmap.md#L65-L73)). Follow the shared rules and Single Semantic Owner Map in [docs/plans/README.md](README.md).
 - **Crates:** All 7 v1 crates (`harutal-core`, `harutal-config`, `harutal-store`, `harutal-llm`, `harutal-runtime`, `harutal-agent`, `harutal-app`).
 - **Prerequisites:** Milestone 5 merged & green.
 

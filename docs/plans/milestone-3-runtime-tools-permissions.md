@@ -1,6 +1,6 @@
 # Milestone 3 — Runtime, Built-In Tools, and Permissions
 
-- **Goal:** Model-written Python runs in a persistent Monty worker against the generated keyword-argument SDK, executing policy-checked `fs.*`, `shell.exec`, and read-only `context.*` tools safely with reliable process-group cancellation ([roadmap.md](../roadmap.md#L31-L40)).
+- **Goal:** Model-written Python runs in a persistent Monty worker against the generated keyword-argument SDK, executing policy-checked `fs.*`, `shell.exec`, and read-only `context.*` tools safely with reliable process-group cancellation ([roadmap.md](../roadmap.md#L31-L40)). Follow the shared rules and Single Semantic Owner Map in [docs/plans/README.md](README.md).
 - **Crates:** `harutal-runtime`, `harutal-agent` (policy, redactor, tool pipeline, built-in tools).
 - **Owning specs & diagrams:** [tools.md](../design/tools.md), [security.md](../design/security.md), [ADR 0003](../adr/0003-code-mode-runtime.md), [ADR 0020](../adr/0020-code-mode-runtime-refinements.md), [ADR 0024](../adr/0024-block-aware-selfcompact.md), [ADR 0027](../adr/0027-compaction-stateful-shell-credentials-corrections.md), [ADR 0028](../adr/0028-compaction-spans-summary-recompaction-and-recovery.md), [v1-workspace-modules.puml](../design/diagrams/v1-workspace-modules.puml).
 

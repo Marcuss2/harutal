@@ -1,6 +1,6 @@
 # Milestone 5 — Minimal Desktop GUI (`harutal-app`)
 
-- **Goal:** Usable native Linux `egui`/`eframe` (`0.38.1`) desktop coding harness wired to `harutal-agent`, `harutal-store`, and `harutal-config` with full schema-driven Settings, image attachments, Stop, approvals, and context meter ([roadmap.md](../roadmap.md#L54-L63)).
+- **Goal:** Usable native Linux `egui`/`eframe` (`0.38.1`) desktop coding harness wired to `harutal-agent`, `harutal-store`, and `harutal-config` with full schema-driven Settings, image attachments, Stop, approvals, and context meter ([roadmap.md](../roadmap.md#L54-L63)). Follow the shared rules and Single Semantic Owner Map in [docs/plans/README.md](README.md).
 - **Crates:** `harutal-app`, plus `.github/workflows/ci.yml` (Linux display build deps).
 - **Prerequisites:** Milestone 4 merged & green *(a thin read-only shell can optionally begin earlier if desired)*.
 - **Owning specs & diagrams:** [gui.md](../design/gui.md), [skills-and-config.md](../design/skills-and-config.md), [security.md](../design/security.md), [ADR 0002](../adr/0002-gui-framework.md), [ADR 0009](../adr/0009-no-headless-mode.md), [ADR 0018](../adr/0018-v1-image-input.md), [ADR 0021](../adr/0021-credential-fallback.md), [ADR 0026](../adr/0026-stateful-responses.md)–[ADR 0028](../adr/0028-compaction-spans-summary-recompaction-and-recovery.md), [v1-workspace-modules.puml](../design/diagrams/v1-workspace-modules.puml).

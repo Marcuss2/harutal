@@ -1,80 +1,80 @@
 # Milestone 2 — LLM Wire Layer (`harutal-llm`)
 
-- **Goal:** Stream real model responses against OpenAI-compatible Chat Completions and Responses endpoints through Harutal's own wire crate, verified deterministically with recorded fixtures and a strict loopback mock HTTP server ([roadmap.md](../roadmap.md#L17-L29)).
-- **Crates:** `harutal-llm` (can run in parallel with Milestone 3 once Milestone 1 is merged).
+- **Goal:** Stream real model responses against OpenAI-compatible Chat Completions and Responses endpoints through Harutal's own wire crate, verified first against a strict loopback mock HTTP server and then validated with an opt-in live DeepSeek / OpenAI fixture-capture checkpoint ([roadmap.md](../roadmap.md#L17-L29)). Follow the shared rules and Single Semantic Owner Map in [docs/plans/README.md](README.md).
+- **Crates:** `harutal-llm` (can run concurrently with Milestone 3 once Milestone 1 is merged).
 - **Owning specs & diagrams:** [llm.md](../design/llm.md), [ADR 0004](../adr/0004-openai-wire-protocol.md), [ADR 0018](../adr/0018-v1-image-input.md), [ADR 0019](../adr/0019-own-openai-wire-crate.md), [ADR 0025](../adr/0025-block-scoped-reasoning-and-reminders.md)–[ADR 0028](../adr/0028-compaction-spans-summary-recompaction-and-recovery.md), [store-projection-and-compaction.puml](../design/diagrams/store-projection-and-compaction.puml), [compaction-behavioral-tests.md](../design/compaction-behavioral-tests.md#L8).
 
 ---
 
-## Wave 0 — Dependency Lock & Module Scaffold (Serial · 1 Agent / Orchestrator)
+## Wave 0 — Dependency Lock, Recorded Fixtures & Strict Mock Server First (Serial · 2 Sequential or 1 Subagent)
 
-- **Tasks:**
-  1. Confirm `crates/harutal-llm/Cargo.toml` depends ONLY on `harutal-core`, `reqwest` (rustls, json, stream), `serde`, `serde_json`, `tokio`, `futures-core`/`tokio-stream`, `base64`, `url`, `thiserror`, `tracing` (plus dev-deps `axum` or lightweight `hyper`/`tokio::net::TcpListener` for the loopback strict mock server). **Zero** third-party OpenAI/Anthropic SDKs, **zero** model catalogs.
-  2. Scaffold modules in `crates/harutal-llm/src/`: `sse.rs`, `wire_mapper.rs`, `chat.rs`, `responses.rs`, `retry.rs`, `discovery.rs`, `client.rs`, `error.rs`, plus `tests/support/mock_openai.rs` (or a reusable `dev` helper).
-  3. Verify `cargo check -p harutal-llm` and `cargo deny check --all-features`.
+**Test infrastructure arrives BEFORE adapters** so every Wave 1 subagent builds and verifies against strict wire validation immediately.
+
+1. **Dependencies & Scaffold:** Confirm `crates/harutal-llm/Cargo.toml` depends ONLY on `harutal-core`, `reqwest` (rustls, json, stream), `serde`, `serde_json`, `tokio`, `futures-core`/`tokio-stream`, `base64`, `url`, `thiserror`, `tracing` (plus lightweight loopback HTTP test server dev-dep). Zero third-party OpenAI/Anthropic SDKs, zero model catalogs. Scaffold `src/{sse.rs, wire_mapper.rs, chat.rs, responses.rs, retry.rs, discovery.rs, client.rs, error.rs}` and verify `cargo deny check --all-features`.
+2. **Strict Loopback Mock OpenAI Server & Seed Fixtures (`harutal-llm::test_support` feature-gated for M4/M6 reuse + `tests/fixtures/`):**
+   - Implement `/v1/chat/completions`, `/v1/responses` (streaming & non-streaming), and `/v1/models`.
+   - Record every captured request path/headers/body and support scripted responses (text, reasoning, `run_code`, multiple `run_code` calls, chunked SSE, incomplete/failed streams, 429 with `Retry-After`, 5xx, `context_overflow`, expired `previous_response_id`).
+   - Configurable **strict mode** returning HTTP 400 on: unknown/custom wire roles, unmatched or out-of-order or duplicate tool calls/results, standalone `user` message inserted between assistant `tool_calls` and tool outputs, missing `parallel_tool_calls: false`, or remote image URLs/`file_id`.
+   - Seed initial Chat Completions & Responses SSE transcript fixtures under `crates/harutal-llm/tests/fixtures/`.
 
 ---
 
-## Wave 1 — Parallel Core Protocol Implementation (Parallel · 5 Subagents)
+## Wave 1 — Parallel Protocol Implementation Against Strict Mock (Parallel · 5 Subagents)
 
 ### Subagent M2-W1A: Hand-Rolled SSE Decoder & Error Normalizer
 - **Write scope:** `crates/harutal-llm/src/{sse.rs, error.rs}`
 - **Implement:**
-  - Streaming byte-chunk SSE decoder handling both protocols: `event:`/`data:` multi-line payloads, `:` comments/keepalives, CRLF/LF normalization, partial UTF-8/line splits across TCP chunks, Chat `[DONE]` sentinel, Responses terminal events (`response.completed`, `response.incomplete`, `response.failed`, `error`), unknown event logging/skipping (non-fatal).
-  - HTTP status + provider error body normalizer into `ProviderErrorKind`: `Auth`, `NotFound`, `InvalidRequest`, `RateLimit` (parsing integer and HTTP-date `Retry-After`), `Server`, `Overload`, `ContextOverflow`, `ContentPolicy`, `StreamInterrupted`, `Parse`, `Cancelled`, `Timeout`, `CapabilityMismatch`.
-  - Secret and signed-URL redaction hook on all provider error messages.
-- **Tests:** Chunk-boundary fuzz/matrix tests (1-byte chunks, multi-line `data:`, keepalives, UTF-8 split across chunks, missing terminal event → `StreamInterrupted`, `Retry-After` parsing, error redaction).
+  - Streaming byte-chunk SSE decoder for both protocols (`event:`/`data:`, `:` comments/keepalives, CRLF/LF, UTF-8 splits across chunks, Chat `[DONE]`, Responses terminal events, unknown events skipped non-fatally).
+  - HTTP/error body normalizer into `ProviderErrorKind` (`Auth`, `NotFound`, `InvalidRequest`, `RateLimit` with integer/HTTP-date `Retry-After`, `Server`, `Overload`, `ContextOverflow`, `ContentPolicy`, `StreamInterrupted`, `Parse`, `Cancelled`, `Timeout`, `CapabilityMismatch`) with secret & signed-URL redaction.
+- **Tests:** 1-byte chunk fuzz/matrix, keepalives, UTF-8 split, missing terminal event → `StreamInterrupted`, `Retry-After` parsing, error redaction canary.
 
 ### Subagent M2-W1B: Native Wire Mapper & Multimodal Coalescing
 - **Write scope:** `crates/harutal-llm/src/wire_mapper.rs`
+- **Semantic boundary:** Consumes already-truncated/footered `HistoryItem`s from `harutal-store::projection`; owns native role serialization, coalescing, suffix placement, and `function_call` wire reconstruction.
 - **Implement:**
-  - Map canonical `GenerateRequest` + `HistoryItem[]` + image bytes (from `BlobStore` / resolver closure) to native Chat Completions `messages[]` and native Responses `input[]`:
-    - **Native roles only:** never emit custom `summary`/`runtime` roles.
-    - **Project instructions & Summaries:** `<project-instructions>...</project-instructions>` and `<compacted-summary>...</compacted-summary>` (+ `[summary b…–b… · ~Nk tok]` tag) map to native `user` messages.
-    - **Coalescing:** coalesce adjacent user-role items (`ProjectInstructions`, `CompactedSummary`, consecutive `User` messages left by errored/cancelled turns, standalone `RuntimeNotice`) into one user message in order — preserving ordered multimodal content parts (`[text, image_url/input_image, text, ...]`) whenever any coalesced item carries images!
-    - **Runtime & tail reminder suffixes:** attach `<harutal-runtime>...</harutal-runtime>` as a suffix to an adjacent/trailing `tool` / `function_call_output` text after 64 KiB truncation and any frozen `[block bN]` footer; never insert a standalone `user` message between an assistant `tool_calls` message and its tool results.
-    - **Images:** gate on `image_input == true` (fail before HTTP with `CapabilityMismatch` / `CAPABILITY_UNSUPPORTED`, never silently drop); serialize PNG/JPEG/WebP inline as `data:<mime>;base64,<data>` (`image_url` in Chat; `input_image` in Responses); never send remote URLs or `file_id`.
-    - **Tool calls & ProviderItems:** always set `parallel_tool_calls: false`; advertise ONLY `run_code`; reconstruct wire `function_call` / `tool_calls` from committed `tool/call` events; replay block-anchored opaque `ProviderItem`s in order only when origin matches and block is untouched; DeepSeek/Together thinking-with-tools check (missing required `reasoning_content` is a typed error before HTTP).
-- **Tests:** Coalescing with multimodal user images (before/after summary, consecutive user messages), suffix placement onto trailing tool result vs standalone user message, `image_input=false` pre-HTTP failure, `parallel_tool_calls: false`, block-scoped `ProviderItem` replay across earlier-block compaction and drop on origin mismatch, zero custom roles.
+  - Native roles only (`system`/`user`/`assistant`/`tool` — never custom `summary`/`runtime` roles).
+  - Map `ProjectInstructions` (`<project-instructions>`) and `CompactedSummary` (`<compacted-summary>` + tag) to native `user` messages; coalesce all adjacent user-role items (including consecutive `user/message`s after errored/cancelled turns and multimodal user messages with images) in order, preserving ordered content parts (`[text, image_url/input_image, text, ...]`).
+  - Suffix `<harutal-runtime>` notices/reminders onto an adjacent/trailing `tool` / `function_call_output` text after the already-present truncation/footer; never insert a `user` message between assistant `tool_calls` and tool results.
+  - Gate images on `image_input == true` (pre-HTTP `CapabilityMismatch`); inline base64 data URLs (`image_url` / `input_image`) only.
+  - Always set `parallel_tool_calls: false`; advertise ONLY `run_code`; reconstruct `function_call`/`tool_calls` from committed `tool/call`s; serialize already-filtered `ProviderItem`s in order; pre-HTTP typed error if DeepSeek thinking-with-tools is missing required `reasoning_content`.
+- **Tests:** All wire mapping cases verified directly against Wave 0's strict mock server (HTTP 200 on valid, HTTP 400 regression tests if coalescing/suffixing breaks).
 
 ### Subagent M2-W1C: Chat Completions Adapter
 - **Write scope:** `crates/harutal-llm/src/chat.rs`
-- **Implement:**
-  - Request builder: `POST {base_url}/chat/completions`, always stateless, `messages[]`, `tools[].function` (`run_code`), `parallel_tool_calls: false`, `max_tokens`/`max_completion_tokens`, optional `reasoning_effort` (validated against model capability; fail before HTTP if unsupported, never silently map), `stream: true`, `stream_options: { include_usage: true }`.
-  - Streaming accumulator: `chat.completion.chunk` text deltas, `reasoning_content`/provider reasoning deltas + opaque `ProviderItem` capture, indexed `tool_calls[]` argument assembly (including multiple `run_code` calls if provider ignores `parallel_tool_calls: false`) with strict JSON validation at done event (malformed JSON → typed `Parse` error), usage capture, terminal finish detection.
-- **Tests:** Recorded SSE fixtures: text, reasoning + DeepSeek `reasoning_content` replay, single & multiple `run_code` tool calls, malformed tool JSON, usage in final chunk, missing `[DONE]`/finish → `StreamInterrupted`, unsupported protocol/reasoning pre-HTTP errors.
+- **Implement:** `POST {base_url}/chat/completions` (always stateless), `tools[].function` (`run_code`), `parallel_tool_calls: false`, `max_tokens`/`max_completion_tokens`, validated `reasoning_effort` (pre-HTTP error if unsupported), `stream: true`, `stream_options.include_usage`; chunk accumulator for text, `reasoning_content` + opaque `ProviderItem`, indexed `tool_calls[]` (including multiple calls) with strict JSON validation at done event, usage, terminal finish.
+- **Tests:** Recorded SSE fixtures + strict mock server round-trips (text, DeepSeek `reasoning_content` replay, single/multi `run_code`, malformed tool JSON, missing terminal event).
 
 ### Subagent M2-W1D: Responses Adapter (Stateless & Stateful)
 - **Write scope:** `crates/harutal-llm/src/responses.rs`
-- **Implement:**
-  - Request builder: `POST {base_url}/responses`, top-level `instructions`, `input[]`, flat function `tools[]` (`run_code`), `parallel_tool_calls: false`, `max_output_tokens`, optional `reasoning: { effort, summary? }`, `include: ["reasoning.encrypted_content"]` when supported, `stream: true`.
-  - Mode enforcement:
-    - `stateless`: `store: false`, full projected history, never sends `previous_response_id`.
-    - `stateful`: `store: true`; if continuing an active chain, sends `previous_response_id` + new input items only; on chain reset / new chain, sends full projected history without `previous_response_id`.
-  - Streaming parser: `response.created`, `response.output_item.added/done`, `response.output_text.delta/done`, `response.function_call_arguments.delta/done`, `response.reasoning_summary_text.*`, `response.reasoning_text.*`, `response.completed`, `response.incomplete`, `response.failed`, `error`.
-  - Non-tool-call opaque items (`reasoning` with `encrypted_content`, assistant phase/metadata) emitted via `StreamEvent::ItemDone` (never duplicating `function_call` inside `provider_items`).
-  - Emit `response_id` on `StreamEvent::Completed` **only** on `response.completed`; `incomplete`, `failed`, malformed, and cancelled streams return no chain advancement!
-  - Detect unknown/expired `previous_response_id` error for one logged full-history recovery retry.
-- **Tests:** Recorded SSE fixtures for stateless + stateful continuation, chain-tip freeze on incomplete/failed/cancelled/malformed streams, unknown event skipped safely, `encrypted_content` replay, image `input_image` new-input-only in stateful mode, chain-expiry error classification.
+- **Implement:** `POST {base_url}/responses`, top-level `instructions`, `input[]`, flat `run_code`, `parallel_tool_calls: false`, `max_output_tokens`, `reasoning: { effort, summary? }`, `include: ["reasoning.encrypted_content"]`, `stream: true`.
+  - `stateless`: `store: false`, full projected history, never `previous_response_id`.
+  - `stateful`: `store: true`, `previous_response_id` + new input delta only when continuing, full projected history on new/reset chain.
+  - Capture non-tool-call opaque items (`reasoning`/`encrypted_content`/phase) in `StreamEvent::ItemDone` (never duplicate `function_call`).
+  - Emit `response_id` on `StreamEvent::Completed` **only** on `response.completed` (never incomplete/failed/cancelled/malformed); classify expired `previous_response_id` for single full-history recovery retry.
+- **Tests:** Recorded SSE fixtures + strict mock server round-trips (stateless, stateful continuation/reset/expiry, chain-tip freeze, unknown events skipped, `input_image` new-input-only).
 
-### Subagent M2-W1E: Retry Policy, Client Orchestrator & Model Discovery
+### Subagent M2-W1E: Retry Policy, Client & Model Discovery
 - **Write scope:** `crates/harutal-llm/src/{retry.rs, discovery.rs, client.rs}`
 - **Implement:**
-  - `RetryPolicy`: retry transient errors (network/timeout, 408, 429, 5xx) **strictly before any output/tool-call delta**; default `max_retries = 3` (4 attempts), exponential backoff `2s, 4s, 8s` + jitter capped at 60 s, `Retry-After` precedence; immediately cancellable via `CancelToken` (never auto-retry `Auth`, `NotFound`, `InvalidRequest`, `ContentPolicy`, `StreamInterrupted`, `Parse`, `Cancelled`, or partial output).
-  - `ModelDiscovery`: explicit `GET {base_url}/models` only (never automatic), 15 s timeout, 4 MiB response cap, max 5,000 models, tolerant `{ data: [{ id, ... }] }` parsing of recognized capability fields, rebuildable cache read/write under `$XDG_CACHE_HOME/harutal/models.json`, 1M context / 128k output fallback with sub-1M & `O >= W - B` warnings, cancellable via Stop.
-  - `HttpLlmClient` implementing `harutal_core::traits::LlmClient` with `Authorization: Bearer <secret>` resolved at request time (never logged) and zero `reqwest`/`serde_json` wire types leaked in public signatures.
-- **Tests:** Deterministic mock-clock retry schedule + `Retry-After` + Stop during backoff + no-retry-after-first-delta, discovery parsing/caps/4 MiB limit/5,000 model limit/cache round-trip/Stop cancellation, credential redaction canary.
+  - `RetryPolicy`: retry transient errors (network/timeout/408/429/5xx) **before any output delta only**, default `max_retries = 3`, exponential `2s/4s/8s` + jitter (cap 60 s), `Retry-After` precedence, Stop-cancellable.
+  - `ModelDiscovery`: explicit `GET {base_url}/models` only, 15 s timeout, 4 MiB cap, max 5,000 models, tolerant parsing, `$XDG_CACHE_HOME/harutal/models.json` cache, 1M context / 128k output fallback with sub-1M & `O >= W - B` warnings, Stop-cancellable.
+  - `HttpLlmClient` implementing `LlmClient` with zero `reqwest`/`serde_json` wire types leaked in public APIs.
+- **Tests:** Mock-clock retry schedule + Stop during backoff + no-retry-after-output, discovery caps/parsing/cache/Stop, credential redaction canary.
+
+**Wave 1 Contract Check (Orchestrator):** Verify `harutal-store::projection` ↔ `harutal-llm::wire_mapper` handoff (no double truncation, exact footer+suffix order) and run `cargo test -p harutal-llm`.
 
 ---
 
-## Wave 2 — Strict Mock OpenAI Server & Integration Review (Serial · 2 Subagents)
+## Wave 2 — Integration, Opt-In Live Provider Checkpoint & Review (Serial · 2 Subagents)
 
-1. **M2-Integrator:** Build the reusable **strict loopback mock OpenAI-compatible HTTP server** (`tests/strict_mock_server.rs` or a `harutal-llm` test-support module gated cleanly for M4/M6 reuse!) implementing both `/v1/chat/completions` and `/v1/responses` (streaming + non-streaming + `/v1/models`) with strict wire validation returning HTTP 400 on:
-   - unknown/custom roles,
-   - unmatched or out-of-order tool calls/results or duplicate tool results,
-   - standalone `user` message inserted between assistant `tool_calls` and tool outputs,
-   - missing `parallel_tool_calls: false`,
-   - remote image URLs / `file_id`.
-   Run full round-trip tests against it (including stateful chain expiry single-retry and Stop during stream).
-2. **M2-Reviewer (read-only):** Verify boundary hygiene (`reqwest`/`serde_json` wire structs don't leak into `harutal-core`), zero Anthropic/catalog/third-party SDK code, strict protocol/mode non-fallback, and full [llm.md](../design/llm.md#L106-L116) test checklist.
+1. **M2-Integrator + Live Provider Certification (`crates/harutal-llm/tests/live_provider_smoke.rs`):**
+   - Wire `lib.rs` exports and full mock-server end-to-end tests across both protocols.
+   - Add an **explicit `#[ignore]` opt-in live-provider smoke test** (gated by e.g. `HARUTAL_LIVE_BASE_URL`, `HARUTAL_LIVE_API_KEY`, `HARUTAL_LIVE_MODEL`, `HARUTAL_LIVE_API` — **never run in CI**) probing real **DeepSeek V4.1 Flash 1214** (and/or OpenAI Responses) on 5 checks:
+     1. Streaming text + `run_code` tool-call extraction (`parallel_tool_calls: false`).
+     2. Reasoning / opaque item replay (`reasoning_content` / `encrypted_content`) across a 2-step tool turn.
+     3. Stateful `previous_response_id` continuation + reset (when testing Responses).
+     4. Exact `usage` & `cached_input_tokens` field shapes.
+     5. Cancellation / mid-stream abort and `context_overflow` / invalid-request error shapes.
+   - When run by the maintainer/orchestrator with credentials, sanitize captured raw SSE streams (strip secrets/headers) and commit them under `crates/harutal-llm/tests/fixtures/` as permanent offline regression fixtures, adjusting `chat.rs`/`responses.rs` immediately for any real-provider quirk discovered!
+2. **M2-Reviewer (read-only):** Verify boundary hygiene, zero Anthropic/catalog/third-party SDK code, strict protocol/mode non-fallback, and full [llm.md](../design/llm.md#L106-L116) coverage.
 3. **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check --all-features` → commit & push.
