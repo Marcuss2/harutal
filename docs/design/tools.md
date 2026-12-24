@@ -112,7 +112,7 @@ pub trait CodeRuntime: Send + Sync {
 pub struct RunSpec {
     pub program: String,
     pub cwd: PathBuf,
-    pub timeout_ms: u64,
+    pub timeout: Duration,
     pub limits: RunLimits,          // output bytes, memory, tool calls
     pub state_owner: SessionId,     // persistent Monty worker per session
 }
@@ -163,7 +163,7 @@ Policy runs in the host before any tool executes, using the descriptor, canonica
 | `workspace-write` (default) | allow | allow | ask | ask |
 | `danger-full-access` | allow | allow | allow | allow |
 
-- `workspace-write` approvals support **Allow once**, **Allow for session**, and **Deny**. A session grant matches only the exact tool name and canonical arguments shown on the approval card: for `shell.exec`, the exact command string and resolved cwd — never a prefix, glob, command family, or all-shell grant. Any different arguments re-prompt. Session grants live in memory, are logged, are cleared at session end and on permission-mode changes, and only satisfy the approval gate; they never bypass hard denials or path containment. There are no persistent standing grants in v1.
+- `workspace-write` approvals support **Allow once**, **Allow for session**, and **Deny**. A session grant is keyed by a typed, hashable `SessionGrantKey` enum (`ShellExec { command, resolved_cwd }` | `OutsideWorkspaceRead { tool, canonical_path }` | `OutsideWorkspaceWrite { tool, canonical_path }`) matching only the exact canonicalized target shown on the approval card — never raw unnormalized JSON, a prefix, glob, command family, or all-shell grant. Any different arguments re-prompt. Session grants live in memory, are logged, are cleared at session end and on permission-mode changes, and only satisfy the approval gate; they never bypass hard denials or path containment. There are no persistent standing grants in v1.
 - Approval requests show the tool, exact arguments (including the full shell command and cwd) without truncation, and a plain-language reason. The UI is host-rendered, never built from tool output. A pending approval pauses the program clock; Stop cancels it and settles the call as denied/cancelled.
 - No approval times out automatically in v1; it waits for the user or Stop. `danger-full-access` is an explicit user choice visible in the session header.
 - An approval or allowlist never bypasses path containment: symlinks are resolved and escapes outside the workspace are rejected.

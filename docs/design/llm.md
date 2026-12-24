@@ -7,34 +7,48 @@ Implements [ADR 0004](../adr/0004-openai-wire-protocol.md) (amended by ADR 0018,
 `harutal-core` owns canonical requests, events, content blocks, tool specs, usage, capability records, and errors. `harutal-llm` is Harutal's own separate OpenAI-compatible wire crate ([ADR 0019](../adr/0019-own-openai-wire-crate.md)), implemented with `reqwest` (rustls, json, stream), `serde_json`, and a hand-rolled SSE parser. It is the only crate that owns HTTP and wire JSON/SSE handling; Chat Completions and Responses are the only providers implemented. It contains API handling only: no model catalog or presets, no provider modules, and no Anthropic endpoints or SDKs.
 
 ```rust
-pub struct ModelRef { pub provider: String, pub model: String }
+pub struct ModelRef { pub provider: ProviderId, pub model: ModelId }
+
+pub enum WireToolMode {
+    CodeMode,  // advertises static run_code schema + parallel_tool_calls: false
+    None,      // complete-compaction summarizer (no tools)
+}
+
+pub enum RequestProtocol {
+    ChatCompletions,                                    // always stateless
+    Responses { state: ResponsesRequestState },
+}
+
+pub enum ResponsesRequestState {
+    Stateless,                                          // store: false
+    Stateful { previous_response_id: Option<ResponseId> }, // store: true
+}
 
 pub struct GenerateRequest {
-    pub provider: String,
-    pub model: String,
-    pub api: ApiProtocol,                       // Responses | ChatCompletions
+    pub origin: OriginIdentity,                 // normalized BaseUrl, Sha256Digest prompt/SDK hashes
+    pub protocol: RequestProtocol,              // ChatCompletions | Responses(Stateless | Stateful)
     pub system: String,                         // harness + agent prompt + generated SDK (AGENTS.md follows in history)
-    pub history: Vec<HistoryItem>,              // projected session history
-    pub tools: Vec<ToolSpec>,                   // only run_code
-    pub reasoning: Option<String>,              // selected level, validated against capability
-    pub output_limit: u32,                      // requested output tokens (O and compaction reserve)
+    pub history: Vec<HistoryItem>,              // projected session history (or new delta when stateful continuing)
+    pub tool_mode: WireToolMode,                // CodeMode (run_code + parallel_tool_calls:false) | None
+    pub reasoning: Option<ReasoningLevel>,      // validated against ReasoningCapability
+    pub output_limit: NonZeroU32,               // requested output tokens (O, default 128_000, clamped)
 }
 
 pub enum StreamEvent {
     TextDelta(String),
     ReasoningDelta(String),
-    ToolCallStart { id: String, name: String },
-    ToolCallArgsDelta { id: String, delta: String },
-    ToolCallDone { id: String, name: String, arguments: JsonValue },
+    ToolCallStart { id: CallId, name: ToolName },
+    ToolCallArgsDelta { id: CallId, delta: String },
+    ToolCallDone { id: CallId, name: ToolName, arguments: JsonValue },
     ItemDone(ProviderItem),
-    Usage(Usage),
-    Completed { finish_reason: FinishReason, response_id: Option<String> },
+    Usage(UsageStats),
+    Completed { finish_reason: FinishReason, response_id: Option<ResponseId> },
     Incomplete { reason: String },
     Failed(ProviderError),
 }
 ```
 
-`ProviderItem` is an opaque provider output item tagged with origin `{provider, base_url, model, api, prompt_sha256, sdk_sha256}` and anchored to the assistant message/block that produced it (ADR 0025). `HistoryItem` carries provider items in order. Provider items are sensitive user-derived data.
+`ProviderItem` is an opaque non-tool-call provider output item tagged with `origin: OriginIdentity { provider: ProviderId, base_url: BaseUrl, model: ModelId, api: ApiProtocol, prompt_sha256: Sha256Digest, sdk_sha256: Sha256Digest }` and anchored to the assistant message/block that produced it (ADR 0025). `HistoryItem` carries provider items in order, and `harutal-llm` resolves image blob bytes through the `BlobReader` trait defined in `harutal-core` (never depending on `harutal-store`). Provider items are sensitive user-derived data. Resolved credentials arrive as `SecretString` (zeroized on drop, redacted `Debug`, no `Display`/`Serialize`).
 
 ## Protocol selection
 

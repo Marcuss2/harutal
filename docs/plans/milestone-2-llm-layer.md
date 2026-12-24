@@ -36,7 +36,7 @@
   - Map `ProjectInstructions` (`<project-instructions>`) and `CompactedSummary` (`<compacted-summary>` + tag) to native `user` messages; coalesce all adjacent user-role items (including consecutive `user/message`s after errored/cancelled turns and multimodal user messages with images) in order, preserving ordered content parts (`[text, image_url/input_image, text, ...]`).
   - Suffix `<harutal-runtime>` notices/reminders onto an adjacent/trailing `tool` / `function_call_output` text after the already-present truncation/footer; never insert a `user` message between assistant `tool_calls` and tool results.
   - Gate images on `image_input == true` (pre-HTTP `CapabilityMismatch`); inline base64 data URLs (`image_url` / `input_image`) only.
-  - Always set `parallel_tool_calls: false`; advertise ONLY `run_code`; reconstruct `function_call`/`tool_calls` from committed `tool/call`s; serialize already-filtered `ProviderItem`s in order; pre-HTTP typed error if DeepSeek thinking-with-tools is missing required `reasoning_content`.
+  - Always honor `WireToolMode` (`CodeMode` → static `run_code` JSON Schema + `parallel_tool_calls: false`; `None` → omit tools for complete compaction); resolve projected image bytes via `&dyn BlobReader` (zero dependency on `harutal-store`); reconstruct `function_call`/`tool_calls` from committed `tool/call`s; serialize already-filtered `ProviderItem`s in order; pre-HTTP typed error if DeepSeek thinking-with-tools is missing required `reasoning_content`.
 - **Tests:** All wire mapping cases verified directly against Wave 0's strict mock server (HTTP 200 on valid, HTTP 400 regression tests if coalescing/suffixing breaks).
 
 ### Subagent M2-W1C: Chat Completions Adapter

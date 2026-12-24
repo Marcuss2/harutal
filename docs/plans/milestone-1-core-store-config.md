@@ -13,9 +13,9 @@
 
 - **Tasks:**
   1. Spike Linux `keyring` crate backend (prefer `sync-secret-service` + `crypto-rust` to avoid OpenSSL C build deps) and confirm `cargo deny check --all-features` passes for all M1 crates:
-     - `harutal-core`: `serde`, `serde_json`, `uuid` (v7 + serde), `chrono` (serde), `thiserror`.
+     - `harutal-core`: `serde`, `serde_json`, `uuid` (v7 + serde), `chrono` (serde), `url` (serde), `zeroize`, `thiserror`.
      - `harutal-store`: `harutal-core`, `serde`, `serde_json`, `sha2`, `hex`, `fs2` (or `rustix`/`libc` flock), `tempfile` (dev/atomic writes), `chrono`.
-     - `harutal-config`: `harutal-core`, `serde`, `toml`, `toml_edit`, `keyring`, `thiserror`, `zeroize` (or secrecy wrapper).
+     - `harutal-config`: `harutal-core`, `serde`, `toml`, `toml_edit`, `keyring`, `thiserror`.
   2. Add shared deps to root `Cargo.toml` and crate `Cargo.toml`s; verify `cargo check --workspace` and `cargo deny check --all-features`.
   3. Create empty module files and `lib.rs` `pub mod` declarations in `harutal-core`, `harutal-store`, and `harutal-config` matching [v1-workspace-modules.puml](../design/diagrams/v1-workspace-modules.puml).
 
@@ -30,10 +30,10 @@ All three subagents write disjoint modules inside `crates/harutal-core/src/`.
 ### Subagent M1-W1A: IDs, Content, ProviderItems & Errors
 - **Write scope:** `crates/harutal-core/src/{ids.rs, content.rs, error.rs}`
 - **Implement:**
-  - Strongly-typed newtypes: `SessionId(Uuid)` (UUIDv7 generator + serde), `Seq(u64)` (1-based non-zero validation, `Ord`), `BlockId(u64)` (displays/parses strictly `"b1"`, `"b2"`, …; rejects `"b0"`, `"b-1"`, `"b01"`, non-digits; numeric `Ord`), `BlockRange { from, to }` (`from <= to`, `contains`, `contains_range`, `intersects`), plus `TurnId`, `StepId`, `RequestId`, `CallId`, `ApprovalId`, `CompactionId`, `ChainId`.
-  - `ContentBlock` tagged union (`Text`, `Reasoning`, `Image(ImageRef)`, `ToolCall`, `ToolResult`, `Summary`), `ImageMediaType` (`Png`, `Jpeg`, `Webp` with MIME strings).
-  - `OriginIdentity { provider, base_url, model, api, prompt_sha256, sdk_sha256 }` and `ProviderItem { origin, item: serde_json::Value }`.
-  - `ToolError { code: ToolErrorCode, message, details }` covering every v1 error code (`NOOP_COMPACTION`, `UNKNOWN_BLOCK`, `NOT_TEXT`, `CAPABILITY_UNSUPPORTED`, `PERMISSION_DENIED`, `APPROVAL_DENIED`, `TOOL_CALL_LIMIT`, `IMAGE_*`, `CANCELLED`, `INTERRUPTED`, etc.) and `CoreError`.
+  - Strongly-typed value/ID newtypes (zero bare `String` for IDs/digests/URLs/secrets): `Sha256Digest([u8; 32])` (`Copy`, lowercase 64-char hex serde, path-safe), `Seq(NonZeroU64)`, `BlockId(NonZeroU64)` (`"b1"`, `"b2"`, …; rejects `"b0"`, `"b01"`), `BlockRange { from, to }` (`Copy`, `from <= to`), host-generated UUIDv7 `Copy` newtypes (`SessionId`, `TurnId`, `StepId`, `RequestId`, `ApprovalId`, `CompactionId`, `ChainId`), non-empty string newtypes (`CallId`, `ResponseId`, `ProviderId`, `ModelId`, `ToolName`, `ReasoningLevel`), normalized HTTP(S) `BaseUrl(Url)` (trailing slash stripped once), `SecretString(Zeroizing<String>)` (redacted `Debug`, no `Display`/`Serialize`), and `std::time::Duration` for timeouts/delays/durations (serialized as integer `_ms`).
+  - Narrow content types (no catch-all `ContentBlock` god-enum): `UserContentPart` (`Text` | `Image(ImageRef)` with `Sha256Digest` + `NonZeroU64` bytes + `NonZeroU32` width/height), `AssistantPart` (`Text` | `Reasoning`), `ImageMediaType` (`Png`, `Jpeg`, `Webp`).
+  - `OriginIdentity { provider: ProviderId, base_url: BaseUrl, model: ModelId, api: ApiProtocol, prompt_sha256: Sha256Digest, sdk_sha256: Sha256Digest }` and `ProviderItem { origin, item: serde_json::Value }`.
+  - `ToolError { code: ToolErrorCode, message, details }` with typed constructor helpers (`not_text(NotTextReason)`, `partial_summary_overlap(BlockRange)`, `unknown_block`, `noop_compaction`, etc.) covering every v1 error code and `CoreError`.
 - **Unit tests:** `BlockId`/`BlockRange` parsing/ordering/intersection edge cases; serde round-trips for every `ContentBlock` and `ToolError`.
 
 ### Subagent M1-W1B: Full v1 Session Event Schema
@@ -41,22 +41,22 @@ All three subagents write disjoint modules inside `crates/harutal-core/src/`.
 - **Implement:**
   - `SessionHeader` (`kind: "header"`, `format: 1`, `session_id`, `created_at`, `workspace`, `app_version`).
   - `EventEnvelope` (`kind: "event"`, `seq`, `ts` UTC RFC3339 ms, `type`, `data`).
-  - Every v1 `SessionEvent` variant matching [sessions.md](../design/sessions.md#L55-L115) and [core-types-and-events.puml](../design/diagrams/core-types-and-events.puml), including:
-    - `SystemMessage`, `InstructionsSnapshot { sha256, files, content }`, `TurnStart`, `TurnEnd(TurnEndReason)`, `UserMessage`, `AssistantMessage`
-    - `RequestHeader`, `RequestAttempt`, `RequestRetry`, `RequestFailed`, `Usage`, `ResponseChain`, `ResponseChainReset(ChainResetReason)`
-    - `ToolCall(ToolSource)`, `ToolResult`, `ProgramStart`, `ProgramOutput`, `ProgramEnd`, `RuntimeReset(ResetReason)`, `BlockCompleted`, `ApprovalRequested`, `ApprovalDecided`
-    - `CompactionReminder` (with `compactable: { from?, to?, count, tokens, tool_results }` and `summaries: { count, tokens }`), `CompactionStart`, `CompactionPrune`, `CompactionSummary` (required `block_range`, `anchor_seq`, `shadowed_seqs`, frozen `tokens`), `CompactionViolation`, `CompactionEnd`
+  - Every v1 `SessionEvent` variant matching [sessions.md](../design/sessions.md#L55-L115) and [core-types-and-events.puml](../design/diagrams/core-types-and-events.puml) with impossible states eliminated by enums:
+    - `SystemMessage { text, sha256 }`, `InstructionsSnapshot { sha256, files, text }`, `TurnStart`, `TurnEnd(TurnEndReason)`, `UserMessage { turn_id, content: Vec<UserContentPart> }`, `AssistantMessage { turn_id, step_id, content: Vec<AssistantPart>, provider_items, finish_reason }`
+    - `RequestHeader { ..., origin: OriginIdentity, protocol: RequestProtocol, ... }`, `RequestAttempt`, `RequestRetry`, `RequestFailed`, `Usage`, `ResponseChain`, `ResponseChainReset(ChainResetReason)`
+    - `ToolCall { ..., origin: ToolCallOrigin }`, `ToolResult { ..., outcome: ToolOutcome, duration }`, `ProgramStart`, `ProgramOutput`, `ProgramEnd { ..., outcome: ProgramOutcome, duration }`, `RuntimeReset(ResetReason)`, `BlockCompleted { ..., tools: BTreeMap<ToolName, u32>, ... }`, `ApprovalRequested { ..., grant_key: SessionGrantKey, ... }`, `ApprovalDecided`
+    - `CompactionReminder` (with `compactable.span: Option<BlockRange>` and `summaries: { count, tokens }`), `CompactionStart`, `CompactionPrune { compaction_id, target_seq, action: PruneAction }`, `CompactionSummary { ..., block_range, anchor_seq, shadowed_seqs, text, tokens, ... }`, `CompactionViolation`, `CompactionEnd { compaction_id, status: CompactionStatus }`
     - `Error`, `Warning`, and forward-compatible `Unknown { event_type, data }` preserving unknown event types and extra unknown fields.
 - **Unit tests:** Golden JSON serialization/deserialization fixtures for every variant, forward-compat unknown event type & unknown field preservation, strict rejection of missing required `block_range` on `CompactionSummary`.
 
 ### Subagent M1-W1C: Contracts, Capabilities, Compaction Budget & Trait Seams
 - **Write scope:** `crates/harutal-core/src/{tools.rs, policy.rs, llm.rs, compaction.rs, traits.rs}`
 - **Implement:**
-  - `ToolDescriptor`, `ParamSpec`, `FieldSpec`, `ValueType` (typed Python-friendly schema IR — no `JsonSchema` crate needed in v1), `ToolAnnotations`, `PermissionMode`, `PolicyDecision`, `ApprovalPrompt`, `ApprovalDecision`, `SessionGrantKey { tool, canonical_args }`.
-  - `ApiProtocol` (`Responses` default, `ChatCompletions`), `ResponseState` (`Stateless` default, `Stateful`), `Provenance` (`Default`, `Discovered`, `User`), `Resolved<T>`, `ModelRef`, `ModelCapabilities` (fallbacks: `context_window = 1_000_000`, `max_output_tokens = 128_000`, `tool_calling = true`, `image_input = false`, `reasoning = off`), `GenerateRequest`, `HistoryItem` (`ProjectInstructions`, `User`, `Assistant`, `ToolResult`, `CompactedSummary`, `RuntimeNotice`), `StreamEvent`, `FinishReason`, `ProviderError` / `ProviderErrorKind`.
-  - `CompactionPolicy` (defaults: `0.40/0.50/0.60/0.80`, `retain_ratio = 0.20`, `safety_margin_tokens = 2048`, `max_summary_tokens = 32768`, `output_limit_tokens = 128000`), ratio ordering validation, `effective_input_budget(w, o)` with sub-1M and `O >= W - B` warning classification, `CompactionTier`, `CompactableUnit`, `ContextStats` (nullable `compactable.from`/`to` when `count == 0`, intersecting `range.summaries`).
+  - `ToolDescriptor`, `ParamSpec`, `FieldSpec`, `ValueType` (typed Python-friendly schema IR — no `JsonSchema` crate needed in v1), `ToolAnnotations`, `PermissionMode`, `SessionGrantKey` (typed `Eq + Hash` enum: `ShellExec { command, resolved_cwd }` | `OutsideWorkspaceRead { tool, canonical_path }` | `OutsideWorkspaceWrite { tool, canonical_path }`), `PolicyDecision`, `ApprovalPrompt`, `ApprovalDecision`.
+  - `WireToolMode` (`CodeMode` | `None`), `RequestProtocol` (`ChatCompletions` | `Responses { state: ResponsesRequestState }`), `Provenance`, `Resolved<T>`, `ModelRef { provider: ProviderId, model: ModelId }`, `ReasoningCapability` (`Unsupported` | `Supported { levels, default }`), `ModelCapabilities` (`NonZeroU32` fallbacks `1_000_000` / `128_000`), `GenerateRequest { origin, protocol, system, history, tool_mode, reasoning, output_limit }`, `HistoryItem`, `StreamEvent`, `FinishReason`, `ProviderError` / `ProviderErrorKind` (`RateLimit { retry_after: Option<Duration> }`).
+  - `Ratio(f64)` (finite `(0, 1)`), `CompactionThresholds` (strictly ascending invariant), `CompactionPolicy`, `ImageDropCutoff` (`BeforeBlock(BlockId)` | `BeforeActive`), `CompactableAggregate { span: Option<BlockRange>, ... }`, `CompactionTier`, `CompactableUnit`, `ContextStats`.
   - Deterministic pre-usage token estimator helper (`estimate_text_tokens`, `estimate_history_tokens` with `image_token_estimate` default `1024`) in `compaction.rs`.
-  - Clean cross-crate trait definitions (`traits.rs`) matching [core-traits-and-contracts.puml](../design/diagrams/core-traits-and-contracts.puml).
+  - Clean cross-crate trait definitions (`traits.rs`) including `BlobReader` (`harutal-llm` reads blobs through `&dyn BlobReader`, never depending on `harutal-store`), `SessionStore`, `CredentialResolver`, `LlmClient`, `CodeRuntime`, `BindingHost`, `ToolHandler` matching [core-traits-and-contracts.puml](../design/diagrams/core-traits-and-contracts.puml).
 - **Unit tests:** Budget arithmetic on 1M (`E = 869,952`, tiers ~348k/435k/522k/696k), sub-1M clamping/warnings, `O >= W - B` warning, ratio ordering validation, deterministic token estimator.
 
 **Wave 1 Sync Point (Orchestrator):** Export modules in `crates/harutal-core/src/lib.rs`, run `cargo test -p harutal-core`.

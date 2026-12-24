@@ -10,7 +10,7 @@ skinparam packageStyle rectangle
 
 package "Tools & Policy (harutal_core::tools / policy)" as P_TOOLS #EBF8FF {
   class ToolDescriptor <<value>> {
-    +name: String
+    +name: ToolName
     +display_name: String
     +description: String
     +params: Vec<ParamSpec>
@@ -35,31 +35,32 @@ package "Tools & Policy (harutal_core::tools / policy)" as P_TOOLS #EBF8FF {
     Union(Vec<ValueType>)
   }
 
-  class ToolAnnotations <<value>> {
+  class ToolAnnotations <<Copy value>> {
     +read_only: bool
     +destructive: bool
     +idempotent: bool
     +open_world: bool
   }
 
-  enum PermissionMode {
+  enum PermissionMode <<Copy>> {
     ReadOnly
     WorkspaceWrite  // default
     DangerFullAccess
   }
 
+  enum SessionGrantKey <<Eq, Hash>> {
+    ShellExec { command: String, resolved_cwd: PathBuf }
+    OutsideWorkspaceRead { tool: ToolName, canonical_path: PathBuf }
+    OutsideWorkspaceWrite { tool: ToolName, canonical_path: PathBuf }
+  }
+
   enum PolicyDecision {
     Allow
     Deny { reason: String }
-    Ask { prompt: ApprovalPrompt }
+    Ask { prompt: ApprovalPrompt, grant_key: SessionGrantKey }
   }
 
-  class SessionGrantKey <<value>> {
-    +tool: String
-    +canonical_args: JsonValue
-  }
-
-  enum ApprovalDecision {
+  enum ApprovalDecision <<Copy>> {
     Once
     Session
     Deny
@@ -69,28 +70,36 @@ package "Tools & Policy (harutal_core::tools / policy)" as P_TOOLS #EBF8FF {
   ToolDescriptor *-- "*" ParamSpec
   ToolDescriptor *-- ValueType
   ParamSpec *-- ValueType
+  PolicyDecision ..> SessionGrantKey
 }
 
 package "Compaction Budget & Units (harutal_core::compaction)" as P_COMP #F0FFF4 {
-  class CompactionPolicy <<value>> {
+  class Ratio <<Copy value>> {
+    -0: f64   // finite, strictly in (0.0, 1.0)
+    +new(v: f64): Result<Self, CoreError>
+  }
+
+  class CompactionThresholds <<Copy value>> {
+    +reminder: Ratio    // 0.40  (invariant: strict ascending)
+    +hard_push: Ratio   // 0.50
+    +enforce: Ratio     // 0.60
+    +complete: Ratio    // 0.80
+    +retain: Ratio      // 0.20
+    +new(...): Result<Self, CoreError>
+  }
+
+  class CompactionPolicy <<Copy value>> {
     +auto: bool
-    +reminder_ratio: f32        // 0.40
-    +hard_push_ratio: f32       // 0.50
-    +enforce_ratio: f32         // 0.60
-    +complete_ratio: f32        // 0.80
-    +retain_ratio: f32          // 0.20
-    +safety_margin_tokens: u32  // 2_048 (B)
-    +max_summary_tokens: u32    // 32_768
+    +thresholds: CompactionThresholds
+    +safety_margin_tokens: u32    // 2_048 (B)
+    +max_summary_tokens: NonZeroU32 // 32_768
     +effective_input_budget(w, o): u32
     +tier_for(estimated, e): CompactionTier
   }
 
-  enum CompactionTier {
-    None
-    Soft
-    Hard
-    Enforced
-    Complete
+  enum ImageDropCutoff <<Copy>> {
+    BeforeBlock(BlockId)
+    BeforeActive
   }
 
   enum CompactableUnit {
@@ -98,10 +107,17 @@ package "Compaction Budget & Units (harutal_core::compaction)" as P_COMP #F0FFF4
     LiveSummary(LiveSummaryInfo)
   }
 
+  class CompactableAggregate <<Copy value>> {
+    +span: Option<BlockRange>  // None iff count == 0
+    +count: u32
+    +tokens: u32
+    +tool_results: u32
+  }
+
   class ContextStats <<value>> {
     +estimated_tokens: u32
-    +context_window: u32
-    +output_limit_tokens: u32
+    +context_window: NonZeroU32
+    +output_limit_tokens: NonZeroU32
     +effective_input_tokens: u32
     +images: ImageAggregate
     +compactable: CompactableAggregate
@@ -109,25 +125,31 @@ package "Compaction Budget & Units (harutal_core::compaction)" as P_COMP #F0FFF4
     +range: Option<RangeStats>
   }
 
-  CompactionPolicy --> CompactionTier
+  CompactionThresholds *-- "5" Ratio
+  CompactionPolicy *-- CompactionThresholds
+  ContextStats *-- CompactableAggregate
   ContextStats ..> CompactableUnit
 }
 
 package "LLM Wire Contracts & Capabilities (harutal_core::llm)" as P_LLM #FFFAF0 {
-  enum ApiProtocol {
-    Responses        // default
-    ChatCompletions
+  enum WireToolMode <<Copy>> {
+    CodeMode  // static run_code schema + parallel_tool_calls: false
+    None      // complete-compaction summarizer (no tools)
   }
 
-  enum ResponseState {
-    Stateless  // default; store: false
-    Stateful   // Responses only
+  enum RequestProtocol {
+    ChatCompletions  // always stateless
+    Responses { state: ResponsesRequestState }
   }
 
-  enum Provenance {
-    Default
-    Discovered
-    User
+  enum ResponsesRequestState {
+    Stateless  // store: false
+    Stateful { previous_response_id: Option<ResponseId> }  // store: true
+  }
+
+  enum ReasoningCapability {
+    Unsupported
+    Supported { levels: Vec<ReasoningLevel>, default: Option<ReasoningLevel> }
   }
 
   class "Resolved<T>" as ResolvedT <<value>> {
@@ -136,97 +158,80 @@ package "LLM Wire Contracts & Capabilities (harutal_core::llm)" as P_LLM #FFFAF0
   }
 
   class ModelCapabilities <<value>> {
-    +context_window: Resolved<u32>     // fallback 1_000_000
-    +max_output_tokens: Resolved<u32>  // fallback 128_000
-    +tool_calling: Resolved<bool>      // required true
-    +image_input: Resolved<bool>       // default false
+    +context_window: Resolved<NonZeroU32>     // fallback 1_000_000
+    +max_output_tokens: Resolved<NonZeroU32>  // fallback 128_000
+    +tool_calling: Resolved<bool>             // required true
+    +image_input: Resolved<bool>              // default false
     +reasoning: Resolved<ReasoningCapability>
   }
 
-  class ReasoningCapability <<value>> {
-    +supported: bool
-    +levels: Vec<String>
-    +default: Option<String>
-  }
-
   class GenerateRequest <<value>> {
-    +provider: String
-    +model: String
-    +api: ApiProtocol
-    +response_state: ResponseState
-    +previous_response_id: Option<String>
-    +system: String              // harness + agent prompt + SDK
+    +origin: OriginIdentity        // normalized BaseUrl + Sha256Digest hashes
+    +protocol: RequestProtocol     // Chat+stateful unrepresentable
+    +system: String                // harness + agent prompt + SDK
     +history: Vec<HistoryItem>
-    +tools: Vec<ToolDescriptor>  // only run_code
-    +parallel_tool_calls: bool   // always false
-    +reasoning: Option<String>
-    +output_limit: u32           // default 128_000
+    +tool_mode: WireToolMode       // CodeMode | None
+    +reasoning: Option<ReasoningLevel>
+    +output_limit: NonZeroU32      // default 128_000 (clamped)
   }
 
   enum HistoryItem <<projection>> {
-    ProjectInstructions { text }
-    User { content }
-    Assistant { content, provider_items, tool_calls }
-    ToolResult { call_id, content, suffix_notices }
-    CompactedSummary { block_range, text, tag }
-    RuntimeNotice { text }
+    ProjectInstructions { text: String }
+    User { content: Vec<UserContentPart> }
+    Assistant { content: Vec<AssistantPart>, provider_items: Vec<ProviderItem>, tool_calls: Vec<OuterToolCall> }
+    ToolResult { call_id: CallId, content: String, suffix_notices: Vec<String> }
+    CompactedSummary { block_range: BlockRange, text: String, tag: String }
+    RuntimeNotice { text: String }
   }
 
   enum StreamEvent {
-    TextDelta(String)
-    ReasoningDelta(String)
-    ToolCallStart { id, name }
-    ToolCallArgsDelta { id, delta }
-    ToolCallDone { id, name, arguments }
+    TextDelta(String) | ReasoningDelta(String)
+    ToolCallStart { id: CallId, name: ToolName }
+    ToolCallArgsDelta { id: CallId, delta: String }
+    ToolCallDone { id: CallId, name: ToolName, arguments: JsonValue }
     ItemDone(ProviderItem)
     Usage(UsageStats)
-    Completed { finish_reason, response_id }
-    Incomplete { reason }
+    Completed { finish_reason: FinishReason, response_id: Option<ResponseId> }
+    Incomplete { reason: String }
     Failed(ProviderError)
   }
 
   enum ProviderErrorKind {
-    Auth
-    NotFound
-    InvalidRequest
-    RateLimit { retry_after_ms }
-    Server
-    Overload
-    ContextOverflow
-    ContentPolicy
-    StreamInterrupted
-    Parse
-    Cancelled
-    Timeout
-    CapabilityMismatch
+    Auth | NotFound | InvalidRequest | ContentPolicy
+    RateLimit { retry_after: Option<Duration> }
+    Server | Overload | ContextOverflow
+    StreamInterrupted | Parse | Cancelled | Timeout | CapabilityMismatch
   }
 
+  RequestProtocol *-- ResponsesRequestState
   ModelCapabilities *-- ResolvedT
   ModelCapabilities *-- ReasoningCapability
-  ResolvedT --> Provenance
-  GenerateRequest --> ApiProtocol
-  GenerateRequest --> ResponseState
+  GenerateRequest *-- RequestProtocol
+  GenerateRequest *-- WireToolMode
   GenerateRequest *-- HistoryItem
   StreamEvent ..> ProviderErrorKind
 }
 
 package "Cross-Crate Trait Seams (M1–M6 & Post-v1 Extension Points)" as P_TRAITS #FAF5FF {
+  interface BlobReader <<trait>> {
+    +read_blob(digest: &Sha256Digest): Result<Vec<u8>, CoreError>
+  }
+
   interface SessionStore <<trait>> {
     +open_writer(id: SessionId): Result<SessionWriter>
     +open_readonly(id: SessionId): Result<SessionReader>
     +append_batch(events: &[SessionEvent]): Result<Vec<Seq>>
-    +put_blob(bytes: &[u8]): Result<String>
-    +get_blob(sha256: &str): Result<Vec<u8>>
+    +put_blob(bytes: &[u8]): Result<Sha256Digest>
   }
 
   interface CredentialResolver <<trait>> {
-    +resolve(reference: &CredentialRef): Result<ResolvedSecret>
-    +save(name: &str, secret: &str): Result<CredentialSaveOutcome>
-    +delete(name: &str): Result<()>
+    +resolve(reference: &CredentialRef): Result<SecretString>
+    +save(name: &CredentialName, secret: &SecretString): Result<CredentialSaveOutcome>
+    +delete(name: &CredentialName): Result<()>
   }
 
   interface LlmClient <<trait>> {
-    +stream(req: GenerateRequest, cancel: CancelToken): Stream<StreamEvent>
+    +stream(req: GenerateRequest, blobs: &dyn BlobReader, cancel: CancelToken): Stream<StreamEvent>
     +discover_models(provider: &ProviderConfig, cancel: CancelToken): Result<Vec<DiscoveredModel>>
   }
 
@@ -244,22 +249,17 @@ package "Cross-Crate Trait Seams (M1–M6 & Post-v1 Extension Points)" as P_TRAI
     +execute(ctx: &ToolContext, args: JsonValue, cancel: CancelToken): Result<JsonValue, ToolError>
   }
 
+  SessionStore -up-|> BlobReader
   CodeRuntime ..> BindingHost
+  LlmClient ..> BlobReader
+  BlobReader -[hidden]down-> CredentialResolver
   SessionStore -[hidden]down-> CodeRuntime
-  CredentialResolver -[hidden]down-> ToolHandler
-  LlmClient -[hidden]down-> BindingHost
+  LlmClient -[hidden]down-> ToolHandler
 }
 
-' Stack packages into a clean 2x2 grid via inner classes
-ToolAnnotations -[hidden]down-> ModelCapabilities
-PermissionMode -[hidden]down-> GenerateRequest
-PolicyDecision -[hidden]down-> StreamEvent
-CompactionTier -[hidden]down-> SessionStore
-ContextStats -[hidden]down-> LlmClient
-ApprovalDecision -[hidden]right-> CompactionPolicy
-
-' Key cross-package references
-ToolHandler ..> ToolDescriptor
-LlmClient ..> GenerateRequest
-LlmClient ..> StreamEvent
+' Stack packages cleanly into 2 rows (< 3600px wide)
+ValueType -[hidden]down-> ModelCapabilities
+SessionGrantKey -[hidden]down-> StreamEvent
+Ratio -[hidden]down-> BlobReader
+CompactableUnit -[hidden]down-> SessionStore
 @enduml

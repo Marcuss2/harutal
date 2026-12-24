@@ -48,7 +48,7 @@
 - **Implement:**
   - `PolicyEngine` enforcing `ReadOnly`, `WorkspaceWrite` (default), `DangerFullAccess` with deny-always-wins precedence ([security.md](../design/security.md#L16-L33)).
   - Canonical workspace path resolution: resolve `..`, follow/canonicalize symlinks before containment checks (reject symlink escapes outside workspace with `PATH_ESCAPE`), deny writes to `.git/` internals in all modes, deny reads AND writes to `$XDG_DATA_HOME/harutal/credentials.toml` in all modes.
-  - `SessionGrantStore` (in-memory only, cleared on mode change and session end): exact-call matching on `(tool_name, canonical_args)` — for `shell.exec`, exact `command` string + resolved `cwd` only (never prefix/glob/family/all-shell); grants only satisfy `Ask` and never bypass hard denials.
+  - `SessionGrantStore` (in-memory `HashSet<SessionGrantKey>`, cleared on mode change and session end): keyed by the typed, hashable `SessionGrantKey` enum (`ShellExec { command, resolved_cwd }` | `OutsideWorkspaceRead { tool, canonical_path }` | `OutsideWorkspaceWrite { tool, canonical_path }`) — never raw JSON, prefix, glob, family, or all-shell; grants only satisfy `Ask` and never bypass hard denials.
   - `SecretRedactor`: single host redaction pass scrubbing all resolved secret values (and common credential encodings) from tool results, shell stdout/stderr, `context.recall` output, errors, diagnostics, and logs.
 - **Tests:** Full permission matrix, `..`/symlink escape attacks, `.git` write denial across all 3 modes, `credentials.toml` read+write denial even in `danger-full-access`, exact-call session grant hit/miss on modified command or cwd + clear on mode change, redaction canary tests.
 

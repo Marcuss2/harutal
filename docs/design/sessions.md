@@ -54,72 +54,76 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 
 ## Event types
 
-Data fields are illustrative but names are stable once implemented. V1 message content is text, reasoning, summary, and user image blocks; tool call/result blocks are projection helpers.
+Data fields are illustrative but names are stable once implemented. Event payloads use narrow domain types rather than one catch-all content enum: `user/message` uses `Vec<UserContentPart>` (`text` or `image`), `assistant/message` uses `Vec<AssistantPart>` (`text` or `reasoning`), and single-text events (`system/message`, `instructions/snapshot`, `compaction/summary`) carry plain `text: String`. Cryptographic hashes are `Sha256Digest([u8; 32])` (serialized as 64 lowercase hex chars), `seq` and `block_id` are `NonZeroU64`, host-generated IDs (`turn_id`, `step_id`, `request_id`, `approval_id`, `compaction_id`, `chain_id`) are UUIDv7 newtypes, provider IDs (`call_id`, `response_id`) are non-empty string newtypes, and durations (`duration_ms`, `timeout_ms`, `delay_ms`) are `std::time::Duration` serialized as integer milliseconds.
 
 ### Session, turns, messages
 
 | Type | Data |
 |---|---|
-| `system/message` | `{ content: ContentBlock[], sha256: string }` — appended when the rendered system prompt (harness + agent prompt + generated SDK) changes; the newest one is the current prompt |
-| `instructions/snapshot` | `{ sha256: string, files: [string], content: ContentBlock[] }` — appended at session start (and before `b1` exists if needed) and refreshed whenever a committed compaction replaces the first compactable unit (`b1` or leading `[summary b1–bN]`) and the on-disk `AGENTS.md` chain changed; empty `files`/`content` if all files were removed; only the newest snapshot is projected right after system+tools |
-| `turn/start` | `{ turn_id }` |
-| `turn/end` | `{ turn_id, reason: "complete" \| "cancelled" \| "limit" \| "error" \| "interrupted" }` |
-| `user/message` | `{ turn_id, content: ContentBlock[] }` |
-| `assistant/message` | `{ turn_id, step_id, content: ContentBlock[], provider_items?: ProviderItem[], finish_reason? }` — completed assistant text/reasoning; provider items are opaque and origin-tagged |
+| `system/message` | `{ text: String, sha256: Sha256Digest }` — appended when the rendered system prompt (harness + agent prompt + generated SDK) changes; the newest one is the current prompt |
+| `instructions/snapshot` | `{ sha256: Sha256Digest, files: [PathBuf], text: String }` — appended at session start (and before `b1` exists if needed) and refreshed whenever a committed compaction replaces the first compactable unit (`b1` or leading `[summary b1–bN]`) and the on-disk `AGENTS.md` chain changed; empty `files`/`text` if all files were removed; only the newest snapshot is projected right after system+tools |
+| `turn/start` | `{ turn_id: TurnId }` |
+| `turn/end` | `{ turn_id: TurnId, reason: TurnEndReason }` (`complete` \| `cancelled` \| `limit` \| `error` \| `interrupted`) |
+| `user/message` | `{ turn_id: TurnId, content: Vec<UserContentPart> }` |
+| `assistant/message` | `{ turn_id: TurnId, step_id: StepId, content: Vec<AssistantPart>, provider_items: Vec<ProviderItem>, finish_reason?: FinishReason }` — completed assistant text/reasoning; provider items are opaque, non-tool-call, and origin-tagged |
 
 ### Requests and usage
 
 | Type | Data |
 |---|---|
-| `request/header` | `{ request_id, turn_id, step_id, provider, model, api, response_state, previous_response_id?, reasoning?, prompt_sha256, sdk_sha256, estimated_input_tokens }` — `response_state` is `stateless` or `stateful`; `previous_response_id` is present only for a stateful Responses chain continuation |
-| `request/attempt` | `{ request_id, attempt, max_attempts, provider, model, api, reasoning? }` — one per provider attempt |
-| `request/retry` | `{ request_id, attempt, max_attempts, delay_ms, error: { code, http_status?, message } }` |
-| `request/failed` | `{ request_id, turn_id, step_id, attempts, error: { code, http_status?, message } }` — final failure; user may resend manually |
-| `usage` | `{ request_id, attempt, input_tokens, output_tokens, reasoning_tokens?, cached_input_tokens? }` — no cost/pricing |
-| `response/chain` | `{ chain_id, response_id, provider, model, api: "responses", request_id }` — recorded only after a completed, accepted response (`response.completed`); the chain advances on that response. Never advanced for incomplete, failed, cancelled/Stop, or malformed responses; chain ids are origin-bound and never leave the provider |
-| `response/chain-reset` | `{ reason: "compaction" \| "history_edit" \| "model" \| "provider" \| "protocol" \| "prompt" \| "tools" \| "response_state" \| "manual" \| "chain_expired" \| "restart", previous_response_id? }` — emitted before the next request when a projection edit or configuration change invalidates the chain; that request sends the full projected history with `store: true` and starts a new chain (ADR 0026/0027) |
+| `request/header` | `{ request_id: RequestId, turn_id: TurnId, step_id: StepId, origin: OriginIdentity, protocol: RequestProtocol, reasoning?: ReasoningLevel, estimated_input_tokens: u32 }` — `RequestProtocol` is `ChatCompletions` (always stateless) or `Responses { state: Stateless \| Stateful { previous_response_id?: ResponseId } }`, making Chat+stateful and stateless+`previous_response_id` unrepresentable |
+| `request/attempt` | `{ request_id: RequestId, attempt: NonZeroU32, max_attempts: NonZeroU32, provider: ProviderId, model: ModelId, api: ApiProtocol, reasoning?: ReasoningLevel }` — one per provider attempt |
+| `request/retry` | `{ request_id: RequestId, attempt: NonZeroU32, max_attempts: NonZeroU32, delay_ms: Duration, error: ProviderErrorSummary }` |
+| `request/failed` | `{ request_id: RequestId, turn_id: TurnId, step_id: StepId, attempts: NonZeroU32, error: ProviderErrorSummary }` — final failure; user may resend manually |
+| `usage` | `{ request_id: RequestId, attempt: NonZeroU32, input_tokens: u32, output_tokens: u32, reasoning_tokens?: u32, cached_input_tokens?: u32 }` — no cost/pricing |
+| `response/chain` | `{ chain_id: ChainId, response_id: ResponseId, provider: ProviderId, model: ModelId, api: "responses", request_id: RequestId }` — recorded only after a completed, accepted response (`response.completed`); the chain advances on that response. Never advanced for incomplete, failed, cancelled/Stop, or malformed responses; chain ids are origin-bound and never leave the provider |
+| `response/chain-reset` | `{ reason: ChainResetReason, previous_response_id?: ResponseId }` — emitted before the next request when a projection edit or configuration change invalidates the chain; that request sends the full projected history with `store: true` and starts a new chain (ADR 0026/0027) |
 
 ### Programs, tools, approvals
 
 | Type | Data |
 |---|---|
-| `tool/call` | `{ call_id, turn_id, step_id, name, args, parent_call_id?, source: "model" \| "program" }` — `run_code` has `source:"model"`; nested host tools have `source:"program"` and parent id |
-| `tool/result` | `{ call_id, name, content: ContentBlock[], value?: JsonValue, is_error, error_code?, duration_ms }` — host-settled results use `is_error: true` with `error_code: "CANCELLED"` (Stop) or `"INTERRUPTED"` (crash recovery); recovery results carry explanatory text. |
-| `program/start` | `{ call_id, code, timeout_ms }` |
-| `program/output` | `{ call_id, stream: "stdout" \| "stderr", text }` — coalesced chunks |
-| `program/end` | `{ call_id, outcome: "ok" \| "error" \| "timeout" \| "abort" \| "output-limit" \| "worker-exit", duration_ms, value?, error? }` |
-| `runtime/reset` | `{ reason: "stop" \| "timeout" \| "output_limit" \| "tool_call_limit" \| "worker_exit" \| "idle_eviction" \| "tool_set_change" \| "app_restart" }` — log-only; one event per lost worker state; projection injects a host runtime notice at its position unless a summary span shadows it |
-| `block/completed` | `{ block_id, first_seq, last_seq, tokens, tool_results, tools: { <name>: count }, preview }` — one per completed top-level step, including steps settled after committed content by Stop or crash recovery; ids are sequential `b1`, `b2`, ...; `tokens` is a frozen approximate count for the footer only and `preview` is a bounded one-line summary |
-| `approval/requested` | `{ approval_id, call_id, tool, args, reason? }` |
-| `approval/decided` | `{ approval_id, decision: "once" \| "session" \| "deny", decided_by: "user" \| "policy" \| "cancelled" }` |
+| `tool/call` | `{ call_id: CallId, turn_id: TurnId, step_id: StepId, name: ToolName, args: JsonValue, origin: ToolCallOrigin }` — `ToolCallOrigin` is `Model` (outer `run_code`) or `Program { parent_call_id: CallId }` (nested SDK call), making parentless nested calls and parented outer calls unrepresentable |
+| `tool/result` | `{ call_id: CallId, name: ToolName, outcome: ToolOutcome, duration_ms: Duration }` — `ToolOutcome` is `Ok { text: String, value?: JsonValue }` or `Err { code: ToolErrorCode, message: String, details?: JsonValue }` (host-settled Stop/crash results use `CANCELLED` / `INTERRUPTED`), making `is_error=false` with an error code unrepresentable |
+| `program/start` | `{ call_id: CallId, code: String, timeout_ms: Duration }` |
+| `program/output` | `{ call_id: CallId, stream: OutputStream, text: String }` — coalesced chunks (`stdout` \| `stderr`) |
+| `program/end` | `{ call_id: CallId, outcome: ProgramOutcome, duration_ms: Duration }` — `ProgramOutcome` carries its variant payload directly (`Ok { value }`, `Error { message }`, `Timeout`, `Abort`, `OutputLimit`, `WorkerExit { exit_code? }`) |
+| `runtime/reset` | `{ reason: ResetReason }` (`stop` \| `timeout` \| `output_limit` \| `tool_call_limit` \| `worker_exit` \| `idle_eviction` \| `tool_set_change` \| `app_restart`) — log-only; one event per lost worker state; projection injects a host runtime notice at its position unless a summary span shadows it |
+| `block/completed` | `{ block_id: BlockId, first_seq: Seq, last_seq: Seq, tokens: u32, tool_results: u32, tools: BTreeMap<ToolName, u32>, preview: String }` — one per completed top-level step, including steps settled after committed content by Stop or crash recovery; ids are sequential `b1`, `b2`, ... (`NonZeroU64`); `tokens` is a frozen approximate count for the footer only and `preview` is a bounded one-line summary |
+| `approval/requested` | `{ approval_id: ApprovalId, call_id: CallId, tool: ToolName, args: JsonValue, grant_key: SessionGrantKey, reason?: String }` |
+| `approval/decided` | `{ approval_id: ApprovalId, decision: ApprovalDecision, decided_by: ApprovalActor }` (`once` \| `session` \| `deny`; `user` \| `policy` \| `cancelled`) |
 
-A top-level `run_code` call is a `tool/call` (`source:"model"`) whose program emits nested `tool/call` events (`source:"program"`, `parent_call_id`). Nested calls are never separate model-visible tool messages; only outer `run_code` results are sent to the model. A top-level step may contain multiple outer `run_code` calls from one assistant response; they share one block and each gets one result. A completed top-level step (including a final-text step with no tool call) is a block with a stable `block_id`; nested tool calls share their step's block. `block/completed` freezes the block's approximate tokens and nested tool counts for its footer when the step completes and is appended before any after-step threshold/reminder/compaction evaluation, so that evaluation sees the just-completed block; later estimates never rewrite it, while budgets/stats/shrink checks use current projected tokens (ADR 0024/0027/0028).
+A top-level `run_code` call is a `tool/call` (`ToolCallOrigin::Model`) whose program emits nested `tool/call` events (`ToolCallOrigin::Program { parent_call_id }`). Nested calls are never separate model-visible tool messages; only outer `run_code` results are sent to the model. A top-level step may contain multiple outer `run_code` calls from one assistant response; they share one block and each gets one result. A completed top-level step (including a final-text step with no tool call) is a block with a stable `block_id`; nested tool calls share their step's block. `block/completed` freezes the block's approximate tokens and nested tool counts (`BTreeMap` for deterministic footer ordering) when the step completes and is appended before any after-step threshold/reminder/compaction evaluation, so that evaluation sees the just-completed block; later estimates never rewrite it, while budgets/stats/shrink checks use current projected tokens (ADR 0024/0027/0028).
 
 ### Compaction
 
 | Type | Data |
 |---|---|
-| `compaction/reminder` | `{ tier: "soft" \| "hard" \| "enforced", message, estimated_tokens, effective_input_tokens, images: { count, bytes }, compactable: { from?, to?, count, tokens, tool_results }, summaries: { count, tokens } }` — log-only audit event of a delivered reminder (`compactable.from`/`to` are `null` when `count == 0`); never projected at its historical position. In stateless mode the host appends the active reminder at the request tail on every request when due; in stateful Responses mode it is appended only on a tier transition or first request of a new chain when still due (ADR 0025/0027/0028) |
-| `compaction/start` | `{ compaction_id, trigger: "model_blocks" \| "threshold" \| "overflow" \| "manual_complete" }` |
-| `compaction/prune` | `{ compaction_id, block_id?, target_seq, replacement: ContentBlock[], reason: "tool-results-dropped" \| "images-dropped" }` — `target_seq` is the `tool/result` or `user/message` event whose content is replaced; `block_id` is present for tool results; no separate `images-dropped` event is needed for an image that disappears with a shadowed user message |
-| `compaction/summary` | `{ compaction_id, block_range: { from, to }, anchor_seq, shadowed_seqs: [u64], content: ContentBlock[], tokens, tokens_freed?, model? }` — `block_range` is required and covers every original block id folded in (including subsumed summaries); `tokens` is the frozen display estimate for the summary tag; `shadowed_seqs` is the closure of blocks, subsumed summaries (each subsumed summary's own event `seq`, `anchor_seq`, and shadowed seqs), non-active user messages, and runtime resets covered by the span |
-| `compaction/violation` | `{ step_id, reason }` (e.g. `no_compaction`, `invalid_compaction`) — audit-only record that an enforcement-tier step ended without a valid `context.compact`; it never withholds or changes projection, and the next non-final step without a valid compaction triggers complete compaction (ADR 0027) |
-| `compaction/end` | `{ compaction_id, status: "ok" \| "failed" \| "cancelled", error? }` — only an `ok` end commits a transaction; recovery appends a failed end for an unclosed start |
+| `compaction/reminder` | `{ tier: ReminderTier, message: String, estimated_tokens: u32, effective_input_tokens: u32, images: ImageAggregate, compactable: CompactableAggregate, summaries: SummaryAggregate }` — log-only audit event (`compactable.span: Option<BlockRange>` is `None` when `count == 0`); never projected at its historical position. In stateless mode the host appends the active reminder at the request tail on every request when due; in stateful Responses mode it is appended only on a tier transition or first request of a new chain when still due (ADR 0025/0027/0028) |
+| `compaction/start` | `{ compaction_id: CompactionId, trigger: CompactionTrigger }` (`model_blocks` \| `threshold` \| `overflow` \| `manual_complete`) |
+| `compaction/prune` | `{ compaction_id: CompactionId, target_seq: Seq, action: PruneAction }` — `PruneAction` is `ToolResultsDropped { block_id: BlockId, replacement_text: String }` or `ImagesDropped { replacement: Vec<UserContentPart> }`; no separate `ImagesDropped` event is needed for an image that disappears with a shadowed user message |
+| `compaction/summary` | `{ compaction_id: CompactionId, block_range: BlockRange, anchor_seq: Seq, shadowed_seqs: Vec<Seq>, text: String, tokens: u32, tokens_freed?: u32, model?: ModelId }` — `block_range` is required and covers every original block id folded in (including subsumed summaries); `tokens` is the frozen display estimate for the summary tag; `shadowed_seqs` is the closure of blocks, subsumed summaries (each subsumed summary's own event `seq`, `anchor_seq`, and shadowed seqs), non-active user messages, and runtime resets covered by the span |
+| `compaction/violation` | `{ step_id: StepId, reason: ViolationReason }` (`no_compaction` \| `invalid_compaction`) — audit-only record that an enforcement-tier step ended without a valid `context.compact`; it never withholds or changes projection, and the next non-final step without a valid compaction triggers complete compaction (ADR 0027) |
+| `compaction/end` | `{ compaction_id: CompactionId, status: CompactionStatus }` — `CompactionStatus` is `Ok`, `Failed { error: String }`, or `Cancelled`; only `Ok` commits a transaction; recovery appends `Failed` for an unclosed start |
 
 ### Diagnostics
 
 | Type | Data |
 |---|---|
-| `error` | `{ code, message, details? }` |
-| `warning` | `{ code, message }` |
+| `error` | `{ code: String, message: String, details?: JsonValue }` |
+| `warning` | `{ code: String, message: String }` |
 
 Diagnostics never contain resolved secret values. `error`/`warning` fields are sanitized before append.
 
-## Content blocks and provider items
+## Content parts and provider items
 
-`ContentBlock` is a tagged union in v1: `text { text }`, `reasoning { text }`, `image { sha256, media_type: "image/png" | "image/jpeg" | "image/webp", bytes, width, height, name? }`, `tool_call { id, name, arguments }`, `tool_result { call_id, name, content }`, `summary { text }`. `image` blocks appear only inside `user/message` content (never assistant messages or tool results) and refer to session blobs; the other message events contain only text/reasoning/summary. Tool call/result blocks are used in projection data where convenient. Replacing an image block produces a text placeholder naming the attachment; the original `user/message` event remains in the log.
+V1 uses narrow, non-overlapping content types rather than a catch-all block union so invalid combinations (such as images inside assistant messages or tool results) are unrepresentable at compile time:
 
-`ProviderItem` is an opaque JSON value with origin `{ provider, base_url, model, api, prompt_sha256, sdk_sha256 }` and `item`, anchored to the assistant message/block that produced it (ADR 0025). It carries Responses reasoning/encrypted items, assistant `phase`, and Chat `reasoning_content`/provider reasoning fields. Items are replayed in order only when the origin identity matches and the containing block remains untouched in projection; compacting earlier blocks, pruning earlier tool results, or dropping earlier images does not invalidate untouched later/active blocks. Items are dropped for their own block when it is altered/removed, or all items when the model, provider, base URL, protocol, system prompt, tools, or SDK change. There is no global `prefix_digest`. Items are sensitive user-derived data. Provider trace/raw HTTP capture is not stored in v1.
+- `UserContentPart`: `Text { text: String }` | `Image(ImageRef)` where `ImageRef { sha256: Sha256Digest, media_type: ImageMediaType, bytes: NonZeroU64, width: NonZeroU32, height: NonZeroU32, name?: String }`. `Image` appears only inside `user/message` (and `PruneAction::ImagesDropped` preserves remaining text alongside image placeholders); raw bytes live solely in `blobs/<sha256>`.
+- `AssistantPart`: `Text { text: String }` | `Reasoning { text: String }`.
+- `system/message`, `instructions/snapshot`, `compaction/summary`, and `tool/result` carry plain `text: String` (plus optional `value: JsonValue` on `ToolOutcome::Ok`).
+
+`ProviderItem` is an opaque JSON value with `origin: OriginIdentity` (`{ provider: ProviderId, base_url: BaseUrl, model: ModelId, api: ApiProtocol, prompt_sha256: Sha256Digest, sdk_sha256: Sha256Digest }`) and `item: JsonValue`, anchored to the assistant message/block that produced it (ADR 0025). `BaseUrl` normalizes trailing slashes once on construction so projection and wire layers never compute mismatched origins. `ProviderItem` carries non-tool-call opaque items only (Responses reasoning/encrypted items, assistant `phase`/message metadata, and Chat `reasoning_content`); wire `function_call` items are reconstructed from committed `tool/call` events. Items are replayed in order only when the origin identity matches and the containing block remains untouched and non-crash-recovered in projection; compacting earlier blocks, pruning earlier tool results, or dropping earlier images does not invalidate untouched later/active blocks. Items are dropped for their own block when it is altered/removed/crash-recovered, or all items when the model, provider, base URL, protocol, system prompt, tools, or SDK change. There is no global `prefix_digest`. Items are sensitive user-derived data. Provider trace/raw HTTP capture is not stored in v1.
 
 ## Projections
 
