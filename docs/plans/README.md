@@ -23,13 +23,13 @@ Disjoint file paths prevent git merge conflicts, not semantic drift or double-im
 
 | Cross-cutting responsibility | Single semantic owner | Consumers (must NOT re-implement) |
 |---|---|---|
-| **64 KiB head+tail truncation + frozen `[block bN]` footer (last outer result only)** | `harutal-store::projection` | `harutal-llm::wire_mapper` appends `<harutal-runtime>` suffix *after* the already-truncated/footered text; never re-truncates or recomputes footers |
+| **64 KiB (1/3 head + 2/3 tail, UTF-8 line-bounded) truncation + bare `[block bN]` footer (last outer result only)** | `harutal-store::projection` | `harutal-llm::wire_mapper` appends `<harutal-runtime>` suffix *after* the already-truncated/footered text; never re-truncates or recomputes footers |
 | **Native wire role mapping, multimodal & consecutive-user coalescing, `parallel_tool_calls: false`** | `harutal-llm::wire_mapper` | `harutal-store::projection` emits canonical `HistoryItem`s; never hardcodes Chat/Responses JSON shapes |
 | **Block-scoped `ProviderItem` filtering (origin + untouched + non-recovered block)** | `harutal-store::projection` (given current `OriginIdentity`) | `harutal-llm` serializes filtered items in order (and checks DeepSeek required `reasoning_content` before HTTP) |
 | **Wire `function_call` reconstruction from committed `tool/call` events** | `harutal-llm::wire_mapper` | `harutal-llm::responses` stores only non-tool-call opaque items in `provider_items` |
 | **Crash recovery (`INTERRUPTED`, missing `block/completed`, failed unclosed compaction, `turn/end`, `app_restart`)** | `harutal-store::recovery` (writer open only) | `harutal-agent` never writes startup recovery logic; read-only viewers never mutate logs |
 | **Stateful chain validity (`chain_tip` & `chain_reset_needed`)** | `harutal-store::projection` derives from log; `harutal-agent::actor` emits `response/chain` / `response/chain-reset` | `harutal-llm::responses` only returns `response_id` on `response.completed` and classifies expiry errors |
-| **Current projected token meter & budget/tier thresholds** | `harutal-core::compaction` (formulas & estimator) + `harutal-store::projection` (totals) | `harutal-agent::compaction` and `harutal-app::context_meter` read the single projected meter; never use frozen footer/tag tokens for checks |
+| **Exact `u64` provider usage, budget/tier thresholds & projected char counts** | `harutal-core::compaction` (budget/tier formulas) + `harutal-store::projection` (`last_input_tokens: Option<u64>`, invalidated on compaction, + exact projected chars) | `harutal-agent::compaction` and `harutal-app::context_meter` read the single projection; zero approximate token estimators anywhere |
 | **`AGENTS.md` loading, pinning, and post-commit head-replacement refresh** | `harutal-config::agents_md` (load/cap/hash) + `harutal-agent::prompt` (pin & refresh after `compaction/end(ok)` covering `b0`) | `harutal-store::projection` simply emits the newest `instructions/snapshot` as `HistoryItem::ProjectInstructions` |
 | **Secret redaction** | `harutal-agent::redactor` (shared redaction pass) + `harutal-llm::error` (error sanitizer using resolved secret set) | No tool, event append, or view model may bypass redaction |
 | **Policy evaluation, path canonicalization & exact-call session grants** | `harutal-agent::policy` | `harutal-runtime` never enforces permissions; `harutal-app` only renders host `ApprovalPrompt` |
@@ -39,14 +39,14 @@ Disjoint file paths prevent git merge conflicts, not semantic drift or double-im
 ## Hard vs. Provisional Contracts
 
 - **Hard contracts (frozen from M1 — never drift without an ADR):**
-  - Event envelope (`seq: u64` gap-free, `seq = 0` valid, UTC `ts`, `type`, `data`) & append-only log authority
-  - Strongly-typed IDs (`SessionId` UUIDv7, `Seq`, `BlockId`, `BlockRange`), `session.lock`, atomic content-addressed `blobs/<sha256>`
-  - Secret-free config/logs/events, `0600`-at-open credential fallback + latest-write-wins, path containment, exact-call session grants
+  - `LogRecord` (`#[serde(tag = "kind")]`: `Header(SessionHeader)` | `Event(EventEnvelope)`) with 0-based gap-free `seq: u64`, UTC `jiff::Timestamp`, and append-only log authority
+  - Strongly-typed IDs (`newtype-uuid` UUIDv7 host IDs, `nutype` non-empty IDs & `Ratio`, `Sha256Digest` via `sha2 + const-hex`, 0-based `Seq`/`BlockId`, `BlockRange`, `u64`/`NonZeroU64` token counts), `session.lock`, atomic content-addressed `blobs/<sha256>` via `SessionDir::blob_path`
+  - Secret-free config/logs/events (`secrecy::SecretString`), `0600`-at-open credential fallback + latest-write-wins, path containment, exact-call session grants
   - Protected-event boundaries (system prompt, in-flight step, protected current user message), `from == "b0"` head absorption, Stop settlement, ok-only compaction transaction commit
 - **Provisional internal contracts (implemented & tested in M1, expected to refine cleanly as M2–M4 exercise them without ADR churn unless user-visible behavior changes):**
   - Internal Rust handoff structs (`HistoryItem` variant fields, `ProjectedHistory` helper indices, `UiProjection` view-model structs)
-  - Exact pre-usage token heuristic calibration (until real provider usage anchors are tested in M2/M4)
-  - Internal trait method signatures (`SessionStore`, `LlmClient`, `CodeRuntime`, `BindingHost`)
+  - Lazy exact per-block `measured_tokens: Option<u64>` delta derivation ergonomics
+  - Internal trait method signatures (`SessionStore`, `LlmClient`, `CodeRuntime`, `BindingHost`, `ToolExecutor`)
 
 ---
 
