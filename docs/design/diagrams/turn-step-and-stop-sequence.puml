@@ -66,7 +66,7 @@ loop Steps until final text, Stop, limit, or error
         opt Tool is context.compact
           Tools -> Tools : validate ranges/summaries/shrink/NOOP/protected
           Tools -> Store : append [CompactionStart, Prune/Summary..., CompactionEnd(Ok)]
-          opt Committed compaction replaced first compactable unit (b1)
+          opt Committed compaction replaced first compactable unit (b0)
             Tools -> Tools : re-read AGENTS.md from disk (outside shrink check)
             opt sha256 changed
               Tools -> Store : append InstructionsSnapshot(new)

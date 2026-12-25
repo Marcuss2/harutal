@@ -26,8 +26,8 @@
 ### Subagent M4-W1A: System Prompt Assembly & `AGENTS.md` Snapshot Manager
 - **Write scope:** `crates/harutal-agent/src/prompt.rs`
 - **Implement:**
-  - Stable system prompt (`system/message`, hashed into `prompt_sha256` + `sdk_sha256`): (1) Harutal harness instructions (code mode, `run_code`, block footers, summary tags, protected-prompt & `from == "b1"` head-absorption rules), (2) agent `system_prompt`, (3) generated Python SDK + coding SelfCompact rubric (C1–C3, N1–N2).
-  - `instructions/snapshot` (`AGENTS.md` chain) pinned after system prompt and tools at session start (and before `b1` exists); expose `refresh_instructions_if_changed(store, workspace)` for post-commit head replacement (outside shrink check; appends empty snapshot if deleted; never alters `prompt_sha256`).
+  - Stable system prompt (`system/message`, hashed into `prompt_sha256` + `sdk_sha256`): (1) Harutal harness instructions (code mode, `run_code`, block footers, summary tags, protected-prompt & `from == "b0"` head-absorption rules), (2) agent `system_prompt`, (3) generated Python SDK + coding SelfCompact rubric (C1–C3, N1–N2).
+  - `instructions/snapshot` (`AGENTS.md` chain) pinned after system prompt and tools at session start (and before `b0` exists); expose `refresh_instructions_if_changed(store, workspace)` for post-commit head replacement (outside shrink check; appends empty snapshot if deleted; never alters `prompt_sha256`).
 - **Tests:** Section ordering, digest determinism, `AGENTS.md` pinning vs refresh without changing `prompt_sha256`.
 
 ### Subagent M4-W1B: Thin `SessionActor` & Walking-Skeleton `turn_loop`
@@ -51,12 +51,12 @@
   - Full pre-transaction validation (all rejections precede `compaction/start`, append nothing, reset no chain, never satisfy enforcement):
     - Require `ranges` and/or `drop_images_before`; well-formed `from <= to`; reject unknown/uncompleted endpoints (`> max completed block_id`, never clamped, never in-flight step); allow **separated non-overlapping ranges**; reject overlapping ranges, empty selections, partial summary overlap (naming conflicting summary & start/after guidance), and spans crossing protected messages.
     - Reject zero-effect `drop_tool_results`-only ranges & zero-effect batches with `ToolError(NOOP_COMPACTION)`; allow combined `drop_tool_results + remove_block` when removal changes history.
-    - **Head absorption (`remove_block` only):** iff `from == "b1"` (selecting first compactable unit — live `b1` or leading `[summary b1–bN]`); extend backward strictly over leading non-active `user/message`s and `runtime/reset`s (stopping at protected message; **never** silently swallowing an unselected live summary).
+    - **Head absorption (`remove_block` only):** iff `from == "b0"` (selecting first compactable unit — live `b0` or leading `[summary b0–bN]`); extend backward strictly over leading non-active `user/message`s and `runtime/reset`s (stopping at protected message; **never** silently swallowing an unselected live summary).
     - **Shrink check (current projected tokens):** new summary projected tokens strictly `<` current projected tokens of everything removed (blocks + subsumed summaries + folded user/reset) AND summary text `<= max_summary_tokens` (`32768`).
     - `drop_images_before`: parsed immediately into typed `ImageDropCutoff` (`BeforeBlock(BlockId)` — any completed block id, even if later removed, using immutable `first_seq` — or `BeforeActive` resolving to active user message seq); reject zero-match/unknown/protected.
   - Atomic commit: `compaction/start(model_blocks)` → `compaction/prune` / `compaction/summary` (`block_range`, `anchor_seq`, `shadowed_seqs` including subsumed summaries' own `seq`, `anchor_seq`, and transitive closure, frozen `tokens`) → `compaction/end(ok)`.
-  - Post-commit: if first compactable unit (`b1`) replaced, call `refresh_instructions_if_changed`; flag stateful chain reset; return updated `context.stats`.
-- **Early vertical proof (`compaction_recall_proof.rs`):** End-to-end mock-server run: multi-step coding work → `context.compact(remove_block b1..b5)` → model needs exact line from `b2` → `context.recall(block_id="b2")` → continues task → merges `[summary b1–b5] + b6..b10` → asserts `events.jsonl` & strict mock server HTTP 200 throughout.
+  - Post-commit: if first compactable unit (`b0`) replaced, call `refresh_instructions_if_changed`; flag stateful chain reset; return updated `context.stats`.
+- **Early vertical proof (`compaction_recall_proof.rs`):** End-to-end mock-server run: multi-step coding work → `context.compact(remove_block b0..b4)` → model needs exact line from `b1` → `context.recall(block_id="b1")` → continues task → merges `[summary b0–b4] + b5..b9` → asserts `events.jsonl` & strict mock server HTTP 200 throughout.
 
 ### Subagent M4-W2B: Reminders, Option A Enforcement & Complete Compaction
 - **Write scope:** `crates/harutal-agent/src/compaction/{reminders.rs, complete.rs}`
@@ -65,7 +65,7 @@
   - **Enforcement (Option A):** never withhold completed output; satisfied only by committed `compaction/end(ok)` with effect; missing/rejected/no-op logs audit-only `compaction/violation { step_id, reason }` + one enforced tail notice; 2nd consecutive non-final failing step triggers Complete Compaction; final-text answer ends turn cleanly.
   - **Complete compaction (`threshold`, `overflow`, `manual_complete` including idle):**
     - Trigger-scoped retain budget (always >= newest complete block; summaries indivisible): `threshold` uses `retain_ratio * E`; `overflow` caps to `min(retain_ratio * E, retain_ratio * current_compactable_and_summary_tokens)`; `manual_complete` keeps newest complete block only (+ protected current prompt).
-    - Split prefix around protected current user message (active prompt, or latest user prompt while idle); fixed 7-section template; image text placeholders only; wire `max_output_tokens = max(output_limit_tokens, max_summary_tokens)` clamped to model `max_output_tokens` while `max_summary_tokens` (`32768`) caps returned summary text only; strict shrink check; Stop-cancellable; post-commit `AGENTS.md` refresh if `b1` covered.
+    - Split prefix around protected current user message (active prompt, or latest user prompt while idle); fixed 7-section template; image text placeholders only; wire `max_output_tokens = max(output_limit_tokens, max_summary_tokens)` clamped to model `max_output_tokens` while `max_summary_tokens` (`32768`) caps returned summary text only; strict shrink check; Stop-cancellable; post-commit `AGENTS.md` refresh if `b0` covered.
 - **Unit/slice tests:** Stateless vs stateful transition-only reminders, Option A 2-step escalation + final-text exception, trigger-scoped retain budgets (including overflow < `retain_ratio * E` and idle Full < `retain_ratio * E`), reasoning-model wire cap decoupling.
 
 **Wave 2 Sync & Wiring (Orchestrator / 1 Subagent):** Wire `compaction/` + full Stop settlement (`CANCELLED` across all waits including multi-outer-call & compaction) + overflow single retry + stateful `chain_expired` single full-history retry + `max_steps_per_turn` into `actor.rs` and `turn_loop.rs`. Run `walking_skeleton` + `compaction_recall_proof`.
@@ -78,7 +78,7 @@ All behavioral tests drive the **real** `SessionStore`, `SessionActor`, `MontyWo
 
 ### Subagent M4-W3A: Behavioral Suites A & B (`A1–A9`, `B1–B5`)
 - **Write scope:** `crates/harutal-agent/tests/behavioral_spans_and_summaries.rs`
-- **Implement:** **A1–A9** (including **A3(a/b/c)** non-swallowing after leading summary + explicit `from == "b1"` absorption, **A8** overflow < `retain_ratio * E`, **A9** `AGENTS.md` pinning + head refresh + deletion) and **B1–B5** (including `B5` intersecting summaries & nullable `compactable.from`/`to`).
+- **Implement:** **A1–A9** (including **A3(a/b/c)** non-swallowing after leading summary + explicit `from == "b0"` absorption, **A8** overflow < `retain_ratio * E`, **A9** `AGENTS.md` pinning + head refresh + deletion) and **B1–B5** (including `B5` intersecting summaries & nullable `compactable.from`/`to`).
 
 ### Subagent M4-W3B: Behavioral Suites C & D (`C1–C6`, `D1–D5`)
 - **Write scope:** `crates/harutal-agent/tests/behavioral_recovery_and_enforcement.rs`

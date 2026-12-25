@@ -35,7 +35,7 @@ state ManualCompacting #FFFBEB {
 }
 
 Idle --> ManualCompacting : GUI Full compaction
-ManualCompacting --> Idle : CompactionEnd(Ok)\n[+ AGENTS.md refresh if b1 covered]
+ManualCompacting --> Idle : CompactionEnd(Ok)\n[+ AGENTS.md refresh if b0 covered]
 ManualCompacting --> Idle : typed CompactionError / Stop\n(no-op or CompactionEnd(Failed/Cancelled))
 
 state RunningTurn #EBF8FF {
@@ -56,7 +56,7 @@ state RunningTurn #EBF8FF {
   Retry --> Stream : backoff elapsed
   Stream --> [*] : fatal ProviderError / retries exhausted\n-> TurnEnd(Error)
   Stream --> AutoComp : context_overflow\n(1 retry per request)
-  AutoComp --> Prep : CompactionEnd(Ok) [overflow retry;\n+ AGENTS.md refresh if b1 covered]
+  AutoComp --> Prep : CompactionEnd(Ok) [overflow retry;\n+ AGENTS.md refresh if b0 covered]
   Stream --> Exec : Completed with run_code call(s)\n[atomic commit]
   Stream --> Settle : Completed with final text only
   Exec --> Approve : PolicyDecision::Ask
@@ -67,7 +67,7 @@ state RunningTurn #EBF8FF {
   Eval --> [*] : step limit reached -> TurnEnd(Limit)
   Eval --> Prep : < 0.80 E (or enforcement notice logged)
   Eval --> AutoComp : >= 0.80 E OR 2nd consecutive\nfailing enforcement step
-  AutoComp --> Prep : CompactionEnd(Ok) [threshold/enforce;\n+ AGENTS.md refresh if b1 covered]
+  AutoComp --> Prep : CompactionEnd(Ok) [threshold/enforce;\n+ AGENTS.md refresh if b0 covered]
   AutoComp --> [*] : CompactionEnd(Failed) -> TurnEnd(Error)
 
   ' Stop reachable from EVERY active state

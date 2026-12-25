@@ -86,7 +86,7 @@ package "harutal-store::projection (Deterministic Replay)" #EBF8FF {
     +system_prompt: Option<String>                   // newest system/message
     +instructions_snapshot: Option<InstructionsData> // newest instructions/snapshot
     +items: Vec<HistoryItem>                         // 64 KiB truncated + footered here
-    +compactable_units: Vec<CompactableUnit>         // partition of b1..bK
+    +compactable_units: Vec<CompactableUnit>         // partition of b0..bK
     +live_blocks: Vec<LiveBlockInfo>
     +live_summaries: Vec<LiveSummaryInfo>
     +protected_user_seq: Option<Seq>
@@ -108,10 +108,10 @@ package "harutal-agent::compaction (Validation & Execution)" #FFFBEB {
     - allow separated non-overlapping ranges
     - reject partial summary overlap (hint start/after)
     - reject NOOP_COMPACTION & protected boundary crossings
-    - head absorption iff remove_block selects first compactable unit (from=="b1")
+    - head absorption iff remove_block selects first compactable unit (from=="b0")
       (never silently swallows unselected live summaries)
     - shrink check uses current projected tokens <= max_summary_tokens (32k)
-    Post-commit: if b1 unit replaced, re-read AGENTS.md -> instructions/snapshot
+    Post-commit: if b0 unit replaced, re-read AGENTS.md -> instructions/snapshot
   end note
 }
 

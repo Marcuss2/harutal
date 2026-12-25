@@ -123,7 +123,7 @@ A model record combines explicit `GET /models` metadata (when the endpoint repor
 
 ## Instructions
 
-`AGENTS.md` is loaded from the user config root and from the workspace root down to the working directory; an optional `AGENTS.local.md` beside a project file is included. Content is size-capped, recorded as `instructions/snapshot`, and placed immediately after the system prompt and tools as `<project-instructions>` project guidance; once `b1` exists it stays pinned across normal steps and refreshes to the newer on-disk version whenever a committed compaction replaces the first compactable unit (`b1` or leading `[summary b1–bN]`). Harutal never creates a `.harutal/` directory or project config file. Skills, plugins, and trust-ledger loading do not exist in v1. See [design/skills-and-config.md](design/skills-and-config.md).
+`AGENTS.md` is loaded from the user config root and from the workspace root down to the working directory; an optional `AGENTS.local.md` beside a project file is included. Content is size-capped, recorded as `instructions/snapshot`, and placed immediately after the system prompt and tools as `<project-instructions>` project guidance; once `b0` exists it stays pinned across normal steps and refreshes to the newer on-disk version whenever a committed compaction replaces the first compactable unit (`b0` or leading `[summary b0–bN]`). Harutal never creates a `.harutal/` directory or project config file. Skills, plugins, and trust-ledger loading do not exist in v1. See [design/skills-and-config.md](design/skills-and-config.md).
 
 ## GUI
 

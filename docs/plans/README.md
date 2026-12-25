@@ -30,7 +30,7 @@ Disjoint file paths prevent git merge conflicts, not semantic drift or double-im
 | **Crash recovery (`INTERRUPTED`, missing `block/completed`, failed unclosed compaction, `turn/end`, `app_restart`)** | `harutal-store::recovery` (writer open only) | `harutal-agent` never writes startup recovery logic; read-only viewers never mutate logs |
 | **Stateful chain validity (`chain_tip` & `chain_reset_needed`)** | `harutal-store::projection` derives from log; `harutal-agent::actor` emits `response/chain` / `response/chain-reset` | `harutal-llm::responses` only returns `response_id` on `response.completed` and classifies expiry errors |
 | **Current projected token meter & budget/tier thresholds** | `harutal-core::compaction` (formulas & estimator) + `harutal-store::projection` (totals) | `harutal-agent::compaction` and `harutal-app::context_meter` read the single projected meter; never use frozen footer/tag tokens for checks |
-| **`AGENTS.md` loading, pinning, and post-commit head-replacement refresh** | `harutal-config::agents_md` (load/cap/hash) + `harutal-agent::prompt` (pin & refresh after `compaction/end(ok)` covering `b1`) | `harutal-store::projection` simply emits the newest `instructions/snapshot` as `HistoryItem::ProjectInstructions` |
+| **`AGENTS.md` loading, pinning, and post-commit head-replacement refresh** | `harutal-config::agents_md` (load/cap/hash) + `harutal-agent::prompt` (pin & refresh after `compaction/end(ok)` covering `b0`) | `harutal-store::projection` simply emits the newest `instructions/snapshot` as `HistoryItem::ProjectInstructions` |
 | **Secret redaction** | `harutal-agent::redactor` (shared redaction pass) + `harutal-llm::error` (error sanitizer using resolved secret set) | No tool, event append, or view model may bypass redaction |
 | **Policy evaluation, path canonicalization & exact-call session grants** | `harutal-agent::policy` | `harutal-runtime` never enforces permissions; `harutal-app` only renders host `ApprovalPrompt` |
 
@@ -42,7 +42,7 @@ Disjoint file paths prevent git merge conflicts, not semantic drift or double-im
   - Event envelope (`seq: u64` gap-free, `seq = 0` valid, UTC `ts`, `type`, `data`) & append-only log authority
   - Strongly-typed IDs (`SessionId` UUIDv7, `Seq`, `BlockId`, `BlockRange`), `session.lock`, atomic content-addressed `blobs/<sha256>`
   - Secret-free config/logs/events, `0600`-at-open credential fallback + latest-write-wins, path containment, exact-call session grants
-  - Protected-event boundaries (system prompt, in-flight step, protected current user message), `from == "b1"` head absorption, Stop settlement, ok-only compaction transaction commit
+  - Protected-event boundaries (system prompt, in-flight step, protected current user message), `from == "b0"` head absorption, Stop settlement, ok-only compaction transaction commit
 - **Provisional internal contracts (implemented & tested in M1, expected to refine cleanly as M2–M4 exercise them without ADR churn unless user-visible behavior changes):**
   - Internal Rust handoff structs (`HistoryItem` variant fields, `ProjectedHistory` helper indices, `UiProjection` view-model structs)
   - Exact pre-usage token heuristic calibration (until real provider usage anchors are tested in M2/M4)

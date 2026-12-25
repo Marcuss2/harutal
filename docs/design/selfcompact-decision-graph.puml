@@ -43,7 +43,7 @@ repeat
         :Tail reminder (log-only audit event):\nstateless: active reminder at request tail when due;\nstateful Responses: only on tier transition (or new chain) once;\naggregate compactable index + image counts/bytes + coding rubric;
         :Model next program may call\ncontext.compact(ranges=[...], drop_images_before="bN" | "active");
         if (Model calls context.compact?) then (yes)
-          :Validate each range action:\nselects live blocks and whole live summaries; not protected/overlapping/empty;\nremove_block => required current-token-smaller inline summary;\npartial summary overlap or NOOP_COMPACTION rejected;\nfirst compactable unit (from=="b1") => absorb leading non-compactable head prefix;\ndrop_images_before "bN" (removed completed block id ok) or "active";
+          :Validate each range action:\nselects live blocks and whole live summaries; not protected/overlapping/empty;\nremove_block => required current-token-smaller inline summary;\npartial summary overlap or NOOP_COMPACTION rejected;\nfirst compactable unit (from=="b0") => absorb leading non-compactable head prefix;\ndrop_images_before "bN" (removed completed block id ok) or "active";
           if (Valid?) then (yes)
             :Apply atomically:\ndrop_tool_results => placeholder per outer result (block/call/seq);\nremove_block => summary anchored at earliest shadowed seq;\ndrop_images_before => placeholders in older user messages;
             :Append compaction/start, prune/summary (block_range + tag), end ok;\nrecompute current tokens; reset reminder/enforcement/chain;\ndeliver step output in next request;
@@ -74,7 +74,7 @@ legend right
   cancelled/Stop); reminders are transition-only; any committed projection edit resets the chain; rejected or
   no-op compaction resets nothing.
   Summary spans shadow selected blocks, live summaries (closure), non-active user messages, and runtime resets;
-  images leave with shadowed messages. A model remove_block range selecting the first compactable unit (from=="b1")
+  images leave with shadowed messages. A model remove_block range selecting the first compactable unit (from=="b0")
   also absorbs leading non-compactable head messages/resets (never silently swallowing an unselected summary).
   Replacing the first compactable unit also refreshes pinned AGENTS.md (<project-instructions>) if changed on disk.
   Wire content: summaries => native user message <compacted-summary>; runtime/reset/reminder =>

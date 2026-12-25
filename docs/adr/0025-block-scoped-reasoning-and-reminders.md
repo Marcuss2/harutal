@@ -9,7 +9,7 @@
 
 ## Context
 
-The v1 specification used a single global `prefix_digest` to decide whether opaque provider items could be replayed, and dropped all opaque items when compaction invalidated that prefix. Compacting earlier blocks (`b1..b40`) while later steps in the same turn remained active (`b41..b59`) therefore stripped `reasoning_content`/encrypted reasoning from untouched active-turn steps. On DeepSeek thinking-with-tools, and potentially other reasoning routes, the next step fails because prior assistant tool calls lost their required reasoning replay.
+The v1 specification used a single global `prefix_digest` to decide whether opaque provider items could be replayed, and dropped all opaque items when compaction invalidated that prefix. Compacting earlier blocks (`b0..b39`) while later steps in the same turn remained active (`b40..b58`) therefore stripped `reasoning_content`/encrypted reasoning from untouched active-turn steps. On DeepSeek thinking-with-tools, and potentially other reasoning routes, the next step fails because prior assistant tool calls lost their required reasoning replay.
 
 Separately, `compaction/reminder` events were projected as runtime messages at their historical log positions, so old reminders accumulated permanently in every later request.
 

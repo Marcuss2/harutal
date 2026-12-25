@@ -9,7 +9,7 @@
 
 ## Context
 
-Review of v1 compaction found that the model could not reliably map block ids (`b1`, `b2`, …) to transcript content, lacked guidance on when block-range compaction is worthwhile, could not retrieve content after dropping it, and used thresholds calibrated for smaller context windows. Block-range SelfCompact is the right v1 mechanism, but it needs observability, a compact coding rubric, recall, and thresholds suited to the current 1M-context model class.
+Review of v1 compaction found that the model could not reliably map block ids (`b0`, `b1`, …) to transcript content, lacked guidance on when block-range compaction is worthwhile, could not retrieve content after dropping it, and used thresholds calibrated for smaller context windows. Block-range SelfCompact is the right v1 mechanism, but it needs observability, a compact coding rubric, recall, and thresholds suited to the current 1M-context model class.
 
 The user confirmed that as of December 2026, the target model class (DeepSeek V4.1 Flash-class and 30B–100B SOTA models) supports 1M context; smaller local models are expected to catch up within six to twelve months. V1 therefore treats 1,000,000 context as the documented baseline/fallback while still allowing smaller windows with an explicit warning.
 
@@ -48,7 +48,7 @@ The rubric is advisory; mechanical threshold rules still enforce memory bounds. 
   - **Hard push (`>= 0.50 E`):** harsher reminder text; tool calls still run normally.
   - **Enforced (`>= 0.60 E`):** tools still run under normal policy. A step satisfies enforcement by committing a valid `context.compact` somewhere in that step; its output otherwise remains visible and is never withheld (raw events and side effects stay in sync). If the step ends without a valid compaction, a `compaction/violation { step_id, reason }` is logged and one enforced tail notice is appended before the next request; if that next non-final step also commits no valid compaction, the host runs complete compaction before the following request. A final-text answer ends the turn without an extra summarization request. Enforcement reapplies only if projected tokens are still at or above the enforce threshold (ADR 0027).
   - **Complete compaction (`>= 0.80 E`), overflow, or manual Full:** host-owned complete summary as already specified.
-- Inline model-written summaries remain required for `remove_block`; summary spans fold non-active user messages/resets, a range selecting the first compactable unit (`from == "b1"`) absorbs the protected-free non-compactable head prefix (never silently swallowing unselected summaries) and refreshes `AGENTS.md` if changed on disk, live summaries are re-compactable by `block_range`, partial overlap/no-op calls are rejected, and the shrink check uses current projected tokens (ADR 0028). The coding rubric guides selection.
+- Inline model-written summaries remain required for `remove_block`; summary spans fold non-active user messages/resets, a range selecting the first compactable unit (`from == "b0"`) absorbs the protected-free non-compactable head prefix (never silently swallowing unselected summaries) and refreshes `AGENTS.md` if changed on disk, live summaries are re-compactable by `block_range`, partial overlap/no-op calls are rejected, and the shrink check uses current projected tokens (ADR 0028). The coding rubric guides selection.
 
 ### Deferred
 
