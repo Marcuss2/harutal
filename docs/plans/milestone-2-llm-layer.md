@@ -41,7 +41,7 @@
 
 ### Subagent M2-W1C: Chat Completions Adapter
 - **Write scope:** `crates/harutal-llm/src/chat.rs`
-- **Implement:** `POST {base_url}/chat/completions` (always stateless), `tools[].function` (`run_code`), `parallel_tool_calls: false`, `max_tokens`/`max_completion_tokens`, validated `reasoning_effort` (pre-HTTP error if unsupported), `stream: true`, `stream_options.include_usage`; chunk accumulator for text, `reasoning_content` + opaque `ProviderItem`, indexed `tool_calls[]` (including multiple calls) with strict JSON validation at done event, usage, terminal finish.
+- **Implement:** `POST {base_url}/chat/completions` (always stateless), `tools[].function` (`run_code`), `parallel_tool_calls: false`, `max_tokens`/`max_completion_tokens`, validated `reasoning_effort` (pre-HTTP error if unsupported), `stream: true`, `stream_options.include_usage`; chunk accumulator for text, `reasoning_content` + opaque `ProviderItem`, indexed `tool_calls[]` (including multiple calls) decoding into typed `RunCodeArgs` at done event (rejecting non-`run_code` names or malformed JSON with `ProviderErrorKind::Parse`), usage, terminal finish.
 - **Tests:** Recorded SSE fixtures + strict mock server round-trips (text, DeepSeek `reasoning_content` replay, single/multi `run_code`, malformed tool JSON, missing terminal event).
 
 ### Subagent M2-W1D: Responses Adapter (Stateless & Stateful)
@@ -49,7 +49,7 @@
 - **Implement:** `POST {base_url}/responses`, top-level `instructions`, `input[]`, flat `run_code`, `parallel_tool_calls: false`, `max_output_tokens`, `reasoning: { effort, summary? }`, `include: ["reasoning.encrypted_content"]`, `stream: true`.
   - `stateless`: `store: false`, full projected history, never `previous_response_id`.
   - `stateful`: `store: true`, `previous_response_id` + new input delta only when continuing, full projected history on new/reset chain.
-  - Capture non-tool-call opaque items (`reasoning`/`encrypted_content`/phase) in `StreamEvent::ItemDone` (never duplicate `function_call`).
+  - Capture non-tool-call opaque items (`reasoning`/`encrypted_content`/phase) in `StreamEvent::ItemDone` (never duplicate `function_call`); decode `function_call` items into typed `StreamEvent::ToolCallDone { id, args: RunCodeArgs }` (rejecting unknown tool names or malformed JSON with `ProviderErrorKind::Parse`).
   - Emit `response_id` on `StreamEvent::Completed` **only** on `response.completed` (never incomplete/failed/cancelled/malformed); classify expired `previous_response_id` for single full-history recovery retry.
 - **Tests:** Recorded SSE fixtures + strict mock server round-trips (stateless, stateful continuation/reset/expiry, chain-tip freeze, unknown events skipped, `input_image` new-input-only).
 

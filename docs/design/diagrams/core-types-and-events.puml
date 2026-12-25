@@ -1,5 +1,5 @@
 @startuml core-types-and-events
-title harutal-core — Idiomatic Rust IDs, Digests, Content Parts, Events, and Errors (v1)
+title harutal-core — Idiomatic Rust IDs, Typed Payloads, Events, and Domain Errors (v1)
 
 top to bottom direction
 skinparam shadowing false
@@ -43,9 +43,13 @@ package "Validated IDs & Value Newtypes (harutal_core::ids)" #FFFBEB {
   }
 
   BlockRange *-- "2" BlockId
+  ' Compact 2-row grid for IDs so bottom row stays narrow
+  Seq -[hidden]down-> WireIds
+  HostUuids -[hidden]down-> BaseUrl
+  Sha256Digest -[hidden]down-> SecretString
 }
 
-package "Narrow Content Parts & Provider Items (harutal_core::content)" #EBF8FF {
+package "Narrow Content Parts, Program Values & Provider Items (harutal_core::content)" #EBF8FF {
   enum UserContentPart <<tagged union>> {
     Text { text: String }
     Image(ImageRef)
@@ -54,6 +58,15 @@ package "Narrow Content Parts & Provider Items (harutal_core::content)" #EBF8FF 
   enum AssistantPart <<tagged union>> {
     Text { text: String }
     Reasoning { text: String }
+  }
+
+  enum ProgramValue <<deterministic value>> {
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(String)
+    List(Vec<ProgramValue>)
+    Map(BTreeMap<String, ProgramValue>)
   }
 
   class ImageRef <<value>> {
@@ -66,9 +79,7 @@ package "Narrow Content Parts & Provider Items (harutal_core::content)" #EBF8FF 
   }
 
   enum ImageMediaType <<Copy>> {
-    Png   // image/png
-    Jpeg  // image/jpeg
-    Webp  // image/webp
+    Png | Jpeg | Webp
   }
 
   class OriginIdentity <<value>> {
@@ -82,14 +93,13 @@ package "Narrow Content Parts & Provider Items (harutal_core::content)" #EBF8FF 
 
   class ProviderItem <<value>> {
     +origin: OriginIdentity
-    +item: JsonValue   // opaque non-tool-call item (reasoning/encrypted/phase)
+    +payload: OpaqueProviderPayload  // opaque JSON (reasoning/encrypted/phase)
   }
   note bottom of ProviderItem
-    No catch-all ContentBlock god-enum:
-    SystemMessage, InstructionsSnapshot, CompactionSummary,
-    and ToolResult carry plain text: String.
-    ProviderItem stores non-tool-call items only;
-    wire function_call items reconstruct from tool/call.
+    Only 2 opaque JSON sites in all of harutal-core:
+    1) OpaqueProviderPayload (provider round-trip)
+    2) SessionEvent::Unknown (forward compat)
+    Everything else is strongly typed Rust.
   end note
 
   UserContentPart *-- "0..1" ImageRef
@@ -127,20 +137,20 @@ package "Append-Only Event Log (harutal_core::events)" #F0FFF4 {
     --
     RequestHeader { request_id, turn_id, step_id, origin: OriginIdentity, protocol: RequestProtocol, reasoning, estimated_input_tokens }
     RequestAttempt { request_id, attempt: NonZeroU32, max_attempts: NonZeroU32, provider, model, api, reasoning }
-    RequestRetry { request_id, attempt: NonZeroU32, max_attempts: NonZeroU32, delay: Duration, error }
-    RequestFailed { request_id, turn_id, step_id, attempts: NonZeroU32, error }
+    RequestRetry { request_id, attempt: NonZeroU32, max_attempts: NonZeroU32, delay: Duration, error: ProviderError }
+    RequestFailed { request_id, turn_id, step_id, attempts: NonZeroU32, error: ProviderError }
     Usage { request_id, attempt: NonZeroU32, input_tokens, output_tokens, reasoning_tokens, cached_input_tokens }
     ResponseChain { chain_id, response_id: ResponseId, provider, model, request_id }
     ResponseChainReset { reason: ChainResetReason, previous_response_id: Option<ResponseId> }
     --
-    ToolCall { call_id, turn_id, step_id, name: ToolName, args: JsonValue, origin: ToolCallOrigin }
-    ToolResult { call_id, name: ToolName, outcome: ToolOutcome, duration: Duration }
+    ToolCall { call_id, turn_id, step_id, payload: ToolCallPayload }
+    ToolResult { call_id, outcome: ToolOutcome, duration: Duration }
     ProgramStart { call_id, code: String, timeout: Duration }
     ProgramOutput { call_id, stream: OutputStream, text: String }
     ProgramEnd { call_id, outcome: ProgramOutcome, duration: Duration }
     RuntimeReset { reason: ResetReason }
     BlockCompleted { block_id, first_seq, last_seq, tokens, tool_results, tools: BTreeMap<ToolName, u32>, preview }
-    ApprovalRequested { approval_id, call_id, tool: ToolName, args, grant_key: SessionGrantKey, reason }
+    ApprovalRequested { approval_id, call_id, call: HostToolCall, grant_key: SessionGrantKey, reason }
     ApprovalDecided { approval_id, decision: ApprovalDecision, decided_by: ApprovalActor }
     --
     CompactionReminder { tier, message, estimated_tokens, effective_input_tokens, images, compactable, summaries }
@@ -150,23 +160,27 @@ package "Append-Only Event Log (harutal_core::events)" #F0FFF4 {
     CompactionViolation { step_id, reason: ViolationReason }
     CompactionEnd { compaction_id, status: CompactionStatus }
     --
-    Error { code, message, details }
-    Warning { code, message }
+    Diagnostic(SessionDiagnostic)
     Unknown { event_type: String, data: JsonValue }
   }
 
-  enum ToolCallOrigin <<tagged union>> {
-    Model
-    Program { parent_call_id: CallId }
+  enum ToolCallPayload <<tagged union>> {
+    RunCode(RunCodeArgs)
+    HostTool { parent_call_id: CallId, call: HostToolCall }
+  }
+
+  enum ToolResultPayload <<tagged union>> {
+    RunCode { text: String }
+    HostTool(HostToolOutput)
   }
 
   enum ToolOutcome <<tagged union>> {
-    Ok { text: String, value: Option<JsonValue> }
-    Err { code: ToolErrorCode, message: String, details: Option<JsonValue> }
+    Ok(ToolResultPayload)
+    Err(ToolError)   // serialized as ToolErrorRecord on wire/log
   }
 
   enum ProgramOutcome <<tagged union>> {
-    Ok { value: JsonValue }
+    Ok { value: Option<ProgramValue> }   // None when Python returns None
     Error { message: String }
     Timeout
     Abort
@@ -187,47 +201,72 @@ package "Append-Only Event Log (harutal_core::events)" #F0FFF4 {
 
   EventEnvelope *-- Seq
   EventEnvelope *-- SessionEvent
-  SessionEvent ..> ToolCallOrigin
+  SessionEvent ..> ToolCallPayload
   SessionEvent ..> ToolOutcome
+  ToolOutcome *-- ToolResultPayload
   SessionEvent ..> ProgramOutcome
+  ProgramOutcome ..> ProgramValue
   SessionEvent ..> PruneAction
   SessionEvent ..> CompactionStatus
 }
 
-package "Canonical Errors (harutal_core::error)" #FFF5F5 {
-  class ToolError <<error>> {
-    +code: ToolErrorCode
-    +message: String
-    +details: Option<JsonValue>
-    +not_text(reason: NotTextReason): Self
-    +partial_summary_overlap(conflict: BlockRange): Self
-    +unknown_block(id: &str): Self
-    +noop_compaction(msg): Self
+package "Domain Error Enums (harutal_core::error — thiserror::Error)" #FFF5F5 {
+  enum CompactionError <<thiserror>> {
+    Noop { reason: String }
+    UnknownBlock { block_id: String }
+    InvalidRange { reason: String }
+    PartialSummaryOverlap { conflict: BlockRange }
+    ProtectedBoundary { protected_seq: Seq }
+    SummaryNotSmaller { summary_tokens: u32, span_tokens: u32 }
+    SummaryTooLarge { summary_tokens: u32, limit: NonZeroU32 }
   }
 
-  enum ToolErrorCode <<Copy>> {
-    NoopCompaction | UnknownBlock | InvalidRange
-    PartialSummaryOverlap | ProtectedBoundary
-    SummaryNotSmaller | SummaryTooLarge | NotText
-    PermissionDenied | ApprovalDenied | PathEscape
-    ToolCallLimit | CapabilityUnsupported
-    Cancelled | Interrupted | Validation | Io
-    ImageUnsupportedFormat | ImageTooLarge | ImageTooMany
-    ImageMessageTooLarge | ImageInvalid | ImageMissing
+  enum ImageError <<thiserror>> {
+    UnsupportedFormat
+    TooLarge { bytes: u64, max_bytes: u64 }
+    TooMany { count: usize, max_count: usize }
+    MessageTooLarge { bytes: u64, max_bytes: u64 }
+    Invalid { reason: String }
+    MissingBlob { digest: Sha256Digest }
   }
 
-  ToolError --> ToolErrorCode
+  enum ToolError <<thiserror>> {
+    NotText { path: PathBuf, reason: NotTextReason }
+    PermissionDenied { tool: ToolName, reason: String }
+    ApprovalDenied { tool: ToolName }
+    PathEscape { path: PathBuf }
+    ToolCallLimit { limit: u32 }   // is_catchable() == false
+    Cancelled | Interrupted
+    Validation { message: String }
+    Io { message: String }
+    Compaction(#[from] CompactionError)
+    --
+    +is_catchable(): bool
+    +to_wire_record(): ToolErrorRecord
+  }
+
+  enum SessionDiagnostic <<tagged union>> {
+    Error(DiagnosticError)    // Image | Provider | Store | Config | Runtime
+    Warning(DiagnosticWarning)
+  }
+
+  ToolError *-- CompactionError
+  ToolOutcome ..> ToolError
+  SessionEvent ..> SessionDiagnostic
+  SessionDiagnostic ..> ImageError
+  ToolError -[hidden]down-> CompactionError
+  SessionDiagnostic -[hidden]down-> ImageError
 }
 
 SessionEvent ..> UserContentPart
 SessionEvent ..> AssistantPart
 SessionEvent ..> ProviderItem
 SessionEvent ..> BlockRange
-ToolOutcome ..> ToolErrorCode
 
-' Stack cleanly into 2 rows (< 3600px wide)
-ToolCallOrigin -[hidden]down-> HostUuids
+' Stack cleanly into 2 balanced rows (< 3400px wide)
+ToolCallPayload -[hidden]down-> HostUuids
 ProgramOutcome -[hidden]down-> Sha256Digest
 CompactionStatus -[hidden]down-> BlockRange
-ImageMediaType -[hidden]down-> ToolError
+OriginIdentity -[hidden]down-> ToolError
+ImageMediaType -[hidden]down-> SessionDiagnostic
 @enduml

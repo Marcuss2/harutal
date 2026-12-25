@@ -49,8 +49,8 @@ loop Steps until final text, Stop, limit, or error
       Actor -> Monty : run(RunSpec, BindingHost, cancel_token)
 
       loop Nested await tools.<ns>.<name>(**kwargs)
-        Monty -> Tools : invoke(call_id, name, args)
-        Tools -> Store : append ToolCall(source=Program, parent_call_id)
+        Monty -> Tools : invoke(call_id, HostToolCall)
+        Tools -> Store : append ToolCall(HostTool { parent_call_id, call })
         Tools -> Tools : evaluate Policy(mode, workspace, exact session grants)
 
         opt PolicyDecision::Ask (e.g. shell.exec or outside workspace)
@@ -75,12 +75,12 @@ loop Steps until final text, Stop, limit, or error
           Tools -> Actor : mark stateful chain reset + recompute tokens
         end
 
-        Tools -> Store : append ToolResult(source=Program)
-        Tools --> Monty : JSON value or typed ToolError
+        Tools -> Store : append ToolResult(Ok(HostTool) | Err(ToolError))
+        Tools --> Monty : HostToolOutput or ToolErrorRecord
       end
 
-      Monty --> Actor : RunOutcome (Success | Failure)
-      Actor -> Store : append [ProgramEnd, ToolResult(source=Model)]
+      Monty --> Actor : RunOutcome (Success(Option<ProgramValue>) | Failure)
+      Actor -> Store : append [ProgramEnd, ToolResult(Ok(RunCode) | Err)]
       Actor -> Store : append BlockCompleted(bN)  // ALWAYS before after-step check
       Actor -> Actor : evaluate after-step tier / enforcement / complete compaction
     else Final-text block (no run_code call)
@@ -101,7 +101,7 @@ loop Steps until final text, Stop, limit, or error
     Actor -> Tools : cancel pending approval (ApprovalDecided: Cancelled)
 
     alt AssistantMessage or outer ToolCall already committed
-      Actor -> Store : append ToolResult(CANCELLED) for unfinished outer calls
+      Actor -> Store : append ToolResult(Err(ToolError::Cancelled)) for unfinished outer calls
       Actor -> Store : append BlockCompleted(bN)
     else Stopped mid-stream before commit
       note right of Actor : Discard partial stream; no message or block appended

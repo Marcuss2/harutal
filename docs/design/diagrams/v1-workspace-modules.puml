@@ -57,7 +57,7 @@ package "Layer 1 — Infrastructure & Protocol Crates (M1 / M2 / M3)" as L1 #FFF
 
 package "Layer 0 — Domain Core (M1 — Zero Internal Deps)" as L0 #FFFFFF {
   package "harutal-core  [M1]" as core #FFFBEB {
-    component "ids (UUIDv7, Seq, BlockId, BlockRange)   ·   events & content_blocks\nprovider_items & origin   ·   tools & permissions\nllm_types & capabilities   ·   compaction_types & budget   ·   errors & traits" as core_mods
+    component "ids (UUIDv7, Seq, BlockId, BlockRange)   ·   events & content\nprovider_items & origin   ·   typed tools & permissions\nllm_types & capabilities   ·   compaction_types & budget   ·   domain errors & traits" as core_mods
   }
   package "Post-v1 Scaffolds (Excluded from v1 Build — ADR 0017)" as postv1 #F5F5F5 {
     component "harutal-mcp · harutal-skills · harutal-memory (Turso+FTS) · harutal-web" as postv1_mods #E2E8F0

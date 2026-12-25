@@ -1,5 +1,5 @@
 @startuml core-traits-and-contracts
-title harutal-core — Tool/Permission/LLM/Compaction Contracts & Cross-Crate Trait Seams (v1)
+title harutal-core — Typed Tool/Permission/LLM/Compaction Contracts & Cross-Crate Trait Seams (v1)
 
 top to bottom direction
 skinparam shadowing false
@@ -35,17 +35,33 @@ package "Tools & Policy (harutal_core::tools / policy)" as P_TOOLS #EBF8FF {
     Union(Vec<ValueType>)
   }
 
-  class ToolAnnotations <<Copy value>> {
-    +read_only: bool
-    +destructive: bool
-    +idempotent: bool
-    +open_world: bool
+  class RunCodeArgs <<value>> {
+    +code: String
+    +timeout: Option<Duration>
+  }
+
+  enum HostToolCall <<typed v1 args>> {
+    FsRead(FsReadArgs) | FsList(FsListArgs)
+    FsGlob(FsGlobArgs) | FsGrep(FsGrepArgs)
+    FsWrite(FsWriteArgs) | FsEdit(FsEditArgs)
+    ShellExec(ShellExecArgs)
+    ContextStats(ContextStatsArgs)
+    ContextCompact(ContextCompactArgs)
+    ContextRecall(ContextRecallArgs)
+  }
+
+  enum HostToolOutput <<typed v1 results>> {
+    FsRead(FsReadOutput) | FsList(FsListOutput)
+    FsGlob(FsGlobOutput) | FsGrep(FsGrepOutput)
+    FsWrite(FsWriteOutput) | FsEdit(FsEditOutput)
+    ShellExec(ShellExecOutput)
+    ContextStats(ContextStats)
+    ContextCompact(ContextStats)
+    ContextRecall(ContextRecallOutput)
   }
 
   enum PermissionMode <<Copy>> {
-    ReadOnly
-    WorkspaceWrite  // default
-    DangerFullAccess
+    ReadOnly | WorkspaceWrite | DangerFullAccess
   }
 
   enum SessionGrantKey <<Eq, Hash>> {
@@ -60,17 +76,12 @@ package "Tools & Policy (harutal_core::tools / policy)" as P_TOOLS #EBF8FF {
     Ask { prompt: ApprovalPrompt, grant_key: SessionGrantKey }
   }
 
-  enum ApprovalDecision <<Copy>> {
-    Once
-    Session
-    Deny
-  }
-
-  ToolDescriptor *-- ToolAnnotations
   ToolDescriptor *-- "*" ParamSpec
   ToolDescriptor *-- ValueType
   ParamSpec *-- ValueType
   PolicyDecision ..> SessionGrantKey
+  RunCodeArgs -[hidden]down-> PermissionMode
+  HostToolCall -[hidden]down-> HostToolOutput
 }
 
 package "Compaction Budget & Units (harutal_core::compaction)" as P_COMP #F0FFF4 {
@@ -178,7 +189,7 @@ package "LLM Wire Contracts & Capabilities (harutal_core::llm)" as P_LLM #FFFAF0
   enum HistoryItem <<projection>> {
     ProjectInstructions { text: String }
     User { content: Vec<UserContentPart> }
-    Assistant { content: Vec<AssistantPart>, provider_items: Vec<ProviderItem>, tool_calls: Vec<OuterToolCall> }
+    Assistant { content: Vec<AssistantPart>, provider_items: Vec<ProviderItem>, tool_calls: Vec<OuterRunCodeCall> }
     ToolResult { call_id: CallId, content: String, suffix_notices: Vec<String> }
     CompactedSummary { block_range: BlockRange, text: String, tag: String }
     RuntimeNotice { text: String }
@@ -186,9 +197,9 @@ package "LLM Wire Contracts & Capabilities (harutal_core::llm)" as P_LLM #FFFAF0
 
   enum StreamEvent {
     TextDelta(String) | ReasoningDelta(String)
-    ToolCallStart { id: CallId, name: ToolName }
+    ToolCallStart { id: CallId }
     ToolCallArgsDelta { id: CallId, delta: String }
-    ToolCallDone { id: CallId, name: ToolName, arguments: JsonValue }
+    ToolCallDone { id: CallId, args: RunCodeArgs }
     ItemDone(ProviderItem)
     Usage(UsageStats)
     Completed { finish_reason: FinishReason, response_id: Option<ResponseId> }
@@ -214,7 +225,7 @@ package "LLM Wire Contracts & Capabilities (harutal_core::llm)" as P_LLM #FFFAF0
 
 package "Cross-Crate Trait Seams (M1–M6 & Post-v1 Extension Points)" as P_TRAITS #FAF5FF {
   interface BlobReader <<trait>> {
-    +read_blob(digest: &Sha256Digest): Result<Vec<u8>, CoreError>
+    +read_blob(digest: &Sha256Digest): Result<Vec<u8>, ImageError>
   }
 
   interface SessionStore <<trait>> {
@@ -241,25 +252,28 @@ package "Cross-Crate Trait Seams (M1–M6 & Post-v1 Extension Points)" as P_TRAI
   }
 
   interface BindingHost <<trait>> {
-    +invoke(call: NestedToolCall, cancel: CancelToken): Result<JsonValue, ToolError>
+    +invoke(call_id: CallId, call: HostToolCall, cancel: CancelToken): Result<HostToolOutput, ToolError>
   }
 
-  interface ToolHandler <<trait>> {
-    +descriptor(): &ToolDescriptor
-    +execute(ctx: &ToolContext, args: JsonValue, cancel: CancelToken): Result<JsonValue, ToolError>
+  interface ToolExecutor <<trait>> {
+    +descriptors(): &[ToolDescriptor]
+    +execute(ctx: &ToolContext, call: HostToolCall, cancel: CancelToken): Result<HostToolOutput, ToolError>
   }
 
   SessionStore -up-|> BlobReader
   CodeRuntime ..> BindingHost
   LlmClient ..> BlobReader
-  BlobReader -[hidden]down-> CredentialResolver
+  LlmClient -[hidden]down-> BlobReader
+  BlobReader -[hidden]down-> SessionStore
   SessionStore -[hidden]down-> CodeRuntime
-  LlmClient -[hidden]down-> ToolHandler
+  BlobReader -[hidden]right-> CredentialResolver
+  CredentialResolver -[hidden]down-> ToolExecutor
 }
 
-' Stack packages cleanly into 2 rows (< 3600px wide)
-ValueType -[hidden]down-> ModelCapabilities
-SessionGrantKey -[hidden]down-> StreamEvent
-Ratio -[hidden]down-> BlobReader
-CompactableUnit -[hidden]down-> SessionStore
+' Stack packages cleanly into 2 balanced rows (< 3600px wide)
+PermissionMode -[hidden]down-> ModelCapabilities
+ValueType -[hidden]down-> StreamEvent
+HostToolOutput -[hidden]down-> GenerateRequest
+Ratio -[hidden]down-> LlmClient
+CompactableAggregate -[hidden]down-> ToolExecutor
 @enduml

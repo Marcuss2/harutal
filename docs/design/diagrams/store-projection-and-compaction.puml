@@ -25,7 +25,7 @@ package "harutal-store::fs (Append-Only Persistence)" #F0FFF4 {
 
   class BlobStore <<impl BlobReader>> {
     +put_atomic(bytes: &[u8]): Result<Sha256Digest>    // temp + fsync + rename
-    +read_blob(digest: &Sha256Digest): Result<Vec<u8>> // verified SHA-256
+    +read_blob(digest: &Sha256Digest): Result<Vec<u8>, ImageError> // verified SHA-256
   }
 
   class JsonlLog {
@@ -40,7 +40,7 @@ package "harutal-store::recovery (Writer-Only Idempotent Repair)" #FFF5F5 {
   }
 
   class RecoveryPlan {
-    +unmatched_outer_calls: Vec<CallId>         // -> ToolOutcome::Err(Interrupted)
+    +unmatched_outer_calls: Vec<CallId>         // -> ToolOutcome::Err(ToolError::Interrupted)
     +steps_missing_block: Vec<StepId>           // -> BlockCompleted
     +unclosed_compactions: Vec<CompactionId>    // -> CompactionStatus::Failed
     +unclosed_turn: Option<TurnId>              // -> TurnEndReason::Interrupted
@@ -50,7 +50,7 @@ package "harutal-store::recovery (Writer-Only Idempotent Repair)" #FFF5F5 {
   note bottom of RecoveryPlan
     Appended ONCE by SessionWriter on open;
     ReadOnlyViewer inspects without writing.
-    Nested ToolCallOrigin::Program calls never
+    Nested ToolCallPayload::HostTool calls never
     get synthetic INTERRUPTED results.
     Crash-recovered blocks drop ProviderItems.
   end note
@@ -98,8 +98,8 @@ package "harutal-store::projection (Deterministic Replay)" #EBF8FF {
 
 package "harutal-agent::compaction (Validation & Execution)" #FFFBEB {
   class CompactionValidator {
-    +validate_model_compact(history: &ProjectedHistory, req: &CompactRequest): Result<ValidatedBatch, ToolError>
-    +plan_complete_compaction(history: &ProjectedHistory, trigger: CompactionTrigger, policy: &CompactionPolicy): Result<CompletePlan, ToolError>
+    +validate_model_compact(history: &ProjectedHistory, req: &CompactRequest): Result<ValidatedBatch, CompactionError>
+    +plan_complete_compaction(history: &ProjectedHistory, trigger: CompactionTrigger, policy: &CompactionPolicy): Result<CompletePlan, CompactionError>
   }
   note bottom of CompactionValidator
     Model validation (before CompactionStart):

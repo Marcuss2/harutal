@@ -37,9 +37,9 @@ pub struct GenerateRequest {
 pub enum StreamEvent {
     TextDelta(String),
     ReasoningDelta(String),
-    ToolCallStart { id: CallId, name: ToolName },
+    ToolCallStart { id: CallId },
     ToolCallArgsDelta { id: CallId, delta: String },
-    ToolCallDone { id: CallId, name: ToolName, arguments: JsonValue },
+    ToolCallDone { id: CallId, args: RunCodeArgs },
     ItemDone(ProviderItem),
     Usage(UsageStats),
     Completed { finish_reason: FinishReason, response_id: Option<ResponseId> },
@@ -48,7 +48,7 @@ pub enum StreamEvent {
 }
 ```
 
-`ProviderItem` is an opaque non-tool-call provider output item tagged with `origin: OriginIdentity { provider: ProviderId, base_url: BaseUrl, model: ModelId, api: ApiProtocol, prompt_sha256: Sha256Digest, sdk_sha256: Sha256Digest }` and anchored to the assistant message/block that produced it (ADR 0025). `HistoryItem` carries provider items in order, and `harutal-llm` resolves image blob bytes through the `BlobReader` trait defined in `harutal-core` (never depending on `harutal-store`). Provider items are sensitive user-derived data. Resolved credentials arrive as `SecretString` (zeroized on drop, redacted `Debug`, no `Display`/`Serialize`).
+`ProviderItem` is an opaque non-tool-call provider output item tagged with `origin: OriginIdentity { provider: ProviderId, base_url: BaseUrl, model: ModelId, api: ApiProtocol, prompt_sha256: Sha256Digest, sdk_sha256: Sha256Digest }` and anchored to the assistant message/block that produced it (ADR 0025). `HistoryItem` carries provider items in order, and `harutal-llm` resolves image blob bytes through the `BlobReader` trait defined in `harutal-core` (never depending on `harutal-store`). Because `run_code` is the only v1 model tool, `harutal-llm` rejects any non-`run_code` tool name or invalid `RunCodeArgs` JSON at stream decode time with `ProviderErrorKind::Parse` rather than leaking untyped JSON arguments into `harutal-core`. Provider items are sensitive user-derived data. Resolved credentials arrive as `SecretString` (zeroized on drop, redacted `Debug`, no `Display`/`Serialize`).
 
 ## Protocol selection
 

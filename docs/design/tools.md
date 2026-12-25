@@ -100,7 +100,7 @@ result = await tools.fs.read(path="src/lib.rs", limit=200)
 - Canonical names use `namespace.name`; bindings use `tools.<namespace>.<name>` when both are safe Python identifiers, otherwise subscript form `tools["ns"]["name"]`. V1 built-ins are all safe identifiers.
 - Required `ParamSpec` entries (`required: true`) become required keyword-only parameters; optional entries (`required: false`) get `| None = None` defaults (`None` meaning omitted). Unknown, missing, mistyped, or positional dict arguments fail pure-Rust `ValueType` validation with a typed `ToolError` before the tool runs (no external JSON-Schema validator crate required).
 - The SDK is deterministic for a given tool set; its digest is recorded in `request/header`. The SDK is the model's source of truth for names, arguments, required fields, and result shapes.
-- A successful call resolves to the JSON value matching the output schema. A failed call throws a typed `ToolError(code, message, details)`; the program may catch normal tool errors. Permission denials (`PERMISSION_DENIED`, `APPROVAL_DENIED`) never executed the tool and remain logged. Exceeding the tool-call budget raises `TOOL_CALL_LIMIT` and cannot be caught.
+- A successful call resolves to the typed `HostToolOutput` matching the descriptor's `returns` type (converted to Python values by Monty). A failed call raises a Python `ToolError(code, message, details)` projected from Rust's typed `thiserror` `ToolError` enum (which wraps `CompactionError` and carries exact variant fields like `NotTextReason`, `BlockRange`, `PathBuf`, `ToolName` — `ImageError` and `ProviderError` are separate domain error enums and never mixed into `ToolError`). The program may catch normal tool errors (`err.is_catchable() == true`). Permission denials (`PermissionDenied`, `ApprovalDenied`) never execute the tool and remain logged. Exceeding the tool-call budget raises `ToolCallLimit` (`is_catchable() == false`) and cannot be caught.
 
 ## Code runtime contract
 
@@ -118,7 +118,7 @@ pub struct RunSpec {
 }
 
 pub enum RunOutcome {
-    Success { value: JsonValue, logs: String },
+    Success { value: Option<ProgramValue>, logs: String },
     Failure { kind: RunFailureKind, message: String, logs: String },
 }
 ```
