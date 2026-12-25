@@ -9,15 +9,15 @@ skinparam classAttributeIconSize 0
 skinparam packageStyle rectangle
 
 package "Validated IDs & Value Newtypes (harutal_core::ids)" #FFFBEB {
-  class Sha256Digest <<Copy newtype>> {
-    +0: [u8; 32]   // lowercase 64-char hex serde; path-safe
+  class Sha256Digest <<Copy · sha2 + const-hex>> {
+    +0: [u8; 32]   // strict lowercase 64-char hex serde; path-safe
     +from_bytes(b: &[u8]): Self
     +to_hex(): String
   }
-  class Seq <<Copy newtype>> {
+  class Seq <<Copy · derive_more>> {
     +0: u64   // 0-based monotonic, gap-free (0, 1, 2, ...)
   }
-  class BlockId <<Copy newtype>> {
+  class BlockId <<Copy · derive_more>> {
     +0: u64   // 0-based: "b0", "b1", "b2", ...
     +parse(s: &str): Result<Self, CoreError>
   }
@@ -29,17 +29,17 @@ package "Validated IDs & Value Newtypes (harutal_core::ids)" #FFFBEB {
     +contains_range(other: &Self): bool
     +intersects(other: &Self): bool
   }
-  class "SessionId / TurnId / StepId / RequestId /\nApprovalId / CompactionId / ChainId" as HostUuids <<Copy newtype>> {
-    +0: Uuid   // host-generated UUIDv7 (Copy, 16 bytes)
+  class "SessionId / TurnId / StepId / RequestId /\nApprovalId / CompactionId / ChainId" as HostUuids <<Copy · newtype-uuid>> {
+    +TypedUuid<Kind>   // host-generated UUIDv7 (Copy, 16 bytes)
   }
-  class "CallId / ResponseId / ProviderId /\nModelId / ToolName / ReasoningLevel" as WireIds <<newtype>> {
-    +0: NonEmptyString  // validated non-empty / canonical
+  class "CallId / ResponseId / ProviderId /\nModelId / ToolName / ReasoningLevel" as WireIds <<nutype>> {
+    +0: String  // #[nutype(validate(not_empty))] + serde
   }
-  class BaseUrl <<value>> {
-    -0: Url   // http/https only; trailing slash normalized once
+  class BaseUrl <<derive_more · url>> {
+    -0: url::Url   // http/https only; trailing slash normalized once
   }
-  class SecretString <<zeroize>> {
-    -0: Zeroizing<String>   // Debug="[REDACTED]"; no Display/Serialize
+  class SecretString <<secrecy 0.10>> {
+    +alias: secrecy::SecretBox<str>   // zeroized; Debug="[REDACTED]"; .expose_secret()
   }
 
   BlockRange *-- "2" BlockId
@@ -115,7 +115,7 @@ package "Append-Only Event Log (harutal_core::events)" #F0FFF4 {
     +kind: "header"
     +format: NonZeroU32   // 1
     +session_id: SessionId
-    +created_at: DateTime<Utc>
+    +created_at: jiff::Timestamp
     +workspace: PathBuf
     +app_version: String
   }
@@ -123,7 +123,7 @@ package "Append-Only Event Log (harutal_core::events)" #F0FFF4 {
   class EventEnvelope <<record>> {
     +kind: "event"
     +seq: Seq
-    +ts: DateTime<Utc>
+    +ts: jiff::Timestamp
     +event: SessionEvent
   }
 

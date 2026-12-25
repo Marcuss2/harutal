@@ -85,9 +85,9 @@ package "Tools & Policy (harutal_core::tools / policy)" as P_TOOLS #EBF8FF {
 }
 
 package "Compaction Budget & Units (harutal_core::compaction)" as P_COMP #F0FFF4 {
-  class Ratio <<Copy value>> {
-    -0: f64   // finite, strictly in (0.0, 1.0)
-    +new(v: f64): Result<Self, CoreError>
+  class Ratio <<Copy · nutype>> {
+    -0: f64   // #[nutype(validate(finite, greater = 0.0, less = 1.0))]
+    +try_new(v: f64): Result<Self, RatioError>
   }
 
   class CompactionThresholds <<Copy value>> {
