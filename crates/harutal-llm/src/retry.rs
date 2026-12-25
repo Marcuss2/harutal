@@ -1,13 +1,16 @@
 //! Pre-output-only transient retry scheduling with cancellation.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use harutal_core::llm::{EventStream, ProviderError, ProviderErrorKind, StreamEvent};
-use harutal_core::traits::CancelToken;
+use harutal_core::llm::{
+    EventStream, GenerateRequest, ProviderError, ProviderErrorKind, StreamEvent,
+};
+use harutal_core::traits::{AttemptObserver, CancelToken};
 
 /// Default number of transient retries (four total attempts).
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
@@ -205,6 +208,19 @@ enum StreamState<'a> {
     Done,
 }
 
+struct ObserverBinding<'a> {
+    request: GenerateRequest,
+    observer: &'a dyn AttemptObserver,
+}
+
+fn max_attempts_for(policy: &RetryPolicy) -> NonZeroU32 {
+    NonZeroU32::MIN.saturating_add(policy.max_retries)
+}
+
+fn attempt_number(retries_used: u32) -> NonZeroU32 {
+    NonZeroU32::MIN.saturating_add(retries_used)
+}
+
 /// An `EventStream` wrapper that retries transient pre-output failures with cancellable backoff.
 pub struct RetryEventStream<'a> {
     policy: RetryPolicy,
@@ -217,6 +233,8 @@ pub struct RetryEventStream<'a> {
     retries_used: u32,
     output_seen: bool,
     terminal_emitted: bool,
+    max_attempts: NonZeroU32,
+    observer: Option<ObserverBinding<'a>>,
 }
 
 impl<'a> RetryEventStream<'a> {
@@ -230,14 +248,62 @@ impl<'a> RetryEventStream<'a> {
         jitter: Arc<dyn Jitter>,
         sleeper: Arc<dyn RetrySleeper>,
         cancel: CancelToken,
+        factory: F,
+    ) -> Self
+    where
+        F: FnMut() -> Pin<Box<dyn EventStream + 'a>> + Send + 'a,
+    {
+        Self::new_inner(policy, jitter, sleeper, cancel, None, factory)
+    }
+
+    /// Creates a retrying stream that reports attempt and retry accounting to `observer`.
+    ///
+    /// `request` is the immutable generation request handed to every observer callback. The
+    /// observer receives one `on_attempt` per attempt factory call (initial attempt and each
+    /// retry) and one `on_retry` whenever a transient failure schedules backoff.
+    #[must_use]
+    pub fn new_with_observer<F>(
+        policy: RetryPolicy,
+        jitter: Arc<dyn Jitter>,
+        sleeper: Arc<dyn RetrySleeper>,
+        cancel: CancelToken,
+        request: GenerateRequest,
+        observer: &'a dyn AttemptObserver,
+        factory: F,
+    ) -> Self
+    where
+        F: FnMut() -> Pin<Box<dyn EventStream + 'a>> + Send + 'a,
+    {
+        Self::new_inner(
+            policy,
+            jitter,
+            sleeper,
+            cancel,
+            Some(ObserverBinding { request, observer }),
+            factory,
+        )
+    }
+
+    fn new_inner<F>(
+        policy: RetryPolicy,
+        jitter: Arc<dyn Jitter>,
+        sleeper: Arc<dyn RetrySleeper>,
+        cancel: CancelToken,
+        observer: Option<ObserverBinding<'a>>,
         mut factory: F,
     ) -> Self
     where
         F: FnMut() -> Pin<Box<dyn EventStream + 'a>> + Send + 'a,
     {
+        let max_attempts = max_attempts_for(&policy);
         let current = if cancel.is_cancelled() {
             None
         } else {
+            if let Some(binding) = &observer {
+                binding
+                    .observer
+                    .on_attempt(&binding.request, NonZeroU32::MIN, max_attempts);
+            }
             Some(factory())
         };
         Self {
@@ -251,6 +317,8 @@ impl<'a> RetryEventStream<'a> {
             retries_used: 0,
             output_seen: false,
             terminal_emitted: false,
+            max_attempts,
+            observer,
         }
     }
 
@@ -295,6 +363,13 @@ impl EventStream for RetryEventStream<'_> {
                         if this.cancel.is_cancelled() {
                             continue;
                         }
+                        if let Some(binding) = &this.observer {
+                            binding.observer.on_attempt(
+                                &binding.request,
+                                attempt_number(this.retries_used),
+                                this.max_attempts,
+                            );
+                        }
                         this.current = Some((this.factory)());
                     }
                 },
@@ -327,12 +402,22 @@ impl EventStream for RetryEventStream<'_> {
                             if !this.output_seen
                                 && this.policy.should_retry(this.retries_used, &error)
                             {
+                                let failed_attempt = attempt_number(this.retries_used);
                                 this.retries_used = this.retries_used.saturating_add(1);
                                 let delay = this.policy.delay_for(
                                     this.retries_used,
                                     error.retry_after(),
                                     this.jitter.as_ref(),
                                 );
+                                if let Some(binding) = &this.observer {
+                                    binding.observer.on_retry(
+                                        &binding.request,
+                                        failed_attempt,
+                                        this.max_attempts,
+                                        delay,
+                                        &error,
+                                    );
+                                }
                                 tracing::warn!(
                                     attempt = this.retries_used,
                                     delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
@@ -382,18 +467,38 @@ where
     RetryEventStream::new(policy, jitter, sleeper, cancel, factory)
 }
 
+/// Wraps an attempt factory in a cancellable, pre-output-only retrying `EventStream` that
+/// reports attempt and retry accounting to `observer`.
+#[must_use]
+pub fn retrying_stream_with_observer<'a, F>(
+    policy: RetryPolicy,
+    jitter: Arc<dyn Jitter>,
+    sleeper: Arc<dyn RetrySleeper>,
+    cancel: CancelToken,
+    request: GenerateRequest,
+    observer: &'a dyn AttemptObserver,
+    factory: F,
+) -> RetryEventStream<'a>
+where
+    F: FnMut() -> Pin<Box<dyn EventStream + 'a>> + Send + 'a,
+{
+    RetryEventStream::new_with_observer(policy, jitter, sleeper, cancel, request, observer, factory)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::future::Future;
+    use std::num::NonZeroU64;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
-    use harutal_core::ids::CallId;
-    use harutal_core::llm::FinishReason;
+    use harutal_core::content::OriginIdentity;
+    use harutal_core::ids::{ApiProtocol, BaseUrl, CallId, ModelId, ProviderId, Sha256Digest};
+    use harutal_core::llm::{FinishReason, RequestProtocol, WireToolMode};
     use harutal_core::traits::CancelToken;
 
     use super::*;
@@ -495,6 +600,106 @@ mod tests {
         StreamEvent::Completed {
             finish_reason: FinishReason::Stop,
             response_id: None,
+        }
+    }
+
+    fn nz(value: u32) -> NonZeroU32 {
+        NonZeroU32::new(value).unwrap()
+    }
+
+    fn sample_request() -> GenerateRequest {
+        GenerateRequest {
+            origin: OriginIdentity {
+                provider: ProviderId::try_new("mock".to_owned()).unwrap(),
+                base_url: BaseUrl::parse("http://127.0.0.1:1/v1").unwrap(),
+                model: ModelId::try_new("mock-model".to_owned()).unwrap(),
+                api: ApiProtocol::ChatCompletions,
+                prompt_sha256: Sha256Digest::from_bytes(b"prompt"),
+                sdk_sha256: Sha256Digest::from_bytes(b"sdk"),
+            },
+            protocol: RequestProtocol::ChatCompletions,
+            system: "You are a test harness.".to_owned(),
+            history: Vec::new(),
+            tool_mode: WireToolMode::CodeMode,
+            reasoning: None,
+            output_limit: NonZeroU64::new(1024).unwrap(),
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RetryRecord {
+        attempt: NonZeroU32,
+        max_attempts: NonZeroU32,
+        delay: Duration,
+        error: ProviderError,
+    }
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        attempts: Mutex<Vec<(NonZeroU32, NonZeroU32)>>,
+        retries: Mutex<Vec<RetryRecord>>,
+        requests: Mutex<Vec<GenerateRequest>>,
+        current: AtomicU32,
+    }
+
+    impl RecordingObserver {
+        fn attempts(&self) -> Vec<(NonZeroU32, NonZeroU32)> {
+            self.attempts.lock().unwrap().clone()
+        }
+
+        fn retries(&self) -> Vec<RetryRecord> {
+            self.retries.lock().unwrap().clone()
+        }
+
+        fn requests(&self) -> Vec<GenerateRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn observed_factory<'a>(
+        attempts: &ScriptedAttempts,
+        observer: &'a RecordingObserver,
+    ) -> impl FnMut() -> Pin<Box<dyn EventStream + 'a>> + Send + 'a {
+        let mut base = attempts.factory();
+        let observer_ref: &'a RecordingObserver = observer;
+        move || {
+            let _ = observer_ref;
+            let stream: Pin<Box<dyn EventStream + 'a>> = base();
+            stream
+        }
+    }
+
+    impl AttemptObserver for RecordingObserver {
+        fn on_attempt(
+            &self,
+            request: &GenerateRequest,
+            attempt: NonZeroU32,
+            max_attempts: NonZeroU32,
+        ) {
+            self.attempts.lock().unwrap().push((attempt, max_attempts));
+            self.requests.lock().unwrap().push(request.clone());
+            self.current.store(attempt.get(), Ordering::SeqCst);
+        }
+
+        fn on_retry(
+            &self,
+            request: &GenerateRequest,
+            attempt: NonZeroU32,
+            max_attempts: NonZeroU32,
+            delay: Duration,
+            error: &ProviderError,
+        ) {
+            self.requests.lock().unwrap().push(request.clone());
+            self.retries.lock().unwrap().push(RetryRecord {
+                attempt,
+                max_attempts,
+                delay,
+                error: error.clone(),
+            });
+        }
+
+        fn current_attempt(&self) -> NonZeroU32 {
+            NonZeroU32::new(self.current.load(Ordering::SeqCst)).unwrap_or(NonZeroU32::MIN)
         }
     }
 
@@ -917,5 +1122,184 @@ mod tests {
         let cancelled =
             ProviderError::new(ProviderErrorKind::Cancelled, "cancelled").with_status_code(500);
         assert!(!is_transient_provider_error(&cancelled));
+    }
+
+    #[test]
+    fn observer_records_two_attempts_retry_fields_and_final_current_attempt() {
+        let request = sample_request();
+        let attempts = ScriptedAttempts::new(vec![
+            vec![failed(ProviderErrorKind::Server, Some(500))],
+            vec![completed()],
+        ]);
+        let sleeper = Arc::new(RecordingSleeper::default());
+        let observer = RecordingObserver::default();
+        let mut stream = RetryEventStream::new_with_observer(
+            RetryPolicy::new(1),
+            Arc::new(NoJitter),
+            Arc::clone(&sleeper) as Arc<dyn RetrySleeper>,
+            CancelToken::new(),
+            request.clone(),
+            &observer,
+            observed_factory(&attempts, &observer),
+        );
+        let events = collect(&mut stream);
+        assert_eq!(attempts.attempts(), 2);
+        assert_eq!(events, vec![completed()]);
+        assert_eq!(observer.attempts(), vec![(nz(1), nz(2)), (nz(2), nz(2))]);
+        let retries = observer.retries();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].attempt, nz(1));
+        assert_eq!(retries[0].max_attempts, nz(2));
+        assert_eq!(retries[0].delay, Duration::from_secs(2));
+        assert_eq!(retries[0].error.kind, ProviderErrorKind::Server);
+        assert_eq!(retries[0].error.status_code, Some(500));
+        assert_eq!(retries[0].error.message, "transient failure");
+        assert_eq!(sleeper.delays(), vec![Duration::from_secs(2)]);
+        assert_eq!(observer.current_attempt(), nz(2));
+        assert_eq!(observer.requests().len(), 3);
+        assert!(observer.requests().iter().all(|seen| seen == &request));
+    }
+
+    #[test]
+    fn observer_receives_exact_capped_retry_delay() {
+        let attempts = ScriptedAttempts::new(vec![
+            vec![failed(
+                ProviderErrorKind::RateLimit {
+                    retry_after: Some(Duration::from_secs(120)),
+                },
+                Some(429),
+            )],
+            vec![completed()],
+        ]);
+        let sleeper = Arc::new(RecordingSleeper::default());
+        let observer = RecordingObserver::default();
+        let mut stream = RetryEventStream::new_with_observer(
+            RetryPolicy::new(1).with_max_delay(Duration::from_secs(10)),
+            Arc::new(FixedJitter(Duration::from_secs(1))),
+            Arc::clone(&sleeper) as Arc<dyn RetrySleeper>,
+            CancelToken::new(),
+            sample_request(),
+            &observer,
+            observed_factory(&attempts, &observer),
+        );
+        let events = collect(&mut stream);
+        assert_eq!(events, vec![completed()]);
+        assert_eq!(sleeper.delays(), vec![Duration::from_secs(10)]);
+        let retries = observer.retries();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].delay, Duration::from_secs(10));
+        assert_eq!(retries[0].attempt, nz(1));
+        assert_eq!(retries[0].max_attempts, nz(2));
+    }
+
+    #[test]
+    fn observer_stop_during_backoff_does_not_start_next_attempt() {
+        let attempts = ScriptedAttempts::new(vec![
+            vec![failed(ProviderErrorKind::Server, Some(500))],
+            vec![completed()],
+        ]);
+        let cancel = CancelToken::new();
+        let observer = RecordingObserver::default();
+        let mut stream = RetryEventStream::new_with_observer(
+            RetryPolicy::new(1),
+            Arc::new(NoJitter),
+            Arc::new(PendingUntilCancel),
+            cancel.clone(),
+            sample_request(),
+            &observer,
+            observed_factory(&attempts, &observer),
+        );
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = Pin::new(&mut stream);
+        assert!(matches!(pinned.as_mut().poll_next(&mut cx), Poll::Pending));
+        assert_eq!(attempts.attempts(), 1);
+        assert_eq!(observer.attempts(), vec![(nz(1), nz(2))]);
+        assert_eq!(observer.retries().len(), 1);
+        assert_eq!(observer.current_attempt(), nz(1));
+        cancel.cancel();
+        match pinned.as_mut().poll_next(&mut cx) {
+            Poll::Ready(Some(StreamEvent::Failed(error))) => {
+                assert_eq!(error.kind, ProviderErrorKind::Cancelled);
+            }
+            other => panic!("expected cancelled failure, got {other:?}"),
+        }
+        assert!(matches!(
+            pinned.as_mut().poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert_eq!(attempts.attempts(), 1);
+        assert_eq!(
+            observer.attempts(),
+            vec![(nz(1), nz(2))],
+            "Stop during backoff must not start attempt 2"
+        );
+        assert_eq!(observer.retries().len(), 1);
+        assert_eq!(observer.current_attempt(), nz(1));
+    }
+
+    #[test]
+    fn observer_emits_no_retry_after_output_or_non_transient_failure() {
+        let cases = [
+            vec![
+                StreamEvent::TextDelta("partial".to_owned()),
+                failed(ProviderErrorKind::Server, Some(500)),
+            ],
+            vec![failed(
+                ProviderErrorKind::ExpiredPreviousResponseId,
+                Some(400),
+            )],
+        ];
+        for script in cases {
+            let attempts = ScriptedAttempts::new(vec![script, vec![completed()]]);
+            let sleeper = Arc::new(RecordingSleeper::default());
+            let observer = RecordingObserver::default();
+            let mut stream = RetryEventStream::new_with_observer(
+                RetryPolicy::default(),
+                Arc::new(NoJitter),
+                Arc::clone(&sleeper) as Arc<dyn RetrySleeper>,
+                CancelToken::new(),
+                sample_request(),
+                &observer,
+                observed_factory(&attempts, &observer),
+            );
+            let events = collect(&mut stream);
+            assert_eq!(attempts.attempts(), 1);
+            assert!(sleeper.delays().is_empty());
+            assert_eq!(observer.attempts(), vec![(nz(1), nz(4))]);
+            assert!(observer.retries().is_empty());
+            assert_eq!(observer.current_attempt(), nz(1));
+            assert!(matches!(events.last(), Some(StreamEvent::Failed(_))));
+        }
+    }
+
+    #[test]
+    fn observer_records_final_current_attempt_after_retry_exhaustion() {
+        let attempts = ScriptedAttempts::new(vec![
+            vec![failed(ProviderErrorKind::Server, Some(500))],
+            vec![failed(ProviderErrorKind::Overload, Some(503))],
+            vec![completed()],
+        ]);
+        let observer = RecordingObserver::default();
+        let mut stream = RetryEventStream::new_with_observer(
+            RetryPolicy::new(1),
+            Arc::new(NoJitter),
+            Arc::new(RecordingSleeper::default()),
+            CancelToken::new(),
+            sample_request(),
+            &observer,
+            observed_factory(&attempts, &observer),
+        );
+        let events = collect(&mut stream);
+        assert_eq!(attempts.attempts(), 2);
+        assert_eq!(observer.attempts(), vec![(nz(1), nz(2)), (nz(2), nz(2))]);
+        let retries = observer.retries();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].attempt, nz(1));
+        assert_eq!(retries[0].error.kind, ProviderErrorKind::Server);
+        assert_eq!(observer.current_attempt(), nz(2));
+        assert!(
+            matches!(events.as_slice(), [StreamEvent::Failed(error)] if error.kind == ProviderErrorKind::Overload)
+        );
     }
 }

@@ -1,5 +1,6 @@
 //! Policy-checked built-in host tool pipeline.
 
+pub mod context_compact;
 pub mod context_read;
 pub mod fs;
 pub mod pipeline;

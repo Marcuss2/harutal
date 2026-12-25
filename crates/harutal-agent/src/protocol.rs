@@ -1,0 +1,144 @@
+//! GUI-equivalent session commands, UI events, and the actor command seam.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use harutal_config::schema::{ConfigError, ConfigV1};
+use harutal_core::error::{ImageError, ToolError};
+use harutal_core::events::{CompactionStatus, SessionEvent};
+use harutal_core::ids::{ApprovalId, StepId, TurnId};
+use harutal_core::llm::ProviderError;
+use harutal_core::policy::{ApprovalDecision, ApprovalPrompt};
+use harutal_runtime::RuntimeInitError;
+use harutal_store::fs::StoreError;
+use thiserror::Error;
+
+/// One user-attached image supplied to the session actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserImageAttachment {
+    /// Optional display name retained in the image metadata.
+    pub name: Option<String>,
+    /// Raw PNG, JPEG, or WebP bytes; never a path or base64 string.
+    pub bytes: Vec<u8>,
+}
+
+/// Commands accepted by one serialized session actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCommand {
+    /// Start a new turn with text and optional validated image attachments.
+    SendMessage {
+        /// User text content.
+        text: String,
+        /// Raw user-attached images.
+        images: Vec<UserImageAttachment>,
+    },
+    /// Cancel every active wait and settle the current turn.
+    Stop,
+    /// Decide one pending host-tool approval.
+    DecideApproval {
+        /// Approval card identifier.
+        approval_id: ApprovalId,
+        /// User's exact decision.
+        decision: ApprovalDecision,
+    },
+    /// Run host complete compaction, including while idle.
+    FullCompaction,
+    /// Replace settings for the next request; the in-flight request keeps its snapshot.
+    UpdateSettings(Box<ConfigV1>),
+    /// Close the actor and release its session resources.
+    Close,
+}
+
+/// Provisional text channel used for UI-only stream deltas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamChannel {
+    /// Assistant-visible text.
+    Text,
+    /// Provider reasoning text.
+    Reasoning,
+}
+
+/// High-level actor status suitable for the GUI header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatus {
+    /// No active turn.
+    Idle,
+    /// A turn or request is active.
+    RunningTurn,
+    /// A host approval is pending.
+    AwaitingApproval,
+    /// Host or model compaction is active.
+    Compacting,
+    /// The actor is closed.
+    Closed,
+}
+
+/// Notifications emitted by the actor for GUI rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiEvent {
+    /// Provisional model output; never written to the session log.
+    StreamDelta {
+        /// Turn that owns the delta.
+        turn_id: TurnId,
+        /// Step that owns the delta.
+        step_id: StepId,
+        /// Text or reasoning channel.
+        channel: StreamChannel,
+        /// Delta text.
+        text: String,
+    },
+    /// A durable event was appended.
+    EventAppended(SessionEvent),
+    /// A host approval card should be shown.
+    ApprovalRequired(ApprovalPrompt),
+    /// Actor status changed.
+    StatusChanged(SessionStatus),
+    /// Compaction transaction status changed.
+    CompactionProgress {
+        /// Transaction outcome.
+        status: CompactionStatus,
+    },
+    /// A sanitized error should be shown inline.
+    Error(String),
+    /// A sanitized warning should be shown inline.
+    Warning(String),
+}
+
+/// Errors returned by the session actor and its construction.
+#[derive(Debug, Error)]
+pub enum AgentError {
+    /// Durable session storage failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Typed configuration failed.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// Provider transport or wire handling failed.
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    /// Host tool execution or policy failed.
+    #[error(transparent)]
+    Tool(#[from] ToolError),
+    /// Image validation or blob storage failed.
+    #[error(transparent)]
+    Image(#[from] ImageError),
+    /// Monty runtime initialization failed.
+    #[error(transparent)]
+    Runtime(#[from] RuntimeInitError),
+    /// A command was invalid for the actor's current state.
+    #[error("invalid session state: {0}")]
+    InvalidState(String),
+}
+
+/// Async GUI-equivalent command handler implemented by `SessionActor` in Wave 1.
+pub trait SessionCommandHandler: Send {
+    /// Handles one command serially and returns resulting UI events.
+    fn handle<'a>(
+        &'a mut self,
+        command: SessionCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<UiEvent>, AgentError>> + Send + 'a>>;
+
+    /// Closes the actor and releases session resources.
+    fn close<'a>(&'a mut self)
+    -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>>;
+}

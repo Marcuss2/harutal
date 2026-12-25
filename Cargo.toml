@@ -24,6 +24,7 @@ rust-version = "1.100.1"
 # Keep this table small and intentional; crate Cargo.toml files always inherit versions from here.
 harutal-core = { version = "0.0.0", path = "crates/harutal-core" }
 harutal-config = { version = "0.0.0", path = "crates/harutal-config" }
+harutal-llm = { version = "0.0.0", path = "crates/harutal-llm" }
 harutal-store = { version = "0.0.0", path = "crates/harutal-store" }
 harutal-runtime = { version = "0.0.0", path = "crates/harutal-runtime" }
 

@@ -110,7 +110,9 @@ pub enum CompactionError {
         reason: String,
     },
     /// The range partially overlaps a live summary instead of selecting it whole.
-    #[error("compaction range partially overlaps a live summary at {conflict:?}")]
+    #[error(
+        "compaction range partially overlaps a live summary at {conflict:?}; start at the summary's start or after its end"
+    )]
     PartialSummaryOverlap {
         /// The conflicting live summary span.
         conflict: BlockRange,

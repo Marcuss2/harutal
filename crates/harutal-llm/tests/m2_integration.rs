@@ -2201,8 +2201,8 @@ fn dependency_and_source_boundaries_isolate_wire_code() {
         "harutal-agent public boundary must not depend on reqwest"
     );
     assert!(
-        !AGENT_MANIFEST.contains("harutal-llm"),
-        "harutal-agent must use canonical traits, not the wire crate"
+        AGENT_MANIFEST.contains("harutal-core.workspace = true"),
+        "harutal-agent must depend on canonical core traits"
     );
 
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -2214,16 +2214,34 @@ fn dependency_and_source_boundaries_isolate_wire_code() {
             "{crate_name} sources must be discoverable"
         );
         for (path, source) in sources {
+            let production = source.split("#[cfg(test)]").next().unwrap_or(&source);
             assert!(
-                !source.to_ascii_lowercase().contains("reqwest"),
+                !production.to_ascii_lowercase().contains("reqwest"),
                 "{} must not reference reqwest",
                 path.display()
             );
-            assert!(
-                !source.contains("harutal_llm"),
-                "{} must not reference the wire crate",
-                path.display()
-            );
+            if crate_name == "harutal-core" {
+                assert!(
+                    !production.contains("harutal_llm"),
+                    "{} must not reference the wire crate",
+                    path.display()
+                );
+            } else {
+                for forbidden in [
+                    "harutal_llm::chat",
+                    "harutal_llm::responses",
+                    "harutal_llm::sse",
+                    "harutal_llm::wire_mapper",
+                    "harutal_llm::error",
+                    "harutal_llm::test_support",
+                ] {
+                    assert!(
+                        !production.contains(forbidden),
+                        "{} must use only the canonical client seam, not {forbidden}",
+                        path.display()
+                    );
+                }
+            }
         }
     }
     let llm_src = workspace.join("crates/harutal-llm/src");

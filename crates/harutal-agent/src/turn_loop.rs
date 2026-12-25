@@ -1,0 +1,1371 @@
+//! Serialized turn/step lifecycle, Stop settlement, reminders, and complete compaction.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use harutal_config::schema::ConfigV1;
+use harutal_core::compaction::CompactionPolicy;
+use harutal_core::content::{AssistantPart, OriginIdentity, ProgramValue, ProviderItem};
+use harutal_core::error::{DiagnosticWarning, SessionDiagnostic, ToolError};
+use harutal_core::events::{
+    ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope, ProgramOutcome,
+    SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload, TurnEndReason,
+};
+use harutal_core::ids::{
+    BlockId, CallId, ChainId, RequestId, ResponseId, Seq, SessionId, Sha256Digest, StepId,
+    ToolName, TurnId,
+};
+use harutal_core::llm::{
+    FinishReason, GenerateRequest, HistoryItem, ProviderError, ProviderErrorKind, RequestProtocol,
+    ResponsesRequestState, StreamEvent, UsageStats, WireToolMode,
+};
+use harutal_core::tools::{RunCodeArgs, RunFailureKind, RunOutcome, RunSpec};
+use harutal_core::traits::{AttemptObserver, BlobReader, CancelToken, CodeRuntime, LlmClient};
+use harutal_llm::ProviderResolver;
+use harutal_store::blobs::BlobStore;
+use harutal_store::jsonl::JsonlLog;
+use harutal_store::lock::SessionLock;
+use harutal_store::projection::{
+    ProjectedHistory, ProjectionEngine, ProviderItemDrop, compute_block_chars,
+};
+
+use crate::compaction::complete::{CompleteCompactionConfig, CompleteCompactionDriver};
+use crate::compaction::reminders::{
+    AfterStepContext, ReminderDecision, ReminderState, StepCompactionOutcome, evaluate_after_step,
+    evaluate_request_reminder,
+};
+use crate::prompt::PromptManager;
+use crate::protocol::{AgentError, StreamChannel, UiEvent};
+use crate::tools::pipeline::{EventSink, StepContext, ToolPipeline};
+
+/// Maximum bytes retained in a logged outer `run_code` tool result.
+const MAX_LOGGED_TOOL_RESULT_BYTES: usize = 1024 * 1024;
+/// Maximum Unicode characters kept in a block one-line preview.
+const PREVIEW_CHARS: usize = 120;
+
+/// Shared per-session runtime snapshot rebuilt by settings changes.
+pub(crate) struct SessionRuntime {
+    pub(crate) pipeline: Arc<ToolPipeline>,
+    pub(crate) prompt: Arc<Mutex<PromptManager>>,
+    pub(crate) settings: ConfigV1,
+    pub(crate) blobs: Arc<BlobStore>,
+    pub(crate) warnings: Vec<DiagnosticWarning>,
+}
+
+/// Shared state one turn future owns while it runs steps.
+pub(crate) struct TurnContext {
+    pub(crate) session_id: SessionId,
+    pub(crate) workspace: PathBuf,
+    pub(crate) turn_id: TurnId,
+    pub(crate) log: JsonlLog,
+    pub(crate) sink: Arc<dyn EventSink>,
+    pub(crate) events: Arc<Mutex<Vec<UiEvent>>>,
+    pub(crate) session: Arc<Mutex<SessionRuntime>>,
+    pub(crate) code_runtime: Arc<dyn CodeRuntime>,
+    pub(crate) llm: Arc<dyn LlmClient>,
+    pub(crate) resolver: Arc<dyn ProviderResolver>,
+    pub(crate) reminders: Arc<Mutex<ReminderState>>,
+    pub(crate) diagnosed_provider_drops: Arc<Mutex<BTreeSet<Seq>>>,
+    pub(crate) _writer_lock: Arc<SessionLock>,
+    pub(crate) cancel: CancelToken,
+}
+
+/// Locks a mutex, recovering the guard after a panic in a previous holder.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Pushes one UI event into the active command event buffer.
+pub(crate) fn push_ui(buffer: &Arc<Mutex<Vec<UiEvent>>>, event: UiEvent) {
+    lock(buffer).push(event);
+}
+
+/// Moves every buffered UI event into `out`.
+pub(crate) fn drain_into(buffer: &Arc<Mutex<Vec<UiEvent>>>, out: &mut Vec<UiEvent>) {
+    let drained = std::mem::take(&mut *lock(buffer));
+    out.extend(drained);
+}
+
+/// Emits durable events through the injected sink and provisional UI events to the buffer.
+#[derive(Clone)]
+pub(crate) struct UiEmitter {
+    sink: Arc<dyn EventSink>,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+}
+
+impl UiEmitter {
+    pub(crate) fn new(sink: Arc<dyn EventSink>, events: Arc<Mutex<Vec<UiEvent>>>) -> Self {
+        Self { sink, events }
+    }
+
+    pub(crate) fn append(&self, events: &[SessionEvent]) -> Result<Vec<Seq>, AgentError> {
+        self.sink.append_batch(events).map_err(AgentError::from)
+    }
+
+    pub(crate) fn emit(&self, event: UiEvent) {
+        push_ui(&self.events, event);
+    }
+}
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a `UUIDv7` 128-bit value without requiring a direct `uuid` dependency.
+fn next_uuid_v7_bits() -> u128 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let millis = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+    let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = u64::from(now.subsec_nanos());
+    let pid = u64::from(std::process::id());
+    let rand_a = (counter ^ pid) & 0x0fff;
+    let seed =
+        millis ^ nanos.rotate_left(17) ^ (pid << 32) ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut state = seed;
+    let mut next = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut value = state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        value ^ (value >> 31)
+    };
+    let rand_b = next() & ((1u64 << 62) - 1);
+    let mut bytes = [0u8; 16];
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..8]);
+    bytes[6] = 0x70 | (((rand_a >> 8) as u8) & 0x0f);
+    bytes[7] = (rand_a & 0xff) as u8;
+    let rand_b_bytes = rand_b.to_be_bytes();
+    bytes[8] = 0x80 | (rand_b_bytes[0] & 0x3f);
+    bytes[9..].copy_from_slice(&rand_b_bytes[1..]);
+    u128::from_be_bytes(bytes)
+}
+
+pub(crate) fn next_turn_id() -> TurnId {
+    TurnId::from_u128(next_uuid_v7_bits())
+}
+
+fn next_step_id() -> StepId {
+    StepId::from_u128(next_uuid_v7_bits())
+}
+
+fn next_request_id() -> RequestId {
+    RequestId::from_u128(next_uuid_v7_bits())
+}
+
+fn next_chain_id() -> ChainId {
+    ChainId::from_u128(next_uuid_v7_bits())
+}
+
+/// Per-step policy and capability snapshot shared by request and compaction decisions.
+#[derive(Clone)]
+struct StepConfig {
+    origin: OriginIdentity,
+    policy: CompactionPolicy,
+    effective_input_tokens: u64,
+    stateful: bool,
+    output_limit: NonZeroU64,
+    max_output_tokens: NonZeroU64,
+    blobs: Arc<BlobStore>,
+}
+
+struct CompletedAttempt {
+    finish_reason: FinishReason,
+    response_id: Option<ResponseId>,
+    text: String,
+    reasoning_text: String,
+    tool_calls: Vec<(CallId, RunCodeArgs)>,
+    provider_items: Vec<ProviderItem>,
+    usage: Option<UsageStats>,
+}
+
+enum AttemptOutcome {
+    Completed(CompletedAttempt),
+    Cancelled,
+    Incomplete(String),
+    Failed(ProviderError),
+}
+
+/// Observer that records provider attempt/retry events through the injected sink.
+struct ActorAttemptObserver {
+    sink: Arc<dyn EventSink>,
+    request_id: RequestId,
+    current: Mutex<NonZeroU32>,
+    error: Mutex<Option<ToolError>>,
+}
+
+impl ActorAttemptObserver {
+    fn new(sink: Arc<dyn EventSink>, request_id: RequestId) -> Self {
+        Self {
+            sink,
+            request_id,
+            current: Mutex::new(NonZeroU32::MIN),
+            error: Mutex::new(None),
+        }
+    }
+
+    fn take_error(&self) -> Option<ToolError> {
+        lock(&self.error).take()
+    }
+
+    fn record(&self, event: SessionEvent) {
+        if let Err(error) = self.sink.append_batch(&[event]) {
+            let mut slot = lock(&self.error);
+            if slot.is_none() {
+                *slot = Some(error);
+            }
+        }
+    }
+}
+
+impl AttemptObserver for ActorAttemptObserver {
+    fn on_attempt(&self, request: &GenerateRequest, attempt: NonZeroU32, max_attempts: NonZeroU32) {
+        *lock(&self.current) = attempt;
+        self.record(SessionEvent::RequestAttempt {
+            request_id: self.request_id,
+            attempt,
+            max_attempts,
+            provider: request.origin.provider.clone(),
+            model: request.origin.model.clone(),
+            api: request.origin.api,
+            reasoning: request.reasoning.clone(),
+        });
+    }
+
+    fn on_retry(
+        &self,
+        _request: &GenerateRequest,
+        attempt: NonZeroU32,
+        max_attempts: NonZeroU32,
+        delay: Duration,
+        error: &ProviderError,
+    ) {
+        self.record(SessionEvent::RequestRetry {
+            request_id: self.request_id,
+            attempt,
+            max_attempts,
+            delay,
+            error: error.summary(),
+        });
+    }
+
+    fn current_attempt(&self) -> NonZeroU32 {
+        *lock(&self.current)
+    }
+}
+
+/// Human-readable text for a typed diagnostic warning.
+pub(crate) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
+    match warning {
+        DiagnosticWarning::ContextWindowBelowBaseline {
+            context_window,
+            baseline,
+        } => format!("context window {context_window} is below the {baseline}-token baseline"),
+        DiagnosticWarning::OutputLimitExceedsBudget {
+            output_limit_tokens,
+            context_window,
+            safety_margin_tokens,
+        } => format!(
+            "output limit {output_limit_tokens} leaves no effective input budget in context window {context_window} (safety margin {safety_margin_tokens})"
+        ),
+        DiagnosticWarning::AgentsMdTruncated {
+            file,
+            kept_bytes,
+            original_bytes,
+        } => format!(
+            "AGENTS.md file {} truncated to {kept_bytes} of {original_bytes} bytes",
+            file.display()
+        ),
+        DiagnosticWarning::AgentsMdInvalidUtf8 { file } => {
+            format!("AGENTS.md file {} skipped: invalid UTF-8", file.display())
+        }
+        DiagnosticWarning::ProviderItemsDropped { count, reason } => {
+            format!("{count} opaque provider item(s) dropped from projection ({reason})")
+        }
+        DiagnosticWarning::CrashRecoveredBlock { block_id } => {
+            format!("block {block_id} was synthesized by crash recovery")
+        }
+        DiagnosticWarning::CredentialFallback { name, message }
+        | DiagnosticWarning::CredentialCleanupFailed { name, message } => {
+            format!("credential {name}: {message}")
+        }
+        DiagnosticWarning::RuntimeNotice { message } => message.clone(),
+    }
+}
+
+/// Appends `diagnostic/warning { ProviderItemsDropped }` once per assistant event sequence.
+pub(crate) fn consume_provider_item_drops(
+    emitter: &UiEmitter,
+    diagnosed: &Arc<Mutex<BTreeSet<Seq>>>,
+    drops: &[ProviderItemDrop],
+) -> Result<(), AgentError> {
+    let mut events = Vec::new();
+    {
+        let mut seen = lock(diagnosed);
+        for drop in drops {
+            if !seen.insert(drop.seq) {
+                continue;
+            }
+            let warning = DiagnosticWarning::ProviderItemsDropped {
+                count: drop.count,
+                reason: drop.reason.clone(),
+            };
+            emitter.emit(UiEvent::Warning(diagnostic_warning_text(&warning)));
+            events.push(SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                warning,
+            )));
+        }
+    }
+    if !events.is_empty() {
+        emitter.append(&events)?;
+    }
+    Ok(())
+}
+
+/// Runs one serialized turn until a final-text step, Stop, step limit, or error.
+pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
+    let emitter = UiEmitter::new(Arc::clone(&ctx.sink), Arc::clone(&ctx.events));
+    let mut step_count: u32 = 0;
+    let mut first_request_of_turn = true;
+    let mut pending_tail: Option<HistoryItem> = None;
+    loop {
+        if ctx.cancel.is_cancelled() {
+            emitter.append(&[SessionEvent::TurnEnd {
+                turn_id: ctx.turn_id,
+                reason: TurnEndReason::Cancelled,
+            }])?;
+            return Ok(());
+        }
+        let (pipeline, prompt, settings, blobs) = {
+            let session = lock(&ctx.session);
+            (
+                Arc::clone(&session.pipeline),
+                Arc::clone(&session.prompt),
+                session.settings.clone(),
+                Arc::clone(&session.blobs),
+            )
+        };
+        let (system_prompt, prompt_sha256, origin) = {
+            let prompt = lock(&prompt);
+            (
+                prompt.system_prompt().to_owned(),
+                prompt.prompt_sha256(),
+                prompt.origin().clone(),
+            )
+        };
+        let step_id = next_step_id();
+        ensure_system_message(&ctx, &emitter, &system_prompt, prompt_sha256)?;
+        let pending_warnings = lock(&prompt).take_pending_warnings();
+        if !pending_warnings.is_empty() {
+            let events: Vec<SessionEvent> = pending_warnings
+                .iter()
+                .cloned()
+                .map(|warning| SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning)))
+                .collect();
+            emitter.append(&events)?;
+            for warning in &pending_warnings {
+                emitter.emit(UiEvent::Warning(diagnostic_warning_text(warning)));
+            }
+        }
+        let Some(provider) = settings.providers.get(&settings.agent.provider) else {
+            emitter.emit(UiEvent::Error(format!(
+                "provider `{}` is not configured",
+                settings.agent.provider.as_ref()
+            )));
+            emitter.append(&[SessionEvent::TurnEnd {
+                turn_id: ctx.turn_id,
+                reason: TurnEndReason::Error,
+            }])?;
+            return Ok(());
+        };
+        let capabilities = ctx
+            .resolver
+            .capabilities(&settings.agent.provider, &settings.agent.model);
+        let output_limit = capabilities.effective_output_limit(settings.agent.output_limit_tokens);
+        let policy = settings.compaction.policy()?;
+        let effective_input_tokens =
+            policy.effective_input_budget(capabilities.context_window.value, output_limit);
+        let base_protocol = provider.request_protocol();
+        let stateful = matches!(
+            base_protocol,
+            RequestProtocol::Responses {
+                state: ResponsesRequestState::Stateful { .. }
+            }
+        );
+        let reasoning = settings.agent.reasoning.clone();
+        let step_config = StepConfig {
+            origin: origin.clone(),
+            policy,
+            effective_input_tokens,
+            stateful,
+            output_limit,
+            max_output_tokens: capabilities.max_output_tokens.value,
+            blobs: Arc::clone(&blobs),
+        };
+        let mut step_start_seq: Option<Seq> = None;
+        let mut overflow_retried = false;
+        let mut expiry_retried = false;
+        let mut force_full_history = false;
+
+        let (completed, protocol, projected, request_id, attempts) = loop {
+            let events = ctx.log.read_valid_prefix()?.events;
+            let mut projected =
+                ProjectionEngine::derive_model_history(&events, &origin, Some(ctx.turn_id));
+            let has_first_block = events.iter().any(|envelope| {
+                matches!(
+                    &envelope.event,
+                    SessionEvent::BlockCompleted { block_id, .. } if *block_id == BlockId::new(0)
+                )
+            });
+            if !has_first_block {
+                let refreshed = lock(&prompt).refresh_instructions_if_changed()?;
+                let snapshot_changed = refreshed.is_some();
+                if let Some(snapshot) = refreshed {
+                    emitter.append(&[snapshot])?;
+                }
+                let pending_warnings = lock(&prompt).take_pending_warnings();
+                let warnings_changed = !pending_warnings.is_empty();
+                if warnings_changed {
+                    let warning_events: Vec<SessionEvent> = pending_warnings
+                        .iter()
+                        .cloned()
+                        .map(|warning| {
+                            SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning))
+                        })
+                        .collect();
+                    emitter.append(&warning_events)?;
+                    for warning in &pending_warnings {
+                        emitter.emit(UiEvent::Warning(diagnostic_warning_text(warning)));
+                    }
+                }
+                if snapshot_changed || warnings_changed {
+                    let refreshed_events = ctx.log.read_valid_prefix()?.events;
+                    projected = ProjectionEngine::derive_model_history(
+                        &refreshed_events,
+                        &origin,
+                        Some(ctx.turn_id),
+                    );
+                }
+            }
+            if let Some(reason) = projected.chain_reset_needed {
+                let previous_response_id = projected
+                    .chain_tip
+                    .as_ref()
+                    .map(|tip| tip.response_id.clone());
+                emitter.append(&[SessionEvent::ResponseChainReset {
+                    reason,
+                    previous_response_id,
+                }])?;
+                let refreshed = ctx.log.read_valid_prefix()?.events;
+                projected =
+                    ProjectionEngine::derive_model_history(&refreshed, &origin, Some(ctx.turn_id));
+            }
+            consume_provider_item_drops(
+                &emitter,
+                &ctx.diagnosed_provider_drops,
+                &projected.provider_item_drops,
+            )?;
+            let events = ctx.log.read_valid_prefix()?.events;
+            let (protocol, mut history) = build_request_history(
+                &events,
+                &projected,
+                &origin,
+                &base_protocol,
+                stateful,
+                ctx.turn_id,
+                force_full_history,
+            );
+            let starts_new_chain = stateful
+                && matches!(
+                    &protocol,
+                    RequestProtocol::Responses {
+                        state: ResponsesRequestState::Stateful {
+                            previous_response_id: None
+                        }
+                    }
+                );
+            if first_request_of_turn || starts_new_chain {
+                let decision = {
+                    let mut state = lock(&ctx.reminders);
+                    evaluate_request_reminder(
+                        &projected,
+                        &step_config.policy,
+                        step_config.effective_input_tokens,
+                        stateful,
+                        &mut state,
+                    )
+                };
+                if !decision.events.is_empty() {
+                    emitter.append(&decision.events)?;
+                }
+                pending_tail = decision.tail;
+                first_request_of_turn = false;
+            }
+            if let Some(tail) = pending_tail.take() {
+                history.push(tail);
+            }
+            let request_id = next_request_id();
+            let header_seqs = emitter.append(&[SessionEvent::RequestHeader {
+                request_id,
+                turn_id: ctx.turn_id,
+                step_id,
+                origin: origin.clone(),
+                protocol: protocol.clone(),
+                reasoning: reasoning.clone(),
+            }])?;
+            if step_start_seq.is_none() {
+                step_start_seq = header_seqs.first().copied();
+            }
+            let request = GenerateRequest {
+                origin: origin.clone(),
+                protocol: protocol.clone(),
+                system: system_prompt.clone(),
+                history,
+                tool_mode: WireToolMode::CodeMode,
+                reasoning: reasoning.clone(),
+                output_limit,
+            };
+            let observer = ActorAttemptObserver::new(Arc::clone(&ctx.sink), request_id);
+            let outcome = stream_attempt(
+                &ctx,
+                &emitter,
+                request,
+                step_id,
+                &observer,
+                &step_config.blobs,
+            )
+            .await;
+            if let Some(error) = observer.take_error() {
+                return Err(AgentError::Tool(error));
+            }
+            let attempts = observer.current_attempt();
+            match outcome {
+                AttemptOutcome::Cancelled => {
+                    emitter.append(&[SessionEvent::TurnEnd {
+                        turn_id: ctx.turn_id,
+                        reason: TurnEndReason::Cancelled,
+                    }])?;
+                    return Ok(());
+                }
+                AttemptOutcome::Incomplete(reason) => {
+                    let error = ProviderError::new(
+                        ProviderErrorKind::StreamInterrupted,
+                        format!("provider response incomplete: {reason}"),
+                    );
+                    return fail_provider_request(
+                        &emitter, &ctx, request_id, attempts, step_id, &error,
+                    );
+                }
+                AttemptOutcome::Failed(error) => {
+                    if error.kind == ProviderErrorKind::Cancelled {
+                        emitter.append(&[SessionEvent::TurnEnd {
+                            turn_id: ctx.turn_id,
+                            reason: TurnEndReason::Cancelled,
+                        }])?;
+                        return Ok(());
+                    }
+                    if error.kind == ProviderErrorKind::ContextOverflow {
+                        append_request_failed(
+                            &emitter, &ctx, request_id, attempts, step_id, &error,
+                        )?;
+                        if overflow_retried {
+                            emitter.append(&[SessionEvent::TurnEnd {
+                                turn_id: ctx.turn_id,
+                                reason: TurnEndReason::Error,
+                            }])?;
+                            return Ok(());
+                        }
+                        match run_complete_driver(
+                            &ctx,
+                            &step_config,
+                            &protocol,
+                            &prompt,
+                            CompactionTrigger::Overflow,
+                            Some(ctx.turn_id),
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                lock(&ctx.reminders).reset();
+                                pending_tail = None;
+                                overflow_retried = true;
+                                force_full_history = true;
+                                continue;
+                            }
+                            Err(AgentError::Tool(ToolError::Cancelled)) => {
+                                emitter.append(&[SessionEvent::TurnEnd {
+                                    turn_id: ctx.turn_id,
+                                    reason: TurnEndReason::Cancelled,
+                                }])?;
+                                return Ok(());
+                            }
+                            Err(error) => {
+                                emitter.emit(UiEvent::Error(error.to_string()));
+                                emitter.append(&[SessionEvent::TurnEnd {
+                                    turn_id: ctx.turn_id,
+                                    reason: TurnEndReason::Error,
+                                }])?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if error.kind == ProviderErrorKind::ExpiredPreviousResponseId {
+                        append_request_failed(
+                            &emitter, &ctx, request_id, attempts, step_id, &error,
+                        )?;
+                        if expiry_retried {
+                            emitter.append(&[SessionEvent::TurnEnd {
+                                turn_id: ctx.turn_id,
+                                reason: TurnEndReason::Error,
+                            }])?;
+                            return Ok(());
+                        }
+                        let events = ctx.log.read_valid_prefix()?.events;
+                        let current = ProjectionEngine::derive_model_history(
+                            &events,
+                            &origin,
+                            Some(ctx.turn_id),
+                        );
+                        let previous_response_id = current
+                            .chain_tip
+                            .as_ref()
+                            .map(|tip| tip.response_id.clone());
+                        emitter.append(&[SessionEvent::ResponseChainReset {
+                            reason: ChainResetReason::ExpiryRecovery,
+                            previous_response_id,
+                        }])?;
+                        expiry_retried = true;
+                        force_full_history = true;
+                        continue;
+                    }
+                    return fail_provider_request(
+                        &emitter, &ctx, request_id, attempts, step_id, &error,
+                    );
+                }
+                AttemptOutcome::Completed(completed) => {
+                    break (completed, protocol, projected, request_id, attempts);
+                }
+            }
+        };
+
+        if let Some(stats) = completed.usage {
+            emitter.append(&[SessionEvent::Usage {
+                request_id,
+                attempt: attempts,
+                input_tokens: stats.input_tokens,
+                output_tokens: stats.output_tokens,
+                reasoning_tokens: stats.reasoning_tokens,
+                cached_input_tokens: stats.cached_input_tokens,
+            }])?;
+        }
+        let mut content = Vec::new();
+        if !completed.reasoning_text.is_empty() {
+            content.push(AssistantPart::Reasoning {
+                text: completed.reasoning_text.clone(),
+            });
+        }
+        if !completed.text.is_empty() {
+            content.push(AssistantPart::Text {
+                text: completed.text.clone(),
+            });
+        }
+        let mut commit = Vec::with_capacity(1 + completed.tool_calls.len());
+        commit.push(SessionEvent::AssistantMessage {
+            turn_id: ctx.turn_id,
+            step_id,
+            content,
+            provider_items: completed.provider_items,
+            finish_reason: Some(completed.finish_reason),
+        });
+        for (call_id, args) in &completed.tool_calls {
+            commit.push(SessionEvent::ToolCall {
+                call_id: call_id.clone(),
+                turn_id: ctx.turn_id,
+                step_id,
+                payload: ToolCallPayload::RunCode(args.clone()),
+            });
+        }
+        let commit_seqs = emitter.append(&commit)?;
+        let first_seq = commit_seqs.first().copied().ok_or_else(|| {
+            AgentError::InvalidState("event sink did not return committed sequences".to_owned())
+        })?;
+        let mut last_seq = commit_seqs.last().copied().unwrap_or(first_seq);
+        if matches!(
+            protocol,
+            RequestProtocol::Responses {
+                state: ResponsesRequestState::Stateful { .. }
+            }
+        ) && let Some(response_id) = completed.response_id
+        {
+            let continuing = matches!(
+                protocol,
+                RequestProtocol::Responses {
+                    state: ResponsesRequestState::Stateful {
+                        previous_response_id: Some(_)
+                    }
+                }
+            );
+            let chain_id = if continuing {
+                projected
+                    .chain_tip
+                    .as_ref()
+                    .map_or_else(next_chain_id, |tip| tip.chain_id)
+            } else {
+                next_chain_id()
+            };
+            let chain_seqs = emitter.append(&[SessionEvent::ResponseChain {
+                chain_id,
+                response_id,
+                provider: origin.provider.clone(),
+                model: origin.model.clone(),
+                api: origin.api,
+                request_id,
+            }])?;
+            if let Some(seq) = chain_seqs.last() {
+                last_seq = *seq;
+            }
+        }
+        if completed.tool_calls.is_empty() {
+            append_block_completed(
+                &ctx,
+                &emitter,
+                first_seq,
+                last_seq,
+                0,
+                &completed.text,
+                false,
+            )?;
+            if ctx.cancel.is_cancelled() {
+                settle_cancelled_step(&ctx, step_start_seq)?;
+                emitter.append(&[SessionEvent::TurnEnd {
+                    turn_id: ctx.turn_id,
+                    reason: TurnEndReason::Cancelled,
+                }])?;
+                return Ok(());
+            }
+            let _decision = evaluate_after_step_decision(
+                &ctx,
+                &emitter,
+                &step_config,
+                step_id,
+                step_start_seq,
+                true,
+            )?;
+            emitter.append(&[SessionEvent::TurnEnd {
+                turn_id: ctx.turn_id,
+                reason: TurnEndReason::Complete,
+            }])?;
+            return Ok(());
+        }
+        let mut all_cancelled = false;
+        for (call_id, args) in &completed.tool_calls {
+            if ctx.cancel.is_cancelled() || all_cancelled {
+                let seqs = emitter.append(&[SessionEvent::ToolResult {
+                    call_id: call_id.clone(),
+                    outcome: ToolOutcome::Err(ToolError::Cancelled),
+                    duration: Duration::ZERO,
+                }])?;
+                if let Some(seq) = seqs.last() {
+                    last_seq = *seq;
+                }
+                continue;
+            }
+            let timeout = resolve_program_timeout(args.timeout, &settings);
+            let started = Instant::now();
+            let start_seqs = emitter.append(&[SessionEvent::ProgramStart {
+                call_id: call_id.clone(),
+                code: args.code.clone(),
+                timeout,
+            }])?;
+            if let Some(seq) = start_seqs.last() {
+                last_seq = *seq;
+            }
+            pipeline.set_step_context(StepContext {
+                turn_id: ctx.turn_id,
+                step_id,
+                parent_call_id: call_id.clone(),
+            });
+            let spec = RunSpec {
+                program: args.code.clone(),
+                cwd: ctx.workspace.clone(),
+                timeout,
+                limits: settings.run_limits(),
+                state_owner: ctx.session_id,
+            };
+            let outcome = ctx
+                .code_runtime
+                .run(spec, pipeline.as_ref(), ctx.cancel.clone())
+                .await;
+            pipeline.clear_step_context();
+            let duration = started.elapsed();
+            let (program_outcome, tool_outcome) = map_run_outcome(outcome);
+            let end_seqs = emitter.append(&[
+                SessionEvent::ProgramEnd {
+                    call_id: call_id.clone(),
+                    outcome: program_outcome,
+                    duration,
+                },
+                SessionEvent::ToolResult {
+                    call_id: call_id.clone(),
+                    outcome: tool_outcome,
+                    duration,
+                },
+            ])?;
+            if let Some(seq) = end_seqs.last() {
+                last_seq = *seq;
+            }
+            if ctx.cancel.is_cancelled() {
+                all_cancelled = true;
+            }
+        }
+        let tool_results = u32::try_from(completed.tool_calls.len()).unwrap_or(u32::MAX);
+        append_block_completed(
+            &ctx,
+            &emitter,
+            first_seq,
+            last_seq,
+            tool_results,
+            &completed.text,
+            true,
+        )?;
+        if ctx.cancel.is_cancelled() {
+            settle_cancelled_step(&ctx, step_start_seq)?;
+            emitter.append(&[SessionEvent::TurnEnd {
+                turn_id: ctx.turn_id,
+                reason: TurnEndReason::Cancelled,
+            }])?;
+            return Ok(());
+        }
+        let decision = evaluate_after_step_decision(
+            &ctx,
+            &emitter,
+            &step_config,
+            step_id,
+            step_start_seq,
+            false,
+        )?;
+        pending_tail = decision.tail;
+        if let Some(trigger) = decision.complete {
+            match run_complete_driver(
+                &ctx,
+                &step_config,
+                &protocol,
+                &prompt,
+                trigger,
+                Some(ctx.turn_id),
+            )
+            .await
+            {
+                Ok(()) => lock(&ctx.reminders).reset(),
+                Err(AgentError::Tool(ToolError::Cancelled)) => {
+                    emitter.append(&[SessionEvent::TurnEnd {
+                        turn_id: ctx.turn_id,
+                        reason: TurnEndReason::Cancelled,
+                    }])?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    emitter.emit(UiEvent::Error(error.to_string()));
+                    emitter.append(&[SessionEvent::TurnEnd {
+                        turn_id: ctx.turn_id,
+                        reason: TurnEndReason::Error,
+                    }])?;
+                    return Ok(());
+                }
+            }
+        } else if ctx.cancel.is_cancelled() {
+            emitter.append(&[SessionEvent::TurnEnd {
+                turn_id: ctx.turn_id,
+                reason: TurnEndReason::Cancelled,
+            }])?;
+            return Ok(());
+        }
+        step_count = step_count.saturating_add(1);
+        if step_count >= settings.agent.max_steps_per_turn.get() {
+            emitter.append(&[SessionEvent::TurnEnd {
+                turn_id: ctx.turn_id,
+                reason: TurnEndReason::Limit,
+            }])?;
+            return Ok(());
+        }
+    }
+}
+
+async fn stream_attempt(
+    ctx: &TurnContext,
+    emitter: &UiEmitter,
+    request: GenerateRequest,
+    step_id: StepId,
+    observer: &ActorAttemptObserver,
+    blobs: &Arc<BlobStore>,
+) -> AttemptOutcome {
+    let mut stream =
+        ctx.llm
+            .stream_with_observer(request, blobs.as_ref(), ctx.cancel.clone(), Some(observer));
+    let mut text = String::new();
+    let mut reasoning_text = String::new();
+    let mut tool_calls: Vec<(CallId, RunCodeArgs)> = Vec::new();
+    let mut provider_items: Vec<ProviderItem> = Vec::new();
+    let mut usage: Option<UsageStats> = None;
+    loop {
+        if ctx.cancel.is_cancelled() {
+            return AttemptOutcome::Cancelled;
+        }
+        let next = {
+            let cancelled_future = ctx.cancel.cancelled();
+            tokio::pin!(cancelled_future);
+            tokio::select! {
+                biased;
+                () = &mut cancelled_future => None,
+                event = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)) => event,
+            }
+        };
+        if ctx.cancel.is_cancelled() {
+            return AttemptOutcome::Cancelled;
+        }
+        let Some(event) = next else {
+            return AttemptOutcome::Failed(ProviderError::new(
+                ProviderErrorKind::StreamInterrupted,
+                "provider stream ended before a terminal event",
+            ));
+        };
+        match event {
+            StreamEvent::TextDelta(delta) => {
+                text.push_str(&delta);
+                emitter.emit(UiEvent::StreamDelta {
+                    turn_id: ctx.turn_id,
+                    step_id,
+                    channel: StreamChannel::Text,
+                    text: delta,
+                });
+            }
+            StreamEvent::ReasoningDelta(delta) => {
+                reasoning_text.push_str(&delta);
+                emitter.emit(UiEvent::StreamDelta {
+                    turn_id: ctx.turn_id,
+                    step_id,
+                    channel: StreamChannel::Reasoning,
+                    text: delta,
+                });
+            }
+            StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallArgsDelta { .. } => {}
+            StreamEvent::ToolCallDone { id, args } => tool_calls.push((id, args)),
+            StreamEvent::ItemDone(item) => provider_items.push(item),
+            StreamEvent::Usage(stats) => usage = Some(stats),
+            StreamEvent::Completed {
+                finish_reason,
+                response_id,
+            } => {
+                return AttemptOutcome::Completed(CompletedAttempt {
+                    finish_reason,
+                    response_id,
+                    text,
+                    reasoning_text,
+                    tool_calls,
+                    provider_items,
+                    usage,
+                });
+            }
+            StreamEvent::Incomplete { reason } => return AttemptOutcome::Incomplete(reason),
+            StreamEvent::Failed(error) => return AttemptOutcome::Failed(error),
+        }
+    }
+}
+
+fn build_request_history(
+    events: &[EventEnvelope],
+    projected: &ProjectedHistory,
+    origin: &OriginIdentity,
+    base_protocol: &RequestProtocol,
+    stateful: bool,
+    turn_id: TurnId,
+    force_full: bool,
+) -> (RequestProtocol, Vec<HistoryItem>) {
+    if !stateful {
+        return (base_protocol.clone(), projected.items.clone());
+    }
+    if !force_full
+        && projected.chain_reset_needed.is_none()
+        && let Some(tip) = projected.chain_tip.as_ref()
+        && let Some(chain_seq) = last_response_chain_seq(events)
+    {
+        let delta =
+            ProjectionEngine::derive_model_history_delta(events, origin, Some(turn_id), chain_seq);
+        if !delta.items.is_empty() {
+            return (
+                RequestProtocol::Responses {
+                    state: ResponsesRequestState::Stateful {
+                        previous_response_id: Some(tip.response_id.clone()),
+                    },
+                },
+                delta.items,
+            );
+        }
+    }
+    (
+        RequestProtocol::Responses {
+            state: ResponsesRequestState::Stateful {
+                previous_response_id: None,
+            },
+        },
+        projected.items.clone(),
+    )
+}
+
+fn last_response_chain_seq(events: &[EventEnvelope]) -> Option<Seq> {
+    events.iter().rev().find_map(|envelope| {
+        if matches!(envelope.event, SessionEvent::ResponseChain { .. }) {
+            Some(envelope.seq)
+        } else {
+            None
+        }
+    })
+}
+
+fn evaluate_after_step_decision(
+    ctx: &TurnContext,
+    emitter: &UiEmitter,
+    step_config: &StepConfig,
+    step_id: StepId,
+    step_start_seq: Option<Seq>,
+    final_text: bool,
+) -> Result<ReminderDecision, AgentError> {
+    let events = ctx.log.read_valid_prefix()?.events;
+    let outcome = step_compaction_outcome(&events, step_start_seq);
+    let projected =
+        ProjectionEngine::derive_model_history(&events, &step_config.origin, Some(ctx.turn_id));
+    consume_provider_item_drops(
+        emitter,
+        &ctx.diagnosed_provider_drops,
+        &projected.provider_item_drops,
+    )?;
+    let decision = {
+        let mut state = lock(&ctx.reminders);
+        evaluate_after_step(
+            AfterStepContext {
+                projected: &projected,
+                policy: &step_config.policy,
+                effective_input_tokens: step_config.effective_input_tokens,
+                stateful: step_config.stateful,
+                step_id,
+                final_text,
+                outcome,
+            },
+            &mut state,
+        )
+    };
+    if !decision.events.is_empty() {
+        emitter.append(&decision.events)?;
+    }
+    Ok(decision)
+}
+
+/// Resets reminder/enforcement state when a cancelled step still committed an effective
+/// compaction, without evaluating reminders, violations, or complete triggers.
+fn settle_cancelled_step(ctx: &TurnContext, step_start_seq: Option<Seq>) -> Result<(), AgentError> {
+    let events = ctx.log.read_valid_prefix()?.events;
+    if step_compaction_outcome(&events, step_start_seq) == StepCompactionOutcome::Committed {
+        lock(&ctx.reminders).reset();
+    }
+    Ok(())
+}
+
+fn step_compaction_outcome(
+    events: &[EventEnvelope],
+    step_start_seq: Option<Seq>,
+) -> StepCompactionOutcome {
+    let Some(step_start) = step_start_seq else {
+        return StepCompactionOutcome::NoAttempt;
+    };
+    let mut started = false;
+    let mut committed = false;
+    let mut rejected = false;
+    for envelope in events
+        .iter()
+        .filter(|envelope| envelope.seq.0 >= step_start.0)
+    {
+        match &envelope.event {
+            SessionEvent::CompactionStart { .. } => started = true,
+            SessionEvent::CompactionEnd {
+                status: CompactionStatus::Ok,
+                ..
+            } => committed = true,
+            SessionEvent::CompactionEnd {
+                status: CompactionStatus::Failed { .. } | CompactionStatus::Cancelled,
+                ..
+            }
+            | SessionEvent::ToolResult {
+                outcome: ToolOutcome::Err(ToolError::Compaction(_)),
+                ..
+            } => rejected = true,
+            _ => {}
+        }
+    }
+    if committed {
+        StepCompactionOutcome::Committed
+    } else if started || rejected {
+        StepCompactionOutcome::Rejected
+    } else {
+        StepCompactionOutcome::NoAttempt
+    }
+}
+
+async fn run_complete_driver(
+    ctx: &TurnContext,
+    step_config: &StepConfig,
+    protocol: &RequestProtocol,
+    prompt: &Arc<Mutex<PromptManager>>,
+    trigger: CompactionTrigger,
+    active_turn: Option<TurnId>,
+) -> Result<(), AgentError> {
+    let blobs_ref: Arc<BlobStore> = Arc::clone(&step_config.blobs);
+    let blobs: Arc<dyn BlobReader> = blobs_ref;
+    let driver = CompleteCompactionDriver::new(CompleteCompactionConfig {
+        log: ctx.log.clone(),
+        origin: step_config.origin.clone(),
+        protocol: protocol.clone(),
+        llm: Arc::clone(&ctx.llm),
+        blobs,
+        policy: step_config.policy,
+        output_limit: step_config.output_limit,
+        max_output_tokens: step_config.max_output_tokens,
+        sink: Arc::clone(&ctx.sink),
+        prompt: Arc::clone(prompt),
+        cancel: ctx.cancel.clone(),
+    });
+    driver.run(trigger, active_turn).await.map(|_plan| ())
+}
+
+fn append_request_failed(
+    emitter: &UiEmitter,
+    ctx: &TurnContext,
+    request_id: RequestId,
+    attempts: NonZeroU32,
+    step_id: StepId,
+    error: &ProviderError,
+) -> Result<(), AgentError> {
+    emitter.append(&[SessionEvent::RequestFailed {
+        request_id,
+        turn_id: ctx.turn_id,
+        step_id,
+        attempts,
+        error: error.summary(),
+    }])?;
+    Ok(())
+}
+
+fn fail_provider_request(
+    emitter: &UiEmitter,
+    ctx: &TurnContext,
+    request_id: RequestId,
+    attempts: NonZeroU32,
+    step_id: StepId,
+    error: &ProviderError,
+) -> Result<(), AgentError> {
+    emitter.emit(UiEvent::Error(error.message.clone()));
+    append_request_failed(emitter, ctx, request_id, attempts, step_id, error)?;
+    emitter.append(&[SessionEvent::TurnEnd {
+        turn_id: ctx.turn_id,
+        reason: TurnEndReason::Error,
+    }])?;
+    Ok(())
+}
+
+/// Appends `system/message` when the rendered prompt differs from the newest logged one.
+fn ensure_system_message(
+    ctx: &TurnContext,
+    emitter: &UiEmitter,
+    system_prompt: &str,
+    prompt_sha256: Sha256Digest,
+) -> Result<(), AgentError> {
+    let events = ctx.log.read_valid_prefix()?.events;
+    let latest_sha = events.iter().rev().find_map(|env| match &env.event {
+        SessionEvent::SystemMessage { sha256, .. } => Some(*sha256),
+        _ => None,
+    });
+    if latest_sha != Some(prompt_sha256) {
+        emitter.append(&[SessionEvent::SystemMessage {
+            text: system_prompt.to_owned(),
+            sha256: prompt_sha256,
+        }])?;
+    }
+    Ok(())
+}
+
+/// Computes and appends one `block/completed` event from the current log.
+fn append_block_completed(
+    ctx: &TurnContext,
+    emitter: &UiEmitter,
+    first_seq: Seq,
+    last_seq: Seq,
+    tool_results: u32,
+    text: &str,
+    has_tools: bool,
+) -> Result<(), AgentError> {
+    let events = ctx.log.read_valid_prefix()?.events;
+    let block_id = next_block_id(&events);
+    let tools = collect_tools(&events, first_seq, last_seq);
+    let chars = compute_block_chars(&events, first_seq, last_seq, block_id);
+    let preview = build_preview(text, has_tools);
+    emitter.append(&[SessionEvent::BlockCompleted {
+        block_id,
+        first_seq,
+        last_seq,
+        chars,
+        tool_results,
+        tools,
+        preview,
+    }])?;
+    Ok(())
+}
+
+fn next_block_id(events: &[EventEnvelope]) -> BlockId {
+    let count = events
+        .iter()
+        .filter(|env| matches!(env.event, SessionEvent::BlockCompleted { .. }))
+        .count();
+    BlockId::new(u64::try_from(count).unwrap_or(u64::MAX))
+}
+
+fn collect_tools(
+    events: &[EventEnvelope],
+    first_seq: Seq,
+    last_seq: Seq,
+) -> BTreeMap<ToolName, u32> {
+    let mut tools = BTreeMap::new();
+    for env in events {
+        if env.seq.0 < first_seq.0 || env.seq.0 > last_seq.0 {
+            continue;
+        }
+        if let SessionEvent::ToolCall {
+            payload: ToolCallPayload::HostTool { call, .. },
+            ..
+        } = &env.event
+        {
+            let entry = tools.entry(call.tool_name()).or_insert(0u32);
+            *entry = entry.saturating_add(1);
+        }
+    }
+    tools
+}
+
+fn build_preview(text: &str, has_tools: bool) -> String {
+    let source = if text.trim().is_empty() {
+        if has_tools { "run_code" } else { "" }
+    } else {
+        text
+    };
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut pending_space = false;
+    for ch in source.chars() {
+        if count >= PREVIEW_CHARS {
+            break;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            count = count.saturating_add(1);
+            pending_space = false;
+            if count >= PREVIEW_CHARS {
+                break;
+            }
+        }
+        out.push(ch);
+        count = count.saturating_add(1);
+    }
+    out
+}
+
+fn resolve_program_timeout(requested: Option<Duration>, settings: &ConfigV1) -> Duration {
+    let default_timeout = Duration::from_millis(settings.limits.program_timeout_ms);
+    let max_timeout = Duration::from_millis(settings.limits.max_timeout_ms);
+    let timeout = requested
+        .filter(|duration| !duration.is_zero())
+        .unwrap_or(default_timeout);
+    timeout.min(max_timeout)
+}
+
+fn map_run_outcome(outcome: RunOutcome) -> (ProgramOutcome, ToolOutcome) {
+    match outcome {
+        RunOutcome::Success { value, logs } => {
+            let text = success_result_text(&logs, value.as_ref());
+            (
+                ProgramOutcome::Ok { value },
+                ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
+            )
+        }
+        RunOutcome::Failure { kind, message, .. } => {
+            let program_outcome = match kind {
+                RunFailureKind::Exception => ProgramOutcome::Error {
+                    message: message.clone(),
+                },
+                RunFailureKind::InvalidOutput => ProgramOutcome::Error {
+                    message: format!("invalid program output: {message}"),
+                },
+                RunFailureKind::Protocol => ProgramOutcome::Error {
+                    message: format!("runtime protocol error: {message}"),
+                },
+                RunFailureKind::Timeout => ProgramOutcome::Timeout,
+                RunFailureKind::Abort => ProgramOutcome::Abort,
+                RunFailureKind::OutputLimit => ProgramOutcome::OutputLimit,
+                RunFailureKind::WorkerExit => ProgramOutcome::WorkerExit { exit_code: None },
+            };
+            let tool_outcome = match kind {
+                RunFailureKind::Abort => ToolOutcome::Err(ToolError::Cancelled),
+                _ => ToolOutcome::Err(ToolError::Io {
+                    message: format!("program failed ({}): {message}", failure_label(kind)),
+                }),
+            };
+            (program_outcome, tool_outcome)
+        }
+    }
+}
+
+fn failure_label(kind: RunFailureKind) -> &'static str {
+    match kind {
+        RunFailureKind::Exception => "exception",
+        RunFailureKind::Timeout => "timeout",
+        RunFailureKind::Abort => "abort",
+        RunFailureKind::WorkerExit => "worker_exit",
+        RunFailureKind::InvalidOutput => "invalid_output",
+        RunFailureKind::OutputLimit => "output_limit",
+        RunFailureKind::Protocol => "protocol",
+    }
+}
+
+fn success_result_text(logs: &str, value: Option<&ProgramValue>) -> String {
+    let value_text = match value {
+        Some(value) => serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned()),
+        None => "null".to_owned(),
+    };
+    let combined = if logs.is_empty() {
+        value_text
+    } else {
+        format!("{logs}\n{value_text}")
+    };
+    bound_result_text(combined)
+}
+
+fn bound_result_text(text: String) -> String {
+    if text.len() <= MAX_LOGGED_TOOL_RESULT_BYTES {
+        return text;
+    }
+    let mut end = MAX_LOGGED_TOOL_RESULT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = text[..end].to_owned();
+    bounded.push_str("\n[tool result truncated at 1 MiB]");
+    bounded
+}

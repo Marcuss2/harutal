@@ -1221,11 +1221,14 @@ dependencies = [
  "globset",
  "harutal-config",
  "harutal-core",
+ "harutal-llm",
  "harutal-runtime",
  "harutal-store",
  "ignore",
+ "jiff 1.1.1",
  "nix 0.31.4",
  "regex",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1233,6 +1236,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,1918 @@
+//! Wave 2 turn-loop sync wiring: stateful delta/reset/expiry, overflow retry, Option A enforcement,
+//! manual Full compaction, and Stop during complete compaction.
+
+#[expect(
+    dead_code,
+    reason = "shared Wave 0 harness exposes helpers used by later behavioral suites"
+)]
+mod common;
+
+use std::time::Duration;
+
+use common::{ActorHarness, HarnessEnvironment, HarnessOptions, HarnessResult};
+use harutal_agent::SessionActor;
+use harutal_agent::protocol::{AgentError, SessionStatus, UiEvent, UserImageAttachment};
+use harutal_config::schema::ResponseState;
+use harutal_core::events::{
+    ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope, ReminderTier,
+    SessionEvent, TurnEndReason, ViolationReason,
+};
+use std::num::{NonZeroU32, NonZeroU64};
+
+use harutal_core::error::{DiagnosticWarning, ImageError, SessionDiagnostic};
+use harutal_core::ids::{ApiProtocol, BlockId, BlockRange, ChainId, RequestId, ResponseId};
+use harutal_core::llm::ProviderErrorKind;
+use harutal_core::policy::ApprovalDecision;
+use harutal_llm::test_support::MockResponse;
+use serde_json::{Value, json};
+
+fn sse_frame(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+fn tool_call_sse(
+    response_id: &str,
+    call_id: &str,
+    item_id: &str,
+    code: &str,
+    input_tokens: u64,
+) -> String {
+    let arguments = serde_json::to_string(&json!({"code": code})).unwrap_or_default();
+    let mut sse = String::new();
+    sse.push_str(&sse_frame(
+        "response.output_item.done",
+        &json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": item_id,
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "run_code",
+                "arguments": arguments,
+            },
+        }),
+    ));
+    sse.push_str(&sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "status": "completed",
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": 20,
+                    "total_tokens": input_tokens + 20,
+                },
+            },
+        }),
+    ));
+    sse
+}
+
+fn final_text_sse(response_id: &str, text: &str) -> String {
+    let mut sse = String::new();
+    sse.push_str(&sse_frame(
+        "response.output_text.delta",
+        &json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_final",
+            "output_index": 0,
+            "delta": text,
+        }),
+    ));
+    sse.push_str(&sse_frame(
+        "response.output_item.done",
+        &json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "msg_final",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text}],
+            },
+        }),
+    ));
+    sse.push_str(&sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "status": "completed",
+                "usage": {"input_tokens": 2000, "output_tokens": 8, "total_tokens": 2008},
+            },
+        }),
+    ));
+    sse
+}
+
+fn final_text_sse_with_usage(response_id: &str, text: &str, input_tokens: u64) -> String {
+    let mut sse = String::new();
+    sse.push_str(&sse_frame(
+        "response.output_text.delta",
+        &json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_final",
+            "output_index": 0,
+            "delta": text,
+        }),
+    ));
+    sse.push_str(&sse_frame(
+        "response.output_item.done",
+        &json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "msg_final",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text}],
+            },
+        }),
+    ));
+    sse.push_str(&sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "status": "completed",
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": 8,
+                    "total_tokens": input_tokens + 8,
+                },
+            },
+        }),
+    ));
+    sse
+}
+
+fn compaction_starts(events: &[EventEnvelope]) -> Vec<CompactionTrigger> {
+    events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionStart { trigger, .. } => Some(*trigger),
+            _ => None,
+        })
+        .collect()
+}
+
+fn compaction_ends(events: &[EventEnvelope]) -> Vec<CompactionStatus> {
+    events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionEnd { status, .. } => Some(status.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_for_turn_end(
+    harness: &ActorHarness<SessionActor>,
+) -> HarnessResult<Vec<EventEnvelope>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = harness.events()?;
+        if events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::TurnEnd { .. }))
+        {
+            return Ok(events);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for the turn to settle",
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn stateful_options() -> HarnessOptions {
+    HarnessOptions {
+        protocol: ApiProtocol::Responses,
+        response_state: ResponseState::Stateful,
+        ..HarnessOptions::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateful_delta_continuation_reset_and_one_expiry_recovery() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(stateful_options()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_one", "First answer.")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_two", "Second answer.")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            400,
+            json!({"error": {"message": "invalid value", "param": "previous_response_id"}}),
+        ),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_three", "Recovered after expiry.")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_four", "After reset.")),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    for text in ["one", "two", "three"] {
+        let events = harness.send_message(text, Vec::new()).await?;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            UiEvent::EventAppended(SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            })
+        )));
+    }
+    let mut updated = harness.environment().config.clone();
+    updated.agent.system_prompt = "Updated system prompt.".to_owned();
+    updated.validate()?;
+    harness.update_settings(updated).await?;
+    let events = harness.send_message("four", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    let failures: Vec<(ProviderErrorKind, NonZeroU32)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestFailed {
+                error, attempts, ..
+            } => Some((error.kind.clone(), *attempts)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        vec![(
+            ProviderErrorKind::ExpiredPreviousResponseId,
+            NonZeroU32::MIN
+        )]
+    );
+    let turn_ends: Vec<TurnEndReason> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::TurnEnd { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        turn_ends,
+        vec![
+            TurnEndReason::Complete,
+            TurnEndReason::Complete,
+            TurnEndReason::Complete,
+            TurnEndReason::Complete,
+        ]
+    );
+
+    let chains: Vec<(ChainId, ResponseId)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::ResponseChain {
+                chain_id,
+                response_id,
+                ..
+            } => Some((*chain_id, response_id.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chains.len(), 4);
+    assert_eq!(chains[0].1.as_ref(), "resp_one");
+    assert_eq!(chains[1].1.as_ref(), "resp_two");
+    assert_eq!(chains[2].1.as_ref(), "resp_three");
+    assert_eq!(chains[3].1.as_ref(), "resp_four");
+    assert_eq!(chains[0].0, chains[1].0, "continuation keeps the chain id");
+    assert_ne!(
+        chains[1].0, chains[2].0,
+        "expiry recovery starts a new chain"
+    );
+    assert_ne!(chains[2].0, chains[3].0, "prompt reset starts a new chain");
+
+    let resets: Vec<(ChainResetReason, Option<ResponseId>)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::ResponseChainReset {
+                reason,
+                previous_response_id,
+            } => Some((*reason, previous_response_id.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resets.len(), 2);
+    assert_eq!(resets[0].0, ChainResetReason::ExpiryRecovery);
+    assert_eq!(
+        resets[0].1.as_ref().map(ResponseId::as_ref),
+        Some("resp_two")
+    );
+    assert_eq!(resets[1].0, ChainResetReason::SystemPromptChange);
+    assert_eq!(
+        resets[1].1.as_ref().map(ResponseId::as_ref),
+        Some("resp_three")
+    );
+
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 5);
+    assert!(bodies[0].get("previous_response_id").is_none());
+    assert_eq!(bodies[0]["input"].as_array().map(Vec::len), Some(1));
+    assert!(bodies[0].to_string().contains("one"));
+
+    assert_eq!(bodies[1]["previous_response_id"], json!("resp_one"));
+    let input_one = bodies[1]["input"].as_array().ok_or("input array")?;
+    assert_eq!(input_one.len(), 1, "continuation sends only the new delta");
+    assert!(input_one[0].to_string().contains("two"));
+    assert!(!bodies[1].to_string().contains("First answer."));
+
+    assert_eq!(bodies[2]["previous_response_id"], json!("resp_two"));
+    let input_two = bodies[2]["input"].as_array().ok_or("input array")?;
+    assert_eq!(input_two.len(), 1);
+    assert!(input_two[0].to_string().contains("three"));
+
+    assert!(bodies[3].get("previous_response_id").is_none());
+    let input_three = bodies[3]["input"].as_array().ok_or("input array")?;
+    assert_eq!(input_three.len(), 5, "expiry recovery sends full history");
+    assert!(bodies[3].to_string().contains("one"));
+    assert!(bodies[3].to_string().contains("three"));
+
+    assert!(bodies[4].get("previous_response_id").is_none());
+    let input_four = bodies[4]["input"].as_array().ok_or("input array")?;
+    assert_eq!(input_four.len(), 7, "prompt reset sends full history");
+    assert!(bodies[4].to_string().contains("four"));
+    assert!(
+        bodies[4]["instructions"]
+            .as_str()
+            .is_some_and(|text| text.contains("Updated system prompt."))
+    );
+
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overflow_runs_complete_compaction_and_retries_once() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_a",
+            "call_a",
+            "fc_a",
+            "return \"a\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_b",
+            "call_b",
+            "fc_b",
+            "return \"b\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            400,
+            json!({
+                "error": {
+                    "message": "too long",
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                }
+            }),
+        ),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_summary", "S")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse(
+            "resp_recovered",
+            "Recovered after overflow.",
+        )),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("Do two steps", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(
+        compaction_starts(&events),
+        vec![CompactionTrigger::Overflow]
+    );
+    assert_eq!(compaction_ends(&events), vec![CompactionStatus::Ok]);
+    let failures: Vec<(ProviderErrorKind, NonZeroU32, RequestId)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestFailed {
+                request_id,
+                error,
+                attempts,
+                ..
+            } => Some((error.kind.clone(), *attempts, *request_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, ProviderErrorKind::ContextOverflow);
+    assert_eq!(failures[0].1, NonZeroU32::MIN);
+    let header_ids: Vec<RequestId> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestHeader { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(header_ids.len(), 4);
+    assert_eq!(failures[0].2, header_ids[2]);
+    assert_ne!(header_ids[2], header_ids[3]);
+    let attempts: Vec<NonZeroU32> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestAttempt { attempt, .. } => Some(*attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts, vec![NonZeroU32::MIN; 4]);
+    let summaries: Vec<BlockRange> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionSummary { block_range, .. } => Some(*block_range),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![BlockRange::new(BlockId::new(0), BlockId::new(0))?]
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 5, "two steps, overflow, summary, retry");
+    assert!(
+        !bodies[2]["input"]
+            .to_string()
+            .contains("<compacted-summary>")
+    );
+    let retry = bodies[4]["input"].to_string();
+    assert!(retry.contains("<compacted-summary>"));
+    assert!(retry.contains("[summary b0–b0]"));
+    assert!(bodies[4].to_string().contains("Do two steps"));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_overflow_fails_the_turn() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_a",
+            "call_a",
+            "fc_a",
+            "return \"a\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_b",
+            "call_b",
+            "fc_b",
+            "return \"b\"",
+            1000,
+        )),
+    );
+    let overflow = MockResponse::json(
+        400,
+        json!({"error": {"message": "too long", "code": "context_length_exceeded"}}),
+    );
+    environment.server().push("/v1/responses", overflow.clone());
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_summary", "S")),
+    );
+    environment.server().push("/v1/responses", overflow);
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("Do two steps", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Error,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(
+        compaction_starts(&events),
+        vec![CompactionTrigger::Overflow]
+    );
+    assert_eq!(compaction_ends(&events), vec![CompactionStatus::Ok]);
+    let failures: Vec<(ProviderErrorKind, NonZeroU32, RequestId)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestFailed {
+                request_id,
+                error,
+                attempts,
+                ..
+            } => Some((error.kind.clone(), *attempts, *request_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 2);
+    assert!(failures.iter().all(
+        |(kind, attempts, _)| *kind == ProviderErrorKind::ContextOverflow
+            && *attempts == NonZeroU32::MIN
+    ));
+    let header_ids: Vec<RequestId> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestHeader { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(header_ids.len(), 4);
+    assert_eq!(failures[0].2, header_ids[2]);
+    assert_eq!(failures[1].2, header_ids[3]);
+    assert_eq!(harness.request_json()?.len(), 5);
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enforcement_escalates_after_two_failing_steps() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_0",
+            "call_0",
+            "fc_0",
+            "return \"a\"",
+            600_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_1",
+            "call_1",
+            "fc_1",
+            "return \"b\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_2",
+            "call_2",
+            "fc_2",
+            "return \"c\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_summary", "S")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_done", "Done.")),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("Keep working", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    let reminders: Vec<ReminderTier> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionReminder { tier, .. } => Some(*tier),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reminders, vec![ReminderTier::Enforced]);
+    let violations: Vec<ViolationReason> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionViolation { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        violations,
+        vec![ViolationReason::NoCompaction, ViolationReason::NoCompaction]
+    );
+    assert_eq!(
+        compaction_starts(&events),
+        vec![CompactionTrigger::Threshold]
+    );
+    assert_eq!(compaction_ends(&events), vec![CompactionStatus::Ok]);
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 5, "three steps, summary, final");
+    assert!(
+        bodies[1]
+            .to_string()
+            .contains("Compaction enforcement is active")
+    );
+    assert!(
+        bodies[2]
+            .to_string()
+            .contains("The previous step did not commit a valid context.compact")
+    );
+    assert!(
+        bodies[4]["input"]
+            .to_string()
+            .contains("<compacted-summary>")
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_text_step_under_enforcement_is_exempt() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_0",
+            "call_0",
+            "fc_0",
+            "return \"a\"",
+            600_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_final", "All done.")),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("Finish now", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert!(compaction_starts(&events).is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::CompactionViolation { .. }))
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1]
+            .to_string()
+            .contains("Compaction enforcement is active")
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_full_compaction_while_idle() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_a",
+            "call_a",
+            "fc_a",
+            "return \"a\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_b",
+            "call_b",
+            "fc_b",
+            "return \"b\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_done", "Done.")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_manual", "M")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_after", "After full.")),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("Build two blocks", Vec::new()).await?;
+    let turns_before = harness
+        .events()?
+        .iter()
+        .filter(|env| matches!(env.event, SessionEvent::TurnStart { .. }))
+        .count();
+    let full_events = harness.full_compaction().await?;
+    assert!(full_events.iter().any(|event| matches!(
+        event,
+        UiEvent::CompactionProgress {
+            status: CompactionStatus::Ok
+        }
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(
+        compaction_starts(&events),
+        vec![CompactionTrigger::ManualComplete]
+    );
+    assert_eq!(compaction_ends(&events), vec![CompactionStatus::Ok]);
+    let summaries: Vec<BlockRange> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionSummary {
+                block_range, text, ..
+            } => {
+                assert_eq!(text, "M");
+                Some(*block_range)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![BlockRange::new(BlockId::new(0), BlockId::new(1))?]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|env| matches!(env.event, SessionEvent::TurnStart { .. }))
+            .count(),
+        turns_before,
+        "idle full compaction starts no turn"
+    );
+
+    let follow_up = harness.send_message("Continue", Vec::new()).await?;
+    assert!(follow_up.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 5);
+    let follow_up_input = bodies[4]["input"].to_string();
+    assert!(follow_up_input.contains("<compacted-summary>"));
+    assert!(follow_up_input.contains("[summary b0–b1]"));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_full_rejected_while_turn_is_active() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_wait",
+            "call_wait",
+            "fc_wait",
+            "await tools.shell.exec(command=\"echo x\")\nreturn 1",
+            1000,
+        )),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let first = harness.send_message("Run a command", Vec::new()).await?;
+    assert!(first.iter().any(|event| matches!(
+        event,
+        UiEvent::StatusChanged(SessionStatus::AwaitingApproval)
+    )));
+    let full = harness.full_compaction().await;
+    assert!(matches!(full, Err(AgentError::InvalidState(_))));
+    harness.stop().await?;
+    let events = wait_for_turn_end(&harness).await?;
+    assert!(events.iter().any(|env| matches!(
+        &env.event,
+        SessionEvent::TurnEnd {
+            reason: TurnEndReason::Cancelled,
+            ..
+        }
+    )));
+    harness.assert_gap_free()?;
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_complete_compaction_settles_cancelled() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_a",
+            "call_a",
+            "fc_a",
+            "return \"a\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_b",
+            "call_b",
+            "fc_b",
+            "return \"b\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_done", "Done.")),
+    );
+    let slow_body = format!(
+        "{}{}",
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_slow",
+                "output_index": 0,
+                "delta": "Slow"
+            }),
+        ),
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {"id": "resp_slow", "status": "completed"}
+            }),
+        ),
+    );
+    let mut slow = MockResponse::sse(&slow_body);
+    slow.chunk_delay = Duration::from_millis(500);
+    environment.server().push("/v1/responses", slow);
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("Build two blocks", Vec::new()).await?;
+    let stop_future = async {
+        loop {
+            if harness.captured_requests().len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        harness.stop_command().await
+    };
+    let (full_result, stop_result) = tokio::join!(harness.full_compaction(), stop_future);
+    let full_events = full_result?;
+    assert!(stop_result?.is_empty());
+    assert!(full_events.iter().any(|event| matches!(
+        event,
+        UiEvent::CompactionProgress {
+            status: CompactionStatus::Cancelled
+        }
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(
+        compaction_starts(&events),
+        vec![CompactionTrigger::ManualComplete]
+    );
+    assert_eq!(compaction_ends(&events), vec![CompactionStatus::Cancelled]);
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::CompactionSummary { .. }))
+    );
+    assert!(!events.iter().any(|env| matches!(
+        env.event,
+        SessionEvent::TurnEnd {
+            reason: TurnEndReason::Cancelled,
+            ..
+        }
+    )));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateful_tool_step_continuation_sends_function_call_output_delta() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(stateful_options()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_tool",
+            "call_tool",
+            "fc_tool",
+            "return \"x\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_final", "Done after tool.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("Run a tool", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::RequestFailed { .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::ResponseChainReset { .. }))
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].get("previous_response_id").is_none());
+    assert_eq!(bodies[1]["previous_response_id"], json!("resp_tool"));
+    let input = bodies[1]["input"].as_array().ok_or("input array")?;
+    assert_eq!(
+        input.len(),
+        1,
+        "tool-step continuation sends only the function_call_output delta"
+    );
+    assert_eq!(input[0]["type"], json!("function_call_output"));
+    assert_eq!(input[0]["call_id"], json!("call_tool"));
+    let output = input[0]["output"]
+        .as_str()
+        .ok_or("function_call_output output")?;
+    assert!(output.contains("[block b0]"));
+    assert!(output.contains('x'));
+    assert!(!bodies[1]["input"].to_string().contains("Run a tool"));
+    assert_eq!(
+        bodies
+            .iter()
+            .filter(|body| body.get("previous_response_id").is_some())
+            .count(),
+        1,
+        "exactly one previous_response_id request"
+    );
+    let chains: Vec<ChainId> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::ResponseChain { chain_id, .. } => Some(*chain_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0], chains[1], "continuation keeps the chain id");
+    harness.close().await?;
+    Ok(())
+}
+
+fn rate_limited_response() -> MockResponse {
+    let mut response = MockResponse::json(
+        429,
+        json!({"error": {"message": "rate limited", "type": "rate_limit_error"}}),
+    );
+    response
+        .headers
+        .push(("retry-after".to_owned(), "0".to_owned()));
+    response
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_retry_logs_attempts_retry_delay_and_usage() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        max_retries: 1,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    environment
+        .server()
+        .push("/v1/responses", rate_limited_response());
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_ok", "Retried.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("Retry me", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    let two = NonZeroU32::new(2).unwrap();
+    let attempts: Vec<(NonZeroU32, NonZeroU32, String, String)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestAttempt {
+                attempt,
+                max_attempts,
+                provider,
+                model,
+                api,
+                reasoning,
+                ..
+            } => {
+                assert_eq!(*api, ApiProtocol::Responses);
+                assert!(reasoning.is_none());
+                Some((
+                    *attempt,
+                    *max_attempts,
+                    provider.as_ref().to_owned(),
+                    model.as_ref().to_owned(),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        attempts,
+        vec![
+            (
+                NonZeroU32::MIN,
+                two,
+                "mock".to_owned(),
+                "mock-model".to_owned()
+            ),
+            (two, two, "mock".to_owned(), "mock-model".to_owned()),
+        ]
+    );
+    let retries: Vec<(NonZeroU32, NonZeroU32, Duration, ProviderErrorKind)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestRetry {
+                attempt,
+                max_attempts,
+                delay,
+                error,
+                ..
+            } => Some((*attempt, *max_attempts, *delay, error.kind.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retries,
+        vec![(
+            NonZeroU32::MIN,
+            two,
+            Duration::ZERO,
+            ProviderErrorKind::RateLimit {
+                retry_after: Some(Duration::ZERO),
+            }
+        )]
+    );
+    let usage_attempts: Vec<NonZeroU32> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::Usage { attempt, .. } => Some(*attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage_attempts, vec![two]);
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::RequestFailed { .. }))
+    );
+    assert_eq!(harness.request_json()?.len(), 2);
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_transient_retry_reports_final_attempt_count() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        max_retries: 1,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    environment
+        .server()
+        .push("/v1/responses", rate_limited_response());
+    environment
+        .server()
+        .push("/v1/responses", rate_limited_response());
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("Retry me", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Error,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    let two = NonZeroU32::new(2).unwrap();
+    let attempts: Vec<NonZeroU32> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestAttempt { attempt, .. } => Some(*attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts, vec![NonZeroU32::MIN, two]);
+    let failures: Vec<(NonZeroU32, ProviderErrorKind)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestFailed {
+                attempts, error, ..
+            } => Some((*attempts, error.kind.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        vec![(
+            two,
+            ProviderErrorKind::RateLimit {
+                retry_after: Some(Duration::ZERO),
+            }
+        )]
+    );
+    assert_eq!(harness.request_json()?.len(), 2);
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enforcement_cancel_after_block_completion_logs_no_violation() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_0",
+            "call_0",
+            "fc_0",
+            "return \"a\"",
+            600_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_1",
+            "call_1",
+            "fc_1",
+            "await tools.shell.exec(command=\"echo cancel\")\nreturn 1",
+            1000,
+        )),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let first = harness.send_message("Keep working", Vec::new()).await?;
+    assert!(first.iter().any(|event| matches!(
+        event,
+        UiEvent::StatusChanged(SessionStatus::AwaitingApproval)
+    )));
+    harness.stop().await?;
+    let events = wait_for_turn_end(&harness).await?;
+    harness.assert_gap_free()?;
+    let reminders: Vec<ReminderTier> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionReminder { tier, .. } => Some(*tier),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reminders, vec![ReminderTier::Enforced]);
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::CompactionViolation { .. }))
+    );
+    assert!(compaction_starts(&events).is_empty());
+    assert!(compaction_ends(&events).is_empty());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|env| matches!(env.event, SessionEvent::BlockCompleted { .. }))
+            .count(),
+        2
+    );
+    assert!(events.iter().any(|env| matches!(
+        &env.event,
+        SessionEvent::TurnEnd {
+            reason: TurnEndReason::Cancelled,
+            ..
+        }
+    )));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateful_final_text_step_delivers_due_tier_on_next_turn() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(stateful_options()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_0",
+            "call_0",
+            "fc_0",
+            "return \"a\"",
+            400_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse_with_usage("resp_1", "First done.", 600_000)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_2", "Second done.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("Start", Vec::new()).await?;
+    harness.send_message("Continue", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    let reminders: Vec<ReminderTier> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionReminder { tier, .. } => Some(*tier),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reminders, vec![ReminderTier::Soft, ReminderTier::Enforced]);
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::CompactionViolation { .. }))
+    );
+    assert!(compaction_starts(&events).is_empty());
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1].to_string().contains("Context usage is"));
+    assert!(
+        bodies[2]
+            .to_string()
+            .contains("Compaction enforcement is active")
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateful_new_chain_request_delivers_due_reminder() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(stateful_options()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_0",
+            "call_0",
+            "fc_0",
+            "return \"a\"",
+            400_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse_with_usage("resp_1", "Done.", 400_000)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_2", "After reset.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("Start", Vec::new()).await?;
+    let mut updated = harness.environment().config.clone();
+    updated.agent.system_prompt = "Updated prompt.".to_owned();
+    updated.validate()?;
+    let update_events = harness.update_settings(updated).await?;
+    assert!(update_events.iter().any(
+        |event| matches!(event, UiEvent::Warning(message) if message.contains("Settings updated"))
+    ));
+    harness.send_message("Continue", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    let resets: Vec<ChainResetReason> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::ResponseChainReset { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resets, vec![ChainResetReason::SystemPromptChange]);
+    let reminders: Vec<ReminderTier> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionReminder { tier, .. } => Some(*tier),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reminders, vec![ReminderTier::Soft, ReminderTier::Soft]);
+    assert!(events.iter().any(|env| matches!(
+        &env.event,
+        SessionEvent::Diagnostic(SessionDiagnostic::Warning(DiagnosticWarning::RuntimeNotice { message }))
+        if message.contains("Settings updated")
+    )));
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[2].get("previous_response_id").is_none());
+    assert!(bodies[2].to_string().contains("Context usage is"));
+    assert!(
+        bodies[2]
+            .to_string()
+            .contains("You may compact closed work")
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_and_prompt_warnings_are_logged_as_diagnostics() -> HarnessResult<()> {
+    let options = HarnessOptions {
+        context_window: NonZeroU64::new(500_000).unwrap(),
+        ..HarnessOptions::default()
+    };
+    let environment = HarnessEnvironment::new(options).await?;
+    std::fs::write(
+        environment.workspace.join("AGENTS.md"),
+        [0xff_u8, 0xfe, 0xfd],
+    )?;
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.events()?;
+    assert!(events.iter().any(|env| matches!(
+        &env.event,
+        SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+            DiagnosticWarning::ContextWindowBelowBaseline {
+                context_window: 500_000,
+                ..
+            }
+        ))
+    )));
+    assert!(events.iter().any(|env| matches!(
+        &env.event,
+        SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+            DiagnosticWarning::AgentsMdInvalidUtf8 { .. }
+        ))
+    )));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_item_drops_are_diagnosed_once_and_update_settings_warns() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_one", "First.")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_two", "Second.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("One", Vec::new()).await?;
+    let mut updated = harness.environment().config.clone();
+    updated.agent.system_prompt = "Changed prompt.".to_owned();
+    updated.validate()?;
+    let update_events = harness.update_settings(updated).await?;
+    assert!(update_events.iter().any(|event| matches!(
+        event,
+        UiEvent::Warning(message) if message.contains("Settings updated")
+    )));
+    let second_events = harness.send_message("Two", Vec::new()).await?;
+    assert!(second_events.iter().any(|event| matches!(
+        event,
+        UiEvent::Warning(message) if message.contains("opaque provider item")
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    let drops: Vec<(usize, String)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::ProviderItemsDropped { count, reason },
+            )) => Some((*count, reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drops, vec![(1, "origin_mismatch".to_owned())]);
+    assert!(events.iter().any(|env| matches!(
+        &env.event,
+        SessionEvent::Diagnostic(SessionDiagnostic::Warning(DiagnosticWarning::RuntimeNotice { message }))
+        if message.contains("Settings updated")
+    )));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_compaction_reaps_finished_active_task_before_check() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_0",
+            "call_0",
+            "fc_0",
+            "return \"a\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_1",
+            "call_1",
+            "fc_1",
+            "await tools.shell.exec(command=\"echo x\")\nreturn 1",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_summary", "S")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let first = harness.send_message("Run two steps", Vec::new()).await?;
+    assert!(first.iter().any(|event| matches!(
+        event,
+        UiEvent::StatusChanged(SessionStatus::AwaitingApproval)
+    )));
+    harness.stop().await?;
+    let _events = wait_for_turn_end(&harness).await?;
+    let full_events = harness.full_compaction().await?;
+    assert!(full_events.iter().any(|event| matches!(
+        event,
+        UiEvent::CompactionProgress {
+            status: CompactionStatus::Ok
+        }
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(
+        compaction_starts(&events),
+        vec![CompactionTrigger::ManualComplete]
+    );
+    assert_eq!(compaction_ends(&events), vec![CompactionStatus::Ok]);
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_settings_rebuilds_blob_store_limits() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let mut updated = harness.environment().config.clone();
+    updated.limits.max_image_bytes = 10;
+    updated.validate()?;
+    harness.update_settings(updated).await?;
+    let error = harness
+        .send_message(
+            "With image",
+            vec![UserImageAttachment {
+                name: Some("x.png".to_owned()),
+                bytes: vec![0u8; 20],
+            }],
+        )
+        .await;
+    assert!(matches!(
+        error,
+        Err(AgentError::Image(ImageError::TooLarge {
+            bytes: 20,
+            max_bytes: 10,
+        }))
+    ));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_settings_mid_turn_keeps_log_gap_free() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_wait",
+            "call_wait",
+            "fc_wait",
+            "await tools.shell.exec(command=\"echo wait\")\nreturn 1",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_done", "Done.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let first = harness.send_message("Run a command", Vec::new()).await?;
+    assert!(first.iter().any(|event| matches!(
+        event,
+        UiEvent::StatusChanged(SessionStatus::AwaitingApproval)
+    )));
+    let approval_id = first
+        .iter()
+        .find_map(|event| match event {
+            UiEvent::EventAppended(SessionEvent::ApprovalRequested { approval_id, .. }) => {
+                Some(*approval_id)
+            }
+            _ => None,
+        })
+        .ok_or("approval request present")?;
+    let mut updated = harness.environment().config.clone();
+    updated.agent.system_prompt = "Updated while waiting.".to_owned();
+    updated.validate()?;
+    let update_events = harness.update_settings(updated).await?;
+    assert!(
+        update_events
+            .iter()
+            .any(|event| matches!(event, UiEvent::Warning(_)))
+    );
+    let resumed = harness
+        .decide_approval(approval_id, ApprovalDecision::Once)
+        .await?;
+    assert!(resumed.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_change_before_first_block_refreshes_before_next_request() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    std::fs::write(
+        environment.workspace.join("AGENTS.md"),
+        "v1 instruction sentinel",
+    )?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            500,
+            json!({"error": {"message": "boom", "type": "server_error"}}),
+        ),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_after_refresh", "Done.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let first = harness.send_message("First", Vec::new()).await?;
+    assert!(first.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Error,
+            ..
+        })
+    )));
+    assert!(
+        !harness
+            .events()?
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::BlockCompleted { .. }))
+    );
+    std::fs::write(
+        harness.environment().workspace.join("AGENTS.md"),
+        "v2 instruction sentinel",
+    )?;
+    let second = harness.send_message("Second", Vec::new()).await?;
+    assert!(second.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    let snapshots: Vec<(usize, String)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, env)| match &env.event {
+            SessionEvent::InstructionsSnapshot { text, .. } => Some((index, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].1.trim(), "v1 instruction sentinel");
+    assert_eq!(snapshots[1].1.trim(), "v2 instruction sentinel");
+    let headers: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, env)| match &env.event {
+            SessionEvent::RequestHeader { .. } => Some(index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(headers.len(), 2);
+    assert!(snapshots[1].0 > headers[0] && snapshots[1].0 < headers[1]);
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].to_string().contains("v1 instruction sentinel"));
+    assert!(bodies[1].to_string().contains("v2 instruction sentinel"));
+    assert!(!bodies[1].to_string().contains("v1 instruction sentinel"));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_refresh_before_first_block_after_update_settings_uses_old_pin() -> HarnessResult<()>
+{
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    std::fs::write(environment.workspace.join("AGENTS.md"), "v1 pin sentinel")?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_v2", "Done.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    std::fs::write(
+        harness.environment().workspace.join("AGENTS.md"),
+        "v2 pin sentinel",
+    )?;
+    let mut updated = harness.environment().config.clone();
+    updated.agent.system_prompt = "Updated prompt.".to_owned();
+    updated.validate()?;
+    harness.update_settings(updated).await?;
+    let events = harness.send_message("Run", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    let log = harness.events()?;
+    let snapshots: Vec<String> = log
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::InstructionsSnapshot { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        snapshots
+            .iter()
+            .map(|text| text.trim().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["v1 pin sentinel".to_owned(), "v2 pin sentinel".to_owned()]
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].to_string().contains("v2 pin sentinel"));
+    assert!(!bodies[0].to_string().contains("v1 pin sentinel"));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_reminder_between_violations_still_triggers_complete() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(stateful_options()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_0",
+            "call_0",
+            "fc_0",
+            "return \"a\"",
+            600_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_1",
+            "call_1",
+            "fc_1",
+            "return \"b\"",
+            600_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            400,
+            json!({"error": {"message": "invalid value", "param": "previous_response_id"}}),
+        ),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_2",
+            "call_2",
+            "fc_2",
+            "return \"c\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_summary", "S")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_final", "Done.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("Keep working", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|env| matches!(env.event, SessionEvent::CompactionViolation { .. }))
+            .count(),
+        2
+    );
+    let reminders: Vec<ReminderTier> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionReminder { tier, .. } => Some(*tier),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reminders,
+        vec![ReminderTier::Enforced, ReminderTier::Enforced]
+    );
+    assert_eq!(
+        compaction_starts(&events),
+        vec![CompactionTrigger::Threshold]
+    );
+    assert_eq!(compaction_ends(&events), vec![CompactionStatus::Ok]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|env| matches!(env.event, SessionEvent::RequestFailed { .. }))
+            .count(),
+        1
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_step_with_committed_compaction_resets_enforcement() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_0",
+            "call_0",
+            "fc_0",
+            "return \"a\"",
+            600_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_1",
+            "call_1",
+            "fc_1",
+            "res = await tools.context.compact(ranges=[{\"from\": \"b0\", \"to\": \"b0\", \"remove_block\": True, \"summary\": \"S\"}])\nawait tools.shell.exec(command=\"echo wait\")\nreturn res",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_2",
+            "call_2",
+            "fc_2",
+            "return \"b\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_done", "Done.")),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let first = harness.send_message("Keep working", Vec::new()).await?;
+    assert!(first.iter().any(|event| matches!(
+        event,
+        UiEvent::StatusChanged(SessionStatus::AwaitingApproval)
+    )));
+    harness.stop().await?;
+    let _events = wait_for_turn_end(&harness).await?;
+    let next = harness.send_message("Continue", Vec::new()).await?;
+    assert!(next.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::CompactionViolation { .. }))
+    );
+    assert_eq!(compaction_ends(&events), vec![CompactionStatus::Ok]);
+    let turn_ends: Vec<TurnEndReason> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::TurnEnd { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        turn_ends,
+        vec![TurnEndReason::Cancelled, TurnEndReason::Complete]
+    );
+    harness.close().await?;
+    Ok(())
+}

@@ -553,6 +553,26 @@ pub struct ProjectedHistory {
     pub active_reminder_tier: Option<ReminderTier>,
     /// The currently open turn, if the log has a `turn/start` without `turn/end`.
     pub open_turn: Option<TurnId>,
+    /// Opaque provider items omitted from the projected history, with stable reasons.
+    ///
+    /// Full and delta projections expose the same records so a consumer can log each sequence
+    /// number once.
+    pub provider_item_drops: Vec<ProviderItemDrop>,
+}
+
+/// One record of opaque provider items omitted from a projected model history.
+///
+/// A record is emitted for each `assistant/message` sequence number whose opaque items were
+/// omitted, in event sequence order. `reason` is one of the stable values `"shadowed"`,
+/// `"altered"`, `"crash_recovered"`, `"block_missing"`, or `"origin_mismatch"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderItemDrop {
+    /// Event sequence number of the `assistant/message` whose opaque items were omitted.
+    pub seq: Seq,
+    /// Stable reason the items were omitted.
+    pub reason: String,
+    /// Exact number of opaque items omitted for this sequence number.
+    pub count: usize,
 }
 
 impl ProjectedHistory {
@@ -616,7 +636,29 @@ impl ProjectionEngine {
         origin: &OriginIdentity,
         active_turn: Option<TurnId>,
     ) -> ProjectedHistory {
-        project(events, Some(origin), active_turn)
+        project(events, Some(origin), active_turn, None)
+    }
+
+    /// Derives full projection metadata and indices from the complete log but emits only the
+    /// history items produced by events with `seq > after_seq`.
+    ///
+    /// All block, outer-call, and compaction indices are computed from the full `events` slice, so
+    /// a `tool/result` whose outer `tool/call` precedes `after_seq` still emits its model-visible
+    /// `ToolResult` delta item. Old `instructions/snapshot` and `compaction/summary` items are
+    /// skipped by their event sequence number, and chain, usage, and protection metadata reflect
+    /// the complete log.
+    #[must_use]
+    pub fn derive_model_history_delta(
+        events: &[EventEnvelope],
+        origin: &OriginIdentity,
+        active_turn: Option<TurnId>,
+        after_seq: Seq,
+    ) -> ProjectedHistory {
+        let full = project(events, Some(origin), active_turn, None);
+        let mut delta = project(events, Some(origin), active_turn, Some(after_seq));
+        delta.current_projected_chars = full.current_projected_chars;
+        delta.provider_item_drops = full.provider_item_drops;
+        delta
     }
 
     /// Derives the complete UI projection (including shadowed and failed/unclosed events).
@@ -640,6 +682,27 @@ struct BlockAux {
     shadowed: bool,
     altered: bool,
     crash_recovered: bool,
+}
+
+const PROVIDER_ITEM_DROP_SHADOWED: &str = "shadowed";
+const PROVIDER_ITEM_DROP_ALTERED: &str = "altered";
+const PROVIDER_ITEM_DROP_CRASH_RECOVERED: &str = "crash_recovered";
+const PROVIDER_ITEM_DROP_BLOCK_MISSING: &str = "block_missing";
+const PROVIDER_ITEM_DROP_ORIGIN_MISMATCH: &str = "origin_mismatch";
+
+fn record_provider_item_drop(
+    drops: &mut Vec<ProviderItemDrop>,
+    seq: Seq,
+    reason: &'static str,
+    count: usize,
+) {
+    if count > 0 {
+        drops.push(ProviderItemDrop {
+            seq,
+            reason: reason.to_owned(),
+            count,
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -789,6 +852,7 @@ fn project(
     events: &[EventEnvelope],
     origin: Option<&OriginIdentity>,
     active_turn: Option<TurnId>,
+    emit_after: Option<Seq>,
 ) -> ProjectedHistory {
     let committed = CommittedTxSet::from_events(events);
     let compaction = ActiveCompactionMap::apply_chronological(events, &committed);
@@ -805,7 +869,7 @@ fn project(
             None
         }
     });
-    let instructions_snapshot = events.iter().rev().find_map(|env| {
+    let instructions_with_seq = events.iter().rev().find_map(|env| {
         if let SessionEvent::InstructionsSnapshot {
             sha256,
             files,
@@ -813,15 +877,21 @@ fn project(
             ..
         } = &env.event
         {
-            Some(InstructionsData {
-                sha256: *sha256,
-                files: files.clone(),
-                text: text.clone(),
-            })
+            Some((
+                env.seq,
+                InstructionsData {
+                    sha256: *sha256,
+                    files: files.clone(),
+                    text: text.clone(),
+                },
+            ))
         } else {
             None
         }
     });
+    let instructions_snapshot = instructions_with_seq
+        .as_ref()
+        .map(|(_, instructions)| instructions.clone());
 
     let mut outer_calls_by_step: HashMap<StepId, Vec<(Seq, OuterRunCodeCall)>> = HashMap::new();
     for env in events {
@@ -843,8 +913,10 @@ fn project(
     }
 
     let mut items: Vec<HistoryItem> = Vec::new();
-    if let Some(instructions) = &instructions_snapshot
+    let mut provider_item_drops: Vec<ProviderItemDrop> = Vec::new();
+    if let Some((snapshot_seq, instructions)) = &instructions_with_seq
         && !instructions.text.is_empty()
+        && emit_after.is_none_or(|after| snapshot_seq.0 > after.0)
     {
         items.push(HistoryItem::ProjectInstructions {
             text: instructions.text.clone(),
@@ -875,17 +947,32 @@ fn project(
             (None, None) => break,
             (Some(event_seq), Some(anchor_seq)) if anchor_seq < event_seq => {
                 let summary = anchors[anchor_idx].1;
-                push_summary_item(&mut items, summary);
+                if emit_after.is_none_or(|after| summary.event_seq.0 > after.0) {
+                    push_summary_item(&mut items, summary);
+                }
                 anchor_idx += 1;
             }
             (Some(event_seq), Some(anchor_seq)) if anchor_seq == event_seq => {
                 let summary = anchors[anchor_idx].1;
-                push_summary_item(&mut items, summary);
+                if emit_after.is_none_or(|after| summary.event_seq.0 > after.0) {
+                    push_summary_item(&mut items, summary);
+                }
+                if let SessionEvent::AssistantMessage { provider_items, .. } =
+                    &events[event_idx].event
+                {
+                    record_provider_item_drop(
+                        &mut provider_item_drops,
+                        event_seq,
+                        PROVIDER_ITEM_DROP_SHADOWED,
+                        provider_items.len(),
+                    );
+                }
                 anchor_idx += 1;
                 event_idx += 1;
             }
             (Some(_), _) => {
                 let env = &events[event_idx];
+                let emit = emit_after.is_none_or(|after| env.seq.0 > after.0);
                 process_model_event(
                     env,
                     &compaction,
@@ -895,16 +982,20 @@ fn project(
                     &block_aux,
                     &last_outer_result,
                     origin,
+                    emit,
                     &mut items,
                     &mut block_chars,
                     &mut block_tool_results,
                     &mut images,
+                    &mut provider_item_drops,
                 );
                 event_idx += 1;
             }
             (None, Some(_)) => {
                 let summary = anchors[anchor_idx].1;
-                push_summary_item(&mut items, summary);
+                if emit_after.is_none_or(|after| summary.event_seq.0 > after.0) {
+                    push_summary_item(&mut items, summary);
+                }
                 anchor_idx += 1;
             }
         }
@@ -993,6 +1084,7 @@ fn project(
         images,
         active_reminder_tier,
         open_turn,
+        provider_item_drops,
     }
 }
 
@@ -1017,10 +1109,12 @@ fn process_model_event(
     block_aux: &BTreeMap<BlockId, BlockAux>,
     last_outer_result: &BTreeMap<BlockId, Seq>,
     origin: Option<&OriginIdentity>,
+    emit: bool,
     items: &mut Vec<HistoryItem>,
     block_chars: &mut BTreeMap<BlockId, u64>,
     block_tool_results: &mut BTreeMap<BlockId, u32>,
     images: &mut ImageAggregate,
+    provider_item_drops: &mut Vec<ProviderItemDrop>,
 ) {
     let seq = env.seq;
     match &env.event {
@@ -1038,7 +1132,9 @@ fn process_model_event(
                     images.bytes = images.bytes.saturating_add(image.bytes.get());
                 }
             }
-            items.push(HistoryItem::User { content });
+            if emit {
+                items.push(HistoryItem::User { content });
+            }
         }
         SessionEvent::AssistantMessage {
             step_id,
@@ -1047,9 +1143,15 @@ fn process_model_event(
             ..
         } => {
             let block_id = seq_to_block.get(&seq).copied();
-            let block_shadowed =
-                block_id.is_some_and(|id| block_aux.get(&id).is_some_and(|aux| aux.shadowed));
+            let block_state = block_id.and_then(|id| block_aux.get(&id));
+            let block_shadowed = block_state.is_some_and(|aux| aux.shadowed);
             if compaction.shadowed_seqs.contains(&seq) || block_shadowed {
+                record_provider_item_drop(
+                    provider_item_drops,
+                    seq,
+                    PROVIDER_ITEM_DROP_SHADOWED,
+                    provider_items.len(),
+                );
                 return;
             }
             let tool_calls: Vec<OuterRunCodeCall> = outer_calls_by_step
@@ -1062,18 +1164,27 @@ fn process_model_event(
                         .collect()
                 })
                 .unwrap_or_default();
-            let block_eligible = block_id.is_some_and(|id| {
-                block_aux
-                    .get(&id)
-                    .is_some_and(|aux| !aux.shadowed && !aux.altered && !aux.crash_recovered)
-            });
+            let block_eligible = block_state
+                .is_some_and(|aux| !aux.shadowed && !aux.altered && !aux.crash_recovered);
             let provider_items: Vec<ProviderItem> = if block_eligible {
-                provider_items
+                let (kept, mismatched): (Vec<&ProviderItem>, Vec<&ProviderItem>) = provider_items
                     .iter()
-                    .filter(|item| origin.is_some_and(|current| &item.origin == current))
-                    .cloned()
-                    .collect()
+                    .partition(|item| origin.is_some_and(|current| &item.origin == current));
+                record_provider_item_drop(
+                    provider_item_drops,
+                    seq,
+                    PROVIDER_ITEM_DROP_ORIGIN_MISMATCH,
+                    mismatched.len(),
+                );
+                kept.into_iter().cloned().collect()
             } else {
+                let reason = match block_state {
+                    None => PROVIDER_ITEM_DROP_BLOCK_MISSING,
+                    Some(aux) if aux.altered => PROVIDER_ITEM_DROP_ALTERED,
+                    Some(aux) if aux.crash_recovered => PROVIDER_ITEM_DROP_CRASH_RECOVERED,
+                    Some(_) => PROVIDER_ITEM_DROP_SHADOWED,
+                };
+                record_provider_item_drop(provider_item_drops, seq, reason, provider_items.len());
                 Vec::new()
             };
             let has_content = content
@@ -1091,11 +1202,13 @@ fn process_model_event(
                 }
                 *chars = chars.saturating_add(added);
             }
-            items.push(HistoryItem::Assistant {
-                content: content.clone(),
-                provider_items,
-                tool_calls,
-            });
+            if emit {
+                items.push(HistoryItem::Assistant {
+                    content: content.clone(),
+                    provider_items,
+                    tool_calls,
+                });
+            }
         }
         SessionEvent::ToolResult {
             call_id, outcome, ..
@@ -1140,14 +1253,16 @@ fn process_model_event(
                     *count = count.saturating_add(1);
                 }
             }
-            items.push(HistoryItem::ToolResult {
-                call_id: call_id.clone(),
-                content,
-                suffix_notices: Vec::new(),
-            });
+            if emit {
+                items.push(HistoryItem::ToolResult {
+                    call_id: call_id.clone(),
+                    content,
+                    suffix_notices: Vec::new(),
+                });
+            }
         }
         SessionEvent::RuntimeReset { reason } => {
-            if compaction.shadowed_seqs.contains(&seq) {
+            if !emit || compaction.shadowed_seqs.contains(&seq) {
                 return;
             }
             let notice = runtime_notice_text(*reason);
@@ -1844,7 +1959,7 @@ fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
         .values()
         .map(|summary| summary.event_seq)
         .collect();
-    let history = project(events, None, open_turn);
+    let history = project(events, None, open_turn, None);
 
     let mut system_prompt = None;
     let mut instructions = None;
@@ -3111,6 +3226,188 @@ mod tests {
     }
 
     #[test]
+    fn provider_item_drops_record_origin_mismatch_with_exact_count() {
+        let mut log = LogBuilder::new();
+        log.push(user_message(turn_id(), "hi"));
+        let assistant = log.push(assistant_message(
+            turn_id(),
+            step_id(),
+            "answer",
+            vec![provider_item(), provider_item()],
+        ));
+        log.push(block_completed(0, assistant, assistant, 0, "answer"));
+        let events = log.envelopes();
+
+        let matching = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
+        assert!(matching.provider_item_drops.is_empty());
+        let assistant_items = matching
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                HistoryItem::Assistant { provider_items, .. } => Some(provider_items.len()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(assistant_items, vec![2]);
+
+        let changed_origin = OriginIdentity {
+            model: ModelId::try_new("other-model".to_owned()).unwrap(),
+            ..origin()
+        };
+        let mismatched =
+            ProjectionEngine::derive_model_history(&events, &changed_origin, Some(turn_id()));
+        assert_eq!(
+            mismatched.provider_item_drops,
+            vec![ProviderItemDrop {
+                seq: assistant,
+                reason: "origin_mismatch".to_owned(),
+                count: 2,
+            }]
+        );
+        for item in &mismatched.items {
+            if let HistoryItem::Assistant { provider_items, .. } = item {
+                assert!(provider_items.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn provider_item_drops_record_crash_recovered_and_altered_blocks() {
+        let mut log = LogBuilder::new();
+        log.push(user_message(turn_id(), "turn"));
+        let b0_assistant = log.push(assistant_message(
+            turn_id(),
+            step_id(),
+            "recovered",
+            vec![provider_item(), provider_item()],
+        ));
+        log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
+        let b0_result = log.push(tool_result_err("call_0", ToolError::Interrupted));
+        log.push(block_completed(0, b0_assistant, b0_result, 1, "recovered"));
+
+        let b1_assistant = log.push(assistant_message(
+            turn_id(),
+            step2_id(),
+            "altered",
+            vec![provider_item(), provider_item()],
+        ));
+        log.push(run_code_call("call_1", turn_id(), step2_id(), "print(1)"));
+        let b1_result = log.push(tool_result_ok("call_1", "r1"));
+        log.push(block_completed(1, b1_assistant, b1_result, 1, "altered"));
+
+        log.push(compaction_start(
+            compaction2_id(),
+            CompactionTrigger::ModelBlocks,
+        ));
+        log.push(prune_event(
+            compaction2_id(),
+            b1_result,
+            1,
+            "[block b1 · tool result dropped]",
+        ));
+        log.push(compaction_end(compaction2_id(), CompactionStatus::Ok));
+
+        let events = log.envelopes();
+        let history = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
+        assert_eq!(
+            history.provider_item_drops,
+            vec![
+                ProviderItemDrop {
+                    seq: b0_assistant,
+                    reason: "crash_recovered".to_owned(),
+                    count: 2,
+                },
+                ProviderItemDrop {
+                    seq: b1_assistant,
+                    reason: "altered".to_owned(),
+                    count: 2,
+                },
+            ]
+        );
+        for item in &history.items {
+            if let HistoryItem::Assistant { provider_items, .. } = item {
+                assert!(provider_items.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn provider_item_drops_record_shadowed_block_and_match_delta() {
+        let mut log = LogBuilder::new();
+        log.push(user_message(turn_id(), "turn one"));
+        let b0_assistant = log.push(assistant_message(
+            turn_id(),
+            step_id(),
+            "a0",
+            vec![provider_item(), provider_item()],
+        ));
+        let b0_call = log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
+        let b0_result = log.push(tool_result_ok("call_0", "r0"));
+        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "b0"));
+        let b1_assistant = log.push(assistant_message(
+            turn_id(),
+            step2_id(),
+            "a1",
+            vec![provider_item()],
+        ));
+        log.push(run_code_call("call_1", turn_id(), step2_id(), "print(1)"));
+        let b1_result = log.push(tool_result_ok("call_1", "r1"));
+        log.push(block_completed(1, b1_assistant, b1_result, 1, "b1"));
+        log.push(compaction_start(
+            compaction_id(),
+            CompactionTrigger::ModelBlocks,
+        ));
+        log.push(summary_event(
+            compaction_id(),
+            0,
+            0,
+            b0_assistant,
+            vec![b0_assistant, b0_call, b0_result, b0_block],
+            "sum b0",
+        ));
+        let end_seq = log.push(compaction_end(compaction_id(), CompactionStatus::Ok));
+        let events = log.envelopes();
+        let full = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
+        assert_eq!(
+            full.provider_item_drops,
+            vec![ProviderItemDrop {
+                seq: b0_assistant,
+                reason: "shadowed".to_owned(),
+                count: 2,
+            }]
+        );
+        let delta = ProjectionEngine::derive_model_history_delta(
+            &events,
+            &origin(),
+            Some(turn_id()),
+            end_seq,
+        );
+        assert_eq!(delta.provider_item_drops, full.provider_item_drops);
+    }
+
+    #[test]
+    fn provider_item_drops_record_missing_block() {
+        let mut log = LogBuilder::new();
+        log.push(user_message(turn_id(), "tail"));
+        let assistant = log.push(assistant_message(
+            turn_id(),
+            step_id(),
+            "partial",
+            vec![provider_item()],
+        ));
+        let events = log.envelopes();
+        let history = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
+        assert_eq!(
+            history.provider_item_drops,
+            vec![ProviderItemDrop {
+                seq: assistant,
+                reason: "block_missing".to_owned(),
+                count: 1,
+            }]
+        );
+    }
+
+    #[test]
     fn shared_anchor_summaries_supersede_with_transitive_closure() {
         let mut log = LogBuilder::new();
         log.push(user_message(turn_id(), "turns"));
@@ -4171,6 +4468,152 @@ mod tests {
                     text: "[image omitted]".to_owned(),
                 }]
             }
+        );
+    }
+
+    #[test]
+    fn delta_projection_emits_tool_result_after_chain_from_full_indices() {
+        let mut log = LogBuilder::new();
+        log.push(user_message(turn_id(), "hi"));
+        log.push(assistant_message(turn_id(), step_id(), "", Vec::new()));
+        log.push(run_code_call("call_1", turn_id(), step_id(), "return 1"));
+        let chain_seq = log.push(SessionEvent::ResponseChain {
+            chain_id: chain_id(),
+            response_id: response_id("resp_1"),
+            provider: provider_id(),
+            model: model_id(),
+            api: ApiProtocol::Responses,
+            request_id: request_id(),
+        });
+        log.push(tool_result_ok("call_1", "result-text"));
+        log.push(block_completed(0, Seq(1), Seq(4), 1, "preview"));
+        log.push(user_message(turn_id(), "follow-up"));
+        let events = log.envelopes();
+        let full = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
+        let delta = ProjectionEngine::derive_model_history_delta(
+            &events,
+            &origin(),
+            Some(turn_id()),
+            chain_seq,
+        );
+        assert_eq!(
+            delta.items,
+            vec![
+                HistoryItem::ToolResult {
+                    call_id: call_id("call_1"),
+                    content: "result-text\n[block b0]".to_owned(),
+                    suffix_notices: Vec::new(),
+                },
+                HistoryItem::User {
+                    content: vec![UserContentPart::Text {
+                        text: "follow-up".to_owned(),
+                    }],
+                },
+            ]
+        );
+        assert_eq!(delta.items, full.items[2..]);
+        assert_eq!(delta.chain_tip, full.chain_tip);
+        assert_eq!(delta.chain_reset_needed, full.chain_reset_needed);
+        assert_eq!(delta.last_input_tokens, full.last_input_tokens);
+        assert_eq!(delta.protected_user_seq, full.protected_user_seq);
+        assert_eq!(delta.open_turn, full.open_turn);
+        assert_eq!(delta.instructions_snapshot, full.instructions_snapshot);
+        assert_eq!(delta.live_blocks, full.live_blocks);
+        assert_eq!(delta.live_summaries, full.live_summaries);
+        assert_eq!(delta.current_projected_chars, full.current_projected_chars);
+    }
+
+    #[test]
+    fn delta_projection_skips_old_instructions_and_summaries_by_event_seq() {
+        let build = |extra_new_snapshot: bool| -> (Vec<EventEnvelope>, Seq) {
+            let mut log = LogBuilder::new();
+            log.push(SessionEvent::InstructionsSnapshot {
+                sha256: Sha256Digest::from_array([0x11; 32]),
+                files: Vec::new(),
+                text: "old instructions".to_owned(),
+            });
+            log.push(user_message(turn_id(), "hello"));
+            log.push(assistant_message(
+                turn_id(),
+                step_id(),
+                "answer",
+                Vec::new(),
+            ));
+            log.push(block_completed(0, Seq(2), Seq(2), 0, "answer"));
+            log.push(compaction_start(
+                compaction_id(),
+                CompactionTrigger::ManualComplete,
+            ));
+            log.push(summary_event(
+                compaction_id(),
+                0,
+                0,
+                Seq(2),
+                vec![Seq(2), Seq(3)],
+                "old summary",
+            ));
+            let after_seq = log.push(compaction_end(compaction_id(), CompactionStatus::Ok));
+            log.push(user_message(turn_id(), "new user"));
+            if extra_new_snapshot {
+                log.push(SessionEvent::InstructionsSnapshot {
+                    sha256: Sha256Digest::from_array([0x22; 32]),
+                    files: Vec::new(),
+                    text: "new instructions".to_owned(),
+                });
+                log.push(user_message(turn_id(), "latest"));
+            }
+            (log.envelopes(), after_seq)
+        };
+
+        let (events, after_seq) = build(false);
+        let full = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
+        assert!(full.items.iter().any(|item| matches!(
+            item,
+            HistoryItem::ProjectInstructions { text } if text == "old instructions"
+        )));
+        assert!(full.items.iter().any(|item| matches!(
+            item,
+            HistoryItem::CompactedSummary { text, .. } if text == "old summary"
+        )));
+        let delta = ProjectionEngine::derive_model_history_delta(
+            &events,
+            &origin(),
+            Some(turn_id()),
+            after_seq,
+        );
+        assert_eq!(
+            delta.items,
+            vec![HistoryItem::User {
+                content: vec![UserContentPart::Text {
+                    text: "new user".to_owned(),
+                }],
+            }]
+        );
+
+        let (events, after_seq) = build(true);
+        let delta = ProjectionEngine::derive_model_history_delta(
+            &events,
+            &origin(),
+            Some(turn_id()),
+            after_seq,
+        );
+        assert_eq!(
+            delta.items,
+            vec![
+                HistoryItem::ProjectInstructions {
+                    text: "new instructions".to_owned(),
+                },
+                HistoryItem::User {
+                    content: vec![UserContentPart::Text {
+                        text: "new user".to_owned(),
+                    }],
+                },
+                HistoryItem::User {
+                    content: vec![UserContentPart::Text {
+                        text: "latest".to_owned(),
+                    }],
+                },
+            ]
         );
     }
 }

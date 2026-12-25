@@ -6,10 +6,12 @@
 //! `EventStream` trait so no async runtime dependency is forced on the core crate.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use secrecy::SecretString;
 
@@ -210,6 +212,22 @@ pub trait LlmClient: Send + Sync {
         cancel: CancelToken,
     ) -> Pin<Box<dyn EventStream + 'a>>;
 
+    /// Starts one streaming generation request while reporting attempt and retry accounting to
+    /// `observer`.
+    ///
+    /// The default implementation ignores the observer and delegates to [`LlmClient::stream`], so
+    /// existing client fakes remain compatible.
+    fn stream_with_observer<'a>(
+        &'a self,
+        request: GenerateRequest,
+        blobs: &'a dyn BlobReader,
+        cancel: CancelToken,
+        observer: Option<&'a dyn AttemptObserver>,
+    ) -> Pin<Box<dyn EventStream + 'a>> {
+        let _ = observer;
+        self.stream(request, blobs, cancel)
+    }
+
     /// Performs an explicit `GET /models` discovery call.
     ///
     /// # Errors
@@ -221,6 +239,37 @@ pub trait LlmClient: Send + Sync {
         request: &ModelDiscoveryRequest,
         cancel: CancelToken,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<DiscoveredModel>, ProviderError>> + Send + '_>>;
+}
+
+/// Observer for provider request attempt and retry accounting.
+///
+/// `harutal-llm` invokes these callbacks from its retrying stream so the session actor can
+/// record `request/attempt` and `request/retry` events without the wire layer depending on
+/// the event log. Implementations track the current attempt themselves and expose it through
+/// [`AttemptObserver::current_attempt`].
+pub trait AttemptObserver: Send + Sync {
+    /// Called immediately before each provider attempt starts.
+    ///
+    /// `attempt` is the 1-based attempt number and `max_attempts` is the configured attempt
+    /// budget for the request.
+    fn on_attempt(&self, request: &GenerateRequest, attempt: NonZeroU32, max_attempts: NonZeroU32);
+
+    /// Called when a transient failure of `attempt` scheduled a retry after `delay`.
+    ///
+    /// `delay` is the exact capped backoff handed to the retry sleeper, and `error` is the
+    /// sanitized provider error that caused the retry. `attempt` is the failed 1-based attempt
+    /// number.
+    fn on_retry(
+        &self,
+        request: &GenerateRequest,
+        attempt: NonZeroU32,
+        max_attempts: NonZeroU32,
+        delay: Duration,
+        error: &ProviderError,
+    );
+
+    /// Returns the 1-based attempt number currently in progress.
+    fn current_attempt(&self) -> NonZeroU32;
 }
 
 /// Persistent Python code-runtime seam implemented by `harutal-runtime`.
@@ -275,7 +324,13 @@ pub trait ToolExecutor: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+    use std::sync::atomic::AtomicU32;
+
     use super::*;
+    use crate::content::OriginIdentity;
+    use crate::ids::{ApiProtocol, BaseUrl, ModelId, ProviderId};
+    use crate::llm::{RequestProtocol, StreamEvent, WireToolMode};
 
     struct DummyBlobs;
 
@@ -323,5 +378,135 @@ mod tests {
         let digest: Sha256Digest =
             serde_json::from_value(serde_json::Value::String("a".repeat(64))).unwrap();
         assert_eq!(reader.read_blob(&digest).unwrap(), vec![1, 2, 3]);
+    }
+
+    fn sample_generate_request() -> GenerateRequest {
+        GenerateRequest {
+            origin: OriginIdentity {
+                provider: ProviderId::try_new("mock".to_owned()).unwrap(),
+                base_url: BaseUrl::parse("http://127.0.0.1:1/v1").unwrap(),
+                model: ModelId::try_new("mock-model".to_owned()).unwrap(),
+                api: ApiProtocol::ChatCompletions,
+                prompt_sha256: Sha256Digest::from_bytes(b"prompt"),
+                sdk_sha256: Sha256Digest::from_bytes(b"sdk"),
+            },
+            protocol: RequestProtocol::ChatCompletions,
+            system: "system".to_owned(),
+            history: Vec::new(),
+            tool_mode: WireToolMode::CodeMode,
+            reasoning: None,
+            output_limit: NonZeroU64::new(1024).unwrap(),
+        }
+    }
+
+    struct CountingObserver {
+        current: AtomicU32,
+        retries: AtomicU32,
+    }
+
+    impl AttemptObserver for CountingObserver {
+        fn on_attempt(
+            &self,
+            _request: &GenerateRequest,
+            attempt: NonZeroU32,
+            _max_attempts: NonZeroU32,
+        ) {
+            self.current.store(attempt.get(), Ordering::SeqCst);
+        }
+
+        fn on_retry(
+            &self,
+            _request: &GenerateRequest,
+            _attempt: NonZeroU32,
+            _max_attempts: NonZeroU32,
+            _delay: Duration,
+            _error: &ProviderError,
+        ) {
+            self.retries.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn current_attempt(&self) -> NonZeroU32 {
+            NonZeroU32::new(self.current.load(Ordering::SeqCst)).unwrap_or(NonZeroU32::MIN)
+        }
+    }
+
+    struct EmptyStream;
+
+    impl EventStream for EmptyStream {
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<StreamEvent>> {
+            Poll::Ready(None)
+        }
+    }
+
+    struct FakeLlm;
+
+    impl LlmClient for FakeLlm {
+        fn stream<'a>(
+            &'a self,
+            _request: GenerateRequest,
+            _blobs: &'a dyn BlobReader,
+            _cancel: CancelToken,
+        ) -> Pin<Box<dyn EventStream + 'a>> {
+            Box::pin(EmptyStream)
+        }
+
+        fn discover_models<'a>(
+            &'a self,
+            _request: &ModelDiscoveryRequest,
+            _cancel: CancelToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<DiscoveredModel>, ProviderError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[test]
+    fn attempt_observer_is_object_safe_and_tracks_current_attempt() {
+        let observer = CountingObserver {
+            current: AtomicU32::new(1),
+            retries: AtomicU32::new(0),
+        };
+        let dyn_observer: &dyn AttemptObserver = &observer;
+        let request = sample_generate_request();
+        dyn_observer.on_attempt(
+            &request,
+            NonZeroU32::new(2).unwrap(),
+            NonZeroU32::new(4).unwrap(),
+        );
+        assert_eq!(dyn_observer.current_attempt().get(), 2);
+        let error = ProviderError::new(crate::llm::ProviderErrorKind::Server, "boom");
+        dyn_observer.on_retry(
+            &request,
+            NonZeroU32::new(1).unwrap(),
+            NonZeroU32::new(4).unwrap(),
+            Duration::from_secs(2),
+            &error,
+        );
+        assert_eq!(observer.retries.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn default_stream_with_observer_delegates_to_stream_for_legacy_fakes() {
+        let client = FakeLlm;
+        let blobs = DummyBlobs;
+        let observer = CountingObserver {
+            current: AtomicU32::new(1),
+            retries: AtomicU32::new(0),
+        };
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        for observer in [None, Some(&observer as &dyn AttemptObserver)] {
+            let mut stream = client.stream_with_observer(
+                sample_generate_request(),
+                &blobs,
+                CancelToken::new(),
+                observer,
+            );
+            assert!(matches!(
+                stream.as_mut().poll_next(&mut cx),
+                Poll::Ready(None)
+            ));
+        }
+        assert_eq!(observer.current_attempt().get(), 1);
     }
 }

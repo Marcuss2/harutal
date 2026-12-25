@@ -1,0 +1,1146 @@
+//! Session actor construction, command handling, and the shared lazy durable event sink.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use harutal_config::schema::{ConfigError, ConfigV1};
+use harutal_config::xdg::XdgRoots;
+use harutal_core::compaction::CompactionWarning;
+use harutal_core::content::UserContentPart;
+use harutal_core::error::{DiagnosticWarning, ImageError, SessionDiagnostic, ToolError};
+use harutal_core::events::{
+    CompactionStatus, CompactionTrigger, EventEnvelope, ResetReason, SessionEvent, SessionHeader,
+};
+use harutal_core::ids::{ApprovalId, Seq, SessionId};
+use harutal_core::policy::{ApprovalDecision, ApprovalPrompt};
+use harutal_core::traits::{BlobReader, CancelToken, CodeRuntime, LlmClient};
+use harutal_llm::ProviderResolver;
+use harutal_runtime::ResetSink;
+use harutal_store::StoreError;
+use harutal_store::blobs::{BlobLimits, BlobStore};
+use harutal_store::fs::SessionDir;
+use harutal_store::jsonl::{JsonlLog, JsonlWriter};
+use harutal_store::lock::SessionLock;
+use harutal_store::projection::ProjectionEngine;
+use harutal_store::recovery::recover_writer;
+use jiff::Timestamp;
+use secrecy::ExposeSecret as _;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::compaction::complete::{CompleteCompactionConfig, CompleteCompactionDriver};
+use crate::compaction::reminders::ReminderState;
+use crate::policy::PolicyEngine;
+use crate::prompt::PromptManager;
+use crate::protocol::{
+    AgentError, SessionCommand, SessionCommandHandler, SessionStatus, UiEvent, UserImageAttachment,
+};
+use crate::redactor::SecretRedactor;
+use crate::tools::context_compact::ContextCompactHandler;
+use crate::tools::context_read::ContextBudget;
+use crate::tools::fs::FsExecutor;
+use crate::tools::pipeline::{
+    ApprovalChannel, ApprovalOutcome, EventSink, FsToolHandler, ProgramClockPause, ToolPipeline,
+    ToolPipelineConfig,
+};
+use crate::turn_loop::{
+    SessionRuntime, TurnContext, UiEmitter, consume_provider_item_drops, diagnostic_warning_text,
+    drain_into, lock, next_turn_id, push_ui,
+};
+
+/// Construction inputs for the Wave 1 session actor.
+#[derive(Clone)]
+pub struct SessionActorConfig {
+    /// Session `UUIDv7`.
+    pub session_id: SessionId,
+    /// Canonical workspace root.
+    pub workspace: PathBuf,
+    /// Explicit XDG roots; tests never use ambient home state.
+    pub xdg: XdgRoots,
+    /// Typed v1 settings.
+    pub config: ConfigV1,
+    /// Harutal-owned Monty worker executable.
+    pub worker_binary: PathBuf,
+    /// Provider capability/credential resolver.
+    pub resolver: Arc<dyn ProviderResolver>,
+    /// Canonical provider client.
+    pub llm: Arc<dyn LlmClient>,
+    /// Persistent Monty runtime.
+    pub runtime: Arc<dyn CodeRuntime>,
+    /// Approval clock pause seam for the active runtime.
+    pub clock: Arc<dyn ProgramClockPause>,
+    /// Durable event sink, optionally wrapped by a test crash barrier.
+    pub sink: Arc<dyn EventSink>,
+    /// Shared current-turn cancellation token, replaced for each new turn.
+    pub cancel: Arc<Mutex<CancelToken>>,
+    /// Runtime reset notification sink shared with the Monty worker pool.
+    pub reset_sink: Arc<SessionResetSink>,
+}
+
+/// Reset notification sink that records `runtime/reset` events through the injected sink.
+pub struct SessionResetSink {
+    session_id: SessionId,
+    sink: Arc<dyn EventSink>,
+    error: Mutex<Option<ToolError>>,
+    ui: Mutex<Option<Arc<Mutex<Vec<UiEvent>>>>>,
+}
+
+impl SessionResetSink {
+    /// Creates a reset sink bound to one session and durable event sink.
+    #[must_use]
+    pub fn new(session_id: SessionId, sink: Arc<dyn EventSink>) -> Self {
+        Self {
+            session_id,
+            sink,
+            error: Mutex::new(None),
+            ui: Mutex::new(None),
+        }
+    }
+
+    /// Forwards recorded `runtime/reset` events to the active turn UI buffer.
+    pub(crate) fn set_ui(&self, buffer: Option<Arc<Mutex<Vec<UiEvent>>>>) {
+        *lock(&self.ui) = buffer;
+    }
+
+    /// Takes the first sink failure observed while recording a runtime reset.
+    #[must_use]
+    pub fn take_error(&self) -> Option<ToolError> {
+        lock(&self.error).take()
+    }
+}
+
+impl ResetSink for SessionResetSink {
+    fn worker_reset(&self, session_id: SessionId, reason: ResetReason) {
+        if session_id != self.session_id {
+            return;
+        }
+        let event = SessionEvent::RuntimeReset { reason };
+        match self.sink.append_batch(std::slice::from_ref(&event)) {
+            Ok(_seqs) => {
+                if let Some(buffer) = lock(&self.ui).clone() {
+                    push_ui(&buffer, UiEvent::EventAppended(event));
+                }
+            }
+            Err(error) => {
+                let mut slot = lock(&self.error);
+                if slot.is_none() {
+                    *slot = Some(error);
+                }
+            }
+        }
+    }
+}
+
+struct RuntimeDeps {
+    session_id: SessionId,
+    workspace: PathBuf,
+    xdg: XdgRoots,
+    policy: PolicyEngine,
+    fs: Arc<dyn FsToolHandler>,
+    sink: Arc<ActorSink>,
+    approvals: Arc<ActorApprovals>,
+    clock: Arc<dyn ProgramClockPause>,
+    resolver: Arc<dyn ProviderResolver>,
+}
+
+impl RuntimeDeps {
+    fn build(
+        &self,
+        config: &ConfigV1,
+        existing_prompt: Option<&Arc<Mutex<PromptManager>>>,
+    ) -> Result<SessionRuntime, AgentError> {
+        let mut redactor = SecretRedactor::empty();
+        for provider_id in config.providers.keys() {
+            if let Ok(secret) = self.resolver.credential(provider_id) {
+                let value = secret.expose_secret();
+                if !value.is_empty() {
+                    redactor.add_secret(value).map_err(|error| {
+                        AgentError::InvalidState(format!(
+                            "failed to initialize the secret redactor: {error}"
+                        ))
+                    })?;
+                }
+            }
+        }
+        let capabilities = self
+            .resolver
+            .capabilities(&config.agent.provider, &config.agent.model);
+        let policy = config.compaction.policy()?;
+        let output_limit = capabilities.effective_output_limit(config.agent.output_limit_tokens);
+        let budget = ContextBudget {
+            context_window: capabilities.context_window.value,
+            output_limit_tokens: output_limit,
+            policy,
+        };
+        let warnings: Vec<DiagnosticWarning> = policy
+            .warnings(capabilities.context_window.value, output_limit)
+            .into_iter()
+            .map(|warning| map_compaction_warning(&warning))
+            .collect();
+        let blob_limits = BlobLimits {
+            max_image_bytes: config.limits.max_image_bytes,
+            max_pixels: BlobLimits::default().max_pixels,
+        };
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &self.session_id);
+        let blobs = Arc::new(BlobStore::with_limits(dir, blob_limits));
+        let sink_ref: Arc<ActorSink> = Arc::clone(&self.sink);
+        let sink: Arc<dyn EventSink> = sink_ref;
+        let approvals_ref: Arc<ActorApprovals> = Arc::clone(&self.approvals);
+        let approvals: Arc<dyn ApprovalChannel> = approvals_ref;
+        let pipeline = ToolPipeline::new(ToolPipelineConfig {
+            session_id: self.session_id,
+            policy: self.policy.clone(),
+            redactor,
+            sessions_root: self.xdg.sessions_dir(),
+            budget,
+            fs: Arc::clone(&self.fs),
+            sink: Arc::clone(&sink),
+            approvals,
+            permission_mode: config.permission_mode(),
+        })
+        .with_clock(Arc::clone(&self.clock));
+        let prompt = match existing_prompt {
+            Some(existing) => {
+                let rebuilt = lock(existing).rebuild_with_pinned_state(
+                    &self.xdg,
+                    &self.workspace,
+                    config,
+                    pipeline.descriptors(),
+                )?;
+                Arc::new(Mutex::new(rebuilt))
+            }
+            None => Arc::new(Mutex::new(PromptManager::new(
+                &self.xdg,
+                &self.workspace,
+                config,
+                pipeline.descriptors(),
+            )?)),
+        };
+        let pipeline = Arc::new(pipeline.with_compactor(Arc::new(ContextCompactHandler::new(
+            self.session_id,
+            self.xdg.sessions_dir(),
+            sink,
+            budget,
+            Arc::clone(&prompt),
+        ))));
+        Ok(SessionRuntime {
+            pipeline,
+            prompt,
+            settings: config.clone(),
+            blobs,
+            warnings,
+        })
+    }
+}
+
+fn map_compaction_warning(warning: &CompactionWarning) -> DiagnosticWarning {
+    match warning {
+        CompactionWarning::ContextWindowBelowBaseline {
+            context_window,
+            baseline,
+        } => DiagnosticWarning::ContextWindowBelowBaseline {
+            context_window: context_window.get(),
+            baseline: baseline.get(),
+        },
+        CompactionWarning::OutputLimitExceedsInputBudget {
+            context_window,
+            output_limit,
+            safety_margin_tokens,
+        } => DiagnosticWarning::OutputLimitExceedsBudget {
+            output_limit_tokens: output_limit.get(),
+            context_window: context_window.get(),
+            safety_margin_tokens: *safety_margin_tokens,
+        },
+    }
+}
+
+/// Serialized single-agent session actor holding the session writer lock.
+pub struct SessionActor {
+    session_id: SessionId,
+    workspace: PathBuf,
+    log: JsonlLog,
+    sink: Arc<ActorSink>,
+    approvals: Arc<ActorApprovals>,
+    session: Arc<Mutex<SessionRuntime>>,
+    runtime: Arc<dyn CodeRuntime>,
+    llm: Arc<dyn LlmClient>,
+    resolver: Arc<dyn ProviderResolver>,
+    lock: Option<Arc<SessionLock>>,
+    cancel: Arc<Mutex<CancelToken>>,
+    reset_sink: Arc<SessionResetSink>,
+    reminders: Arc<Mutex<ReminderState>>,
+    diagnosed_provider_drops: Arc<Mutex<BTreeSet<Seq>>>,
+    deps: RuntimeDeps,
+    active: Option<ActiveTurn>,
+    closed: bool,
+}
+
+/// Which serialized operation currently owns the actor's active task slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveKind {
+    Turn,
+    FullCompaction,
+}
+
+struct ActiveTurn {
+    kind: ActiveKind,
+    task: tokio::task::JoinHandle<()>,
+    done_rx: oneshot::Receiver<Result<(), AgentError>>,
+    approval_rx: mpsc::UnboundedReceiver<ApprovalNotice>,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    last_notified: Option<ApprovalId>,
+}
+
+enum DriveStatus {
+    Finished,
+    AwaitingApproval,
+}
+
+impl SessionActor {
+    /// Creates the session actor, acquiring the writer lock and recovering the log.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when configuration validation fails, the session lock is held, or
+    /// the session log cannot be opened or recovered.
+    pub fn new(config: SessionActorConfig) -> Result<Self, AgentError> {
+        let SessionActorConfig {
+            session_id,
+            workspace: configured_workspace,
+            xdg,
+            config: initial_config,
+            worker_binary: _,
+            resolver,
+            llm,
+            runtime,
+            clock,
+            sink: injected_sink,
+            cancel,
+            reset_sink,
+        } = config;
+        initial_config.validate()?;
+        let dir = SessionDir::for_session(&xdg.sessions_dir(), &session_id);
+        dir.ensure_layout()?;
+        let writer_lock = Arc::new(SessionLock::acquire_writer(&dir)?);
+        let policy = PolicyEngine::with_xdg_roots(&configured_workspace, &xdg)
+            .map_err(|error| ConfigError::validation("workspace", error.to_string()))?;
+        let workspace = policy.workspace_root().to_path_buf();
+        let log = JsonlLog::for_session(&dir);
+        if log.path().exists() {
+            let header = log.read_header()?;
+            if header.session_id != session_id {
+                return Err(AgentError::InvalidState(
+                    "session header does not match the requested session id".to_owned(),
+                ));
+            }
+        } else {
+            log.create(&SessionHeader::new(
+                session_id,
+                Timestamp::now(),
+                workspace.clone(),
+                env!("CARGO_PKG_VERSION"),
+            ))?;
+        }
+        recover_writer(&log, Timestamp::now())?;
+        let pending_approval = Arc::new(Mutex::new(None));
+        let approvals = Arc::new(ActorApprovals::new(Arc::clone(&pending_approval)));
+        let sink = Arc::new(ActorSink::new(Arc::clone(&injected_sink), pending_approval));
+        let fs: Arc<dyn FsToolHandler> = Arc::new(FsExecutor::new(policy.clone()));
+        let deps = RuntimeDeps {
+            session_id,
+            workspace: workspace.clone(),
+            xdg,
+            policy,
+            fs,
+            sink: Arc::clone(&sink),
+            approvals: Arc::clone(&approvals),
+            clock,
+            resolver: Arc::clone(&resolver),
+        };
+        let session = Arc::new(Mutex::new(deps.build(&initial_config, None)?));
+        let prompt = {
+            let session = lock(&session);
+            Arc::clone(&session.prompt)
+        };
+        let prefix = log.read_valid_prefix()?;
+        if prefix.events.is_empty() {
+            let mut initial_events = lock(&prompt).initial_events();
+            for warning in lock(&prompt).take_pending_warnings() {
+                initial_events.push(SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                    warning,
+                )));
+            }
+            let runtime_warnings = {
+                let session = lock(&session);
+                session.warnings.clone()
+            };
+            for warning in runtime_warnings {
+                initial_events.push(SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                    warning,
+                )));
+            }
+            if !initial_events.is_empty() {
+                sink.append_batch(&initial_events)?;
+            }
+        }
+        Ok(Self {
+            session_id,
+            workspace,
+            log,
+            sink,
+            approvals,
+            session,
+            runtime,
+            llm,
+            resolver,
+            lock: Some(writer_lock),
+            cancel,
+            reset_sink,
+            reminders: Arc::new(Mutex::new(ReminderState::new())),
+            diagnosed_provider_drops: Arc::new(Mutex::new(BTreeSet::new())),
+            deps,
+            active: None,
+            closed: false,
+        })
+    }
+
+    fn ensure_open(&self) -> Result<(), AgentError> {
+        if self.closed {
+            return Err(AgentError::InvalidState(
+                "session actor is closed".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn build_user_content(
+        &self,
+        settings: &ConfigV1,
+        text: String,
+        images: Vec<UserImageAttachment>,
+    ) -> Result<Vec<UserContentPart>, AgentError> {
+        let max_images =
+            usize::try_from(settings.limits.max_images_per_message).unwrap_or(usize::MAX);
+        if images.len() > max_images {
+            return Err(AgentError::Image(ImageError::TooMany {
+                count: images.len(),
+                max_count: max_images,
+            }));
+        }
+        let mut total_bytes: u64 = 0;
+        for image in &images {
+            let len = u64::try_from(image.bytes.len()).unwrap_or(u64::MAX);
+            total_bytes = total_bytes.saturating_add(len);
+        }
+        if total_bytes > settings.limits.max_message_image_bytes {
+            return Err(AgentError::Image(ImageError::MessageTooLarge {
+                bytes: total_bytes,
+                max_bytes: settings.limits.max_message_image_bytes,
+            }));
+        }
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        parts.push(UserContentPart::Text { text });
+        let blobs = Arc::clone(&lock(&self.session).blobs);
+        for image in images {
+            let stored = blobs
+                .put_atomic(&image.bytes)
+                .map_err(|error| match error {
+                    StoreError::Image(image_error) => AgentError::Image(image_error),
+                    other => AgentError::Store(other),
+                })?;
+            parts.push(UserContentPart::Image(stored.image_ref(image.name)));
+        }
+        Ok(parts)
+    }
+
+    async fn handle_command(
+        &mut self,
+        command: SessionCommand,
+    ) -> Result<Vec<UiEvent>, AgentError> {
+        match command {
+            SessionCommand::SendMessage { text, images } => {
+                self.ensure_open()?;
+                let runtime_handle = tokio::runtime::Handle::try_current().map_err(|error| {
+                    AgentError::InvalidState(format!(
+                        "the session actor requires an active Tokio runtime: {error}"
+                    ))
+                })?;
+                let mut prelude = Vec::new();
+                if self.active.is_some() {
+                    let ready = self.active.as_mut().map(|active| active.done_rx.try_recv());
+                    match ready {
+                        Some(Ok(result)) => {
+                            self.finish_active(&mut prelude);
+                            self.take_reset_error()?;
+                            result?;
+                        }
+                        Some(Err(oneshot::error::TryRecvError::Empty)) => {
+                            return Err(AgentError::InvalidState(
+                                "a turn is already active".to_owned(),
+                            ));
+                        }
+                        Some(Err(oneshot::error::TryRecvError::Closed)) => {
+                            self.finish_active(&mut prelude);
+                            return Err(AgentError::InvalidState(
+                                "the previous turn task ended without reporting".to_owned(),
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+                let settings_snapshot = lock(&self.session).settings.clone();
+                let content = self.build_user_content(&settings_snapshot, text, images)?;
+                let turn_id = next_turn_id();
+                let events = Arc::new(Mutex::new(Vec::new()));
+                self.sink.set_ui(Some(Arc::clone(&events)));
+                self.reset_sink.set_ui(Some(Arc::clone(&events)));
+                push_ui(&events, UiEvent::StatusChanged(SessionStatus::RunningTurn));
+                self.sink.append_batch(&[
+                    SessionEvent::TurnStart { turn_id },
+                    SessionEvent::UserMessage { turn_id, content },
+                ])?;
+                let cancel = CancelToken::new();
+                *lock(&self.cancel) = cancel.clone();
+                let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+                self.approvals.set_notifier(Some(notice_tx));
+                let context = TurnContext {
+                    session_id: self.session_id,
+                    workspace: self.workspace.clone(),
+                    turn_id,
+                    log: self.log.clone(),
+                    sink: Arc::clone(&self.sink) as Arc<dyn EventSink>,
+                    events: Arc::clone(&events),
+                    session: Arc::clone(&self.session),
+                    code_runtime: Arc::clone(&self.runtime),
+                    llm: Arc::clone(&self.llm),
+                    resolver: Arc::clone(&self.resolver),
+                    reminders: Arc::clone(&self.reminders),
+                    diagnosed_provider_drops: Arc::clone(&self.diagnosed_provider_drops),
+                    _writer_lock: self.lock.as_ref().map(Arc::clone).ok_or_else(|| {
+                        AgentError::InvalidState(
+                            "session actor writer lock is unavailable".to_owned(),
+                        )
+                    })?,
+                    cancel,
+                };
+                let (done_tx, done_rx) = oneshot::channel();
+                let task = runtime_handle.spawn(async move {
+                    let result = crate::turn_loop::run_turn(context).await;
+                    let _ignored = done_tx.send(result);
+                });
+                self.active = Some(ActiveTurn {
+                    kind: ActiveKind::Turn,
+                    task,
+                    done_rx,
+                    approval_rx: notice_rx,
+                    events,
+                    last_notified: None,
+                });
+                self.drive_into(&mut prelude).await?;
+                Ok(prelude)
+            }
+            SessionCommand::DecideApproval {
+                approval_id,
+                decision,
+            } => {
+                self.ensure_open()?;
+                if self.active.is_none() {
+                    return Err(AgentError::InvalidState("no active turn".to_owned()));
+                }
+                if !self.approvals.decide(&approval_id, decision) {
+                    return Err(AgentError::InvalidState(
+                        "no pending approval matches this id".to_owned(),
+                    ));
+                }
+                if let Some(active) = self.active.as_ref() {
+                    push_ui(
+                        &active.events,
+                        UiEvent::StatusChanged(SessionStatus::RunningTurn),
+                    );
+                }
+                let mut out = Vec::new();
+                self.drive_into(&mut out).await?;
+                Ok(out)
+            }
+            SessionCommand::Stop => {
+                self.ensure_open()?;
+                lock(&self.cancel).cancel();
+                if self.active.is_none() {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::new();
+                self.cancel_active(&mut out).await?;
+                Ok(out)
+            }
+            SessionCommand::FullCompaction => {
+                self.ensure_open()?;
+                let mut out = Vec::new();
+                if self.active.is_some() {
+                    let ready = self.active.as_mut().map(|active| active.done_rx.try_recv());
+                    match ready {
+                        Some(Ok(result)) => {
+                            let kind = self.active.as_ref().map(|active| active.kind);
+                            self.finish_active(&mut out);
+                            self.take_reset_error()?;
+                            result?;
+                            if kind == Some(ActiveKind::FullCompaction) {
+                                return Ok(out);
+                            }
+                        }
+                        Some(Err(oneshot::error::TryRecvError::Empty)) => {
+                            let kind = self.active.as_ref().map(|active| active.kind);
+                            if kind == Some(ActiveKind::FullCompaction) {
+                                self.drive_into(&mut out).await?;
+                                return Ok(out);
+                            }
+                            return Err(AgentError::InvalidState(
+                                "full compaction is unavailable while a turn is active".to_owned(),
+                            ));
+                        }
+                        Some(Err(oneshot::error::TryRecvError::Closed)) => {
+                            self.finish_active(&mut out);
+                            return Err(AgentError::InvalidState(
+                                "the previous turn task ended without reporting".to_owned(),
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+                let (active, started) = self.start_full_compaction()?;
+                self.active = Some(active);
+                out.extend(started);
+                Ok(out)
+            }
+            SessionCommand::UpdateSettings(config) => {
+                self.ensure_open()?;
+                let new_config = *config;
+                new_config.validate()?;
+                let existing_prompt = {
+                    let session = lock(&self.session);
+                    Arc::clone(&session.prompt)
+                };
+                let new_runtime = self.deps.build(&new_config, Some(&existing_prompt))?;
+                let prompt = Arc::clone(&new_runtime.prompt);
+                let mut diagnostics = new_runtime.warnings.clone();
+                diagnostics.extend(lock(&prompt).take_pending_warnings());
+                diagnostics.push(DiagnosticWarning::RuntimeNotice {
+                    message: "Settings updated; changes apply to the next request.".to_owned(),
+                });
+                *lock(&self.session) = new_runtime;
+                let events: Vec<SessionEvent> = diagnostics
+                    .iter()
+                    .cloned()
+                    .map(|warning| SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning)))
+                    .collect();
+                self.sink.append_batch(&events)?;
+                Ok(diagnostics
+                    .iter()
+                    .map(|warning| UiEvent::Warning(diagnostic_warning_text(warning)))
+                    .collect())
+            }
+            SessionCommand::Close => self.close_command().await,
+        }
+    }
+
+    async fn drive_into(&mut self, out: &mut Vec<UiEvent>) -> Result<(), AgentError> {
+        let outcome = if let Some(active) = self.active.as_mut() {
+            drive_active(active, out).await
+        } else {
+            Ok(DriveStatus::Finished)
+        };
+        match outcome {
+            Ok(DriveStatus::AwaitingApproval) => {
+                if let Some(active) = self.active.as_ref() {
+                    push_ui(
+                        &active.events,
+                        UiEvent::StatusChanged(SessionStatus::AwaitingApproval),
+                    );
+                    drain_into(&active.events, out);
+                }
+                self.take_reset_error()?;
+                Ok(())
+            }
+            Ok(DriveStatus::Finished) => {
+                self.finish_active(out);
+                self.take_reset_error()?;
+                Ok(())
+            }
+            Err(error) => {
+                self.finish_active(out);
+                let _ignored = self.take_reset_error();
+                Err(error)
+            }
+        }
+    }
+
+    async fn cancel_active(&mut self, out: &mut Vec<UiEvent>) -> Result<(), AgentError> {
+        lock(&self.cancel).cancel();
+        loop {
+            if self.active.is_none() {
+                return Ok(());
+            }
+            let outcome = if let Some(active) = self.active.as_mut() {
+                drive_active(active, out).await
+            } else {
+                Ok(DriveStatus::Finished)
+            };
+            match outcome {
+                Ok(DriveStatus::AwaitingApproval) => self.approvals.cancel_pending(),
+                Ok(DriveStatus::Finished) => {
+                    self.finish_active(out);
+                    self.take_reset_error()?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.finish_active(out);
+                    let _ignored = self.take_reset_error();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn start_full_compaction(&self) -> Result<(ActiveTurn, Vec<UiEvent>), AgentError> {
+        let (prompt, settings, blobs) = {
+            let session = lock(&self.session);
+            (
+                Arc::clone(&session.prompt),
+                session.settings.clone(),
+                Arc::clone(&session.blobs),
+            )
+        };
+        let origin = lock(&prompt).origin().clone();
+        let Some(provider) = settings.providers.get(&settings.agent.provider) else {
+            return Err(AgentError::Config(ConfigError::validation(
+                format!("providers.{}", settings.agent.provider.as_ref()),
+                format!(
+                    "provider `{}` is not configured",
+                    settings.agent.provider.as_ref()
+                ),
+            )));
+        };
+        let capabilities = self
+            .resolver
+            .capabilities(&settings.agent.provider, &settings.agent.model);
+        let output_limit = capabilities.effective_output_limit(settings.agent.output_limit_tokens);
+        let policy = settings.compaction.policy()?;
+        let protocol = provider.request_protocol();
+        let cancel = CancelToken::new();
+        *lock(&self.cancel) = cancel.clone();
+        let runtime_handle = tokio::runtime::Handle::try_current().map_err(|error| {
+            AgentError::InvalidState(format!(
+                "the session actor requires an active Tokio runtime: {error}"
+            ))
+        })?;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        self.sink.set_ui(Some(Arc::clone(&events)));
+        push_ui(&events, UiEvent::StatusChanged(SessionStatus::Compacting));
+        let log_events = self.log.read_valid_prefix()?.events;
+        let projected = ProjectionEngine::derive_model_history(&log_events, &origin, None);
+        let active_turn = projected.open_turn;
+        let drops = projected.provider_item_drops.clone();
+        let sink_ref: Arc<ActorSink> = Arc::clone(&self.sink);
+        let sink: Arc<dyn EventSink> = sink_ref;
+        let llm = Arc::clone(&self.llm);
+        let log = self.log.clone();
+        let reminders = Arc::clone(&self.reminders);
+        let diagnosed = Arc::clone(&self.diagnosed_provider_drops);
+        let max_output_tokens = capabilities.max_output_tokens.value;
+        let blobs_ref: Arc<BlobStore> = Arc::clone(&blobs);
+        let writer_lock = self.lock.as_ref().map(Arc::clone).ok_or_else(|| {
+            AgentError::InvalidState(
+                "cannot start full compaction without the session writer lock".to_owned(),
+            )
+        })?;
+        let (done_tx, done_rx) = oneshot::channel();
+        let task_events = Arc::clone(&events);
+        let task = runtime_handle.spawn(async move {
+            let _writer_lock = writer_lock;
+            let emitter = UiEmitter::new(Arc::clone(&sink), Arc::clone(&task_events));
+            let result: Result<(), AgentError> = async {
+                consume_provider_item_drops(&emitter, &diagnosed, &drops)?;
+                let blobs: Arc<dyn BlobReader> = blobs_ref;
+                let driver = CompleteCompactionDriver::new(CompleteCompactionConfig {
+                    log,
+                    origin,
+                    protocol,
+                    llm,
+                    blobs,
+                    policy,
+                    output_limit,
+                    max_output_tokens,
+                    sink,
+                    prompt,
+                    cancel,
+                });
+                match driver
+                    .run(CompactionTrigger::ManualComplete, active_turn)
+                    .await
+                {
+                    Ok(_plan) => {
+                        lock(&reminders).reset();
+                        push_ui(
+                            &task_events,
+                            UiEvent::CompactionProgress {
+                                status: CompactionStatus::Ok,
+                            },
+                        );
+                        Ok(())
+                    }
+                    Err(AgentError::Tool(ToolError::Cancelled)) => {
+                        push_ui(
+                            &task_events,
+                            UiEvent::CompactionProgress {
+                                status: CompactionStatus::Cancelled,
+                            },
+                        );
+                        Ok(())
+                    }
+                    Err(error) => {
+                        push_ui(&task_events, UiEvent::Error(error.to_string()));
+                        Err(error)
+                    }
+                }
+            }
+            .await;
+            let _ignored = done_tx.send(result);
+        });
+        let (_approval_tx, approval_rx) = mpsc::unbounded_channel();
+        let active = ActiveTurn {
+            kind: ActiveKind::FullCompaction,
+            task,
+            done_rx,
+            approval_rx,
+            events: Arc::clone(&events),
+            last_notified: None,
+        };
+        let mut started = Vec::new();
+        drain_into(&events, &mut started);
+        Ok((active, started))
+    }
+
+    fn take_reset_error(&self) -> Result<(), AgentError> {
+        match self.reset_sink.take_error() {
+            Some(error) => Err(AgentError::Tool(error)),
+            None => Ok(()),
+        }
+    }
+
+    fn finish_active(&mut self, out: &mut Vec<UiEvent>) {
+        if let Some(active) = self.active.take() {
+            active.task.abort();
+            drain_into(&active.events, out);
+        }
+        self.approvals.set_notifier(None);
+        self.sink.set_ui(None);
+        self.reset_sink.set_ui(None);
+        lock(&self.session).pipeline.clear_step_context();
+        out.push(UiEvent::StatusChanged(SessionStatus::Idle));
+    }
+
+    fn release(&mut self) {
+        self.approvals.set_notifier(None);
+        self.sink.set_ui(None);
+        self.reset_sink.set_ui(None);
+        lock(&self.session).pipeline.end_session();
+        self.lock = None;
+    }
+
+    async fn close_command(&mut self) -> Result<Vec<UiEvent>, AgentError> {
+        if self.closed {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let settle = self.cancel_active(&mut out).await;
+        self.release();
+        self.closed = true;
+        out.push(UiEvent::StatusChanged(SessionStatus::Closed));
+        settle?;
+        Ok(out)
+    }
+}
+
+impl Drop for SessionActor {
+    fn drop(&mut self) {
+        self.closed = true;
+        lock(&self.cancel).cancel();
+        if let Some(active) = self.active.take() {
+            self.approvals.cancel_pending();
+            active.task.abort();
+        }
+        self.approvals.set_notifier(None);
+        self.sink.set_ui(None);
+        self.reset_sink.set_ui(None);
+        lock(&self.session).pipeline.end_session();
+        self.lock = None;
+    }
+}
+
+impl SessionCommandHandler for SessionActor {
+    fn handle<'a>(
+        &'a mut self,
+        command: SessionCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<UiEvent>, AgentError>> + Send + 'a>> {
+        Box::pin(async move { self.handle_command(command).await })
+    }
+
+    fn close<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        Box::pin(async move { self.close_command().await.map(|_events| ()) })
+    }
+}
+
+async fn drive_active(
+    active: &mut ActiveTurn,
+    out: &mut Vec<UiEvent>,
+) -> Result<DriveStatus, AgentError> {
+    let ActiveTurn {
+        done_rx,
+        approval_rx,
+        events,
+        last_notified,
+        ..
+    } = active;
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut *done_rx => {
+                drain_into(events, out);
+                let outcome = result.map_err(|error| {
+                    AgentError::InvalidState(format!(
+                        "the turn task ended without reporting a result: {error}"
+                    ))
+                })?;
+                outcome?;
+                return Ok(DriveStatus::Finished);
+            }
+            Some(notice) = approval_rx.recv() => {
+                drain_into(events, out);
+                if last_notified.as_ref() != Some(&notice.approval_id) {
+                    *last_notified = Some(notice.approval_id);
+                    out.push(UiEvent::ApprovalRequired(notice.prompt));
+                    return Ok(DriveStatus::AwaitingApproval);
+                }
+            }
+        }
+    }
+}
+
+struct PendingApproval {
+    approval_id: ApprovalId,
+    decision: oneshot::Sender<ApprovalOutcome>,
+}
+
+struct ApprovalNotice {
+    approval_id: ApprovalId,
+    prompt: ApprovalPrompt,
+}
+
+struct ActorApprovals {
+    pending: Mutex<Option<PendingApproval>>,
+    pending_approval: Arc<Mutex<Option<ApprovalId>>>,
+    notifier: Mutex<Option<mpsc::UnboundedSender<ApprovalNotice>>>,
+}
+
+impl ActorApprovals {
+    fn new(pending_approval: Arc<Mutex<Option<ApprovalId>>>) -> Self {
+        Self {
+            pending: Mutex::new(None),
+            pending_approval,
+            notifier: Mutex::new(None),
+        }
+    }
+
+    fn set_notifier(&self, notifier: Option<mpsc::UnboundedSender<ApprovalNotice>>) {
+        *lock(&self.notifier) = notifier;
+    }
+
+    fn decide(&self, approval_id: &ApprovalId, decision: ApprovalDecision) -> bool {
+        let mut pending = lock(&self.pending);
+        if pending
+            .as_ref()
+            .is_some_and(|entry| entry.approval_id == *approval_id)
+            && let Some(entry) = pending.take()
+        {
+            let _ignored = entry.decision.send(ApprovalOutcome::Decided(decision));
+            return true;
+        }
+        false
+    }
+
+    fn cancel_pending(&self) {
+        let entry = lock(&self.pending).take();
+        if let Some(entry) = entry {
+            let _ignored = entry.decision.send(ApprovalOutcome::Cancelled);
+        }
+    }
+}
+
+struct ClearPendingOnDrop<'a> {
+    approvals: &'a ActorApprovals,
+    approval_id: ApprovalId,
+}
+
+impl Drop for ClearPendingOnDrop<'_> {
+    fn drop(&mut self) {
+        let mut pending = lock(&self.approvals.pending);
+        if pending
+            .as_ref()
+            .is_some_and(|entry| entry.approval_id == self.approval_id)
+        {
+            *pending = None;
+        }
+    }
+}
+
+impl ApprovalChannel for ActorApprovals {
+    fn request<'a>(
+        &'a self,
+        prompt: ApprovalPrompt,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = ApprovalOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(approval_id) = *lock(&self.pending_approval) else {
+                return ApprovalOutcome::Cancelled;
+            };
+            let (decision_tx, decision_rx) = oneshot::channel();
+            *lock(&self.pending) = Some(PendingApproval {
+                approval_id,
+                decision: decision_tx,
+            });
+            let _clear = ClearPendingOnDrop {
+                approvals: self,
+                approval_id,
+            };
+            let Some(notifier) = lock(&self.notifier).clone() else {
+                return ApprovalOutcome::Cancelled;
+            };
+            if notifier
+                .send(ApprovalNotice {
+                    approval_id,
+                    prompt,
+                })
+                .is_err()
+            {
+                return ApprovalOutcome::Cancelled;
+            }
+            let cancelled = cancel.cancelled();
+            tokio::pin!(cancelled);
+            tokio::select! {
+                biased;
+                () = &mut cancelled => ApprovalOutcome::Cancelled,
+                outcome = decision_rx => outcome.unwrap_or(ApprovalOutcome::Cancelled),
+            }
+        })
+    }
+}
+
+struct ActorSink {
+    inner: Arc<dyn EventSink>,
+    pending_approval: Arc<Mutex<Option<ApprovalId>>>,
+    ui: Mutex<Option<Arc<Mutex<Vec<UiEvent>>>>>,
+}
+
+impl ActorSink {
+    fn new(inner: Arc<dyn EventSink>, pending_approval: Arc<Mutex<Option<ApprovalId>>>) -> Self {
+        Self {
+            inner,
+            pending_approval,
+            ui: Mutex::new(None),
+        }
+    }
+
+    fn set_ui(&self, buffer: Option<Arc<Mutex<Vec<UiEvent>>>>) {
+        *lock(&self.ui) = buffer;
+    }
+}
+
+impl EventSink for ActorSink {
+    fn append_batch(&self, events: &[SessionEvent]) -> Result<Vec<Seq>, ToolError> {
+        let seqs = self.inner.append_batch(events)?;
+        {
+            let mut pending = lock(&self.pending_approval);
+            for event in events {
+                match event {
+                    SessionEvent::ApprovalRequested { approval_id, .. } => {
+                        *pending = Some(*approval_id);
+                    }
+                    SessionEvent::ApprovalDecided { approval_id, .. }
+                        if *pending == Some(*approval_id) =>
+                    {
+                        *pending = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let buffer = lock(&self.ui).clone();
+        if let Some(buffer) = buffer {
+            let mut guard = lock(&buffer);
+            for event in events {
+                guard.push(UiEvent::EventAppended(event.clone()));
+            }
+        }
+        Ok(seqs)
+    }
+}
+
+/// Lazy JSONL event sink that serializes and validates every append.
+pub struct SessionEventSink {
+    log: JsonlLog,
+    append_lock: Mutex<()>,
+}
+
+impl SessionEventSink {
+    /// Creates a lazy sink; no file is opened or mutated until the first append.
+    #[must_use]
+    pub fn new(log: JsonlLog) -> Self {
+        Self {
+            log,
+            append_lock: Mutex::new(()),
+        }
+    }
+
+    /// Returns the underlying log handle.
+    #[must_use]
+    pub fn log(&self) -> &JsonlLog {
+        &self.log
+    }
+}
+
+impl EventSink for SessionEventSink {
+    fn append_batch(&self, events: &[SessionEvent]) -> Result<Vec<Seq>, ToolError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Serialize the open/read/append sequence across every caller sharing this sink so two
+        // concurrent appends can never observe the same next sequence number.
+        let _append_guard = lock(&self.append_lock);
+        // Reopen from the on-disk prefix on every append so a direct recovery append (writer open)
+        // can never leave a cached sequence number stale.
+        let mut writer = JsonlWriter::open(self.log.clone()).map_err(|error| ToolError::Io {
+            message: error.to_string(),
+        })?;
+        let next = writer.next_seq();
+        let envelopes: Vec<EventEnvelope> = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| {
+                let offset = u64::try_from(index).unwrap_or(u64::MAX);
+                EventEnvelope::new(
+                    Seq(next.0.saturating_add(offset)),
+                    Timestamp::now(),
+                    event.clone(),
+                )
+            })
+            .collect();
+        writer
+            .append_batch(&envelopes)
+            .map_err(|error| ToolError::Io {
+                message: error.to_string(),
+            })
+    }
+}

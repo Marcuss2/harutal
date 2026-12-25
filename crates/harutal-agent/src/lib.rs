@@ -2,11 +2,20 @@
 //!
 //! Post-v1: named agents, RLM, teammates, task board, memory, skills, MCP, web, media.
 
+pub mod actor;
+pub mod compaction;
 pub mod policy;
+pub mod prompt;
+pub mod protocol;
 pub mod redactor;
 pub mod tools;
+pub mod turn_loop;
 
+pub use actor::{SessionActor, SessionActorConfig, SessionEventSink, SessionResetSink};
 pub use policy::{PolicyEngine, PolicyError, ResolvedPath, SessionGrantStore};
+pub use protocol::{
+    SessionCommand, SessionCommandHandler, SessionStatus, UiEvent, UserImageAttachment,
+};
 pub use redactor::{RedactorError, SecretRedactor};
 pub use tools::context_read::{ContextBudget, ContextTools};
 pub use tools::fs::FsExecutor;

@@ -13,13 +13,13 @@ use harutal_core::llm::{
     DiscoveredModel, EventStream, GenerateRequest, ModelCapabilities, ModelDiscoveryRequest,
     ProviderError, RequestProtocol, StreamEvent,
 };
-use harutal_core::traits::{BlobReader, CancelToken, LlmClient};
+use harutal_core::traits::{AttemptObserver, BlobReader, CancelToken, LlmClient};
 use secrecy::ExposeSecret as _;
 
 use crate::discovery::ModelDiscovery;
 use crate::retry::{
     DEFAULT_MAX_RETRIES, DeterministicJitter, Jitter, RetryPolicy, RetrySleeper, TokioRetrySleeper,
-    retrying_stream,
+    retrying_stream, retrying_stream_with_observer,
 };
 
 /// Default total request timeout for provider generation requests (600 seconds).
@@ -136,6 +136,16 @@ impl LlmClient for HttpLlmClient {
         blobs: &'a dyn BlobReader,
         cancel: CancelToken,
     ) -> Pin<Box<dyn EventStream + 'a>> {
+        self.stream_with_observer(request, blobs, cancel, None)
+    }
+
+    fn stream_with_observer<'a>(
+        &'a self,
+        request: GenerateRequest,
+        blobs: &'a dyn BlobReader,
+        cancel: CancelToken,
+        observer: Option<&'a dyn AttemptObserver>,
+    ) -> Pin<Box<dyn EventStream + 'a>> {
         let provider = request.origin.provider.clone();
         let model = request.origin.model.clone();
         let credential = match self.resolver.credential(&provider) {
@@ -150,7 +160,8 @@ impl LlmClient for HttpLlmClient {
         let jitter = Arc::clone(&self.jitter);
         let sleeper = Arc::clone(&self.sleeper);
         let attempt_cancel = cancel.clone();
-        let stream = retrying_stream(policy, jitter, sleeper, cancel, move || {
+        let observer_request = observer.map(|_| request.clone());
+        let factory = move || -> Pin<Box<dyn EventStream + 'a>> {
             let request = request.clone();
             let capabilities = capabilities.clone();
             let credential = credential.clone();
@@ -175,7 +186,19 @@ impl LlmClient for HttpLlmClient {
                     cancel,
                 )
             }
-        });
+        };
+        let stream = match (observer_request, observer) {
+            (Some(observer_request), Some(observer)) => retrying_stream_with_observer(
+                policy,
+                jitter,
+                sleeper,
+                cancel,
+                observer_request,
+                observer,
+                factory,
+            ),
+            _ => retrying_stream(policy, jitter, sleeper, cancel, factory),
+        };
         Box::pin(stream)
     }
 
@@ -216,9 +239,10 @@ pub const DEFAULT_PROVIDER_MAX_RETRIES: u32 = DEFAULT_MAX_RETRIES;
 mod tests {
     use std::future::Future;
     use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -387,6 +411,57 @@ mod tests {
         }
     }
 
+    fn nz(value: u32) -> NonZeroU32 {
+        NonZeroU32::new(value).unwrap()
+    }
+
+    #[derive(Default)]
+    struct ClientRecordingObserver {
+        attempts: Mutex<Vec<(NonZeroU32, NonZeroU32)>>,
+        retries: Mutex<Vec<(NonZeroU32, NonZeroU32, Duration, ProviderError)>>,
+        current: AtomicU32,
+    }
+
+    impl ClientRecordingObserver {
+        fn attempts(&self) -> Vec<(NonZeroU32, NonZeroU32)> {
+            self.attempts.lock().unwrap().clone()
+        }
+
+        fn retries(&self) -> Vec<(NonZeroU32, NonZeroU32, Duration, ProviderError)> {
+            self.retries.lock().unwrap().clone()
+        }
+    }
+
+    impl AttemptObserver for ClientRecordingObserver {
+        fn on_attempt(
+            &self,
+            _request: &GenerateRequest,
+            attempt: NonZeroU32,
+            max_attempts: NonZeroU32,
+        ) {
+            self.attempts.lock().unwrap().push((attempt, max_attempts));
+            self.current.store(attempt.get(), Ordering::SeqCst);
+        }
+
+        fn on_retry(
+            &self,
+            _request: &GenerateRequest,
+            attempt: NonZeroU32,
+            max_attempts: NonZeroU32,
+            delay: Duration,
+            error: &ProviderError,
+        ) {
+            self.retries
+                .lock()
+                .unwrap()
+                .push((attempt, max_attempts, delay, error.clone()));
+        }
+
+        fn current_attempt(&self) -> NonZeroU32 {
+            NonZeroU32::new(self.current.load(Ordering::SeqCst)).unwrap_or(NonZeroU32::MIN)
+        }
+    }
+
     async fn collect_events(mut stream: Pin<Box<dyn EventStream + '_>>) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
@@ -540,6 +615,86 @@ mod tests {
         assert!(
             matches!(&events[0], StreamEvent::Failed(error) if error.kind == ProviderErrorKind::Auth)
         );
+        assert!(server.captured_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_with_observer_records_attempts_retries_and_sanitized_error() {
+        let server = MockOpenAiServer::start(true).await.unwrap();
+        server.push(
+            "/v1/chat/completions",
+            MockResponse::json(
+                500,
+                json!({"error": {"type": "server_error", "message": "try again client-secret-canary"}}),
+            ),
+        );
+        server.push(
+            "/v1/chat/completions",
+            MockResponse::sse(include_str!("../tests/fixtures/chat_text.sse")),
+        );
+        let temp = TempDir::new("observer");
+        let sleeper = Arc::new(RecordingSleeper::default());
+        let mut resolver = TestResolver::new();
+        resolver.max_retries = 1;
+        let client = HttpLlmClient::new(Arc::new(resolver), temp.path())
+            .with_jitter(Arc::new(crate::retry::NoJitter))
+            .with_sleeper(Arc::clone(&sleeper) as Arc<dyn RetrySleeper>);
+        let blobs = NoBlobs;
+        let observer = ClientRecordingObserver::default();
+        let stream = client.stream_with_observer(
+            generate_request(&server.base_url(), RequestProtocol::ChatCompletions),
+            &blobs,
+            CancelToken::new(),
+            Some(&observer),
+        );
+        let events = collect_events(stream).await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Completed { .. })),
+            "events: {events:?}"
+        );
+        assert_eq!(observer.attempts(), vec![(nz(1), nz(2)), (nz(2), nz(2))]);
+        let retries = observer.retries();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].0, nz(1));
+        assert_eq!(retries[0].1, nz(2));
+        assert_eq!(retries[0].2, Duration::from_secs(2));
+        assert_eq!(retries[0].3.kind, ProviderErrorKind::Server);
+        assert_eq!(retries[0].3.status_code, Some(500));
+        assert!(!retries[0].3.message.contains("client-secret-canary"));
+        assert!(!format!("{:?}", retries[0].3).contains("client-secret-canary"));
+        assert_eq!(observer.current_attempt(), nz(2));
+        assert_eq!(sleeper.delays(), vec![Duration::from_secs(2)]);
+        assert_eq!(server.captured_requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stream_with_observer_missing_credential_emits_no_attempt() {
+        let server = MockOpenAiServer::start(true).await.unwrap();
+        let temp = TempDir::new("observer-missing-cred");
+        let mut resolver = TestResolver::new();
+        resolver.credential = Err(ProviderError::new(
+            ProviderErrorKind::Auth,
+            "credential unavailable",
+        ));
+        let client = HttpLlmClient::new(Arc::new(resolver), temp.path());
+        let blobs = NoBlobs;
+        let observer = ClientRecordingObserver::default();
+        let stream = client.stream_with_observer(
+            generate_request(&server.base_url(), RequestProtocol::ChatCompletions),
+            &blobs,
+            CancelToken::new(),
+            Some(&observer),
+        );
+        let events = collect_events(stream).await;
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0], StreamEvent::Failed(error) if error.kind == ProviderErrorKind::Auth)
+        );
+        assert!(observer.attempts().is_empty());
+        assert!(observer.retries().is_empty());
+        assert_eq!(observer.current_attempt(), nz(1));
         assert!(server.captured_requests().is_empty());
     }
 
