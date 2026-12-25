@@ -34,7 +34,7 @@ Run four independent specialist subagents across disjoint audit axes; each files
 ### Subagent M6-W1D: Dependency, License, Scope & Hygiene Audit
 - **Scope:** Audit `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.github/workflows/ci.yml`, and crate `src/` trees.
 - **Verify:**
-  - `cargo deny check --all-features` passes with zero warnings/errors.
+  - `cargo deny --all-features check` passes with zero warnings/errors.
   - Zero Anthropic crates/endpoints, zero third-party OpenAI wire SDKs, zero bundled model catalogs.
   - Zero references from the 7 v1 crates into post-v1 scaffolds (`harutal-skills`, `harutal-mcp`, `harutal-memory`, `harutal-web`) and zero dead post-v1 features in v1 code paths.
   - Verify `harutal-core` has zero internal crate deps and `harutal-llm` leaks no `reqwest`/`serde_json` wire types in its public API.
@@ -66,6 +66,6 @@ Confirm every v1 exit criterion ([ADR 0017](../adr/0017-v1-bootstrap-scope.md), 
   cargo fmt --all --check
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
-  cargo deny check --all-features
+  cargo deny --all-features check
   ```
 - [ ] Commit final hardening & dogfood fixes to `main` and push to `origin`.

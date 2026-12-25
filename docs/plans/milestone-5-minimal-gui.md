@@ -12,7 +12,7 @@
 - **Tasks:**
   1. Add `eframe = "0.38.1"`, `egui`, `egui_extras` (image loaders if MIT/Apache-2.0), `image` (PNG/JPEG/WebP thumbnail decoding only — disable unused format codecs!), `rfd` (Linux native file/folder picker), `arboard` (or egui clipboard image paste), `tokio` to `crates/harutal-app/Cargo.toml`.
   2. Update [.github/workflows/ci.yml](../../.github/workflows/ci.yml) on `ubuntu-latest` to install required Linux display dev packages (`libxkbcommon-dev`, `libwayland-dev`, `libxcb-render0-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libgl1-mesa-dev`, `pkg-config`, etc.) so `cargo clippy` and `cargo test` build `harutal-app` cleanly in CI.
-  3. Verify `cargo check -p harutal-app` and `cargo deny check --all-features`.
+  3. Verify `cargo check -p harutal-app` and `cargo deny --all-features check`.
   4. Scaffold `crates/harutal-app/src/{main.rs, app.rs, view_model.rs, sidebar.rs, timeline.rs, composer.rs, approval_card.rs, context_meter.rs, settings.rs}` and the clean async bridge (Tokio runtime channel dispatching `SessionCommand`s and receiving `UiEvent`s + calling `ctx.request_repaint()`).
 
 ---
@@ -77,4 +77,4 @@
 
 1. **M5-Integrator:** Wire `main.rs` + `app.rs` connecting all panels, keyboard shortcuts (new session, focus composer, Send/Stop, approve/deny, Settings), high-DPI scaling, startup with zero network calls, and a scripted headless egui smoke test driving the full loop against the loopback mock server (open workspace → attach PNG → send → stream → approve shell → edit file → Full compaction → Stop mid-run → reopen after restart).
 2. **M5-Reviewer (read-only):** Verify against [gui.md](../design/gui.md) and [ADR 0002/0009/0018/0026/0027/0028](../adr/0017-v1-bootstrap-scope.md): no headless CLI flags added, no secrets in view models, no unapproved post-v1 panels (skills/memory/MCP/plugins/cost/themes), text selection/copy works in timeline.
-3. **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check --all-features` → commit & push.
+3. **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny --all-features check` → commit & push.

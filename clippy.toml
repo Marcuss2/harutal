@@ -1,1 +1,8 @@
-# Keep lint configuration intentionally minimal until the first implementation lands.
+disallowed-macros = []
+disallowed-methods = []
+disallowed-names = []
+disallowed-types = []
+
+# In a test body a panic is the assertion.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

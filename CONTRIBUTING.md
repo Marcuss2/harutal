@@ -10,13 +10,12 @@ Harutal's v1 scope is fixed ([ADR 0017](docs/adr/0017-v1-bootstrap-scope.md)) an
 
 ## Development
 
-Requires the current stable Rust toolchain (workspace MSRV `1.100.1`; pinned eframe 0.38.1 and Monty 1.7.0 need at most 1.98).
+Managed via [`mise`](https://mise.jdx.dev) (`mise.toml`) with the latest stable Rust toolchain (workspace MSRV `1.100.1`; pinned eframe 0.38.1 and Monty 1.7.0 need at most 1.98). All dependency versions and lints are inherited from the root workspace `Cargo.toml`.
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo deny check
+mise install
+mise run hooks    # installs pre-commit and pre-push hooks from prek.toml
+mise run check    # runs mise-fmt, fmt, typos, clippy, test, doc, deny, machete
 ```
 
 The workspace's only direct dependencies for `harutal-llm` are `reqwest` and `serde_json` (own wire layer; ADR 0019). When adding a dependency, justify it and check its license against MITNC-1.0. Never add any crate/SDK that includes Anthropic API code or provider wire modules/extensions; Harutal owns its API-only wire layer.

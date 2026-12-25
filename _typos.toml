@@ -1,0 +1,10 @@
+[files]
+extend-exclude = [
+    "*.svg",
+    "experiments/",
+]
+
+[default.extend-words]
+# Valid spelling and acronyms (e.g. Terms of Use "ToU").
+unparseable = "unparseable"
+tou = "tou"

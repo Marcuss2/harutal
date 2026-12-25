@@ -90,4 +90,4 @@ All behavioral tests drive the **real** `SessionStore`, `SessionActor`, `MontyWo
 
 ### Wave 3 Adversarial Review & Exit Gate (Serial · Reviewer Subagent)
 - **M4-Reviewer (read-only):** Verify 100% of **A1–A9, B1–B5, C1–C6, D1–D5, E1–E5** are real behavioral tests against `events.jsonl` + strict mock server (zero projection shortcuts), audit Single Semantic Owner boundaries, and check [ADR 0024–0028](../adr/0028-compaction-spans-summary-recompaction-and-recovery.md).
-- **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check --all-features` → commit & push.
+- **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny --all-features check` → commit & push.

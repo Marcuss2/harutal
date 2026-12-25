@@ -12,7 +12,7 @@
 
 - **Tasks:**
   1. Add `monty` / `monty-pool` (`1.7.0`), `ignore` (BurntSushi `.gitignore` walker), `regex`, `globset`, `tokio` (`process`, `time`, `sync`), `nix` or `libc` (for Linux `setsid`/`setpgid` + `killpg` process-group termination) to workspace/crate `Cargo.toml`s.
-  2. Run `cargo deny check --all-features` immediately and confirm all transitive licenses are allowed.
+  2. Run `cargo deny --all-features check` immediately and confirm all transitive licenses are allowed.
   3. Write a tiny spike test in `harutal-runtime` proving:
      - Persistent worker variable survival across two Python snippets.
      - Async host-call suspend/resume (`await tools.demo(x=1)`).
@@ -78,4 +78,4 @@
 
 1. **M3-Integrator:** Wire `harutal-runtime` + `ToolPipeline` end-to-end: run a scripted Python program in the real Monty worker that reads files via `fs.glob`/`fs.read`, edits a Rust file via `fs.edit`, runs an approved `shell.exec`, tests `asyncio.gather`, verifies denied calls never execute, and verifies Stop leaves zero child processes.
 2. **M3-Reviewer (read-only):** Security & spec audit against [tools.md](../design/tools.md) and [security.md](../design/security.md) (profile-less bash, exact-call session grants, `.git`/credentials protection, dotfiles in `fs.glob`/`fs.grep`, `NOT_TEXT`, no ambient env leaks to Monty or bash).
-3. **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check --all-features` → commit & push.
+3. **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny --all-features check` → commit & push.

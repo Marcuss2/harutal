@@ -5,6 +5,8 @@ yanked = "warn"
 [licenses]
 version = 2
 confidence-threshold = 0.8
+# Keep the vetted permissive allow-list ready as workspace milestones add crates.
+unused-allowed-license = "allow"
 allow = [
   "MIT",
   "Apache-2.0",
@@ -18,8 +20,12 @@ allow = [
   "BSL-1.0",
   "PSF-2.0",
   "MPL-2.0",
-  "LicenseRef-MITNC-1.0",
+  "CDLA-Permissive-2.0",
 ]
+
+# Unpublished workspace crates use our repo-level MITNC-1.0 LICENSE file (`license-file = "LICENSE"`).
+[licenses.private]
+ignore = true
 
 [bans]
 multiple-versions = "warn"

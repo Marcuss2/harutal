@@ -85,14 +85,12 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness with text and us
 
 ## Development
 
-Requires the current stable Rust toolchain (workspace MSRV `1.100.1`; pinned eframe 0.38.1 and Monty 1.7.0 need at most 1.98).
+Tooling and tasks are managed with [`mise`](https://mise.jdx.dev) (`mise.toml`) using the latest stable Rust toolchain (workspace MSRV `1.100.1`; pinned eframe 0.38.1 and Monty 1.7.0 need at most 1.98). Workspace crate versions, shared dependency versions, and lints are centralized in the root [Cargo.toml](Cargo.toml).
 
 ```sh
-cargo check --workspace
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo deny check
+mise install
+mise run hooks    # install pre-commit and pre-push git hooks (prek.toml)
+mise run check    # mise-fmt, fmt, typos, clippy, test, doc, deny, machete
 ```
 
 See [AGENTS.md](AGENTS.md) for the rules that apply to coding agents and contributors.

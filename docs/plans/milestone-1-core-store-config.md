@@ -12,14 +12,14 @@
 **Why serial:** Locks workspace `Cargo.toml` dependencies, `deny.toml` compliance, and `harutal-core` module layout so all M1 subagents compile in parallel with zero lockfile conflicts.
 
 - **Tasks:**
-  1. Spike Linux `keyring` crate backend (prefer `sync-secret-service` + `crypto-rust` to avoid OpenSSL C build deps) and confirm `cargo deny check --all-features` passes for all M1 crates:
+  1. Spike Linux `keyring` crate backend (prefer `sync-secret-service` + `crypto-rust` to avoid OpenSSL C build deps) and confirm `cargo deny --all-features check` passes for all M1 crates:
      - `harutal-core`: `serde`, `serde_json`, `serde_with` (`DurationMilliSeconds`), `uuid` (`v7` + `serde`), `newtype-uuid` (`v7` + `serde`), `nutype` (`serde`), `derive_more` (`display`, `from`, `as_ref`), `jiff` (`serde`), `url` (`serde`), `sha2`, `const-hex`, `secrecy` (`0.10`), `thiserror`.
      - `harutal-store`: `harutal-core`, `serde`, `serde_json`, `fs2` (or `rustix`/`libc` flock), `tempfile` (dev/atomic writes), `jiff` (reuses `Sha256Digest` from `harutal-core`).
      - `harutal-config`: `harutal-core`, `serde`, `toml`, `toml_edit`, `keyring`, `thiserror` (reuses `secrecy::SecretString` and `Sha256Digest` from `harutal-core`).
-  2. Add shared deps to root `Cargo.toml` and crate `Cargo.toml`s; verify `cargo check --workspace` and `cargo deny check --all-features`.
+  2. Add shared deps to root `Cargo.toml` and crate `Cargo.toml`s; verify `cargo check --workspace` and `cargo deny --all-features check`.
   3. Create empty module files and `lib.rs` `pub mod` declarations in `harutal-core`, `harutal-store`, and `harutal-config` matching [v1-workspace-modules.puml](../design/diagrams/v1-workspace-modules.puml).
 
-**Done condition:** Empty module tree compiles cleanly and `cargo deny check --all-features` is green.
+**Done condition:** Empty module tree compiles cleanly and `cargo deny --all-features check` is green.
 
 ---
 
@@ -135,4 +135,4 @@ Once `harutal-core` compiles and passes tests, launch all 5 subagents concurrent
 
 1. **M1-Integrator:** Wire `lib.rs` exports in `harutal-store` and `harutal-config`, write cross-crate integration test (`config + AGENTS.md + store session log + image blobs + crash recovery + projection replay`), fix any warnings/lints.
 2. **M1-Reviewer (read-only):** Verify against [sessions.md](../design/sessions.md), [skills-and-config.md](../design/skills-and-config.md), [security.md](../design/security.md), and [ADR 0021/0027/0028](../adr/0028-compaction-spans-summary-recompaction-and-recovery.md): no secret leakage, no `chmod`-after-create race, no base64 in events, deterministic replay, strictly acyclic crate deps.
-3. **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check --all-features` → commit & push.
+3. **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny --all-features check` → commit & push.

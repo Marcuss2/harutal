@@ -66,10 +66,14 @@ Disjoint file paths prevent git merge conflicts, not semantic drift or double-im
 3. **Final Wave — Integration, Behavioral Matrix & Adversarial Review:** Wire exports, run full behavioral suites, run an independent read-only **Spec & Security Reviewer** subagent against the owning ADRs/specs/behavioral test matrix.
 4. **Milestone Exit Gate:**
    ```bash
-   cargo fmt --all --check
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
-   cargo deny check --all-features
+   mise run check
+   # Equivalent individual commands:
+   # cargo fmt --all --check
+   # cargo clippy --workspace --all-targets -- -D warnings
+   # cargo test --workspace
+   # RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+   # cargo deny --all-features check
+   # cargo machete crates
    ```
    Commit to `main` and push to `origin` per [AGENTS.md](../../AGENTS.md).
 

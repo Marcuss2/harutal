@@ -10,7 +10,7 @@
 
 **Test infrastructure arrives BEFORE adapters** so every Wave 1 subagent builds and verifies against strict wire validation immediately.
 
-1. **Dependencies & Scaffold:** Confirm `crates/harutal-llm/Cargo.toml` depends ONLY on `harutal-core`, `reqwest` (rustls, json, stream), `serde`, `serde_json`, `tokio`, `futures-core`/`tokio-stream`, `base64`, `url`, `thiserror`, `tracing` (plus lightweight loopback HTTP test server dev-dep). Zero third-party OpenAI/Anthropic SDKs, zero model catalogs. Scaffold `src/{sse.rs, wire_mapper.rs, chat.rs, responses.rs, retry.rs, discovery.rs, client.rs, error.rs}` and verify `cargo deny check --all-features`.
+1. **Dependencies & Scaffold:** Confirm `crates/harutal-llm/Cargo.toml` depends ONLY on `harutal-core`, `reqwest` (rustls, json, stream), `serde`, `serde_json`, `tokio`, `futures-core`/`tokio-stream`, `base64`, `url`, `thiserror`, `tracing` (plus lightweight loopback HTTP test server dev-dep). Zero third-party OpenAI/Anthropic SDKs, zero model catalogs. Scaffold `src/{sse.rs, wire_mapper.rs, chat.rs, responses.rs, retry.rs, discovery.rs, client.rs, error.rs}` and verify `cargo deny --all-features check`.
 2. **Strict Loopback Mock OpenAI Server & Seed Fixtures (`harutal-llm::test_support` feature-gated for M4/M6 reuse + `tests/fixtures/`):**
    - Implement `/v1/chat/completions`, `/v1/responses` (streaming & non-streaming), and `/v1/models`.
    - Record every captured request path/headers/body and support scripted responses (text, reasoning, `run_code`, multiple `run_code` calls, chunked SSE, incomplete/failed streams, 429 with `Retry-After`, 5xx, `context_overflow`, expired `previous_response_id`).
@@ -77,4 +77,4 @@
      5. Cancellation / mid-stream abort and `context_overflow` / invalid-request error shapes.
    - When run by the maintainer/orchestrator with credentials, sanitize captured raw SSE streams (strip secrets/headers) and commit them under `crates/harutal-llm/tests/fixtures/` as permanent offline regression fixtures, adjusting `chat.rs`/`responses.rs` immediately for any real-provider quirk discovered!
 2. **M2-Reviewer (read-only):** Verify boundary hygiene, zero Anthropic/catalog/third-party SDK code, strict protocol/mode non-fallback, and full [llm.md](../design/llm.md#L106-L116) coverage.
-3. **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check --all-features` → commit & push.
+3. **Exit gate:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny --all-features check` → commit & push.

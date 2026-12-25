@@ -1,9 +1,10 @@
-# Git hooks (`just doctor` installs them). Every hook is a `just` recipe, so a hook and the
-# pipeline run the same command. Format and spelling on commit, the rest on push.
+# Git hooks (`mise run hooks` installs them). Every hook invokes a `mise` task so
+# local hooks and CI run the exact same commands. Fast checks on commit, slow ones on push.
 fail_fast = true
 default_install_hook_types = ["pre-commit", "pre-push"]
-# A vendored skill is upstream's text, kept byte for byte: no hook rewrites it.
-exclude = '^skills/rust-skills/'
+# Archived experiments (vendored fonts, raw bench captures) and generated PlantUML
+# SVGs are not rewritten by text hooks.
+exclude = '^experiments/|\.svg$'
 
 [[repos]]
 repo = "builtin"
@@ -12,20 +13,20 @@ hooks = [
   { id = "mixed-line-ending" },
   { id = "check-yaml" },
   { id = "check-toml" },
-  { id = "end-of-file-fixer" }
+  { id = "end-of-file-fixer" },
 ]
 
 [[repos]]
 repo = "local"
 hooks = [
-  { id = "just-fmt", name = "just --fmt --check", entry = "just --fmt --check --unstable", language = "system", files = '(^|/)justfile$', pass_filenames = false },
-  { id = "fmt", name = "cargo fmt", entry = "just test fmt", language = "system", types = ["rust"], pass_filenames = false },
-  { id = "typos", name = "typos", entry = "just test typos", language = "system", pass_filenames = false },
+  { id = "mise-fmt", name = "mise fmt --check", entry = "mise run mise-fmt", language = "system", files = '(^|/)mise\.toml$', pass_filenames = false },
+  { id = "fmt", name = "cargo fmt", entry = "mise run fmt", language = "system", types = ["rust"], pass_filenames = false },
+  { id = "typos", name = "typos", entry = "mise run typos", language = "system", pass_filenames = false },
 
   # pre-push: slower checks
-  { id = "clippy", name = "clippy", entry = "just test clippy", language = "system", types = ["rust"], pass_filenames = false, stages = ["pre-push"] },
-  { id = "test", name = "tests", entry = "just test --quick", language = "system", types = ["rust"], pass_filenames = false, stages = ["pre-push"] },
-  { id = "doc", name = "rustdoc", entry = "just test doc", language = "system", pass_filenames = false, stages = ["pre-push"] },
-  { id = "deny", name = "cargo deny", entry = "just test deny", language = "system", pass_filenames = false, stages = ["pre-push"] },
-  { id = "machete", name = "cargo machete", entry = "just test machete", language = "system", pass_filenames = false, stages = ["pre-push"] }
+  { id = "clippy", name = "clippy", entry = "mise run clippy", language = "system", types = ["rust"], pass_filenames = false, stages = ["pre-push"] },
+  { id = "test", name = "tests", entry = "mise run test", language = "system", types = ["rust"], pass_filenames = false, stages = ["pre-push"] },
+  { id = "doc", name = "rustdoc", entry = "mise run doc", language = "system", types = ["rust"], pass_filenames = false, stages = ["pre-push"] },
+  { id = "deny", name = "cargo deny", entry = "mise run deny", language = "system", pass_filenames = false, stages = ["pre-push"] },
+  { id = "machete", name = "cargo machete", entry = "mise run machete", language = "system", types = ["rust"], pass_filenames = false, stages = ["pre-push"] },
 ]
