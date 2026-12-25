@@ -69,12 +69,12 @@ safety_margin_tokens = 2048         # B in E = max(0, W - O - B)
 max_summary_chars = 128000          # exact Unicode character cap for summaries
 
 [limits]
-program_timeout_ms = 120000
+program_timeout_ms = 300000
 max_timeout_ms = 600000
 max_output_bytes = 67108864         # program logs + result
 max_memory_mb = 512
 max_tool_calls = 2048
-shell_timeout_ms = 120000
+shell_timeout_ms = 300000
 max_shell_output_bytes = 1048576
 max_image_bytes = 10485760              # per user image (PNG/JPEG/WebP)
 max_images_per_message = 8
