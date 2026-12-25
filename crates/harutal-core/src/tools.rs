@@ -1,0 +1,967 @@
+//! Typed code-mode and built-in host tool contracts.
+//!
+//! The model's only top-level tool is `run_code`. Inside a Python program, host tools are
+//! called with keyword arguments matching the typed schema IR defined here. All ten v1
+//! built-ins have typed argument and result structs so invalid payloads cannot leak through
+//! untyped JSON.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_with::{DurationMilliSeconds, serde_as};
+
+use crate::compaction::{ContextStats, ImageDropCutoff};
+use crate::content::ProgramValue;
+use crate::ids::{BlockId, BlockRange, CallId, SessionId, Sha256Digest, ToolName};
+
+/// Typed, Python-friendly schema IR for one tool descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ValueType {
+    /// A Python `str`.
+    Str,
+    /// A Python `int`.
+    Int,
+    /// A Python `float`.
+    Float,
+    /// A Python `bool`.
+    Bool,
+    /// Any Python value.
+    Any,
+    /// A string literal restricted to the listed values.
+    Literal(Vec<String>),
+    /// A homogeneous Python `list`.
+    List(Box<Self>),
+    /// A Python `dict` with string keys and homogeneous values.
+    Dict(Box<Self>),
+    /// A named `TypedDict` object with ordered fields.
+    Object {
+        /// The `TypedDict` type name.
+        name: String,
+        /// Ordered object fields.
+        fields: Vec<FieldSpec>,
+    },
+    /// A union of possible value types.
+    Union(Vec<Self>),
+}
+
+/// One field of an object value type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldSpec {
+    /// Field name as a Python identifier.
+    pub name: String,
+    /// Field value type.
+    pub ty: ValueType,
+    /// Whether the field is required.
+    pub required: bool,
+    /// Human-readable documentation shown to the model.
+    pub description: String,
+}
+
+/// One keyword-only parameter of a host tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamSpec {
+    /// Parameter name as a Python identifier.
+    pub name: String,
+    /// Parameter value type.
+    pub ty: ValueType,
+    /// Whether the parameter is required.
+    pub required: bool,
+    /// Human-readable documentation shown to the model.
+    pub description: String,
+}
+
+/// Advisory annotations for a host tool. They never replace policy checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ToolAnnotations {
+    /// Whether the tool only reads state.
+    pub read_only: bool,
+    /// Whether the tool can destructively modify state.
+    pub destructive: bool,
+    /// Whether repeating the same call is idempotent.
+    pub idempotent: bool,
+    /// Whether the tool can reach outside the local workspace.
+    pub open_world: bool,
+}
+
+/// Descriptor for one host tool exposed through the generated Python SDK.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDescriptor {
+    /// Canonical dotted tool name, for example `fs.read`.
+    pub name: ToolName,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Description shown to the model as documentation only.
+    pub description: String,
+    /// Keyword-only parameters.
+    pub params: Vec<ParamSpec>,
+    /// Typed result type.
+    pub returns: ValueType,
+    /// Advisory annotations.
+    pub annotations: ToolAnnotations,
+    /// Descriptor version string.
+    pub version: String,
+}
+
+/// Arguments for the model-visible `run_code` tool.
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCodeArgs {
+    /// Python source code to execute.
+    pub code: String,
+    /// Optional program timeout serialized as `timeout_ms`.
+    #[serde_as(as = "Option<DurationMilliSeconds<u64>>")]
+    #[serde(
+        default,
+        rename = "timeout_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout: Option<Duration>,
+}
+
+/// One outer `run_code` call in projected history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OuterRunCodeCall {
+    /// Provider call id.
+    pub call_id: CallId,
+    /// Validated arguments.
+    pub args: RunCodeArgs,
+}
+
+/// Arguments for `fs.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsReadArgs {
+    /// Workspace-relative or absolute path to read.
+    pub path: String,
+    /// Optional 1-based starting line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Optional maximum number of lines (default 2000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// Arguments for `fs.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListArgs {
+    /// Optional directory path (default `.`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// Arguments for `fs.glob`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGlobArgs {
+    /// Glob pattern to match.
+    pub pattern: String,
+    /// Optional base directory path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Whether to include `.gitignore`d paths (still pruning `.git/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_ignored: Option<bool>,
+}
+
+/// Arguments for `fs.grep`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGrepArgs {
+    /// Rust regular expression to search for.
+    pub pattern: String,
+    /// Optional file or directory path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Optional glob filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+    /// Optional match cap (default 200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    /// Whether to include `.gitignore`d paths (still pruning `.git/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_ignored: Option<bool>,
+}
+
+/// Arguments for `fs.write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWriteArgs {
+    /// Workspace-relative or absolute path to write.
+    pub path: String,
+    /// Full file content.
+    pub content: String,
+    /// Optional optimistic-lock digest of the expected current file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<Sha256Digest>,
+}
+
+/// One hunk of an atomic multi-hunk `fs.edit` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEditHunk {
+    /// Exact text to replace.
+    pub old_string: String,
+    /// Replacement text.
+    pub new_string: String,
+    /// Whether to replace every occurrence of `old_string`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_all: Option<bool>,
+}
+
+/// Arguments for `fs.edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEditArgs {
+    /// Workspace-relative or absolute path to edit.
+    pub path: String,
+    /// Single-edit exact text to replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_string: Option<String>,
+    /// Single-edit replacement text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_string: Option<String>,
+    /// Whether the single edit replaces every occurrence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_all: Option<bool>,
+    /// Optional atomic multi-hunk edit batch (mutually exclusive with single edit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<FsEditHunk>>,
+    /// Optional optimistic-lock digest of the expected current file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<Sha256Digest>,
+}
+
+/// Arguments for `shell.exec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellExecArgs {
+    /// Exact command string passed to `bash -c`.
+    pub command: String,
+    /// Optional working directory (defaults to the workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional timeout in milliseconds (default 300000, max 600000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Arguments for `context.stats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextStatsArgs {
+    /// Optional inclusive block range for per-block and per-summary detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<BlockRange>,
+}
+
+/// One inclusive range of a `context.compact` call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCompactRange {
+    /// Inclusive start block id.
+    pub from: BlockId,
+    /// Inclusive end block id.
+    pub to: BlockId,
+    /// Whether to drop outer tool results in the selected blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_tool_results: Option<bool>,
+    /// Whether to replace the selected span with a summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_block: Option<bool>,
+    /// Inline summary text required when `remove_block` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Arguments for `context.compact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCompactArgs {
+    /// Optional inclusive block ranges with actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranges: Option<Vec<ContextCompactRange>>,
+    /// Optional image cutoff: a completed block id or `active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_images_before: Option<ImageDropCutoff>,
+}
+
+/// Arguments for `context.recall`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextRecallArgs {
+    /// Completed block id to recall.
+    pub block_id: BlockId,
+    /// Optional Unicode-character offset (default 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Optional Unicode-character limit (default 8000, max 16000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// Result of `fs.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsReadOutput {
+    /// Raw clean UTF-8 text without injected line prefixes.
+    pub content: String,
+    /// 1-based line number of the first returned line.
+    pub start_line: u64,
+    /// 1-based line number of the last returned line.
+    pub end_line: u64,
+    /// Total line count of the file.
+    pub total_lines: u64,
+    /// Whether the read was truncated by the 1 MiB cap.
+    pub truncated: bool,
+    /// SHA-256 digest of the full file.
+    pub sha256: Sha256Digest,
+}
+
+/// Kind of a directory entry returned by `fs.list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsEntryKind {
+    /// Regular file.
+    File,
+    /// Directory.
+    Dir,
+    /// Symbolic link.
+    Symlink,
+}
+
+/// One directory entry returned by `fs.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListEntry {
+    /// Entry name relative to the listed directory.
+    pub name: String,
+    /// Entry kind.
+    pub kind: FsEntryKind,
+    /// File size in bytes, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+/// Result of `fs.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListOutput {
+    /// Entries sorted by name.
+    pub entries: Vec<FsListEntry>,
+}
+
+/// Result of `fs.glob`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGlobOutput {
+    /// Workspace-relative paths in deterministic order.
+    pub paths: Vec<String>,
+    /// Whether the path cap truncated the result.
+    pub truncated: bool,
+}
+
+/// One grep match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGrepMatch {
+    /// Workspace-relative file path.
+    pub path: String,
+    /// 1-based line number.
+    pub line: u64,
+    /// Matching line text.
+    pub text: String,
+}
+
+/// Result of `fs.grep`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsGrepOutput {
+    /// Matches in deterministic order.
+    pub matches: Vec<FsGrepMatch>,
+    /// Whether the match cap truncated the result.
+    pub truncated: bool,
+}
+
+/// Result of `fs.write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWriteOutput {
+    /// Number of bytes written.
+    pub bytes: u64,
+    /// Number of lines written.
+    pub lines: u64,
+    /// Whether the file was newly created.
+    pub created: bool,
+    /// Optional unified diff against the previous content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// SHA-256 digest of the written content.
+    pub sha256: Sha256Digest,
+}
+
+/// Result of `fs.edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEditOutput {
+    /// Number of replacements applied.
+    pub replacements: u64,
+    /// Unified diff of the applied edits.
+    pub diff: String,
+    /// 1-based line number of the first changed line, when any change occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_changed_line: Option<u64>,
+    /// SHA-256 digest of the edited content.
+    pub sha256: Sha256Digest,
+}
+
+/// Result of `shell.exec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellExecOutput {
+    /// Exit code, or `None` when the process was terminated by a signal or timeout.
+    pub exit_code: Option<i32>,
+    /// Captured standard output after cleanup and bounding.
+    pub stdout: String,
+    /// Captured standard error after cleanup and bounding.
+    pub stderr: String,
+    /// Whether the command timed out.
+    pub timed_out: bool,
+}
+
+/// Result of `context.recall`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextRecallOutput {
+    /// Recalled block id.
+    pub block_id: BlockId,
+    /// Paged original model-visible text.
+    pub text: String,
+    /// Unicode-character offset of the returned page.
+    pub offset: u64,
+    /// Total Unicode character count of the reconstructed block.
+    pub total_chars: u64,
+    /// Whether more text remains beyond this page.
+    pub truncated: bool,
+}
+
+/// Typed nested SDK tool call for all ten v1 built-in tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tool", content = "args", rename_all = "snake_case")]
+pub enum HostToolCall {
+    /// `fs.read`
+    #[serde(rename = "fs.read")]
+    FsRead(FsReadArgs),
+    /// `fs.list`
+    #[serde(rename = "fs.list")]
+    FsList(FsListArgs),
+    /// `fs.glob`
+    #[serde(rename = "fs.glob")]
+    FsGlob(FsGlobArgs),
+    /// `fs.grep`
+    #[serde(rename = "fs.grep")]
+    FsGrep(FsGrepArgs),
+    /// `fs.write`
+    #[serde(rename = "fs.write")]
+    FsWrite(FsWriteArgs),
+    /// `fs.edit`
+    #[serde(rename = "fs.edit")]
+    FsEdit(FsEditArgs),
+    /// `shell.exec`
+    #[serde(rename = "shell.exec")]
+    ShellExec(ShellExecArgs),
+    /// `context.stats`
+    #[serde(rename = "context.stats")]
+    ContextStats(ContextStatsArgs),
+    /// `context.compact`
+    #[serde(rename = "context.compact")]
+    ContextCompact(ContextCompactArgs),
+    /// `context.recall`
+    #[serde(rename = "context.recall")]
+    ContextRecall(ContextRecallArgs),
+}
+
+impl HostToolCall {
+    /// Returns the canonical dotted tool name.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a canonical literal tool name were empty, which cannot happen.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "canonical tool names are non-empty literals"
+    )]
+    #[must_use]
+    pub fn tool_name(&self) -> ToolName {
+        let name = match self {
+            Self::FsRead(_) => "fs.read",
+            Self::FsList(_) => "fs.list",
+            Self::FsGlob(_) => "fs.glob",
+            Self::FsGrep(_) => "fs.grep",
+            Self::FsWrite(_) => "fs.write",
+            Self::FsEdit(_) => "fs.edit",
+            Self::ShellExec(_) => "shell.exec",
+            Self::ContextStats(_) => "context.stats",
+            Self::ContextCompact(_) => "context.compact",
+            Self::ContextRecall(_) => "context.recall",
+        };
+        ToolName::try_new(name).unwrap()
+    }
+}
+
+/// Typed result of a nested SDK host tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tool", content = "result", rename_all = "snake_case")]
+pub enum HostToolOutput {
+    /// `fs.read` result.
+    #[serde(rename = "fs.read")]
+    FsRead(FsReadOutput),
+    /// `fs.list` result.
+    #[serde(rename = "fs.list")]
+    FsList(FsListOutput),
+    /// `fs.glob` result.
+    #[serde(rename = "fs.glob")]
+    FsGlob(FsGlobOutput),
+    /// `fs.grep` result.
+    #[serde(rename = "fs.grep")]
+    FsGrep(FsGrepOutput),
+    /// `fs.write` result.
+    #[serde(rename = "fs.write")]
+    FsWrite(FsWriteOutput),
+    /// `fs.edit` result.
+    #[serde(rename = "fs.edit")]
+    FsEdit(FsEditOutput),
+    /// `shell.exec` result.
+    #[serde(rename = "shell.exec")]
+    ShellExec(ShellExecOutput),
+    /// `context.stats` result.
+    #[serde(rename = "context.stats")]
+    ContextStats(ContextStats),
+    /// `context.compact` result (updated aggregate statistics).
+    #[serde(rename = "context.compact")]
+    ContextCompact(ContextStats),
+    /// `context.recall` result.
+    #[serde(rename = "context.recall")]
+    ContextRecall(ContextRecallOutput),
+}
+
+/// Limits applied to one Python program run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLimits {
+    /// Maximum combined program logs and result bytes (default 64 MiB).
+    pub max_output_bytes: u64,
+    /// Maximum worker memory in mebibytes (default 512).
+    pub max_memory_mb: u64,
+    /// Maximum host tool calls per program, including failures and denials (default 2048).
+    pub max_tool_calls: u32,
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            max_output_bytes: 67_108_864,
+            max_memory_mb: 512,
+            max_tool_calls: 2_048,
+        }
+    }
+}
+
+/// Specification for running one Python program in the persistent worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSpec {
+    /// Python program source.
+    pub program: String,
+    /// Working directory for the program.
+    pub cwd: PathBuf,
+    /// Program timeout including nested tool waits (approval waits pause the clock).
+    pub timeout: Duration,
+    /// Output, memory, and tool-call limits.
+    pub limits: RunLimits,
+    /// Session that owns the persistent Monty worker.
+    pub state_owner: SessionId,
+}
+
+/// Why a Python program failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunFailureKind {
+    /// Python exception raised by the program.
+    Exception,
+    /// Program exceeded its timeout.
+    Timeout,
+    /// Program was aborted by Stop.
+    Abort,
+    /// Worker process exited unexpectedly.
+    WorkerExit,
+    /// Program returned an invalid value.
+    InvalidOutput,
+    /// Program exceeded its output limit.
+    OutputLimit,
+    /// Runtime protocol failure.
+    Protocol,
+}
+
+/// Final outcome of running one Python program.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunOutcome {
+    /// Program completed successfully; `None` is Python `None`.
+    Success {
+        /// Program return value converted to a deterministic value.
+        value: Option<ProgramValue>,
+        /// Captured program logs.
+        logs: String,
+    },
+    /// Program failed.
+    Failure {
+        /// Failure category.
+        kind: RunFailureKind,
+        /// Human-readable failure message.
+        message: String,
+        /// Captured program logs.
+        logs: String,
+    },
+}
+
+/// The model-visible `run_code` tool name.
+pub const RUN_CODE_TOOL_NAME: &str = "run_code";
+
+/// Maximum program timeout in milliseconds (600,000 ms).
+pub const MAX_PROGRAM_TIMEOUT_MS: u64 = 600_000;
+
+/// Default program timeout in milliseconds (300,000 ms).
+pub const DEFAULT_PROGRAM_TIMEOUT_MS: u64 = 300_000;
+
+/// Maximum shell command timeout in milliseconds (600,000 ms).
+pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
+
+/// Default shell command timeout in milliseconds (300,000 ms).
+pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 300_000;
+
+/// Maximum shell output bytes (1 MiB).
+pub const MAX_SHELL_OUTPUT_BYTES: u64 = 1_048_576;
+
+/// Maximum model-visible tool result bytes (64 KiB).
+pub const MAX_MODEL_TOOL_RESULT_BYTES: u64 = 65_536;
+
+/// Maximum logged tool result bytes (1 MiB).
+pub const MAX_LOG_TOOL_RESULT_BYTES: u64 = 1_048_576;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(hex: &str) -> Sha256Digest {
+        serde_json::from_value(serde_json::Value::String(hex.to_owned())).unwrap()
+    }
+
+    #[test]
+    fn run_code_args_serialize_timeout_ms() {
+        let args = RunCodeArgs {
+            code: "print(1)".to_owned(),
+            timeout: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&args).unwrap(),
+            serde_json::json!({ "code": "print(1)" })
+        );
+        let parsed: RunCodeArgs =
+            serde_json::from_value(serde_json::json!({ "code": "x" })).unwrap();
+        assert_eq!(
+            parsed,
+            RunCodeArgs {
+                code: "x".to_owned(),
+                timeout: None
+            }
+        );
+
+        let timed = RunCodeArgs {
+            code: "pass".to_owned(),
+            timeout: Some(Duration::from_millis(1_500)),
+        };
+        let value = serde_json::to_value(&timed).unwrap();
+        assert_eq!(value["timeout_ms"], 1_500);
+        let parsed: RunCodeArgs = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, timed);
+    }
+
+    #[test]
+    fn all_ten_host_tool_calls_round_trip_with_dotted_names() {
+        let calls = vec![
+            (
+                HostToolCall::FsRead(FsReadArgs {
+                    path: "src/lib.rs".to_owned(),
+                    offset: Some(1),
+                    limit: Some(200),
+                }),
+                "fs.read",
+            ),
+            (HostToolCall::FsList(FsListArgs { path: None }), "fs.list"),
+            (
+                HostToolCall::FsGlob(FsGlobArgs {
+                    pattern: "**/*.rs".to_owned(),
+                    path: Some("src".to_owned()),
+                    include_ignored: Some(false),
+                }),
+                "fs.glob",
+            ),
+            (
+                HostToolCall::FsGrep(FsGrepArgs {
+                    pattern: "fn ".to_owned(),
+                    path: None,
+                    glob: Some("*.rs".to_owned()),
+                    limit: Some(200),
+                    include_ignored: None,
+                }),
+                "fs.grep",
+            ),
+            (
+                HostToolCall::FsWrite(FsWriteArgs {
+                    path: "a.txt".to_owned(),
+                    content: "hello".to_owned(),
+                    expected_sha256: None,
+                }),
+                "fs.write",
+            ),
+            (
+                HostToolCall::FsEdit(FsEditArgs {
+                    path: "a.txt".to_owned(),
+                    old_string: Some("hello".to_owned()),
+                    new_string: Some("world".to_owned()),
+                    replace_all: Some(true),
+                    edits: None,
+                    expected_sha256: None,
+                }),
+                "fs.edit",
+            ),
+            (
+                HostToolCall::ShellExec(ShellExecArgs {
+                    command: "ls".to_owned(),
+                    cwd: None,
+                    timeout_ms: Some(1_000),
+                }),
+                "shell.exec",
+            ),
+            (
+                HostToolCall::ContextStats(ContextStatsArgs { range: None }),
+                "context.stats",
+            ),
+            (
+                HostToolCall::ContextCompact(ContextCompactArgs {
+                    ranges: Some(vec![ContextCompactRange {
+                        from: BlockId(0),
+                        to: BlockId(3),
+                        drop_tool_results: Some(true),
+                        remove_block: Some(true),
+                        summary: Some("summary".to_owned()),
+                    }]),
+                    drop_images_before: Some(ImageDropCutoff::BeforeActive),
+                }),
+                "context.compact",
+            ),
+            (
+                HostToolCall::ContextRecall(ContextRecallArgs {
+                    block_id: BlockId(14),
+                    offset: Some(0),
+                    limit: Some(8_000),
+                }),
+                "context.recall",
+            ),
+        ];
+
+        for (call, name) in calls {
+            assert_eq!(call.tool_name(), ToolName::try_new(name).unwrap());
+            let value = serde_json::to_value(&call).unwrap();
+            assert_eq!(value["tool"], name);
+            assert!(value.get("args").is_some());
+            let parsed: HostToolCall = serde_json::from_value(value).unwrap();
+            assert_eq!(parsed, call);
+        }
+    }
+
+    #[test]
+    fn context_compact_serializes_string_cutoff() {
+        let call = HostToolCall::ContextCompact(ContextCompactArgs {
+            ranges: None,
+            drop_images_before: Some(ImageDropCutoff::BeforeBlock(BlockId(5))),
+        });
+        let value = serde_json::to_value(&call).unwrap();
+        assert_eq!(value["tool"], "context.compact");
+        assert_eq!(value["args"]["drop_images_before"], "b5");
+        let parsed: HostToolCall = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, call);
+    }
+
+    #[test]
+    fn host_tool_outputs_round_trip_with_dotted_names() {
+        let sha = digest(&"a".repeat(64));
+        let outputs = vec![
+            (
+                HostToolOutput::FsRead(FsReadOutput {
+                    content: "fn main() {}".to_owned(),
+                    start_line: 1,
+                    end_line: 1,
+                    total_lines: 1,
+                    truncated: false,
+                    sha256: sha,
+                }),
+                "fs.read",
+            ),
+            (
+                HostToolOutput::FsList(FsListOutput {
+                    entries: vec![FsListEntry {
+                        name: "src".to_owned(),
+                        kind: FsEntryKind::Dir,
+                        size: None,
+                    }],
+                }),
+                "fs.list",
+            ),
+            (
+                HostToolOutput::FsGlob(FsGlobOutput {
+                    paths: vec!["src/lib.rs".to_owned()],
+                    truncated: false,
+                }),
+                "fs.glob",
+            ),
+            (
+                HostToolOutput::FsGrep(FsGrepOutput {
+                    matches: vec![FsGrepMatch {
+                        path: "src/lib.rs".to_owned(),
+                        line: 3,
+                        text: "fn main() {}".to_owned(),
+                    }],
+                    truncated: false,
+                }),
+                "fs.grep",
+            ),
+            (
+                HostToolOutput::FsWrite(FsWriteOutput {
+                    bytes: 5,
+                    lines: 1,
+                    created: true,
+                    diff: None,
+                    sha256: sha,
+                }),
+                "fs.write",
+            ),
+            (
+                HostToolOutput::FsEdit(FsEditOutput {
+                    replacements: 1,
+                    diff: "-a\n+b\n".to_owned(),
+                    first_changed_line: Some(1),
+                    sha256: sha,
+                }),
+                "fs.edit",
+            ),
+            (
+                HostToolOutput::ShellExec(ShellExecOutput {
+                    exit_code: Some(0),
+                    stdout: "ok\n".to_owned(),
+                    stderr: String::new(),
+                    timed_out: false,
+                }),
+                "shell.exec",
+            ),
+            (
+                HostToolOutput::ContextRecall(ContextRecallOutput {
+                    block_id: BlockId(14),
+                    text: "recalled".to_owned(),
+                    offset: 0,
+                    total_chars: 8,
+                    truncated: false,
+                }),
+                "context.recall",
+            ),
+        ];
+
+        for (output, name) in outputs {
+            let value = serde_json::to_value(&output).unwrap();
+            assert_eq!(value["tool"], name);
+            assert!(value.get("result").is_some());
+            let parsed: HostToolOutput = serde_json::from_value(value).unwrap();
+            assert_eq!(parsed, output);
+        }
+    }
+
+    #[test]
+    fn value_type_and_descriptor_round_trip() {
+        let descriptor = ToolDescriptor {
+            name: ToolName::try_new("fs.read").unwrap(),
+            display_name: "Read file".to_owned(),
+            description: "Read a UTF-8 text file.".to_owned(),
+            params: vec![
+                ParamSpec {
+                    name: "path".to_owned(),
+                    ty: ValueType::Str,
+                    required: true,
+                    description: "Path to read.".to_owned(),
+                },
+                ParamSpec {
+                    name: "offset".to_owned(),
+                    ty: ValueType::Union(vec![
+                        ValueType::Int,
+                        ValueType::Literal(vec!["none".to_owned()]),
+                    ]),
+                    required: false,
+                    description: "Start line.".to_owned(),
+                },
+            ],
+            returns: ValueType::Object {
+                name: "FsReadResult".to_owned(),
+                fields: vec![FieldSpec {
+                    name: "content".to_owned(),
+                    ty: ValueType::Str,
+                    required: true,
+                    description: "Raw file content.".to_owned(),
+                }],
+            },
+            annotations: ToolAnnotations {
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            version: "1".to_owned(),
+        };
+        let json = serde_json::to_string(&descriptor).unwrap();
+        let parsed: ToolDescriptor = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, descriptor);
+
+        let value = serde_json::to_value(ValueType::List(Box::new(ValueType::Dict(Box::new(
+            ValueType::Any,
+        )))))
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "kind": "list",
+                "value": { "kind": "dict", "value": { "kind": "any" } }
+            })
+        );
+    }
+
+    #[test]
+    fn run_limits_defaults_match_contract() {
+        let limits = RunLimits::default();
+        assert_eq!(limits.max_output_bytes, 67_108_864);
+        assert_eq!(limits.max_memory_mb, 512);
+        assert_eq!(limits.max_tool_calls, 2_048);
+        assert_eq!(DEFAULT_PROGRAM_TIMEOUT_MS, 300_000);
+        assert_eq!(MAX_PROGRAM_TIMEOUT_MS, 600_000);
+        assert_eq!(MAX_MODEL_TOOL_RESULT_BYTES, 65_536);
+        assert_eq!(MAX_SHELL_OUTPUT_BYTES, 1_048_576);
+    }
+
+    #[test]
+    fn context_stats_outputs_round_trip() {
+        use std::num::NonZeroU64;
+
+        use crate::compaction::{CompactionPolicy, ImageAggregate};
+
+        let policy = CompactionPolicy::default();
+        let stats = ContextStats {
+            last_input_tokens: None,
+            context_window: NonZeroU64::new(1_000_000).unwrap(),
+            output_limit_tokens: NonZeroU64::new(128_000).unwrap(),
+            effective_input_tokens: 869_952,
+            reminder_ratio: policy.thresholds.reminder,
+            hard_push_ratio: policy.thresholds.hard_push,
+            enforce_ratio: policy.thresholds.enforce,
+            complete_ratio: policy.thresholds.complete,
+            images: ImageAggregate::default(),
+            compactable: Default::default(),
+            summaries: Default::default(),
+            range: None,
+        };
+        for (output, expected) in [
+            (HostToolOutput::ContextStats(stats.clone()), "context.stats"),
+            (HostToolOutput::ContextCompact(stats), "context.compact"),
+        ] {
+            let value = serde_json::to_value(&output).unwrap();
+            assert_eq!(value["tool"], expected);
+            let parsed: HostToolOutput = serde_json::from_value(value).unwrap();
+            assert_eq!(parsed, output);
+        }
+    }
+}

@@ -21,6 +21,7 @@ allow = [
   "PSF-2.0",
   "MPL-2.0",
   "CDLA-Permissive-2.0",
+  "Unlicense",
 ]
 
 # Unpublished workspace crates use our repo-level MITNC-1.0 LICENSE file (`license-file = "LICENSE"`).

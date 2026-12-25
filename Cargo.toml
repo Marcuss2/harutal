@@ -22,8 +22,29 @@ rust-version = "1.100.1"
 [workspace.dependencies]
 # Shared dependencies (internal and external) are added here as crates consume them.
 # Keep this table small and intentional; crate Cargo.toml files always inherit versions from here.
+harutal-core = { version = "0.0.0", path = "crates/harutal-core" }
+harutal-config = { version = "0.0.0", path = "crates/harutal-config" }
+
+const-hex = "1.20.0"
+derive_more = { version = "2.1.1", features = ["std", "display", "from", "as_ref"] }
+fs2 = "0.4.3"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
+keyring = { version = "3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+newtype-uuid = { version = "1.4.0", features = ["v7", "serde"] }
+nutype = { version = "0.8.1", features = ["serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
-serde_json = "1"
+rustix = { version = "1.1.7", default-features = false, features = ["fs"] }
+secrecy = "0.10.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_with = { version = "3.25.0", features = ["std", "macros"] }
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+thiserror = "2.0.24"
+toml = "=1.2.3"
+toml_edit = "=0.25.22"
+url = { version = "2.5.9", features = ["serde"] }
+uuid = { version = "1.30.0", features = ["v7", "serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

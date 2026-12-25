@@ -8,3 +8,5 @@ extend-exclude = [
 # Valid spelling and acronyms (e.g. Terms of Use "ToU").
 unparseable = "unparseable"
 tou = "tou"
+# Linux/rustix write-only open flag; this is an external API identifier.
+WRONLY = "WRONLY"
