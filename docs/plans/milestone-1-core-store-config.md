@@ -43,8 +43,9 @@ All three subagents write disjoint modules inside `crates/harutal-core/src/`.
 ### Subagent M1-W1B: Full v1 Session Event Schema
 - **Write scope:** `crates/harutal-core/src/events.rs`
 - **Implement:**
-  - `SessionHeader` (`kind: "header"`, `format: 1`, `session_id`, `created_at`, `workspace`, `app_version`).
-  - `EventEnvelope` (`kind: "event"`, `seq`, `ts` UTC RFC3339 ms, `type`, `data`).
+  - `LogRecord` (`#[serde(tag = "kind", rename_all = "snake_case")]`: `Header(SessionHeader)` for line 1 | `Event(EventEnvelope)` for lines 2..N), eliminating raw string `kind` fields on the structs themselves.
+  - `SessionHeader` (`format: 1`, `session_id`, `created_at`, `workspace`, `app_version`).
+  - `EventEnvelope` (`seq`, `ts` UTC RFC3339 ms, `type`, `data`).
   - Every v1 `SessionEvent` variant matching [sessions.md](../design/sessions.md#L55-L115) and [core-types-and-events.puml](../design/diagrams/core-types-and-events.puml) with impossible states eliminated by enums:
     - `SystemMessage { text, sha256 }`, `InstructionsSnapshot { sha256, files, text }`, `TurnStart`, `TurnEnd(TurnEndReason)`, `UserMessage { turn_id, content: Vec<UserContentPart> }`, `AssistantMessage { turn_id, step_id, content: Vec<AssistantPart>, provider_items, finish_reason }`
     - `RequestHeader { ..., origin: OriginIdentity, protocol: RequestProtocol, ... }`, `RequestAttempt`, `RequestRetry`, `RequestFailed`, `Usage`, `ResponseChain`, `ResponseChainReset(ChainResetReason)`

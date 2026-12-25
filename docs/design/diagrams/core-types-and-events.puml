@@ -111,8 +111,12 @@ package "Narrow Content Parts, Program Values & Provider Items (harutal_core::co
 }
 
 package "Append-Only Event Log (harutal_core::events)" #F0FFF4 {
+  enum LogRecord <<#[serde(tag = "kind")]>> {
+    Header(SessionHeader)   // line 1: {"kind":"header",...}
+    Event(EventEnvelope)    // lines 2..N: {"kind":"event",...}
+  }
+
   class SessionHeader <<record>> {
-    +kind: "header"
     +format: NonZeroU32   // 1
     +session_id: SessionId
     +created_at: jiff::Timestamp
@@ -121,7 +125,6 @@ package "Append-Only Event Log (harutal_core::events)" #F0FFF4 {
   }
 
   class EventEnvelope <<record>> {
-    +kind: "event"
     +seq: Seq
     +ts: jiff::Timestamp
     +event: SessionEvent
@@ -199,6 +202,8 @@ package "Append-Only Event Log (harutal_core::events)" #F0FFF4 {
     Cancelled
   }
 
+  LogRecord *-- SessionHeader
+  LogRecord *-- EventEnvelope
   EventEnvelope *-- Seq
   EventEnvelope *-- SessionEvent
   SessionEvent ..> ToolCallPayload

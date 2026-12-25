@@ -11,10 +11,16 @@ skinparam packageStyle rectangle
 package "harutal-store::fs (Append-Only Persistence)" #F0FFF4 {
   class SessionDir {
     +root: PathBuf
-    +events_path(): PathBuf    // events.jsonl
-    +lock_path(): PathBuf      // session.lock
-    +blobs_dir(): PathBuf      // blobs/<sha256>
+    +events_path(): PathBuf                      // events.jsonl
+    +lock_path(): PathBuf                        // session.lock
+    +blobs_dir(): PathBuf                        // blobs/
+    +blob_path(digest: &Sha256Digest): PathBuf   // blobs/<64-hex>
   }
+  note right of SessionDir
+    ImageRef stores Sha256Digest only (no path/base64).
+    BlobStore resolves via SessionDir::blob_path(digest).
+    Post-v1: backs image zoom/crop tools & retention/GC.
+  end note
 
   class SessionLock {
     -pid: u32
