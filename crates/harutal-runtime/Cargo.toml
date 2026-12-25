@@ -8,6 +8,22 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+harutal-core.workspace = true
+monty-alloc.workspace = true
+monty-pool.workspace = true
+monty-proto.workspace = true
+monty-types.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+nix.workspace = true
+tempfile.workspace = true
+
+[[bin]]
+name = "harutal-monty-worker"
+path = "src/bin/harutal-monty-worker.rs"
 
 [lints]
 workspace = true

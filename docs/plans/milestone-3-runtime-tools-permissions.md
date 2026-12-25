@@ -23,6 +23,11 @@
 
 ---
 
+- **Wave 0 spike resolution:** `monty-pool 1.7.0` launches an external `monty subprocess` binary with an empty environment. Harutal therefore ships its own minimal `harutal-monty-worker` over `monty-proto`'s worker state machine, as ADR 0003's Harutal-managed-worker alternative permits; no machine-installed Monty CLI is required. `Cargo.lock` holds `salsa`, `salsa-macros`, and `salsa-macro-rules` at 0.28.5 because the newer resolver-selected macro versions do not compile Monty 1.7.0's Ruff 0.0.21 dependencies. The real-worker spike proves state persistence, direct async host futures, initiation-ordered `asyncio.gather` settlement, and process-group cleanup. As permitted by the provisional M1 trait shapes, discovery, nested binding invocation, and tool execution use boxed futures so HTTP/process cancellation and approval waits cannot be blocked by a synchronous trait boundary.
+- **Monty error-surface amendment:** independent executable probes confirmed that Monty 1.7.0 rejects user exception subclasses and builtin-exception attribute assignment. With explicit user approval, ADR 0029 records the v1 projection: catchable host failures become builtin `Exception` with `TOOL_ERROR <compact JSON {code,message,details}>`; generated SDK text documents that exact envelope; `ToolCallLimit` terminates/resets the worker and remains uncatchable. No CPython fallback or second runtime is introduced.
+- **TaskGroup amendment:** the real Monty 1.7.0 asyncio module exposes `gather` and `create_task` but no `TaskGroup`. With explicit user approval, ADR 0030 narrows v1 concurrency to the two available surfaces; TaskGroup returns an explicit unsupported-feature error and is not emulated. Host calls remain serialized in initiation order.
+- **Review hardening:** filesystem reads/hash/validation are streamed and bounded; grep uses exact full-line matching with a 1 MiB line ceiling and 4096-byte marked match-text cap; write/edit rejects existing files over 16 MiB before reading; unified diffs are capped at 1 MiB with an omitted-byte marker. Optional SDK object fields render `NotRequired[T | None]` to match omitted-or-null serde output.
+
 ## Wave 1 — Runtime & Security/Tools Core (Parallel · 5 Subagents)
 
 ### Subagent M3-W1A: `harutal-runtime` Deterministic Python SDK Generator

@@ -1,0 +1,786 @@
+//! Bounded conversion between core tool values and Monty boundary values.
+//!
+//! Monty values are untrusted: every conversion enforces a byte, node, and
+//! nesting budget so a model program cannot make the host allocate unbounded
+//! memory. Tool arguments and results are validated against the configured
+//! control-message cap; program results are validated against the program
+//! output cap.
+
+use std::collections::BTreeMap;
+
+use harutal_core::content::ProgramValue;
+use harutal_core::error::{ToolError, ToolErrorRecord};
+use harutal_core::tools::{HostToolCall, HostToolOutput, ToolDescriptor};
+use monty_types::{CallArgs, ExcType, MontyException, MontyObject, ObjectRef};
+use serde_json::{Map, Value};
+use thiserror::Error;
+
+/// Maximum nesting depth accepted while converting a control message.
+pub const CONTROL_MAX_DEPTH: usize = 64;
+
+/// Maximum nesting depth accepted while converting a program result.
+pub const OUTPUT_MAX_DEPTH: usize = 128;
+
+/// Maximum nodes accepted while converting a control message.
+pub const CONTROL_MAX_NODES: usize = 1_000_000;
+
+/// Maximum nodes accepted while converting a program result.
+pub const OUTPUT_MAX_NODES: usize = 2_000_000;
+
+/// Conversion budgets for one untrusted Monty value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConversionBounds {
+    /// Maximum encoded JSON bytes allowed.
+    pub max_bytes: u64,
+    /// Maximum container nesting depth.
+    pub max_depth: usize,
+    /// Maximum visited value nodes.
+    pub max_nodes: usize,
+}
+
+impl ConversionBounds {
+    /// Bounds for one 16 MiB binding control message.
+    #[must_use]
+    pub const fn control(max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            max_depth: CONTROL_MAX_DEPTH,
+            max_nodes: CONTROL_MAX_NODES,
+        }
+    }
+
+    /// Bounds for one program result within the configured output cap.
+    #[must_use]
+    pub const fn output(max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            max_depth: OUTPUT_MAX_DEPTH,
+            max_nodes: OUTPUT_MAX_NODES,
+        }
+    }
+}
+
+/// A conversion failure at the Monty boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConversionError {
+    /// The value would encode to more bytes than allowed.
+    #[error("value exceeds the {limit}-byte conversion budget")]
+    SizeLimit {
+        /// Maximum allowed bytes.
+        limit: u64,
+    },
+    /// The value nests deeper than allowed.
+    #[error("value exceeds the maximum nesting depth of {limit}")]
+    DepthLimit {
+        /// Maximum allowed depth.
+        limit: usize,
+    },
+    /// The value contains more nodes than allowed.
+    #[error("value exceeds the maximum node count of {limit}")]
+    NodeLimit {
+        /// Maximum allowed nodes.
+        limit: usize,
+    },
+    /// The value has a Python type that has no JSON representation.
+    #[error("unsupported Python value type '{type_name}'")]
+    UnsupportedType {
+        /// The Python type name reported by Monty.
+        type_name: String,
+    },
+    /// A floating-point value is NaN or infinite.
+    #[error("non-finite float cannot be converted")]
+    NonFiniteFloat,
+    /// An integer does not fit in the signed 64-bit boundary value.
+    #[error("integer is outside the 64-bit range")]
+    IntegerOutOfRange,
+    /// A dict key is not a string.
+    #[error("object keys must be strings")]
+    NonStringKey,
+    /// Two keyword arguments share a name.
+    #[error("duplicate keyword argument '{name}'")]
+    DuplicateKeyword {
+        /// The repeated keyword name.
+        name: String,
+    },
+    /// JSON serialization or deserialization failed.
+    #[error("invalid serialized value: {0}")]
+    InvalidValue(String),
+}
+
+/// Positional and keyword arguments decoded from one Monty call.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CallArguments {
+    /// Positional arguments in call order.
+    pub positional: Vec<Value>,
+    /// Keyword arguments keyed by name.
+    pub kwargs: BTreeMap<String, Value>,
+}
+
+impl CallArguments {
+    /// Returns the encoded size of the combined positional and keyword arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConversionError::InvalidValue`] when JSON encoding fails.
+    pub fn encoded_len(&self) -> Result<u64, ConversionError> {
+        let mut root = Map::new();
+        root.insert(
+            "positional".to_owned(),
+            Value::Array(self.positional.clone()),
+        );
+        root.insert(
+            "kwargs".to_owned(),
+            Value::Object(self.kwargs.clone().into_iter().collect()),
+        );
+        let encoded = serde_json::to_vec(&Value::Object(root))
+            .map_err(|error| ConversionError::InvalidValue(error.to_string()))?;
+        Ok(u64::try_from(encoded.len()).unwrap_or(u64::MAX))
+    }
+}
+
+struct ConversionState {
+    nodes: usize,
+    estimated_bytes: u64,
+    bounds: ConversionBounds,
+}
+
+impl ConversionState {
+    fn new(bounds: ConversionBounds) -> Self {
+        Self {
+            nodes: 0,
+            estimated_bytes: 0,
+            bounds,
+        }
+    }
+
+    fn visit(&mut self) -> Result<(), ConversionError> {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > self.bounds.max_nodes {
+            return Err(ConversionError::NodeLimit {
+                limit: self.bounds.max_nodes,
+            });
+        }
+        Ok(())
+    }
+
+    fn add_bytes(&mut self, bytes: u64) -> Result<(), ConversionError> {
+        self.estimated_bytes = self.estimated_bytes.saturating_add(bytes);
+        if self.estimated_bytes > self.bounds.max_bytes {
+            return Err(ConversionError::SizeLimit {
+                limit: self.bounds.max_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn convert_ref(
+    value: ObjectRef<'_>,
+    depth: usize,
+    state: &mut ConversionState,
+) -> Result<Value, ConversionError> {
+    if depth > state.bounds.max_depth {
+        return Err(ConversionError::DepthLimit {
+            limit: state.bounds.max_depth,
+        });
+    }
+    state.visit()?;
+    let type_name = value.type_name();
+    match type_name {
+        "NoneType" => {
+            state.add_bytes(4)?;
+            Ok(Value::Null)
+        }
+        "bool" => {
+            let bool_value = value.as_bool().ok_or_else(|| {
+                ConversionError::InvalidValue("bool value could not be read".to_owned())
+            })?;
+            state.add_bytes(5)?;
+            Ok(Value::Bool(bool_value))
+        }
+        "int" => {
+            let int_value = value.as_int().ok_or(ConversionError::IntegerOutOfRange)?;
+            state.add_bytes(20)?;
+            Ok(Value::Number(int_value.into()))
+        }
+        "float" => {
+            let float_value = value.as_float().ok_or_else(|| {
+                ConversionError::InvalidValue("float value could not be read".to_owned())
+            })?;
+            if !float_value.is_finite() {
+                return Err(ConversionError::NonFiniteFloat);
+            }
+            let number =
+                serde_json::Number::from_f64(float_value).ok_or(ConversionError::NonFiniteFloat)?;
+            state.add_bytes(24)?;
+            Ok(Value::Number(number))
+        }
+        "str" => {
+            let text = value.as_str().ok_or_else(|| {
+                ConversionError::InvalidValue("str value could not be read".to_owned())
+            })?;
+            let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+            state.add_bytes(len.saturating_add(2))?;
+            Ok(Value::String(text.to_owned()))
+        }
+        "list" | "tuple" => {
+            let items = value
+                .items()
+                .ok_or_else(|| ConversionError::UnsupportedType {
+                    type_name: type_name.to_owned(),
+                })?;
+            state.add_bytes(u64::try_from(items.len()).unwrap_or(u64::MAX))?;
+            let mut converted = Vec::with_capacity(items.len());
+            for item in items {
+                converted.push(convert_ref(item, depth.saturating_add(1), state)?);
+            }
+            Ok(Value::Array(converted))
+        }
+        "dict" => {
+            let pairs = value
+                .pairs()
+                .ok_or_else(|| ConversionError::UnsupportedType {
+                    type_name: type_name.to_owned(),
+                })?;
+            let mut object = Map::new();
+            for (key, item) in pairs {
+                let key_text = key.as_str().ok_or(ConversionError::NonStringKey)?;
+                let key_len = u64::try_from(key_text.len()).unwrap_or(u64::MAX);
+                state.add_bytes(key_len.saturating_add(3))?;
+                let converted = convert_ref(item, depth.saturating_add(1), state)?;
+                object.insert(key_text.to_owned(), converted);
+            }
+            Ok(Value::Object(object))
+        }
+        other => Err(ConversionError::UnsupportedType {
+            type_name: other.to_owned(),
+        }),
+    }
+}
+
+/// Converts a Monty value into a JSON value within the given bounds.
+///
+/// # Errors
+///
+/// Returns [`ConversionError`] when the value contains an unsupported type,
+/// non-finite float, out-of-range integer, non-string dict key, or exceeds a
+/// conversion bound.
+pub fn monty_to_json(
+    value: &MontyObject,
+    bounds: ConversionBounds,
+) -> Result<Value, ConversionError> {
+    let mut state = ConversionState::new(bounds);
+    let converted = convert_ref(value.as_ref(), 0, &mut state)?;
+    let encoded = serde_json::to_vec(&converted)
+        .map_err(|error| ConversionError::InvalidValue(error.to_string()))?;
+    let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    if encoded_len > bounds.max_bytes {
+        return Err(ConversionError::SizeLimit {
+            limit: bounds.max_bytes,
+        });
+    }
+    Ok(converted)
+}
+
+fn json_to_monty_inner(
+    value: &Value,
+    depth: usize,
+    max_depth: usize,
+) -> Result<MontyObject, ConversionError> {
+    if depth > max_depth {
+        return Err(ConversionError::DepthLimit { limit: max_depth });
+    }
+    match value {
+        Value::Null => Ok(MontyObject::none()),
+        Value::Bool(flag) => Ok(MontyObject::bool(*flag)),
+        Value::Number(number) => {
+            if let Some(int_value) = number.as_i64() {
+                Ok(MontyObject::int(int_value))
+            } else if let Some(unsigned) = number.as_u64() {
+                let int_value =
+                    i64::try_from(unsigned).map_err(|_error| ConversionError::IntegerOutOfRange)?;
+                Ok(MontyObject::int(int_value))
+            } else if let Some(float_value) = number.as_f64() {
+                if !float_value.is_finite() {
+                    return Err(ConversionError::NonFiniteFloat);
+                }
+                Ok(MontyObject::float(float_value))
+            } else {
+                Err(ConversionError::InvalidValue(
+                    "number could not be converted".to_owned(),
+                ))
+            }
+        }
+        Value::String(text) => Ok(MontyObject::string(text.clone())),
+        Value::Array(items) => {
+            let mut converted = Vec::with_capacity(items.len());
+            for item in items {
+                converted.push(json_to_monty_inner(
+                    item,
+                    depth.saturating_add(1),
+                    max_depth,
+                )?);
+            }
+            Ok(MontyObject::list(converted))
+        }
+        Value::Object(map) => {
+            let mut pairs = Vec::with_capacity(map.len());
+            for (key, item) in map {
+                pairs.push((
+                    MontyObject::string(key.clone()),
+                    json_to_monty_inner(item, depth.saturating_add(1), max_depth)?,
+                ));
+            }
+            Ok(MontyObject::dict(pairs))
+        }
+    }
+}
+
+/// Converts a JSON value into a Monty value, bounded by nesting depth.
+///
+/// # Errors
+///
+/// Returns [`ConversionError`] when the value nests too deeply, contains a
+/// non-finite number, or an unsigned integer outside the signed 64-bit range.
+pub fn json_to_monty(value: &Value, max_depth: usize) -> Result<MontyObject, ConversionError> {
+    json_to_monty_inner(value, 0, max_depth)
+}
+
+/// Converts a deterministic program value back into a Monty value.
+#[must_use]
+pub fn program_value_to_monty(value: &ProgramValue) -> MontyObject {
+    match value {
+        ProgramValue::Bool(flag) => MontyObject::bool(*flag),
+        ProgramValue::Int(int_value) => MontyObject::int(*int_value),
+        ProgramValue::Float(float_value) => MontyObject::float(*float_value),
+        ProgramValue::Str(text) => MontyObject::string(text.clone()),
+        ProgramValue::List(items) => {
+            MontyObject::list(items.iter().map(program_value_to_monty).collect::<Vec<_>>())
+        }
+        ProgramValue::Map(map) => MontyObject::dict(
+            map.iter()
+                .map(|(key, item)| {
+                    (
+                        MontyObject::string(key.clone()),
+                        program_value_to_monty(item),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
+    }
+}
+
+/// Converts a Monty result value into a bounded [`ProgramValue`].
+///
+/// Python None maps to the outer None; every other supported value maps to
+/// Some(ProgramValue). The JSON encoding must fit within `bounds.max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`ConversionError`] when the value contains an unsupported type,
+/// non-finite float, out-of-range integer, non-string dict key, or exceeds a
+/// conversion bound.
+pub fn monty_to_program_value(
+    value: &MontyObject,
+    bounds: ConversionBounds,
+) -> Result<Option<ProgramValue>, ConversionError> {
+    if value.type_name() == "NoneType" {
+        return Ok(None);
+    }
+    let json = monty_to_json(value, bounds)?;
+    let program_value: ProgramValue = serde_json::from_value(json)
+        .map_err(|error| ConversionError::InvalidValue(error.to_string()))?;
+    Ok(Some(program_value))
+}
+
+/// Returns the exact JSON byte length of a program result value.
+///
+/// # Errors
+///
+/// Returns [`ConversionError::InvalidValue`] when serialization fails.
+pub fn encoded_program_value_len(value: &Option<ProgramValue>) -> Result<u64, ConversionError> {
+    let encoded = serde_json::to_vec(value)
+        .map_err(|error| ConversionError::InvalidValue(error.to_string()))?;
+    Ok(u64::try_from(encoded.len()).unwrap_or(u64::MAX))
+}
+
+/// Decodes Monty call arguments into bounded positional and keyword values.
+///
+/// # Errors
+///
+/// Returns [`ConversionError`] when an argument is unsupported or the combined
+/// control message exceeds `max_bytes`.
+pub fn call_args_to_json(
+    args: &CallArgs,
+    max_bytes: u64,
+) -> Result<CallArguments, ConversionError> {
+    let bounds = ConversionBounds::control(max_bytes);
+    let mut state = ConversionState::new(bounds);
+    let mut positional = Vec::new();
+    for arg in args.args() {
+        positional.push(convert_ref(arg, 0, &mut state)?);
+    }
+    let mut kwargs = BTreeMap::new();
+    for (key, value) in args.kwargs() {
+        let key_text = key.as_str().ok_or(ConversionError::NonStringKey)?;
+        let key_len = u64::try_from(key_text.len()).unwrap_or(u64::MAX);
+        state.add_bytes(key_len.saturating_add(3))?;
+        let converted = convert_ref(value, 0, &mut state)?;
+        if kwargs.insert(key_text.to_owned(), converted).is_some() {
+            return Err(ConversionError::DuplicateKeyword {
+                name: key_text.to_owned(),
+            });
+        }
+    }
+    let arguments = CallArguments { positional, kwargs };
+    let encoded_len = arguments.encoded_len()?;
+    if encoded_len > max_bytes {
+        return Err(ConversionError::SizeLimit { limit: max_bytes });
+    }
+    Ok(arguments)
+}
+
+/// Validates and decodes one Monty tool call into a typed [`HostToolCall`].
+///
+/// Validation uses the shared SDK argument validator; unknown, missing,
+/// positional, or mistyped arguments become catchable
+/// [`ToolError::Validation`] errors before the host tool runs.
+///
+/// # Errors
+///
+/// Returns [`ToolError::Validation`] when the call does not match the
+/// descriptor's keyword-only schema.
+pub fn decode_tool_call(
+    descriptor: &ToolDescriptor,
+    arguments: &CallArguments,
+) -> Result<HostToolCall, ToolError> {
+    crate::sdk::validate_call(descriptor, &arguments.positional, &arguments.kwargs)?;
+    let mut args = Map::new();
+    for (key, value) in &arguments.kwargs {
+        args.insert(key.clone(), value.clone());
+    }
+    let mut call = Map::new();
+    call.insert(
+        "tool".to_owned(),
+        Value::String(descriptor.name.to_string()),
+    );
+    call.insert("args".to_owned(), Value::Object(args));
+    serde_json::from_value(Value::Object(call)).map_err(|error| ToolError::Validation {
+        message: format!(
+            "arguments for {} did not match the tool schema: {error}",
+            descriptor.name
+        ),
+    })
+}
+
+/// Converts a typed host tool result into the Python-visible Monty value.
+///
+/// The outer `HostToolOutput` tag is removed so Python receives the result
+/// object described by the tool descriptor. The encoded result must fit
+/// within `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`ConversionError`] when serialization fails, the result exceeds
+/// `max_bytes`, or the value cannot be represented as a Monty value.
+pub fn host_output_to_monty(
+    output: &HostToolOutput,
+    max_bytes: u64,
+) -> Result<MontyObject, ConversionError> {
+    let value = serde_json::to_value(output)
+        .map_err(|error| ConversionError::InvalidValue(error.to_string()))?;
+    let result = value.get("result").ok_or_else(|| {
+        ConversionError::InvalidValue("tool output has no result payload".to_owned())
+    })?;
+    let encoded = serde_json::to_vec(result)
+        .map_err(|error| ConversionError::InvalidValue(error.to_string()))?;
+    let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    if encoded_len > max_bytes {
+        return Err(ConversionError::SizeLimit { limit: max_bytes });
+    }
+    json_to_monty(result, CONTROL_MAX_DEPTH)
+}
+
+/// Encodes a typed [`ToolError`] as the deterministic message carried by a
+/// catchable Python `Exception`.
+///
+/// Monty 1.7 cannot raise a user-defined exception class from the host, so the
+/// wire record is encoded as `TOOL_ERROR` followed by compact JSON in the
+/// exception message.
+#[must_use]
+pub fn tool_error_message(error: &ToolError) -> String {
+    let record = error.to_wire_record();
+    encode_tool_error_record(&record)
+}
+
+/// Encodes a wire error record as a deterministic Monty exception message.
+#[must_use]
+pub fn encode_tool_error_record(record: &ToolErrorRecord) -> String {
+    match serde_json::to_string(record) {
+        Ok(json) => format!("TOOL_ERROR {json}"),
+        Err(_) => format!(
+            "TOOL_ERROR {{\"code\":\"{}\",\"message\":\"{}\"}}",
+            record.code,
+            record.message.replace('"', "'")
+        ),
+    }
+}
+
+/// Converts a typed host tool error into the catchable Python exception raised
+/// by a nested binding call.
+///
+/// Only `ToolCallLimit` is uncatchable; the runtime handles that terminal
+/// condition itself instead of resuming the call with this exception.
+#[must_use]
+pub fn tool_error_to_monty_exception(error: &ToolError) -> MontyException {
+    MontyException::new(ExcType::Exception, Some(tool_error_message(error)))
+}
+
+#[cfg(test)]
+mod tests {
+    use harutal_core::content::ProgramValue;
+    use harutal_core::error::{ToolError, ToolErrorCode, ToolErrorRecord};
+    use harutal_core::ids::{Sha256Digest, ToolName};
+    use harutal_core::tools::{
+        FsReadOutput, HostToolOutput, ParamSpec, ToolAnnotations, ToolDescriptor, ValueType,
+    };
+    use monty_types::{CallArgs, MontyObject};
+    use serde_json::json;
+
+    use super::*;
+    use crate::limits::MAX_CONTROL_MESSAGE_BYTES;
+
+    fn descriptor() -> ToolDescriptor {
+        ToolDescriptor {
+            name: ToolName::try_new("fs.read".to_owned()).unwrap(),
+            display_name: "Read file".to_owned(),
+            description: "Read a file".to_owned(),
+            params: vec![ParamSpec {
+                name: "path".to_owned(),
+                ty: ValueType::Str,
+                required: true,
+                description: "Path".to_owned(),
+            }],
+            returns: ValueType::Any,
+            annotations: ToolAnnotations::default(),
+            version: "1".to_owned(),
+        }
+    }
+
+    fn digest() -> Sha256Digest {
+        Sha256Digest::from_bytes(b"test")
+    }
+
+    #[test]
+    fn program_values_round_trip_through_monty() {
+        let mut map = BTreeMap::new();
+        map.insert("alpha".to_owned(), ProgramValue::Int(1));
+        map.insert(
+            "list".to_owned(),
+            ProgramValue::List(vec![
+                ProgramValue::Bool(true),
+                ProgramValue::Float(1.5),
+                ProgramValue::Str("unicode \u{1f980}".to_owned()),
+            ]),
+        );
+        let values = [
+            ProgramValue::Bool(false),
+            ProgramValue::Int(i64::MIN),
+            ProgramValue::Int(i64::MAX),
+            ProgramValue::Float(0.0),
+            ProgramValue::Float(-12.25),
+            ProgramValue::Str("text".to_owned()),
+            ProgramValue::List(vec![]),
+            ProgramValue::Map(map),
+        ];
+        let bounds = ConversionBounds::output(1024 * 1024);
+        for value in values {
+            let monty = program_value_to_monty(&value);
+            let back = monty_to_program_value(&monty, bounds).unwrap();
+            assert_eq!(back, Some(value));
+        }
+    }
+
+    #[test]
+    fn python_none_maps_to_outer_none() {
+        let bounds = ConversionBounds::output(1024);
+        assert_eq!(
+            monty_to_program_value(&MontyObject::none(), bounds).unwrap(),
+            None
+        );
+        assert_eq!(
+            encoded_program_value_len(&None).unwrap(),
+            4,
+            "null result encoding"
+        );
+    }
+
+    #[test]
+    fn unsupported_monty_values_are_rejected() {
+        let bounds = ConversionBounds::output(1024 * 1024);
+        assert_eq!(
+            monty_to_program_value(&MontyObject::bytes(vec![1, 2, 3]), bounds),
+            Err(ConversionError::UnsupportedType {
+                type_name: "bytes".to_owned()
+            })
+        );
+        assert_eq!(
+            monty_to_program_value(&MontyObject::float(f64::NAN), bounds),
+            Err(ConversionError::NonFiniteFloat)
+        );
+        let non_string_key = MontyObject::dict([(MontyObject::int(1), MontyObject::int(2))]);
+        assert_eq!(
+            monty_to_program_value(&non_string_key, bounds),
+            Err(ConversionError::NonStringKey)
+        );
+    }
+
+    #[test]
+    fn conversion_enforces_depth_node_and_byte_bounds() {
+        let nested =
+            MontyObject::list([MontyObject::list([MontyObject::list([MontyObject::int(
+                1,
+            )])])]);
+        let depth_bounds = ConversionBounds {
+            max_bytes: 1024,
+            max_depth: 1,
+            max_nodes: 100,
+        };
+        assert_eq!(
+            monty_to_program_value(&nested, depth_bounds),
+            Err(ConversionError::DepthLimit { limit: 1 })
+        );
+
+        let node_bounds = ConversionBounds {
+            max_bytes: 1024,
+            max_depth: 10,
+            max_nodes: 1,
+        };
+        assert_eq!(
+            monty_to_program_value(&MontyObject::list([MontyObject::int(1)]), node_bounds),
+            Err(ConversionError::NodeLimit { limit: 1 })
+        );
+
+        let byte_bounds = ConversionBounds {
+            max_bytes: 4,
+            max_depth: 10,
+            max_nodes: 100,
+        };
+        assert_eq!(
+            monty_to_program_value(&MontyObject::string("longer than four"), byte_bounds),
+            Err(ConversionError::SizeLimit { limit: 4 })
+        );
+    }
+
+    #[test]
+    fn json_to_monty_rejects_unsigned_overflow_and_non_finite() {
+        assert_eq!(
+            json_to_monty(&json!(u64::MAX), 8),
+            Err(ConversionError::IntegerOutOfRange)
+        );
+        assert_eq!(json_to_monty(&json!(1.5), 8), Ok(MontyObject::float(1.5)));
+    }
+
+    #[test]
+    fn host_output_strips_tag_and_returns_inner_result() {
+        let output = HostToolOutput::FsRead(FsReadOutput {
+            content: "hello".to_owned(),
+            start_line: 1,
+            end_line: 1,
+            total_lines: 1,
+            truncated: false,
+            sha256: digest(),
+        });
+        let monty = host_output_to_monty(&output, MAX_CONTROL_MESSAGE_BYTES).unwrap();
+        let pairs = monty.as_ref().pairs().unwrap();
+        let keys: Vec<&str> = pairs.iter().filter_map(|(key, _)| key.as_str()).collect();
+        assert!(keys.contains(&"content"));
+        assert!(keys.contains(&"sha256"));
+        assert!(!keys.contains(&"tool"));
+        assert!(!keys.contains(&"result"));
+        assert_eq!(
+            host_output_to_monty(&output, 8),
+            Err(ConversionError::SizeLimit { limit: 8 })
+        );
+    }
+
+    #[test]
+    fn call_args_decode_positional_and_ordered_kwargs() {
+        let mut args = CallArgs::new();
+        args.push_arg(MontyObject::int(1));
+        args.push_kwarg("path", MontyObject::string("src/lib.rs"));
+        args.push_kwarg("limit", MontyObject::int(200));
+        let decoded = call_args_to_json(&args, MAX_CONTROL_MESSAGE_BYTES).unwrap();
+        assert_eq!(decoded.positional, vec![json!(1)]);
+        assert_eq!(
+            decoded.kwargs.get("path"),
+            Some(&Value::String("src/lib.rs".to_owned()))
+        );
+        assert_eq!(decoded.kwargs.get("limit"), Some(&json!(200)));
+        assert!(decoded.encoded_len().unwrap() > 0);
+    }
+
+    #[test]
+    fn call_args_reject_oversized_control_messages() {
+        let mut args = CallArgs::new();
+        args.push_kwarg("path", MontyObject::string("x".repeat(100)));
+        assert_eq!(
+            call_args_to_json(&args, 16),
+            Err(ConversionError::SizeLimit { limit: 16 })
+        );
+    }
+
+    #[test]
+    fn decode_tool_call_uses_shared_sdk_validator_and_builds_typed_call() {
+        let descriptor = descriptor();
+        let mut args = CallArgs::new();
+        args.push_kwarg("path", MontyObject::string("src/lib.rs"));
+        let arguments = call_args_to_json(&args, MAX_CONTROL_MESSAGE_BYTES).unwrap();
+        let call = decode_tool_call(&descriptor, &arguments).unwrap();
+        assert_eq!(call.tool_name().as_ref(), "fs.read");
+        assert_eq!(
+            call,
+            HostToolCall::FsRead(harutal_core::tools::FsReadArgs {
+                path: "src/lib.rs".to_owned(),
+                offset: None,
+                limit: None,
+            })
+        );
+
+        let mut positional = CallArgs::new();
+        positional.push_arg(MontyObject::dict([(
+            MontyObject::string("path"),
+            MontyObject::string("x"),
+        )]));
+        let arguments = call_args_to_json(&positional, MAX_CONTROL_MESSAGE_BYTES).unwrap();
+        let error = decode_tool_call(&descriptor, &arguments).unwrap_err();
+        assert!(matches!(error, ToolError::Validation { .. }));
+
+        let mut unknown = CallArgs::new();
+        unknown.push_kwarg("path", MontyObject::string("x"));
+        unknown.push_kwarg("nope", MontyObject::int(1));
+        let arguments = call_args_to_json(&unknown, MAX_CONTROL_MESSAGE_BYTES).unwrap();
+        let error = decode_tool_call(&descriptor, &arguments).unwrap_err();
+        assert!(matches!(error, ToolError::Validation { .. }));
+    }
+
+    #[test]
+    fn tool_errors_encode_deterministic_wire_records() {
+        let record = ToolErrorRecord {
+            code: ToolErrorCode::Validation,
+            message: "bad argument".to_owned(),
+            details: None,
+        };
+        assert_eq!(
+            encode_tool_error_record(&record),
+            "TOOL_ERROR {\"code\":\"VALIDATION\",\"message\":\"bad argument\"}"
+        );
+        let error = ToolError::ToolCallLimit { limit: 7 };
+        let message = tool_error_message(&error);
+        assert!(message.starts_with("TOOL_ERROR "));
+        assert!(message.contains("\"code\":\"TOOL_CALL_LIMIT\""));
+        let exception = tool_error_to_monty_exception(&error);
+        assert_eq!(exception.exc_type(), monty_types::ExcType::Exception);
+        assert_eq!(exception.message(), Some(message.as_str()));
+    }
+}

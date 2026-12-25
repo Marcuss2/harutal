@@ -8,6 +8,23 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+globset.workspace = true
+harutal-config.workspace = true
+harutal-core.workspace = true
+harutal-runtime.workspace = true
+harutal-store.workspace = true
+ignore.workspace = true
+nix.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0003](0003-code-mode-runtime.md), [ADR 0017](0017-v1-bootstrap-scope.md)
-- **Amended by:** [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — reset events inside compacted spans are folded; cancellation/crash recovery settles outer calls and blocks
+- **Amended by:** [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — reset events inside compacted spans are folded; cancellation/crash recovery settles outer calls and blocks; [ADR 0029](0029-monty-tool-error-projection.md) — builtin-exception tool error projection; [ADR 0030](0030-monty-taskgroup-v1-scope.md) — TaskGroup deferred from v1
 - **Related:** [design/tools.md](../design/tools.md), [design/agent-runtime.md](../design/agent-runtime.md), [design/sessions.md](../design/sessions.md)
 
 ## Context

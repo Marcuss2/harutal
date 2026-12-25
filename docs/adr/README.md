@@ -8,7 +8,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 |---|---|---|---|
 | [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.0 | Accepted | Core |
 | [0002](0002-gui-framework.md) | Native GUI framework | Accepted (egui/eframe 0.38.x) | Core (minimal shell) |
-| [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker; amended by ADR 0020) | Core |
+| [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker; amended by ADR 0020, ADR 0029) | Core |
 | [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028) | Core subset (ADR 0017–ADR 0019, ADR 0025, ADR 0026, ADR 0028) |
 | [0005](0005-config-and-home-layout.md) | Configuration, XDG home layout, skills, and instructions | Accepted (amended by ADR 0013, ADR 0014, ADR 0021) | Config/AGENTS.md subset (ADR 0017) |
 | [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Accepted | Deferred |
@@ -24,7 +24,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0017](0017-v1-bootstrap-scope.md) | V1 bootstrap scope — minimal self-hosting coding harness | Accepted (amended by ADR 0018, ADR 0020, ADR 0021, ADR 0024, ADR 0025, ADR 0026, ADR 0027, ADR 0028) | V1 scope |
 | [0018](0018-v1-image-input.md) | V1 image input for UI screenshots | Accepted (amended by ADR 0019, ADR 0027, ADR 0028) | Core (user image attachments) |
 | [0019](0019-own-openai-wire-crate.md) | Own OpenAI-compatible wire crate | Accepted (amended by ADR 0027) | Core |
-| [0020](0020-code-mode-runtime-refinements.md) | V1 code-mode refinements: reset notices, keyword-arg SDK, asyncio.gather | Accepted (amended by ADR 0028) | Core |
+| [0020](0020-code-mode-runtime-refinements.md) | V1 code-mode refinements: reset notices, keyword-arg SDK, asyncio.gather | Accepted (amended by ADR 0028, ADR 0029, ADR 0030) | Core |
 | [0021](0021-credential-fallback.md) | Credential fallback when the OS keychain is unavailable | Accepted (amended by ADR 0027) | Core |
 | [0022](0022-native-memory-tools.md) | Built-in memory as native code-mode tools, not MCP | Accepted | Deferred |
 | [0023](0023-skill-name-collision-warning.md) | Skill-name collision warning in authoring UI | Accepted | Deferred |
@@ -33,6 +33,8 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0026](0026-stateful-responses.md) | Stateful Responses mode, encouraged for media-heavy use | Accepted (amended by ADR 0027, ADR 0028) | Core (stateful opt-in; stateless default) |
 | [0027](0027-compaction-stateful-shell-credentials-corrections.md) | Compaction enforcement, stateful Responses, shell, and credential corrections | Accepted (amended by ADR 0028) | Core |
 | [0028](0028-compaction-spans-summary-recompaction-and-recovery.md) | Compaction spans, summary re-compaction, recovery, wire mapping, and text tool edges | Accepted | Core |
+| [0029](0029-monty-tool-error-projection.md) | Monty builtin-exception tool error projection | Accepted | Core |
+| [0030](0030-monty-taskgroup-v1-scope.md) | Monty TaskGroup deferred from v1 concurrency surface | Accepted | Core subset (gather/create_task) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 
