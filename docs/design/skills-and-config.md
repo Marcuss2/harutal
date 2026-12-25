@@ -64,9 +64,9 @@ reminder_ratio = 0.40               # soft reminder; ratio of effective input E
 hard_push_ratio = 0.50              # harsher reminder
 enforce_ratio = 0.60                # enforcement tier: valid context.compact required in step
 complete_ratio = 0.80               # triggers host complete summary
-retain_ratio = 0.20                 # recent tail kept verbatim by complete summary
+retain_ratio = 0.20                 # recent tail kept verbatim by complete summary (of projected chars)
 safety_margin_tokens = 2048         # B in E = max(0, W - O - B)
-max_summary_tokens = 32768
+max_summary_chars = 128000          # exact Unicode character cap for summaries
 
 [limits]
 program_timeout_ms = 120000
@@ -79,7 +79,6 @@ max_shell_output_bytes = 1048576
 max_image_bytes = 10485760              # per user image (PNG/JPEG/WebP)
 max_images_per_message = 8
 max_message_image_bytes = 20971520      # total raw image bytes per user message
-image_token_estimate = 1024             # budget estimate per projected image
 
 [providers.openai]
 display_name = "OpenAI"
@@ -108,9 +107,9 @@ default = "medium"
 - **Agent:** `provider` and `model` select the route; `reasoning` is optional and must be one of the model's `levels`. `system_prompt` is the user agent prompt (not the harness instructions or `AGENTS.md`). `output_limit_tokens` is the requested output reserve `O`; it is clamped to `max_output_tokens` and must be > 0. `max_steps_per_turn` ends the turn with reason `limit` when reached.
 - **Permissions:** one session-wide mode; see [security.md](security.md) and [tools.md](tools.md).
 - **Compaction:** validated `CompactionThresholds` enforcing `0 < reminder_ratio < hard_push_ratio < enforce_ratio < complete_ratio < 1` and `retain_ratio` in `(0,1)` via a finite `Ratio` newtype (rejecting `NaN`/out-of-range at construction/load). Windows below 1,000,000 are allowed and show a visible warning with recomputed/clamped thresholds. See [agent-runtime.md](agent-runtime.md).
-- **Limits:** program timeout defaults/caps (`Duration`); worker output and memory caps; tool-call cap; shell timeout/output caps; image byte/count and per-message caps; per-image token estimate. Values above hard ceilings are rejected in the GUI. Image defaults are 10 MiB per image, 8 images per message, 20 MiB raw images per message, and 1,024 estimated tokens per projected image.
+- **Limits:** program timeout defaults/caps (`Duration`); worker output and memory caps; tool-call cap; shell timeout/output caps; image byte/count and per-message caps. Values above hard ceilings are rejected in the GUI. Image defaults are 10 MiB per image, 8 images per message, and 20 MiB raw images per message (no approximate per-image token estimate).
 - **Provider:** `base_url` is a validated `BaseUrl` (HTTP(S) `url::Url`, trailing slash normalized once on construction); `api` is explicit; `response_state` is `stateless` (default) or `stateful` and is accepted only with `api = "responses"` (Chat Completions is always stateless; stateful is opt-in with a retention/privacy warning and no auto-detection or fallback; ADR 0026); `credential` is a typed `CredentialRef` (`KeychainOrFallback(CredentialName)` | `EnvVar(EnvVarName)`) resolving to a `secrecy::SecretString` (zeroized, `[REDACTED]` `Debug`, explicit `.expose_secret()`); `timeout_ms` (`Duration`) applies to connect/read/total request; `max_retries` is 0–10 (default 3).
-- **Models:** `models.<id>` entries are user overrides only. `context_window` and `max_output_tokens` accept positive integers (`NonZeroU32`); a configured or discovered `context_window` below 1,000,000 is allowed but shows a visible warning and recomputed thresholds; `tool_calling` must be true in v1 (code mode requires function tools; false is rejected at validation with a clear diagnostic); `image_input` is a boolean user override (default off for unknown models, enabling the composer's image attachments). `reasoning` is a typed `ReasoningCapability` enum (`Unsupported` | `Supported { levels: Vec<ReasoningLevel>, default: Option<ReasoningLevel> }` enforcing non-empty unique `levels` and `default ∈ levels`). Missing fields fall back to discovery or defaults: 1,000,000 context baseline, 128,000 max output, reasoning off, tool calling on, image input off.
+- **Models:** `models.<id>` entries are user overrides only. `context_window` and `max_output_tokens` accept positive 64-bit integers (`NonZeroU64`); a configured or discovered `context_window` below 1,000,000 is allowed but shows a visible warning and recomputed thresholds; `tool_calling` must be true in v1 (code mode requires function tools; false is rejected at validation with a clear diagnostic); `image_input` is a boolean user override (default off for unknown models, enabling the composer's image attachments). `reasoning` is a typed `ReasoningCapability` enum (`Unsupported` | `Supported { levels: Vec<ReasoningLevel>, default: Option<ReasoningLevel> }` enforcing non-empty unique `levels` and `default ∈ levels`). Missing fields fall back to discovery or defaults: 1,000,000 context baseline, 128,000 max output, reasoning off, tool calling on, image input off.
 - **Discovery:** explicit `Refresh models` calls `GET {base_url}/models`; recognized fields (including explicit image-modality metadata) prefill the editor with provenance `discovered`; user overrides always win. No provider-specific adapter and no automatic polling in v1.
 
 ## Model resolution and provenance

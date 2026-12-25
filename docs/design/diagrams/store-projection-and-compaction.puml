@@ -92,7 +92,8 @@ package "harutal-store::projection (Deterministic Replay)" #EBF8FF {
     +protected_user_seq: Option<Seq>
     +chain_tip: Option<ChainTip>
     +chain_reset_needed: Option<ChainResetReason>
-    +current_estimated_tokens: u32
+    +current_projected_chars: u64
+    +last_input_tokens: Option<u64>                  // exact usage; None after compaction
   }
 }
 
@@ -110,8 +111,8 @@ package "harutal-agent::compaction (Validation & Execution)" #FFFBEB {
     - reject NOOP_COMPACTION & protected boundary crossings
     - head absorption iff remove_block selects first compactable unit (from=="b0")
       (never silently swallows unselected live summaries)
-    - shrink check uses current projected tokens <= max_summary_tokens (32k)
-    Post-commit: if b0 unit replaced, re-read AGENTS.md -> instructions/snapshot
+    - exact-char shrink check (chars < removed_chars, <= max_summary_chars 128k)
+    Post-commit: invalidate last_input_tokens=None; if b0 replaced -> refresh AGENTS.md
   end note
 }
 

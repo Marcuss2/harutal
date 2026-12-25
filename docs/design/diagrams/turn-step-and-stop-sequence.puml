@@ -20,7 +20,7 @@ Actor -> Store : validate images + put_blob(sha256) [atomic]
 Actor -> Store : append [TurnStart, UserMessage] (+ InstructionsSnapshot on first turn)
 
 loop Steps until final text, Stop, limit, or error
-  Actor -> Store : derive_model_history() + compute current tokens & tier
+  Actor -> Store : derive_model_history() + check exact last_input_tokens & tier
   note right of Actor
     Stateless: append active reminder at tail if due.
     Stateful Responses: send reminder ONLY on tier
@@ -72,7 +72,7 @@ loop Steps until final text, Stop, limit, or error
               Tools -> Store : append InstructionsSnapshot(new)
             end
           end
-          Tools -> Actor : mark stateful chain reset + recompute tokens
+          Tools -> Actor : invalidate last_input_tokens=None + mark stateful chain reset
         end
 
         Tools -> Store : append ToolResult(Ok(HostTool) | Err(ToolError))

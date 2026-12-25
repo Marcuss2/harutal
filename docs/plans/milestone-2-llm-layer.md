@@ -41,7 +41,7 @@
 
 ### Subagent M2-W1C: Chat Completions Adapter
 - **Write scope:** `crates/harutal-llm/src/chat.rs`
-- **Implement:** `POST {base_url}/chat/completions` (always stateless), `tools[].function` (`run_code`), `parallel_tool_calls: false`, `max_tokens`/`max_completion_tokens`, validated `reasoning_effort` (pre-HTTP error if unsupported), `stream: true`, `stream_options.include_usage`; chunk accumulator for text, `reasoning_content` + opaque `ProviderItem`, indexed `tool_calls[]` (including multiple calls) decoding into typed `RunCodeArgs` at done event (rejecting non-`run_code` names or malformed JSON with `ProviderErrorKind::Parse`), usage, terminal finish.
+- **Implement:** `POST {base_url}/chat/completions` (always stateless), `tools[].function` (`run_code`), `parallel_tool_calls: false`, `max_tokens`/`max_completion_tokens`, validated `reasoning_effort` (pre-HTTP error if unsupported), `stream: true`, and **unconditional `stream_options: {"include_usage": true}`**; chunk accumulator for text, `reasoning_content` + opaque `ProviderItem`, indexed `tool_calls[]` (including multiple calls) decoding into typed `RunCodeArgs` at done event (rejecting non-`run_code` names or malformed JSON with `ProviderErrorKind::Parse`), reading SSE past `finish_reason` through `[DONE]` to capture trailing `choices: [], usage: {...}` (`u64` token counts), terminal finish.
 - **Tests:** Recorded SSE fixtures + strict mock server round-trips (text, DeepSeek `reasoning_content` replay, single/multi `run_code`, malformed tool JSON, missing terminal event).
 
 ### Subagent M2-W1D: Responses Adapter (Stateless & Stateful)

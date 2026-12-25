@@ -102,10 +102,10 @@ package "Compaction Budget & Units (harutal_core::compaction)" as P_COMP #F0FFF4
   class CompactionPolicy <<Copy value>> {
     +auto: bool
     +thresholds: CompactionThresholds
-    +safety_margin_tokens: u32    // 2_048 (B)
-    +max_summary_tokens: NonZeroU32 // 32_768
-    +effective_input_budget(w, o): u32
-    +tier_for(estimated, e): CompactionTier
+    +safety_margin_tokens: u64       // 2_048 (B)
+    +max_summary_chars: NonZeroU64   // 128_000 Unicode chars
+    +effective_input_budget(w: NonZeroU64, o: NonZeroU64): u64
+    +tier_for(last_input_tokens: Option<u64>, e: u64): Option<CompactionTier>
   }
 
   enum ImageDropCutoff <<Copy>> {
@@ -121,19 +121,19 @@ package "Compaction Budget & Units (harutal_core::compaction)" as P_COMP #F0FFF4
   class CompactableAggregate <<Copy value>> {
     +span: Option<BlockRange>  // None iff count == 0
     +count: u32
-    +tokens: u32
+    +chars: u64                // exact current projected chars
     +tool_results: u32
   }
 
   class ContextStats <<value>> {
-    +estimated_tokens: u32
-    +context_window: NonZeroU32
-    +output_limit_tokens: NonZeroU32
-    +effective_input_tokens: u32
+    +last_input_tokens: Option<u64>       // exact provider usage; None after compaction
+    +context_window: NonZeroU64           // fallback 1_000_000
+    +output_limit_tokens: NonZeroU64      // default 128_000
+    +effective_input_tokens: u64
     +images: ImageAggregate
     +compactable: CompactableAggregate
-    +summaries: SummaryAggregate
-    +range: Option<RangeStats>
+    +summaries: SummaryAggregate          // { count, chars: u64 }
+    +range: Option<RangeStats>            // blocks { chars, measured_tokens? }
   }
 
   CompactionThresholds *-- "5" Ratio
@@ -169,8 +169,8 @@ package "LLM Wire Contracts & Capabilities (harutal_core::llm)" as P_LLM #FFFAF0
   }
 
   class ModelCapabilities <<value>> {
-    +context_window: Resolved<NonZeroU32>     // fallback 1_000_000
-    +max_output_tokens: Resolved<NonZeroU32>  // fallback 128_000
+    +context_window: Resolved<NonZeroU64>     // fallback 1_000_000
+    +max_output_tokens: Resolved<NonZeroU64>  // fallback 128_000
     +tool_calling: Resolved<bool>             // required true
     +image_input: Resolved<bool>              // default false
     +reasoning: Resolved<ReasoningCapability>
@@ -183,7 +183,7 @@ package "LLM Wire Contracts & Capabilities (harutal_core::llm)" as P_LLM #FFFAF0
     +history: Vec<HistoryItem>
     +tool_mode: WireToolMode       // CodeMode | None
     +reasoning: Option<ReasoningLevel>
-    +output_limit: NonZeroU32      // default 128_000 (clamped)
+    +output_limit: NonZeroU64      // default 128_000 (clamped)
   }
 
   enum HistoryItem <<projection>> {

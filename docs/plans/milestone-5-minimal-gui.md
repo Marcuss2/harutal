@@ -35,9 +35,9 @@
     - Project instructions non-blocking notice (`AGENTS.md` / `AGENTS.local.md`, updated if refreshed on head compaction).
     - User messages (Markdown + bounded image thumbnails from local `blobs/<sha256>`, untrusted filename/size/dimensions captions, missing/corrupt placeholder).
     - Assistant messages (incremental Markdown, monospaced code blocks, collapsible "Reasoning" section).
-    - Program cards (Python source, live/complete stdout/stderr, duration, JSON result/error, block id `bN` + frozen footer details shown after truncation).
+    - Program cards (Python source, live/complete stdout/stderr, duration, JSON result/error, block id `bN` + bare `[block bN]` footer shown after truncation).
     - Nested tool cards (arguments pretty JSON, diffs for `fs.write`/`fs.edit`, command/cwd/exit/timeout/output for `shell.exec`).
-    - Compaction markers (block ranges, merged summary ranges + `[summary b…–b… · ~tok]`, current tokens freed, toggleable details, read-only raw event view showing shadowed events & failed/unclosed transactions).
+    - Compaction markers (block ranges, merged summary ranges + bare `[summary bI–bJ]` tag, exact characters freed, toggleable details, read-only raw event view showing shadowed events & failed/unclosed transactions).
     - Inline retry status (`Retrying request (2/3) · 4s`, expandable with copy), final failure entry ("send again", no Resume button), interrupted stream label, sanitized errors/warnings.
 - **Tests:** Headless egui `Context::run` smoke tests rendering every timeline card type (user image, streaming reasoning, program/tool diff, compaction marker, retry/error, empty/damaged session).
 
@@ -54,7 +54,7 @@
 - **Write scope:** `crates/harutal-app/src/{approval_card.rs, context_meter.rs}`
 - **Implement:**
   - **Approval card** (pinned at timeline bottom, strictly host-rendered from structured `ApprovalPrompt`, never model/tool text): displays tool name, **untruncated** full arguments (full shell command + resolved cwd), plain-language reason + no-OS-sandbox caveat, and **Allow once**, **Allow for session** (explicitly explaining exact-call-only scope: identical command + cwd, cleared on mode change/session end, never bypasses hard denials), and **Deny** buttons. Focus trapping + keyboard `Enter` = Allow once, `Escape` = Deny.
-  - **Context meter & popover** (bottom bar): `estimated_tokens / E`, percentage, active reminder/enforcement tier indicator (`soft`/`hard`/`enforced`), live summary count/tokens, projected image count/bytes, ratio thresholds, visible warnings when `W < 1,000,000` or `O >= W - B`, and **Full compaction** button (enabled when idle; triggers `manual_complete` with progress + Stop; surfaces typed no-op/error cleanly when nothing is eligible).
+  - **Context meter & popover** (bottom bar): exact provider-reported `last_input_tokens / E` (or `—` before first usage / right after compaction until next response), percentage, active reminder/enforcement tier indicator (`soft`/`hard`/`enforced`), live summary count/chars, projected image count/bytes, ratio thresholds, visible warnings when `W < 1,000,000` or `O >= W - B`, and **Full compaction** button (enabled when idle; triggers `manual_complete` with progress + Stop; surfaces typed no-op/error cleanly when nothing is eligible).
 - **Tests:** Approval card actions + keyboard shortcuts + exact-call explanation rendering; context meter values, `<1M` warning, `O >= W - B` warning, idle Full compaction no-op error rendering.
 
 ### Subagent M5-W1E: Schema-Generated Settings Panel
@@ -65,8 +65,8 @@
     1. **Provider & model:** CRUD providers, `base_url`, explicit `api` (`responses`/`chat_completions`), explicit `response_state` (`stateless` default / `stateful` opt-in for Responses with media-heavy recommendation + retention/privacy caveat; disabled/stateless for Chat), write-only `credential` (masked preview, effective source `keychain`/`file`/`env`, fallback warning, stale cleanup status, or `env:VAR`), `timeout_ms`, `max_retries`, **Refresh models** (explicit `GET /models`, cancellable via Stop) + manual model add + capability overrides (`context_window` 1M fallback & sub-1M warning, `max_output_tokens` 128k fallback, `tool_calling`, `image_input`, `reasoning`).
     2. **Agent:** `provider`/`model`, `reasoning`, `system_prompt`, `output_limit_tokens` (128k default), `max_steps_per_turn`.
     3. **Permissions:** mode selector with explicit confirmation dialog & warning for `danger-full-access`.
-    4. **Compaction:** `auto`, strict-ordered ratios, `retain_ratio`, `safety_margin_tokens`, `max_summary_tokens` (32k default), recomputed threshold preview.
-    5. **Limits:** program/shell/image limits & `image_token_estimate`.
+    4. **Compaction:** `auto`, strict-ordered ratios, `retain_ratio`, `safety_margin_tokens`, `max_summary_chars` (128k default), recomputed threshold preview.
+    5. **Limits:** program/shell/image limits (no `image_token_estimate`).
     6. **Data & About:** resolved XDG paths, workspace session count, app version, MITNC-1.0, Open logs button (zero telemetry/update checks).
   - Mid-session confirmation dialog (**Switch anyway / Cancel**) when changing provider, model, protocol, `response_state`, or compaction ratios (explaining cache, `ProviderItem`, and stateful chain invalidation).
 - **Tests:** Schema-to-form rendering, provenance badge & reset-to-default removal, inline validation error keeps config intact, `stateful` disabled on Chat, credential write-only mask & fallback warning, mid-session switch warning dialog.
