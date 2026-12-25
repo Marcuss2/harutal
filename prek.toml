@@ -1,0 +1,31 @@
+# Git hooks (`just doctor` installs them). Every hook is a `just` recipe, so a hook and the
+# pipeline run the same command. Format and spelling on commit, the rest on push.
+fail_fast = true
+default_install_hook_types = ["pre-commit", "pre-push"]
+# A vendored skill is upstream's text, kept byte for byte: no hook rewrites it.
+exclude = '^skills/rust-skills/'
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "trailing-whitespace" },
+  { id = "mixed-line-ending" },
+  { id = "check-yaml" },
+  { id = "check-toml" },
+  { id = "end-of-file-fixer" }
+]
+
+[[repos]]
+repo = "local"
+hooks = [
+  { id = "just-fmt", name = "just --fmt --check", entry = "just --fmt --check --unstable", language = "system", files = '(^|/)justfile$', pass_filenames = false },
+  { id = "fmt", name = "cargo fmt", entry = "just test fmt", language = "system", types = ["rust"], pass_filenames = false },
+  { id = "typos", name = "typos", entry = "just test typos", language = "system", pass_filenames = false },
+
+  # pre-push: slower checks
+  { id = "clippy", name = "clippy", entry = "just test clippy", language = "system", types = ["rust"], pass_filenames = false, stages = ["pre-push"] },
+  { id = "test", name = "tests", entry = "just test --quick", language = "system", types = ["rust"], pass_filenames = false, stages = ["pre-push"] },
+  { id = "doc", name = "rustdoc", entry = "just test doc", language = "system", pass_filenames = false, stages = ["pre-push"] },
+  { id = "deny", name = "cargo deny", entry = "just test deny", language = "system", pass_filenames = false, stages = ["pre-push"] },
+  { id = "machete", name = "cargo machete", entry = "just test machete", language = "system", pass_filenames = false, stages = ["pre-push"] }
+]
