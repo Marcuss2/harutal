@@ -1,0 +1,17 @@
+event: response.created
+data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_offline_tool","object":"response","status":"in_progress","model":"offline-model","store":false}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":{"id":"reason_offline","type":"reasoning","summary":[],"encrypted_content":"offline-encrypted-fixture"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":3,"item_id":"fc_offline","output_index":1,"delta":"{\"code\":\"return 42\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":4,"item_id":"fc_offline","output_index":1,"arguments":"{\"code\":\"return 42\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":5,"output_index":1,"item":{"id":"fc_offline","type":"function_call","call_id":"call_offline","name":"run_code","arguments":"{\"code\":\"return 42\"}"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":6,"response":{"id":"resp_offline_tool","object":"response","status":"completed","model":"offline-model","store":false,"usage":{"input_tokens":1000000001,"output_tokens":42,"total_tokens":1000000043,"input_tokens_details":{"cached_tokens":1000000000},"output_tokens_details":{"reasoning_tokens":3}}}}

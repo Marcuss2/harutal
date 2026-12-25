@@ -619,6 +619,9 @@ pub struct ModelConfig {
     /// Reasoning capability override; fallback unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningCapability>,
+    /// Reasoning-replay requirement override; fallback false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_replay: Option<bool>,
 }
 
 /// One configured OpenAI-compatible provider.
@@ -1109,6 +1112,11 @@ pub fn resolve_model_capabilities(
             model.and_then(|entry| entry.reasoning.as_ref()),
             discovered.and_then(|entry| entry.reasoning.as_ref()),
             fallback.reasoning.value,
+        ),
+        reasoning_replay: resolve_value(
+            model.and_then(|entry| entry.reasoning_replay.as_ref()),
+            discovered.and_then(|entry| entry.reasoning_replay.as_ref()),
+            fallback.reasoning_replay.value,
         ),
     };
     if !capabilities.tool_calling.value {
@@ -1894,6 +1902,18 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         user_editable: true,
     },
     SettingSpec {
+        path: "providers.<name>.models.<id>.reasoning_replay",
+        section: SettingSection::Model,
+        key: "reasoning_replay",
+        label: "Reasoning replay",
+        value_type: SettingType::Boolean,
+        default: SettingDefault::Bool(false),
+        help: "Whether the route requires prior reasoning_content replay for every assistant turn when tools are active; defaults to false and is never inferred from provider or model names.",
+        validation: SettingValidation::ANY,
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
         path: "providers.<name>.models.<id>.reasoning",
         section: SettingSection::Model,
         key: "reasoning",
@@ -2233,6 +2253,7 @@ mod tests {
             tool_calling: Some(true),
             image_input: Some(false),
             reasoning: Some(ReasoningCapability::Unsupported),
+            reasoning_replay: Some(true),
         };
         let caps = resolve_model_capabilities(
             &provider_id("openai"),
@@ -2251,6 +2272,8 @@ mod tests {
         assert_eq!(caps.max_output_tokens.provenance, Provenance::Discovered);
         assert_eq!(caps.tool_calling.provenance, Provenance::Discovered);
         assert_eq!(caps.reasoning.provenance, Provenance::Discovered);
+        assert!(caps.reasoning_replay.value);
+        assert_eq!(caps.reasoning_replay.provenance, Provenance::Discovered);
     }
 
     #[test]
@@ -2267,6 +2290,8 @@ mod tests {
         assert_eq!(caps.tool_calling.provenance, Provenance::Default);
         assert!(!caps.image_input.value);
         assert_eq!(caps.reasoning.value, ReasoningCapability::Unsupported);
+        assert!(!caps.reasoning_replay.value);
+        assert_eq!(caps.reasoning_replay.provenance, Provenance::Default);
     }
 
     #[test]
@@ -2279,6 +2304,7 @@ mod tests {
             tool_calling: Some(false),
             image_input: None,
             reasoning: None,
+            reasoning_replay: None,
         };
         let error = resolve_model_capabilities(
             &provider_id("openai"),
@@ -2288,6 +2314,84 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, ConfigError::Validation { .. }));
+    }
+
+    #[test]
+    fn reasoning_replay_precedence_metadata_and_toml_override() {
+        let spec = setting_spec("providers.<name>.models.<id>.reasoning_replay").unwrap();
+        assert_eq!(spec.section, SettingSection::Model);
+        assert_eq!(spec.value_type, SettingType::Boolean);
+        assert_eq!(spec.default, SettingDefault::Bool(false));
+        assert_eq!(spec.validation, SettingValidation::ANY);
+        assert!(spec.user_editable);
+        assert_eq!(spec.restart, SettingRestart::Live);
+        assert!(
+            spec.help.contains("never inferred"),
+            "help must state names are never inspected: {}",
+            spec.help
+        );
+        assert_eq!(
+            setting_spec("providers.p.models.m.reasoning_replay")
+                .unwrap()
+                .path,
+            "providers.<name>.models.<id>.reasoning_replay"
+        );
+
+        let mut openai = provider(ApiProtocol::ChatCompletions, ResponseState::Stateless);
+        openai.models.insert(
+            model_id("gpt-5.2"),
+            ModelConfig {
+                reasoning_replay: Some(false),
+                ..ModelConfig::default()
+            },
+        );
+        let discovered = DiscoveredModel {
+            id: model_id("gpt-5.2"),
+            context_window: None,
+            max_output_tokens: None,
+            tool_calling: None,
+            image_input: None,
+            reasoning: None,
+            reasoning_replay: Some(true),
+        };
+        let caps = resolve_model_capabilities(
+            &provider_id("openai"),
+            &openai,
+            &model_id("gpt-5.2"),
+            Some(&discovered),
+        )
+        .unwrap();
+        assert!(
+            !caps.reasoning_replay.value,
+            "user override must win over discovery"
+        );
+        assert_eq!(caps.reasoning_replay.provenance, Provenance::User);
+
+        let mut config = ConfigV1::default();
+        let mut configured = provider(ApiProtocol::ChatCompletions, ResponseState::Stateless);
+        configured.models.insert(
+            model_id("gpt-5.2"),
+            ModelConfig {
+                reasoning_replay: Some(true),
+                ..ModelConfig::default()
+            },
+        );
+        config.providers.insert(provider_id("openai"), configured);
+        config.validate().unwrap();
+        let caps = config
+            .resolve_model_capabilities(&provider_id("openai"), &model_id("gpt-5.2"), None)
+            .unwrap();
+        assert!(caps.reasoning_replay.value);
+        assert_eq!(caps.reasoning_replay.provenance, Provenance::User);
+
+        let parsed: ConfigV1 = toml::from_str(
+            "version = 1\n[providers.p]\nbase_url = \"https://example.com/v1\"\ncredential = \"credential:p\"\n[providers.p.models.m]\nreasoning_replay = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.providers[&provider_id("p")].models[&model_id("m")].reasoning_replay,
+            Some(true)
+        );
     }
 
     #[test]
@@ -2331,6 +2435,7 @@ mod tests {
             "providers.<name>.models.<id>.max_output_tokens",
             "providers.<name>.models.<id>.tool_calling",
             "providers.<name>.models.<id>.image_input",
+            "providers.<name>.models.<id>.reasoning_replay",
             "providers.<name>.models.<id>.reasoning",
             "providers.<name>.models.<id>.reasoning.supported",
             "providers.<name>.models.<id>.reasoning.levels",

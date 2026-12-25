@@ -1,0 +1,11 @@
+: deterministic offline fixture
+
+data: {"id":"chatcmpl-offline-text","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-offline-text","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"world"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-offline-text","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-offline-text","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":1000000000,"completion_tokens":2,"total_tokens":1000000002,"prompt_cache_hit_tokens":999999999}}
+
+data: [DONE]

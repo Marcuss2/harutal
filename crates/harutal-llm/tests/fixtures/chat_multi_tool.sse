@@ -1,0 +1,11 @@
+data: {"id":"chatcmpl-offline-tools","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Inspect the workspace","tool_calls":[{"index":0,"id":"call_fs","type":"function","function":{"name":"run_code","arguments":"{\"code\":\""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-offline-tools","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"return await tools.fs.list()\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-offline-tools","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_shell","type":"function","function":{"name":"run_code","arguments":"{\"code\":\"return 2\",\"timeout_ms\":1000}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-offline-tools","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl-offline-tools","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"completion_tokens_details":{"reasoning_tokens":7}}}
+
+data: [DONE]

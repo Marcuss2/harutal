@@ -254,6 +254,9 @@ pub struct ModelCapabilities {
     pub image_input: Resolved<bool>,
     /// Reasoning capability (default unsupported).
     pub reasoning: Resolved<ReasoningCapability>,
+    /// Whether the route requires prior `reasoning_content` replay for every assistant turn
+    /// when tools are active (default false; never inferred from provider or model names).
+    pub reasoning_replay: Resolved<bool>,
 }
 
 impl ModelCapabilities {
@@ -266,6 +269,7 @@ impl ModelCapabilities {
             tool_calling: Resolved::fallback(true),
             image_input: Resolved::fallback(false),
             reasoning: Resolved::fallback(ReasoningCapability::Unsupported),
+            reasoning_replay: Resolved::fallback(false),
         }
     }
 
@@ -447,6 +451,11 @@ pub enum ProviderErrorKind {
     Auth,
     /// Model or endpoint not found.
     NotFound,
+    /// A stateful Responses continuation referenced an unknown or expired previous response.
+    ///
+    /// The session actor, not the wire client, rebuilds a full projected history before its
+    /// single permitted chain-restart request.
+    ExpiredPreviousResponseId,
     /// Invalid request payload or parameters.
     InvalidRequest,
     /// Content policy or refusal.
@@ -533,6 +542,7 @@ impl fmt::Display for ProviderErrorKind {
         let name = match self {
             Self::Auth => "auth",
             Self::NotFound => "not_found",
+            Self::ExpiredPreviousResponseId => "expired_previous_response_id",
             Self::InvalidRequest => "invalid_request",
             Self::ContentPolicy => "content_policy",
             Self::RateLimit { .. } => "rate_limit",
@@ -689,6 +699,10 @@ pub struct DiscoveredModel {
     /// Provider-reported reasoning capability, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningCapability>,
+    /// Provider-reported requirement to replay prior `reasoning_content` when tools are active,
+    /// if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_replay: Option<bool>,
 }
 
 #[cfg(test)]
@@ -716,7 +730,22 @@ mod tests {
         assert_eq!(caps.image_input.provenance, Provenance::Default);
         assert_eq!(caps.reasoning.value, ReasoningCapability::Unsupported);
         assert_eq!(caps.reasoning.provenance, Provenance::Default);
+        assert!(!caps.reasoning_replay.value);
+        assert_eq!(caps.reasoning_replay.provenance, Provenance::Default);
         assert!(!caps.context_window_below_baseline());
+    }
+
+    #[test]
+    fn discovered_model_reasoning_replay_is_explicit_and_optional() {
+        let minimal: DiscoveredModel = serde_json::from_str(r#"{"id":"model-a"}"#).unwrap();
+        assert_eq!(minimal.id.as_ref(), "model-a");
+        assert_eq!(minimal.reasoning_replay, None);
+
+        let explicit: DiscoveredModel =
+            serde_json::from_str(r#"{"id":"model-a","reasoning_replay":true}"#).unwrap();
+        assert_eq!(explicit.reasoning_replay, Some(true));
+        let value = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(value["reasoning_replay"], serde_json::json!(true));
     }
 
     #[test]
@@ -867,6 +896,7 @@ mod tests {
         let kinds = [
             ProviderErrorKind::Auth,
             ProviderErrorKind::NotFound,
+            ProviderErrorKind::ExpiredPreviousResponseId,
             ProviderErrorKind::InvalidRequest,
             ProviderErrorKind::ContentPolicy,
             ProviderErrorKind::RateLimit { retry_after: None },

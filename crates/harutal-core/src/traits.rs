@@ -220,7 +220,7 @@ pub trait LlmClient: Send + Sync {
         &self,
         request: &ModelDiscoveryRequest,
         cancel: CancelToken,
-    ) -> Result<Vec<DiscoveredModel>, ProviderError>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<DiscoveredModel>, ProviderError>> + Send + '_>>;
 }
 
 /// Persistent Python code-runtime seam implemented by `harutal-runtime`.
@@ -252,7 +252,7 @@ pub trait BindingHost: Send + Sync {
         call_id: CallId,
         call: HostToolCall,
         cancel: CancelToken,
-    ) -> Result<HostToolOutput, ToolError>;
+    ) -> Pin<Box<dyn Future<Output = Result<HostToolOutput, ToolError>> + Send + '_>>;
 }
 
 /// Built-in host tool executor seam implemented by `harutal-agent`.
@@ -270,7 +270,7 @@ pub trait ToolExecutor: Send + Sync {
         ctx: &ToolContext,
         call: HostToolCall,
         cancel: CancelToken,
-    ) -> Result<HostToolOutput, ToolError>;
+    ) -> Pin<Box<dyn Future<Output = Result<HostToolOutput, ToolError>> + Send + '_>>;
 }
 
 #[cfg(test)]
