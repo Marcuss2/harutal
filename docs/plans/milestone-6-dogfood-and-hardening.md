@@ -2,7 +2,7 @@
 
 - **Goal:** Use Harutal itself to work on the Harutal repository, fix every real-world rough edge uncovered, audit security/reliability/dependencies, and sign off on v1 exit criteria ([roadmap.md](../roadmap.md#L65-L73)). Follow the shared rules and Single Semantic Owner Map in [docs/plans/README.md](README.md).
 - **Crates:** All 7 v1 crates (`harutal-core`, `harutal-config`, `harutal-store`, `harutal-llm`, `harutal-runtime`, `harutal-agent`, `harutal-app`).
-- **Prerequisites:** Milestone 5 merged & green.
+- **Prerequisites:** Milestone 5 merged & green. Live findings are tracked in [dogfood-findings.md](dogfood-findings.md).
 
 ---
 
@@ -21,9 +21,9 @@ Run four independent specialist subagents across disjoint audit axes; each files
 ### Subagent M6-W1B: Long-Session Compaction & Stateful Responses Stress Audit
 - **Scope:** New stress tests in `crates/harutal-agent/tests/compaction_stress.rs`.
 - **Verify:**
-  - Simulated 200-block, multi-turn, image-heavy coding session crossing every tier (`0.40` → `0.50` → `0.60` Option A violation + recovery → `0.80` complete compaction → multiple summary merges → `from == "b0"` head absorption + `AGENTS.md` edit/refresh → idle Full compaction).
+  - Simulated ~700-block (live dogfood session reached 723 blocks / 14.7 MB, see [dogfood-findings.md](dogfood-findings.md)), multi-turn, image-heavy coding session crossing every tier (`0.40` → `0.50` → `0.60` Option A violation + recovery → `0.80` complete compaction → multiple summary merges → `from == "b0"` head absorption + `AGENTS.md` edit/refresh → idle Full compaction).
   - Verify monotonic memory/token bounds, strict mock-server HTTP 200 on every single request (both Chat Completions and Stateful/Stateless Responses), zero orphaned user messages, zero silent summary loss when compacting after a leading summary, and exact replay parity after close & reopen.
-  - Measure `events.jsonl` replay latency & sidebar scan time on a 200-block session (to check empirically whether any optimization from [session-log-format.md](../research/session-log-format.md) is actually needed).
+  - Measure `events.jsonl` replay latency & sidebar scan time on a ~700-block session (to check empirically whether any optimization from [session-log-format.md](../research/session-log-format.md) is actually needed).
 
 ### Subagent M6-W1C: Fault Injection, Stop Latency & Crash Recovery Audit
 - **Scope:** New fault-injection tests in `crates/harutal-agent/tests/fault_injection.rs`.

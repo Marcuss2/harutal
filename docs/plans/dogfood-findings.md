@@ -1,0 +1,60 @@
+# Dogfooding findings — live session `01a2b21e` (2026-12-26)
+
+Findings from a long live session driving Harutal on its own repository through the GUI
+(provider `fireworks-nexus` → DeepSeek v4.1 Flash, Responses API). Recorded here so later
+sessions and agents can act on them without re-reading the session log.
+
+## Session data
+
+| Metric | Value |
+|---|---|
+| Events / log size | 11,166 events, 14.7 MB (`events.jsonl`) |
+| Blocks | 723 (`b0`–`b722`) |
+| `usage` events | 728; peak `input_tokens` 647,976 with `cached_input_tokens` 647,436 (99.8 %) |
+| `request/header` | 1,195 for 724 assistant messages (1.65×) |
+| `request/failed` | 470 — 468 `expired_previous_response_id`, 2 `not_found` |
+| `response/chain-reset` | 468 `expiry_recovery`, 3 `compaction`, 1 `model_change` |
+| Compactions | 4 model-block compactions (seq 600, 752, 7414, 10537) |
+| Reminders | 9 soft; four of them inside 461,056–464,591 tokens before ADR 0034 |
+| Diagnostics | 180 `provider_items_dropped` (now aggregated), 4 `runtime_notice` |
+
+Cache behaviour around compaction (exact provider `usage`):
+
+| Compaction seq | Input before → after | Cached before → after |
+|---|---|---|
+| 752 | 85,622 → 87,550 | 84,108 → 5,090 |
+| 7414 | 465,593 → 222,199 | 464,180 → 5,088 |
+| 10537 | 647,976 → 234,064 | 647,436 → 5,148 |
+
+The cache-prefix reset re-reads the **retained** prefix uncached once (~217k tokens after
+freeing 243k at seq 7414), not the freed part.
+
+## Findings
+
+| # | Finding | Status |
+|---|---|---|
+| P1 | `response_state = "stateful"` was dead weight and silent: 468 `expiry_recovery` resets and 470 failed requests in this session | **Fixed** — ADR 0031 `autodetect` + per-provider detection cache (`de6e24f`), keep-stateful-unless-never-continued (`660f41e`), continuation 404 reclassification (`f23d721`). Evidence: the autodetect warning fired at seq 8267 and after it 132 requests served 132 steps with zero `request/failed` |
+| P2 | `block/completed.preview` is degenerate for tool blocks (`"run_code"`), gutting `context.stats(range)` | Open |
+| P3 | Cache-reset cost invisible: no `cached_input_tokens` in `ContextStats`/reminders, no `chars_freed` from `context.compact` | Open |
+| P4 | Head absorption / protected-boundary ergonomics: no `turn_id` per block row, no `protected_user_seq`, `PROTECTED_BOUNDARY` names only a seq | Open |
+| P5 | Monty environment undiscoverable: module allowlist, cwd/`open()` rules and limits are not in the prompt; `__import__("x")` routes to the host-tool dispatcher (`unknown tool '__import__'`) and reports every module as present | Open |
+| P6 | Small items: `context.stats(range)` accepts unknown endpoints, `block.chars` ≠ `context.recall.total_chars` is undocumented, tool errors only reach the model as `TOOL_ERROR {json}` text, rubric C3 is in tokens while tools report chars | Open |
+| P7 | `context.stats(range)` has no row limit: 723 blocks → one row per block in a single result | Open |
+| P8 | `cached_input_tokens` is recorded in every `usage` event but never surfaced (stats, reminders, GUI) | Open |
+| P9 | The hover block badge tells the user the block id but cannot copy it | Open |
+
+## Prompt / rubric additions
+
+- C3 should be expressed in characters and compare freed vs **retained** size (see the table
+  above), not "50k–100k freed tokens".
+- The rubric should say how to compact: prefer blocks whose value is the tool output already
+  distilled into the summary, keep the most recent blocks, and write a **recall map** in the
+  summary (which block ids hold what) because `context.recall(block_id=…)` returns the original
+  text of any block, compacted or not.
+
+## Session-scale targets
+
+- M6-W1B's stress session should be ~700 blocks (this session is 723 blocks / 14.7 MB) and can
+  replay `~/.local/share/harutal/sessions/01a2b21e-0849-74d4-8440-6345eb9cf774/`.
+- Timeline paging uses 40-row chunks (`TIMELINE_WINDOW_CHUNK`); ~1,500 rows means ~37
+  "Load earlier messages" rounds.

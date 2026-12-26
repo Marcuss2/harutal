@@ -91,7 +91,7 @@ harutal-core
 - Image tests cover PNG/JPEG/WebP validation, magic-byte/dimension/pixel/size/count limits, blob hashing/dedupe/atomic write, missing/corrupt blobs, capability gating (`CAPABILITY_UNSUPPORTED`), protocol data-URL assembly, and no base64 in events/logs.
 - Runtime/code-mode tests cover keyword-only SDK signatures, positional/dict rejection, `asyncio.gather` ordered results/normal exceptions, `runtime/reset` event reasons and wire/projection notices, crash/Stop settlement of outer calls and blocks, and no duplicate resets.
 - Credential tests cover keychain-first resolution, fallback file mode/atomic writes/0600-at-open/symlink and permission rejection, keychain-save cleanup of the fallback entry, fallback-entry precedence over stale keychain values, cleanup-failure reporting, typed missing-in-both errors, explicit env, source warning, host-only file policy, and redaction canaries.
-- GUI work needs state-to-view tests; add visual/a11y checks when the framework supports them.
+- GUI work needs state-to-view tests; add visual/a11y checks when the framework supports them. egui_kittest: `harness.run()` fails when a frame keeps requesting repaints (animations, follow-scroll) for more than a few steps — drive those tests with explicit `harness.step()` loops and hover/click via `node.hover()` / `node.click()`.
 - Minimum gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. CI also runs `cargo deny check` and builds/tests on the current stable Rust toolchain (workspace MSRV 1.100.1; pinned deps require at most 1.98).
 
 ## Documentation
