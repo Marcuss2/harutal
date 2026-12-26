@@ -55,8 +55,18 @@ const DEFAULT_ROW_HEIGHT: f32 = 96.0;
 const VIEWPORT_OVERSCAN: f32 = 48.0;
 /// Default number of trailing rows loaded before older history is requested.
 const TIMELINE_WINDOW_INITIAL: usize = 40;
-/// Rows added each time earlier history is loaded.
+/// Minimum rows added each time earlier history is loaded.
 const TIMELINE_WINDOW_CHUNK: usize = 40;
+/// Largest chunk added at once when earlier history is loaded.
+const TIMELINE_WINDOW_CHUNK_MAX: usize = 320;
+
+/// Returns how many older rows to add for a window that already holds `loaded` rows.
+///
+/// The chunk grows with the window so a long session (hundreds of blocks) reaches its first row
+/// in a handful of scroll-to-top steps instead of one 40-row step per chunk.
+fn timeline_window_chunk(loaded: usize) -> usize {
+    (loaded / 2).clamp(TIMELINE_WINDOW_CHUNK, TIMELINE_WINDOW_CHUNK_MAX)
+}
 /// Width of the turn minimap strip in logical pixels.
 const MINIMAP_WIDTH: f32 = 16.0;
 /// Radius of the minimap's "latest message" teardrop in logical pixels.
@@ -574,7 +584,7 @@ fn render_session_timeline(
     let pointer_over_timeline = ui.rect_contains_pointer(ui.max_rect());
     let scrolling_up = pointer_over_timeline && ui.input(|input| input.smooth_scroll_delta.y > 0.0);
     if window_start > 0 && (state.load_requested || (state.offset <= 0.5 && scrolling_up)) {
-        let new_loaded = (loaded + TIMELINE_WINDOW_CHUNK).min(total_rows);
+        let new_loaded = (loaded + timeline_window_chunk(loaded)).min(total_rows);
         let new_start = total_rows - new_loaded;
         let added: f32 = (new_start..window_start)
             .map(|index| heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing)
@@ -3971,6 +3981,27 @@ mod tests {
         let session = SessionViewModel::from_events(session_id(), workspace(), &events);
         let app = app_with(session);
         (events, app)
+    }
+
+    #[test]
+    fn timeline_window_chunk_grows_with_the_loaded_window() {
+        assert_eq!(
+            timeline_window_chunk(TIMELINE_WINDOW_INITIAL),
+            TIMELINE_WINDOW_CHUNK
+        );
+        assert_eq!(timeline_window_chunk(80), 40);
+        assert_eq!(timeline_window_chunk(400), 200);
+        assert_eq!(timeline_window_chunk(100_000), TIMELINE_WINDOW_CHUNK_MAX);
+        let mut loaded = TIMELINE_WINDOW_INITIAL;
+        let mut steps = 0;
+        while loaded < 1_500 {
+            loaded += timeline_window_chunk(loaded);
+            steps += 1;
+        }
+        assert!(
+            steps <= 12,
+            "a 1,500-row session reaches its first row in a few loads: {steps}"
+        );
     }
 
     #[test]
