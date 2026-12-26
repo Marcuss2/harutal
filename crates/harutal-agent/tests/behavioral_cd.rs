@@ -885,7 +885,7 @@ async fn expired_previous_response_id_recovers_once_with_full_history() -> Harne
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn autodetect_downgrades_to_stateless_and_remembers_the_provider() -> HarnessResult<()> {
+async fn autodetect_downgrades_after_two_rejected_continuations() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(HarnessOptions {
         protocol: ApiProtocol::Responses,
         response_state: ResponseState::Autodetect,
@@ -897,44 +897,58 @@ async fn autodetect_downgrades_to_stateless_and_remembers_the_provider() -> Harn
         !cache_file.exists(),
         "no detection is recorded before the first expiry"
     );
+    let expired = MockResponse::json(
+        404,
+        json!({"error": {"type": "not_found_error", "code": "model_not_found", "message": "Model not found."}}),
+    );
     environment.server().push(
         "/v1/responses",
         MockResponse::sse(&final_text_sse("resp_1", "First answer.", 1000)),
     );
-    environment.server().push(
-        "/v1/responses",
-        MockResponse::json(
-            400,
-            json!({"error": {"message": "Previous response not found", "param": "previous_response_id", "code": "previous_response_not_found"}}),
-        ),
-    );
+    // First expiry: ordinary recovery into a new stateful chain, no permanent downgrade yet.
+    environment.server().push("/v1/responses", expired.clone());
     environment.server().push(
         "/v1/responses",
         MockResponse::sse(&final_text_sse("resp_2", "Recovered answer.", 1200)),
     );
+    // Second expiry with no successful continuation anywhere: the provider never stores.
+    environment.server().push("/v1/responses", expired);
     environment.server().push(
         "/v1/responses",
-        MockResponse::sse(&final_text_sse("resp_3", "Third answer.", 1300)),
+        MockResponse::sse(&final_text_sse("resp_3", "Stateless answer.", 1300)),
+    );
+    // Later turns start stateless straight away.
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_4", "Fourth answer.", 1400)),
     );
     let actor = SessionActor::new(environment.actor_config())?;
     let harness = environment.into_actor_harness(actor);
     harness.send_message("one", Vec::new()).await?;
     harness.send_message("two", Vec::new()).await?;
     harness.send_message("three", Vec::new()).await?;
+    harness.send_message("four", Vec::new()).await?;
     harness.assert_gap_free()?;
     let events = harness.events()?;
-    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 3]);
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 4]);
     let resets = chain_resets(&events);
-    assert_eq!(
-        resets.len(),
-        1,
-        "autodetect recovers the chain exactly once"
+    assert_eq!(resets.len(), 2, "two expiries are logged before detection");
+    assert!(
+        resets
+            .iter()
+            .all(|reset| reset.0 == ChainResetReason::ExpiryRecovery)
     );
-    assert_eq!(resets[0].0, ChainResetReason::ExpiryRecovery);
+    assert_eq!(resets[0].1.as_ref().map(ResponseId::as_ref), Some("resp_1"));
+    assert_eq!(resets[1].1.as_ref().map(ResponseId::as_ref), Some("resp_2"));
     assert_eq!(
         stateful_previous_ids(&events),
-        vec![None, Some("resp_1".to_owned())],
-        "only the first continuation is attempted statefully"
+        vec![
+            None,
+            Some("resp_1".to_owned()),
+            None,
+            Some("resp_2".to_owned()),
+        ],
+        "the first recovery stays stateful; only the detected downgrade goes stateless"
     );
     assert!(
         events.iter().any(|envelope| matches!(
@@ -956,24 +970,125 @@ async fn autodetect_downgrades_to_stateless_and_remembers_the_provider() -> Harn
         "cache records the resolved state"
     );
     let bodies = harness.request_json()?;
-    assert_eq!(bodies.len(), 4);
+    assert_eq!(bodies.len(), 6, "two continuations and two recoveries");
     assert_eq!(bodies[1]["previous_response_id"], json!("resp_1"));
-    assert_eq!(bodies[1]["store"], json!(true));
-    assert!(
-        bodies[2].get("previous_response_id").is_none(),
-        "the recovery retry drops chain continuation"
-    );
-    assert_eq!(bodies[2]["store"], json!(false), "the retry is stateless");
     assert_eq!(
-        bodies[2]["input"].as_array().map(Vec::len),
-        Some(3),
+        bodies[2]["store"],
+        json!(true),
+        "the first recovery keeps the provider stateful"
+    );
+    assert!(bodies[2].get("previous_response_id").is_none());
+    assert_eq!(bodies[3]["previous_response_id"], json!("resp_2"));
+    assert!(
+        bodies[4].get("previous_response_id").is_none(),
+        "the detected retry drops chain continuation"
+    );
+    assert_eq!(bodies[4]["store"], json!(false), "the retry is stateless");
+    assert_eq!(
+        bodies[4]["input"].as_array().map(Vec::len),
+        Some(5),
         "the stateless retry replays the full history"
     );
-    assert!(
-        bodies[3].get("previous_response_id").is_none(),
-        "the next turn stays stateless"
+    assert_eq!(
+        bodies[5]["store"],
+        json!(false),
+        "later turns stay stateless"
     );
-    assert_eq!(bodies[3]["store"], json!(false));
+    assert!(bodies[5].get("previous_response_id").is_none());
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autodetect_keeps_stateful_after_a_successful_continuation() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        protocol: ApiProtocol::Responses,
+        response_state: ResponseState::Autodetect,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    let cache_file = environment.xdg.response_state_cache_file();
+    let expired = MockResponse::json(
+        404,
+        json!({"error": {"type": "not_found_error", "code": "model_not_found", "message": "Model not found."}}),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse("resp_1", "call_1", "fc_1", "x = 1", 1000)),
+    );
+    // A continuation that succeeds proves the provider keeps stored responses.
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_2", "First answer.", 1100)),
+    );
+    // Two later expiries must not downgrade the provider.
+    environment.server().push("/v1/responses", expired.clone());
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_3", "Second answer.", 1200)),
+    );
+    environment.server().push("/v1/responses", expired);
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_4", "Third answer.", 1300)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.send_message("two", Vec::new()).await?;
+    harness.send_message("three", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 3]);
+    let resets = chain_resets(&events);
+    assert_eq!(resets.len(), 2, "each aged-out tip is logged once");
+    assert!(
+        resets
+            .iter()
+            .all(|reset| reset.0 == ChainResetReason::ExpiryRecovery)
+    );
+    assert_eq!(
+        stateful_previous_ids(&events),
+        vec![
+            None,
+            Some("resp_1".to_owned()),
+            Some("resp_2".to_owned()),
+            None,
+            Some("resp_3".to_owned()),
+            None,
+        ],
+        "every recovery starts a new stateful chain"
+    );
+    assert!(
+        !cache_file.exists(),
+        "a provider that continued a stored response must not be downgraded permanently"
+    );
+    assert!(
+        !events.iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::RuntimeNotice { message }
+            )) if message.contains("Response state autodetect")
+        )),
+        "no autodetect downgrade warning is recorded"
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 6);
+    assert_eq!(
+        bodies[1]["previous_response_id"],
+        json!("resp_1"),
+        "the successful continuation carries the chain tip"
+    );
+    assert_eq!(bodies[2]["store"], json!(true));
+    assert_eq!(
+        bodies[2]["previous_response_id"],
+        json!("resp_2"),
+        "the aged-out tip is the second stored response"
+    );
+    assert_eq!(bodies[3]["store"], json!(true));
+    assert!(bodies[3].get("previous_response_id").is_none());
+    assert_eq!(bodies[5]["store"], json!(true));
+    assert!(bodies[5].get("previous_response_id").is_none());
     harness.close().await?;
     Ok(())
 }

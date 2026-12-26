@@ -231,6 +231,43 @@ fn resolve_base_protocol(provider: &ProviderConfig, stateless: bool) -> RequestP
     provider.request_protocol()
 }
 
+/// Counts logged chain-expiry recoveries in one session.
+///
+/// The current recovery is already logged when this is called, so `>= 2` means the provider has
+/// now failed to continue a stored response twice.
+fn expiry_recoveries(events: &[EventEnvelope]) -> u32 {
+    events
+        .iter()
+        .filter(|envelope| {
+            matches!(
+                &envelope.event,
+                SessionEvent::ResponseChainReset {
+                    reason: ChainResetReason::ExpiryRecovery,
+                    ..
+                }
+            )
+        })
+        .count()
+        .try_into()
+        .unwrap_or(u32::MAX)
+}
+
+/// Returns whether any stored response was continued successfully in this session.
+///
+/// A successful continuation appends another `response/chain` event for the same chain id, so a
+/// repeated chain id is the durable evidence that the provider really keeps stored responses.
+fn chain_ever_continued(events: &[EventEnvelope]) -> bool {
+    let mut seen: BTreeSet<ChainId> = BTreeSet::new();
+    for envelope in events {
+        if let SessionEvent::ResponseChain { chain_id, .. } = &envelope.event
+            && !seen.insert(*chain_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns whether a request protocol keeps provider-side Responses state.
 fn is_stateful(protocol: &RequestProtocol) -> bool {
     matches!(
@@ -243,8 +280,10 @@ fn is_stateful(protocol: &RequestProtocol) -> bool {
 
 /// Persists one confirmed autodetect downgrade and records a durable runtime warning.
 ///
-/// A failed cache write is non-fatal: the running session already uses stateless Responses and
-/// only the next session would pay one extra detection.
+/// This runs only after a provider has failed two continuations without ever continuing one, so a
+/// provider that keeps stored responses but evicts old ones is not downgraded permanently. A
+/// failed cache write is non-fatal: the running session already uses stateless Responses and only
+/// the next session would pay one extra detection.
 fn record_response_state_detection(
     emitter: &UiEmitter,
     state_cache: &ResponseStateCache,
@@ -260,7 +299,7 @@ fn record_response_state_detection(
         )));
     }
     let message = format!(
-        "Response state autodetect: provider `{}` rejected stateful `previous_response_id` chain continuation; this session now uses stateless Responses and the detection is remembered for the provider.",
+        "Response state autodetect: provider `{}` has rejected every `previous_response_id` chain continuation without ever continuing one, so it does not keep stored responses; this session now uses stateless Responses and the detection is remembered for the provider.",
         provider_id.as_ref()
     );
     emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Warning(
@@ -528,6 +567,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
         let mut overflow_retried = false;
         let mut expiry_retried = false;
         let mut force_full_history = false;
+        let mut detection_eligible = false;
 
         let (completed, protocol, projected, request_id, attempts) = loop {
             let events = ctx.log.read_valid_prefix()?.events;
@@ -779,9 +819,19 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                         }])?;
                         expiry_retried = true;
                         force_full_history = true;
-                        if autodetect && is_stateful(&base_protocol) {
-                            base_protocol = resolve_base_protocol(provider, true);
-                            step_config.stateful = false;
+                        // A single aged-out stored response is ordinary expiry recovery: log the
+                        // reset and retry with a new stateful chain. A provider that never keeps
+                        // stored responses fails every continuation it is asked for, so autodetect
+                        // falls back to stateless only after a second expiry with no successful
+                        // continuation anywhere in this session.
+                        if autodetect && is_stateful(&protocol) {
+                            let events = ctx.log.read_valid_prefix()?.events;
+                            detection_eligible =
+                                expiry_recoveries(&events) >= 2 && !chain_ever_continued(&events);
+                            if detection_eligible {
+                                base_protocol = resolve_base_protocol(provider, true);
+                                step_config.stateful = false;
+                            }
                         }
                         continue;
                     }
@@ -790,7 +840,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                     );
                 }
                 AttemptOutcome::Completed(completed) => {
-                    if autodetect && !step_config.stateful && !detection_persisted {
+                    if detection_eligible && !detection_persisted {
                         record_response_state_detection(
                             &emitter,
                             &state_cache,
