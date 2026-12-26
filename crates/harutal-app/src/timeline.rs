@@ -252,7 +252,10 @@ fn render_session_timeline(
                 let after = ui.cursor().top();
                 let consumed = (after - before).max(1.0);
                 rendered_heights.insert(index, (consumed - spacing).max(1.0));
-                cursor = before + consumed;
+                // `ui.cursor()` is in screen coordinates, shifted by the scroll offset;
+                // keep the manual content cursor in content coordinates so later rows
+                // are not wrongly skipped once the timeline is scrolled.
+                cursor = top + consumed;
             }
         });
     if !rendered_heights.is_empty() {
@@ -2065,6 +2068,44 @@ mod tests {
         render_text_with_size(app, session_dir, raw, vec2(1100.0, 2400.0))
     }
 
+    fn render_scrolled_text_with_size(
+        app: &AppViewModel,
+        session_dir: Option<&Path>,
+        raw: &[EventEnvelope],
+        size: egui::Vec2,
+        wheel_frames: usize,
+    ) -> String {
+        let ctx = egui::Context::default();
+        crate::app::install_system_fonts(&ctx);
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            ..Default::default()
+        };
+        let mut text = String::new();
+        for frame in 0..=wheel_frames {
+            if frame > 0 {
+                input.events = vec![
+                    egui::Event::PointerMoved(pos2(size.x * 0.5, size.y * 0.5)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -400.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+            }
+            let output = ctx.run_ui(input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_timeline(ui, app, session_dir, raw);
+                });
+            });
+            text = collect_shape_text(&output.shapes);
+            output.drop_without_applying_deltas();
+        }
+        text
+    }
+
     fn user_message(seq: u64, content: Vec<UserContentPart>) -> EventEnvelope {
         env(
             seq,
@@ -2772,6 +2813,36 @@ mod tests {
         assert!(text.contains("message 0"), "{text}");
         assert!(text.contains("message 1"), "{text}");
         assert!(!text.contains("message 59"), "{text}");
+    }
+
+    #[test]
+    fn scrolled_timeline_renders_multiple_visible_rows() {
+        let events: Vec<EventEnvelope> = (0..60)
+            .map(|index| {
+                user_message(
+                    index,
+                    vec![UserContentPart::Text {
+                        text: format!("message {index}"),
+                    }],
+                )
+            })
+            .collect();
+        let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        let app = app_with(session);
+        let text = render_scrolled_text_with_size(&app, None, &events, vec2(900.0, 400.0), 8);
+        let rendered: Vec<usize> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("message "))
+            .filter_map(|index| index.parse::<usize>().ok())
+            .collect();
+        assert!(
+            !rendered.contains(&0),
+            "timeline should have scrolled away from the first message: {rendered:?}"
+        );
+        assert!(
+            rendered.len() >= 2,
+            "scrolled timeline should render multiple visible rows, not only the first: {rendered:?}"
+        );
     }
 
     #[test]
