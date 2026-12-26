@@ -806,6 +806,19 @@ fn normalize_tools(tools: &mut [ToolDescriptor]) {
     tools.sort_by(|left, right| left.name.cmp(&right.name));
 }
 
+/// Parses a `TOOL_ERROR <json>` envelope out of a caught exception message into its wire
+/// record dict, or `None` when the message is not a Harutal tool-error envelope.
+fn parse_tool_error_record(message: &str) -> MontyObject {
+    let Some(json) = message.strip_prefix("TOOL_ERROR ") else {
+        return MontyObject::none();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
+        return MontyObject::none();
+    };
+    protocol::json_to_monty(&value, protocol::CONTROL_MAX_DEPTH)
+        .unwrap_or_else(|_| MontyObject::none())
+}
+
 fn build_tools_input(tools: &[ToolDescriptor]) -> MontyObject {
     let mut namespaces: BTreeMap<String, Vec<(String, &ToolDescriptor)>> = BTreeMap::new();
     let mut root_tools: Vec<(String, &ToolDescriptor)> = Vec::new();
@@ -848,6 +861,15 @@ fn build_tools_input(tools: &[ToolDescriptor]) -> MontyObject {
             ),
         ));
     }
+    attrs.push((
+        MontyObject::string("parse_tool_error"),
+        MontyObject::function(
+            "parse_tool_error",
+            Some(
+                "Parse a caught host-tool exception message (`str(err)`) into its wire record {code, message, details?}; returns None for any other message.".to_owned(),
+            ),
+        ),
+    ));
     MontyObject::module("tools", MontyUuid::from_u128(1), attrs)
 }
 
@@ -1236,6 +1258,25 @@ async fn drive<'a>(checkout: &mut Checkout, params: DriveParams<'a>) -> DriveEnd
                 call_count = call_count.saturating_add(1);
                 if call_count > limits.max_tool_calls {
                     return terminal_end(TerminalCause::ToolCallLimit, limits, output.logs(), true);
+                }
+                if function_name == "parse_tool_error" {
+                    // A synchronous host helper on the `tools` module: turn a caught host-tool
+                    // exception message back into its wire record without the model
+                    // hand-parsing the `TOOL_ERROR <json>` envelope.
+                    let message =
+                        protocol::call_args_to_json(&args, limits.max_control_message_bytes)
+                            .ok()
+                            .and_then(|arguments| arguments.positional.first().cloned())
+                            .and_then(|value| value.as_str().map(str::to_owned))
+                            .unwrap_or_default();
+                    let record = parse_tool_error_record(&message);
+                    let resume = checkout.resume(ResumeValue::Return(record), &mut on_print);
+                    match race_turn(resume, cancel, clock, output, memory).await {
+                        Ok(Ok(next_event)) => event = next_event,
+                        Ok(Err(error)) => return pool_error_end(&error, output.logs()),
+                        Err(cause) => return terminal_end(cause, limits, output.logs(), false),
+                    }
+                    continue;
                 }
                 if function_name == "__import__" {
                     // Monty resolves `import x` itself, but `__import__("x")` arrives as a
@@ -1770,6 +1811,44 @@ mod tests {
             })]
         );
         assert_eq!(runtime.worker_pid(session_id), Some(pid));
+        runtime.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parse_tool_error_returns_the_wire_record_for_a_caught_host_error() {
+        let runtime = new_runtime(test_tools(), None).await;
+        let session_id = session(6);
+        let host = TestHost::new(session_id).with_failure("bad");
+        let program = "record = None\ntry:\n    await tools.fs.read(path='bad')\nexcept Exception as err:\n    record = tools.parse_tool_error(str(err))\nplain = tools.parse_tool_error('not an envelope')\n[record['code'], record['message'], str(plain)]";
+        let outcome = runtime
+            .run(
+                spec(session_id, program, 5_000, RunLimits::default()),
+                &host,
+                CancelToken::new(),
+            )
+            .await;
+        match outcome {
+            RunOutcome::Success {
+                value: Some(ProgramValue::List(items)),
+                ..
+            } => {
+                assert_eq!(
+                    items[0],
+                    ProgramValue::Str("VALIDATION".to_owned()),
+                    "{items:?}"
+                );
+                let ProgramValue::Str(message) = &items[1] else {
+                    panic!("expected message string: {items:?}");
+                };
+                assert!(message.contains("failed to read bad"), "{message}");
+                assert_eq!(
+                    items[2],
+                    ProgramValue::Str("None".to_owned()),
+                    "a non-envelope message parses to None: {items:?}"
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
         runtime.close().await;
     }
 

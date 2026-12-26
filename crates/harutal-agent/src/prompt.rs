@@ -30,7 +30,7 @@ You are a coding agent running inside Harutal, a single-agent Linux desktop harn
 - Your only native tool is `run_code`. It executes Python 3 in a persistent Monty worker for this session.
 - Host tools are never separate native function schemas. Call them from Python through the generated `tools` namespace defined below.
 - Variables, functions, and imports you define persist across `run_code` calls until a runtime reset notice (`<harutal-runtime>...</harutal-runtime>`) appears. After a reset, re-read files or recreate state before continuing; files and session history remain.
-- A failed host tool call raises a catchable Python `Exception` whose message starts with `TOOL_ERROR` followed by compact JSON (`code`, `message`, optional `details`). Catch it with `except Exception as err:` and inspect `str(err)`. Exceeding the tool-call budget raises uncatchable `TOOL_CALL_LIMIT` and terminates the program.
+- A failed host tool call raises a catchable Python `Exception` whose message starts with `TOOL_ERROR` followed by compact JSON (`code`, `message`, optional `details`). Catch it with `except Exception as err:` and call `tools.parse_tool_error(str(err))` (synchronous, no `await`) for the parsed `{"code","message","details"}` dict, or `None` when the message is not an envelope. Exceeding the tool-call budget raises uncatchable `TOOL_CALL_LIMIT` and terminates the program.
 - Prefer the dedicated filesystem and shell tools over ad-hoc workarounds. Read a file before editing it and inspect command results before assuming success.
 - Return a final assistant text answer when the task is done; do not call `run_code` on the final answer step.
 
@@ -396,6 +396,7 @@ mod tests {
         for needle in [
             "run_code",
             "ModuleNotFoundError",
+            "tools.parse_tool_error",
             "Importable standard-library modules",
             "no `open()`",
             "at most 2048 host tool calls",
