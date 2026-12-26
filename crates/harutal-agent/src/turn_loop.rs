@@ -23,7 +23,7 @@ use harutal_core::llm::{
     FinishReason, GenerateRequest, HistoryItem, ProviderError, ProviderErrorKind, RequestProtocol,
     ResponsesRequestState, StreamEvent, UsageStats, WireToolMode,
 };
-use harutal_core::tools::{RunCodeArgs, RunFailureKind, RunOutcome, RunSpec};
+use harutal_core::tools::{HostToolCall, RunCodeArgs, RunFailureKind, RunOutcome, RunSpec};
 use harutal_core::traits::{AttemptObserver, BlobReader, CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::{ProviderResolver, ResponseStateCache};
 use harutal_store::blobs::BlobStore;
@@ -1646,7 +1646,12 @@ fn append_block_completed(
     let block_id = next_block_id(&events);
     let tools = collect_tools(&events, first_seq, last_seq);
     let chars = compute_block_chars(&events, first_seq, last_seq, block_id);
-    let preview = build_preview(text, has_tools);
+    let preview_source = if text.trim().is_empty() {
+        preview_from_tools(&events, first_seq, last_seq).unwrap_or_default()
+    } else {
+        text.to_owned()
+    };
+    let preview = build_preview(&preview_source, has_tools);
     emitter.append(&[SessionEvent::BlockCompleted {
         block_id,
         first_seq,
@@ -1687,6 +1692,69 @@ fn collect_tools(
         }
     }
     tools
+}
+
+/// Summarizes one nested host tool call as `tool_name first_argument`.
+fn host_tool_summary(call: &HostToolCall) -> String {
+    let detail = match call {
+        HostToolCall::FsRead(args) => args.path.clone(),
+        HostToolCall::FsList(args) => args.path.clone().unwrap_or_else(|| ".".to_owned()),
+        HostToolCall::FsGlob(args) => args.pattern.clone(),
+        HostToolCall::FsGrep(args) => args.pattern.clone(),
+        HostToolCall::FsWrite(args) => args.path.clone(),
+        HostToolCall::FsEdit(args) => args.path.clone(),
+        HostToolCall::ShellExec(args) => args.command.clone(),
+        HostToolCall::ContextStats(args) => match &args.range {
+            Some(range) => format!("{}..{}", range.from, range.to),
+            None => "all".to_owned(),
+        },
+        HostToolCall::ContextCompact(args) => {
+            format!("{} range(s)", args.ranges.as_ref().map_or(0, Vec::len))
+        }
+        HostToolCall::ContextRecall(args) => args.block_id.to_string(),
+    };
+    let detail = detail.trim();
+    if detail.is_empty() {
+        call.tool_name().to_string()
+    } else {
+        format!("{} {detail}", call.tool_name())
+    }
+}
+
+/// Returns the first non-empty line of a program's source, trimmed.
+fn first_code_line(code: &str) -> Option<String> {
+    code.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// Builds a preview source for a block whose assistant text is empty: the first nested host
+/// tool call, or failing that the first line of the outer `run_code` source.
+fn preview_from_tools(events: &[EventEnvelope], first_seq: Seq, last_seq: Seq) -> Option<String> {
+    let mut tool: Option<String> = None;
+    let mut code_line: Option<String> = None;
+    for env in events {
+        if env.seq.0 < first_seq.0 || env.seq.0 > last_seq.0 {
+            continue;
+        }
+        match &env.event {
+            SessionEvent::ToolCall {
+                payload: ToolCallPayload::HostTool { call, .. },
+                ..
+            } => {
+                tool = tool.or_else(|| Some(host_tool_summary(call)));
+            }
+            SessionEvent::ToolCall {
+                payload: ToolCallPayload::RunCode(args),
+                ..
+            } => {
+                code_line = code_line.or_else(|| first_code_line(&args.code));
+            }
+            _ => {}
+        }
+    }
+    tool.or(code_line)
 }
 
 fn build_preview(text: &str, has_tools: bool) -> String {
@@ -1815,6 +1883,63 @@ mod tests {
                 message: message.to_owned(),
             },
         ))
+    }
+
+    fn envelope(seq: u64, event: SessionEvent) -> EventEnvelope {
+        EventEnvelope::new(
+            Seq(seq),
+            jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            event,
+        )
+    }
+
+    fn tool_call(seq: u64, call_id: &str, payload: ToolCallPayload) -> EventEnvelope {
+        envelope(
+            seq,
+            SessionEvent::ToolCall {
+                call_id: CallId::try_new(call_id.to_owned()).unwrap(),
+                turn_id: "00000000-0000-7000-8000-000000000010".parse().unwrap(),
+                step_id: "00000000-0000-7000-8000-000000000020".parse().unwrap(),
+                payload,
+            },
+        )
+    }
+
+    #[test]
+    fn preview_from_tools_prefers_the_first_nested_host_call_then_the_code_line() {
+        let read = HostToolCall::FsRead(harutal_core::tools::FsReadArgs {
+            path: "docs/design/gui.md".to_owned(),
+            offset: None,
+            limit: None,
+        });
+        let events = [
+            tool_call(
+                0,
+                "outer-1",
+                ToolCallPayload::RunCode(RunCodeArgs {
+                    code: "\nimport json\nr = await tools.fs.read(path='x')\n".to_owned(),
+                    timeout: None,
+                }),
+            ),
+            tool_call(
+                1,
+                "nested-1",
+                ToolCallPayload::HostTool {
+                    parent_call_id: CallId::try_new("outer-1".to_owned()).unwrap(),
+                    call: read,
+                },
+            ),
+        ];
+        assert_eq!(
+            preview_from_tools(&events, Seq(0), Seq(1)).as_deref(),
+            Some("fs.read docs/design/gui.md")
+        );
+        assert_eq!(
+            preview_from_tools(&events, Seq(0), Seq(0)).as_deref(),
+            Some("import json")
+        );
+        assert_eq!(preview_from_tools(&events, Seq(5), Seq(9)), None);
+        assert_eq!(build_preview("", true), "run_code");
     }
 
     #[test]
