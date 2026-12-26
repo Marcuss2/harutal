@@ -986,6 +986,241 @@ async fn stop_during_complete_compaction_settles_cancelled() -> HarnessResult<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_in_turn_complete_compaction_cancels_the_turn() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    // Two tool steps; the second reports exact provider usage above `complete_ratio`
+    // (0.80 of E = 869,952), so the after-step evaluation runs a threshold complete compaction
+    // before the next step. Block 0 is eligible because the newest block is retained.
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_a",
+            "call_a",
+            "fc_a",
+            "return \"a\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_b",
+            "call_b",
+            "fc_b",
+            "return \"b\"",
+            700_000,
+        )),
+    );
+    let mut slow_summary = MockResponse::sse(&final_text_sse("resp_summary", "S"));
+    slow_summary.chunk_delay = Duration::from_secs(30);
+    environment.server().push("/v1/responses", slow_summary);
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_after", "After.")),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let stop_future = async {
+        loop {
+            if harness.captured_requests().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        harness.stop_command().await
+    };
+    let (turn_result, stop_result) =
+        tokio::join!(harness.send_message("Compact now", Vec::new()), stop_future);
+    let turn_events = turn_result?;
+    let _ignored = stop_result?;
+    assert!(
+        turn_events.iter().any(|event| matches!(
+            event,
+            UiEvent::EventAppended(SessionEvent::TurnEnd {
+                reason: TurnEndReason::Cancelled,
+                ..
+            })
+        )),
+        "Stop during an in-turn complete compaction cancels the turn"
+    );
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(
+        compaction_starts(&events),
+        vec![CompactionTrigger::Threshold],
+        "the threshold trigger started the summarization"
+    );
+    assert_eq!(compaction_ends(&events), vec![CompactionStatus::Cancelled]);
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::CompactionSummary { .. })),
+        "a cancelled summarization commits no summary"
+    );
+
+    let follow_up = harness.send_message("Continue", Vec::new()).await?;
+    assert!(follow_up.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    let bodies = harness.request_json()?;
+    assert_eq!(
+        bodies.len(),
+        4,
+        "two tool steps, cancelled summary, follow-up"
+    );
+    let follow_up_input = bodies[3]["input"].to_string();
+    assert!(
+        !follow_up_input.contains("<compacted-summary>"),
+        "the cancelled compaction left no summary in the projection"
+    );
+    assert!(
+        follow_up_input.contains("Compact now"),
+        "the follow-up request still carries the uncompacted history"
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_full_compaction_returns_to_idle_and_keeps_the_history() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_a",
+            "call_a",
+            "fc_a",
+            "return \"a\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_b",
+            "call_b",
+            "fc_b",
+            "return \"b\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_done", "Done.")),
+    );
+    let mut slow_summary = MockResponse::sse(&final_text_sse("resp_slow", "S"));
+    slow_summary.chunk_delay = Duration::from_secs(30);
+    environment.server().push("/v1/responses", slow_summary);
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_ok", "M2")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_after", "After.")),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("Build two blocks", Vec::new()).await?;
+    let stop_future = async {
+        loop {
+            if harness.captured_requests().len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        harness.stop_command().await
+    };
+    let (full_result, stop_result) = tokio::join!(harness.full_compaction(), stop_future);
+    let full_events = full_result?;
+    let _ignored = stop_result?;
+    assert!(full_events.iter().any(|event| matches!(
+        event,
+        UiEvent::CompactionProgress {
+            status: CompactionStatus::Cancelled
+        }
+    )));
+    assert!(
+        full_events
+            .iter()
+            .any(|event| matches!(event, UiEvent::StatusChanged(SessionStatus::Idle))),
+        "a cancelled Full compaction returns the session to idle"
+    );
+
+    let ok_events = harness.full_compaction().await?;
+    assert!(ok_events.iter().any(|event| matches!(
+        event,
+        UiEvent::CompactionProgress {
+            status: CompactionStatus::Ok
+        }
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(
+        compaction_starts(&events),
+        vec![
+            CompactionTrigger::ManualComplete,
+            CompactionTrigger::ManualComplete
+        ],
+        "the session can run Full compaction again after a cancelled one"
+    );
+    assert_eq!(
+        compaction_ends(&events),
+        vec![CompactionStatus::Cancelled, CompactionStatus::Ok]
+    );
+    let summaries: Vec<BlockRange> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionSummary {
+                block_range, text, ..
+            } => {
+                assert_eq!(text, "M2");
+                Some(*block_range)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![BlockRange::new(BlockId::new(0), BlockId::new(1))?]
+    );
+
+    let follow_up = harness.send_message("Continue", Vec::new()).await?;
+    assert!(follow_up.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    let bodies = harness.request_json()?;
+    assert_eq!(
+        bodies.len(),
+        6,
+        "three steps, cancelled summary, summary, follow-up"
+    );
+    assert!(
+        !bodies[4]["input"]
+            .to_string()
+            .contains("<compacted-summary>"),
+        "the cancelled compaction left no summary in the projection"
+    );
+    assert!(
+        bodies[5]["input"]
+            .to_string()
+            .contains("<compacted-summary>")
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stateful_tool_step_continuation_sends_function_call_output_delta() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(stateful_options()).await?;
     environment.server().push(
