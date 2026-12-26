@@ -81,7 +81,7 @@ Streaming deltas are live UI events; durable facts are appended at boundaries (c
 |---|---|
 | Session/turn | `session/title`, `turn/start`, `turn/end` |
 | Messages | `user/message`, `assistant/message`, `system/message`, `instructions/snapshot` |
-| Requests | `request/header`, `request/attempt`, `request/retry`, `request/failed`, `usage`, `response/chain`, `response/chain-reset` |
+| Requests | `model/switch`, `request/header`, `request/attempt`, `request/retry`, `request/failed`, `usage`, `response/chain`, `response/chain-reset` |
 | Programs/tools | `program/start`, `program/output`, `program/end`, `tool/call`, `tool/result`, `approval/requested`, `approval/decided`, `block/completed` |
 | Runtime | `runtime/reset` (worker state loss notice source) |
 | Compaction | `compaction/reminder`, `compaction/start`, `compaction/prune`, `compaction/summary`, `compaction/violation`, `compaction/end` |

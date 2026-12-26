@@ -23,7 +23,9 @@ use harutal_core::events::{
 use std::num::{NonZeroU32, NonZeroU64};
 
 use harutal_core::error::{DiagnosticWarning, ImageError, SessionDiagnostic};
-use harutal_core::ids::{ApiProtocol, BlockId, BlockRange, ChainId, RequestId, ResponseId};
+use harutal_core::ids::{
+    ApiProtocol, BlockId, BlockRange, ChainId, ModelId, ProviderId, RequestId, ResponseId,
+};
 use harutal_core::llm::ProviderErrorKind;
 use harutal_core::policy::ApprovalDecision;
 use harutal_llm::test_support::MockResponse;
@@ -171,6 +173,27 @@ fn compaction_ends(events: &[EventEnvelope]) -> Vec<CompactionStatus> {
         .iter()
         .filter_map(|env| match &env.event {
             SessionEvent::CompactionEnd { status, .. } => Some(status.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn model_switches(events: &[EventEnvelope]) -> Vec<(ProviderId, ModelId, ProviderId, ModelId)> {
+    events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::ModelSwitch {
+                from_provider,
+                from_model,
+                to_provider,
+                to_model,
+                ..
+            } => Some((
+                from_provider.clone(),
+                from_model.clone(),
+                to_provider.clone(),
+                to_model.clone(),
+            )),
             _ => None,
         })
         .collect()
@@ -2143,5 +2166,204 @@ async fn event_aware_handle_forwards_awaiting_approval_status() -> HarnessResult
     let _settled = actor.handle(SessionCommand::Stop).await?;
     actor.close().await?;
     environment.runtime.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_switch_is_logged_only_when_a_request_uses_the_new_model() -> HarnessResult<()> {
+    let mut environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    let provider = environment.config.agent.provider.clone();
+    let original_model = environment.config.agent.model.clone();
+    let alternate_model = ModelId::try_new("mock-model-alt".to_owned())?;
+    let alternate_model_config = environment
+        .config
+        .providers
+        .get(&provider)
+        .ok_or("missing mock provider")?
+        .models
+        .get(&original_model)
+        .cloned()
+        .ok_or("missing mock model")?;
+    environment
+        .config
+        .providers
+        .get_mut(&provider)
+        .ok_or("missing mock provider")?
+        .models
+        .insert(alternate_model.clone(), alternate_model_config);
+    environment.config.validate()?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_switch_one", "First.")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            404,
+            json!({"error": {"message": "Model not found.", "code": "model_not_found"}}),
+        ),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_switch_three", "Third.")),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+
+    harness.send_message("one", Vec::new()).await?;
+    assert!(
+        model_switches(&harness.events()?).is_empty(),
+        "the first request has no previous model to switch from"
+    );
+
+    let mut alternate = harness.environment().config.clone();
+    alternate.agent.model = alternate_model.clone();
+    alternate.validate()?;
+    let original = harness.environment().config.clone();
+
+    harness.update_settings(alternate.clone()).await?;
+    harness.update_settings(original.clone()).await?;
+    harness.update_settings(alternate.clone()).await?;
+    assert!(
+        model_switches(&harness.events()?).is_empty(),
+        "switching settings back and forth without a request must not record a switch"
+    );
+
+    harness.send_message("two", Vec::new()).await?;
+    let events = harness.events()?;
+    assert_eq!(
+        model_switches(&events),
+        vec![(
+            provider.clone(),
+            original_model.clone(),
+            provider.clone(),
+            alternate_model.clone(),
+        )]
+    );
+    let (switch_position, switch_seq, switch_request_id) = events
+        .iter()
+        .enumerate()
+        .find_map(|(index, env)| match &env.event {
+            SessionEvent::ModelSwitch { request_id, .. } => Some((index, env.seq, *request_id)),
+            _ => None,
+        })
+        .ok_or("missing model/switch event")?;
+    let header_position = events
+        .iter()
+        .position(|env| {
+            matches!(
+                &env.event,
+                SessionEvent::RequestHeader { request_id, .. } if *request_id == switch_request_id
+            )
+        })
+        .ok_or("missing request/header for switched request")?;
+    assert_eq!(
+        switch_position + 1,
+        header_position,
+        "model/switch must immediately precede the request/header it describes"
+    );
+    assert!(
+        events.iter().any(|env| {
+            env.seq > switch_seq
+                && matches!(
+                    &env.event,
+                    SessionEvent::RequestFailed { request_id, .. }
+                        if *request_id == switch_request_id
+                )
+        }),
+        "a switched request that fails still records the switch"
+    );
+
+    harness.update_settings(original.clone()).await?;
+    harness.send_message("three", Vec::new()).await?;
+    let events = harness.events()?;
+    assert_eq!(
+        model_switches(&events),
+        vec![
+            (
+                provider.clone(),
+                original_model.clone(),
+                provider.clone(),
+                alternate_model.clone(),
+            ),
+            (
+                provider.clone(),
+                alternate_model.clone(),
+                provider.clone(),
+                original_model.clone(),
+            ),
+        ]
+    );
+    harness.assert_gap_free()?;
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateful_continuation_missing_model_404_recovers_once_with_full_history()
+-> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(stateful_options()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_tool",
+            "call_missing_model",
+            "fc_missing_model",
+            "value = 1\nvalue",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            404,
+            json!({"error": {"message": "Model not found.", "code": "model_not_found"}}),
+        ),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_recovered", "Recovered.")),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("run tool", Vec::new()).await?;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        UiEvent::EventAppended(SessionEvent::TurnEnd {
+            reason: TurnEndReason::Complete,
+            ..
+        })
+    )));
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    let resets: Vec<ChainResetReason> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::ResponseChainReset { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resets, vec![ChainResetReason::ExpiryRecovery]);
+    let failures: Vec<ProviderErrorKind> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::RequestFailed { error, .. } => Some(error.kind.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failures,
+        vec![ProviderErrorKind::ExpiredPreviousResponseId],
+        "a missing-model 404 on a continuation is treated as a stale previous_response_id"
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[1]["previous_response_id"], json!("resp_tool"));
+    assert!(bodies[2].get("previous_response_id").is_none());
+    assert_eq!(bodies[2]["store"], json!(true));
+    assert!(bodies[2]["input"].to_string().contains("run tool"));
+    harness.close().await?;
     Ok(())
 }

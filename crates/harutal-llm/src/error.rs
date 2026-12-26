@@ -314,6 +314,45 @@ pub fn is_expired_previous_response_id(error: &ProviderError) -> bool {
     is_expired_previous_response_id_fields(&fields)
 }
 
+/// Reclassifies a missing-model 404 on a stateful Responses continuation as an expired
+/// `previous_response_id`.
+///
+/// Some OpenAI-compatible providers resolve the model of a stored response internally and report
+/// a missing model instead of naming `previous_response_id`. Harutal resets the chain whenever
+/// the provider/model origin changes, so a missing-model 404 on a continuation identifies a stale
+/// stored response; the caller retries once with full history, which either succeeds or surfaces
+/// a real model error without looping.
+#[must_use]
+pub fn reclassify_continuation_not_found(
+    error: ProviderError,
+    continuation: bool,
+) -> ProviderError {
+    if !continuation || error.status_code != Some(404) || error.kind != ProviderErrorKind::NotFound
+    {
+        return error;
+    }
+    let message = error.message.to_ascii_lowercase();
+    let names_model = message.contains("model");
+    let missing = contains_any(
+        &message,
+        &[
+            "not found",
+            "not_found",
+            "does not exist",
+            "no such model",
+            "unknown model",
+        ],
+    );
+    if names_model && missing {
+        ProviderError {
+            kind: ProviderErrorKind::ExpiredPreviousResponseId,
+            ..error
+        }
+    } else {
+        error
+    }
+}
+
 #[derive(Debug, Default)]
 struct ErrorFields {
     message: Option<String>,

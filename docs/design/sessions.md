@@ -71,6 +71,7 @@ Data fields are illustrative but names are stable once implemented. Event payloa
 
 | Type | Data |
 |---|---|
+| `model/switch` | `{ request_id: RequestId, turn_id: TurnId, step_id: StepId, from_provider: ProviderId, from_model: ModelId, to_provider: ProviderId, to_model: ModelId }` — appended immediately before `request/header` only when a request actually uses a different provider or model than the previous request in the session; settings edits without a request and switching back and forth without sending a request record nothing, while a request that later fails still records the switch |
 | `request/header` | `{ request_id: RequestId, turn_id: TurnId, step_id: StepId, origin: OriginIdentity, protocol: RequestProtocol, reasoning?: ReasoningLevel }` — `RequestProtocol` is `ChatCompletions` (always stateless) or `Responses { state: Stateless \| Stateful { previous_response_id?: ResponseId } }`, making Chat+stateful and stateless+`previous_response_id` unrepresentable (no pre-request approximate token estimate) |
 | `request/attempt` | `{ request_id: RequestId, attempt: NonZeroU32, max_attempts: NonZeroU32, provider: ProviderId, model: ModelId, api: ApiProtocol, reasoning?: ReasoningLevel }` — one per provider attempt |
 | `request/retry` | `{ request_id: RequestId, attempt: NonZeroU32, max_attempts: NonZeroU32, delay_ms: Duration, error: ProviderErrorSummary }` |

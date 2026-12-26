@@ -110,6 +110,7 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
         SessionEvent::TurnStart { .. }
         | SessionEvent::TurnEnd { .. }
         | SessionEvent::RequestHeader { .. }
+        | SessionEvent::ModelSwitch { .. }
         | SessionEvent::RequestAttempt { .. }
         | SessionEvent::Usage { .. }
         | SessionEvent::ResponseChain { .. }

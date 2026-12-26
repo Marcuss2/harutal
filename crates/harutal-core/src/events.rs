@@ -695,6 +695,28 @@ pub enum SessionEvent {
         /// The configured reasoning effort level when one applies.
         reasoning: Option<ReasoningLevel>,
     },
+    /// The provider/model used for a request differed from the previous request in this
+    /// session (`model/switch`).
+    ///
+    /// Appended immediately before `request/header` only when a request is actually made, so
+    /// editing settings or switching back and forth without sending a request records nothing,
+    /// while a request that later fails still records the switch.
+    ModelSwitch {
+        /// The host-generated request identifier for the request using the new model.
+        request_id: RequestId,
+        /// The turn that owns this request.
+        turn_id: TurnId,
+        /// The step that owns this request.
+        step_id: StepId,
+        /// The provider used by the previous request in this session.
+        from_provider: ProviderId,
+        /// The model used by the previous request in this session.
+        from_model: ModelId,
+        /// The provider used by this request.
+        to_provider: ProviderId,
+        /// The model used by this request.
+        to_model: ModelId,
+    },
     /// One provider attempt was started (`request/attempt`).
     RequestAttempt {
         /// The host-generated request identifier.
@@ -955,6 +977,7 @@ impl SessionEvent {
             Self::UserMessage { .. } => "user/message",
             Self::AssistantMessage { .. } => "assistant/message",
             Self::RequestHeader { .. } => "request/header",
+            Self::ModelSwitch { .. } => "model/switch",
             Self::RequestAttempt { .. } => "request/attempt",
             Self::RequestRetry { .. } => "request/retry",
             Self::RequestFailed { .. } => "request/failed",
@@ -1034,6 +1057,23 @@ impl SessionEvent {
                 insert_opt(&mut data, "reasoning", reasoning)?;
                 data
             }
+            Self::ModelSwitch {
+                request_id,
+                turn_id,
+                step_id,
+                from_provider,
+                from_model,
+                to_provider,
+                to_model,
+            } => payload_map!(
+                "request_id" => request_id,
+                "turn_id" => turn_id,
+                "step_id" => step_id,
+                "from_provider" => from_provider,
+                "from_model" => from_model,
+                "to_provider" => to_provider,
+                "to_model" => to_model,
+            ),
             Self::RequestAttempt {
                 request_id,
                 attempt,
@@ -1350,6 +1390,18 @@ impl SessionEvent {
                     origin: payload.origin,
                     protocol: payload.protocol,
                     reasoning: payload.reasoning,
+                }
+            }
+            "model/switch" => {
+                let payload: payload::ModelSwitch = decode_payload(&data)?;
+                Self::ModelSwitch {
+                    request_id: payload.request_id,
+                    turn_id: payload.turn_id,
+                    step_id: payload.step_id,
+                    from_provider: payload.from_provider,
+                    from_model: payload.from_model,
+                    to_provider: payload.to_provider,
+                    to_model: payload.to_model,
                 }
             }
             "request/attempt" => {
@@ -1689,6 +1741,17 @@ mod payload {
         pub(super) protocol: RequestProtocol,
         #[serde(default)]
         pub(super) reasoning: Option<ReasoningLevel>,
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct ModelSwitch {
+        pub(super) request_id: RequestId,
+        pub(super) turn_id: TurnId,
+        pub(super) step_id: StepId,
+        pub(super) from_provider: ProviderId,
+        pub(super) from_model: ModelId,
+        pub(super) to_provider: ProviderId,
+        pub(super) to_model: ModelId,
     }
 
     #[derive(Deserialize)]
@@ -2393,6 +2456,34 @@ mod tests {
                             "sdk_sha256": sdk_digest_hex(),
                         },
                         "protocol": {"api": "chat_completions"},
+                    }),
+                ),
+            ),
+            (
+                "model/switch",
+                event_record(
+                    11,
+                    SessionEvent::ModelSwitch {
+                        request_id: request_id(),
+                        turn_id: turn_id(),
+                        step_id: step_id(),
+                        from_provider: provider_id(),
+                        from_model: model_id(),
+                        to_provider: provider_id(),
+                        to_model: ModelId::try_new("deepseek-v4-mini".to_owned()).unwrap(),
+                    },
+                ),
+                event_json(
+                    11,
+                    "model/switch",
+                    json!({
+                        "request_id": REQUEST_ID,
+                        "turn_id": TURN_ID,
+                        "step_id": STEP_ID,
+                        "from_provider": "deepseek",
+                        "from_model": "deepseek-v4",
+                        "to_provider": "deepseek",
+                        "to_model": "deepseek-v4-mini",
                     }),
                 ),
             ),

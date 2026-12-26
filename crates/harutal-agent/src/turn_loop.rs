@@ -520,6 +520,26 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 history.push(tail);
             }
             let request_id = next_request_id();
+            let previous_request_origin = events.iter().rev().find_map(|envelope| {
+                if let SessionEvent::RequestHeader { origin, .. } = &envelope.event {
+                    Some(origin)
+                } else {
+                    None
+                }
+            });
+            if let Some(previous) = previous_request_origin
+                && (previous.provider != origin.provider || previous.model != origin.model)
+            {
+                emitter.append(&[SessionEvent::ModelSwitch {
+                    request_id,
+                    turn_id: ctx.turn_id,
+                    step_id,
+                    from_provider: previous.provider.clone(),
+                    from_model: previous.model.clone(),
+                    to_provider: origin.provider.clone(),
+                    to_model: origin.model.clone(),
+                }])?;
+            }
             let header_seqs = emitter.append(&[SessionEvent::RequestHeader {
                 request_id,
                 turn_id: ctx.turn_id,

@@ -288,6 +288,7 @@ impl StreamTask {
             }
         };
         let status = response.status();
+        let continuation = body.get("previous_response_id").is_some();
         if !status.is_success() {
             let retry_after = header_value(response.headers(), "retry-after");
             let request_id = header_value(response.headers(), "x-request-id")
@@ -299,12 +300,15 @@ impl StreamTask {
                     return;
                 }
             };
-            let provider_error = error::normalize_http_error(
-                status.as_u16(),
-                &body_text,
-                retry_after.as_deref(),
-                request_id.as_deref(),
-                &secrets,
+            let provider_error = error::reclassify_continuation_not_found(
+                error::normalize_http_error(
+                    status.as_u16(),
+                    &body_text,
+                    retry_after.as_deref(),
+                    request_id.as_deref(),
+                    &secrets,
+                ),
+                continuation,
             );
             let provider_error = error::with_protocol_rejection_guidance(
                 provider_error,
@@ -2239,6 +2243,61 @@ mod tests {
             server.captured_requests().len(),
             1,
             "exactly one HTTP request is made; no protocol fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_model_404_on_stateful_continuation_is_reclassified_as_expired() {
+        let server = MockOpenAiServer::start(true).await.unwrap();
+        server.push(
+            "/v1/responses",
+            MockResponse::json(
+                404,
+                json!({"error": {
+                    "message": "Model not found.",
+                    "code": "model_not_found"
+                }}),
+            ),
+        );
+        let origin = origin(&server.base_url());
+        let req = request(
+            origin.clone(),
+            stateful(Some("resp_prev")),
+            vec![user_text("again")],
+        );
+        let blobs = default_blobs();
+        let events = run_request(req, ModelCapabilities::conservative_fallback(), &blobs).await;
+        let [StreamEvent::Failed(error)] = events.as_slice() else {
+            panic!("expected a single Failed event, got {events:?}");
+        };
+        assert_eq!(error.kind, ProviderErrorKind::ExpiredPreviousResponseId);
+        assert_eq!(error.status_code, Some(404));
+        assert!(
+            !error.message.contains("`api` in Settings"),
+            "reclassified expiry must not get protocol guidance: {}",
+            error.message
+        );
+        assert_eq!(server.captured_requests().len(), 1, "no client-level retry");
+
+        server.push(
+            "/v1/responses",
+            MockResponse::json(
+                404,
+                json!({"error": {
+                    "message": "Model not found.",
+                    "code": "model_not_found"
+                }}),
+            ),
+        );
+        let req = request(origin, stateless(), vec![user_text("first")]);
+        let events = run_request(req, ModelCapabilities::conservative_fallback(), &blobs).await;
+        let [StreamEvent::Failed(error)] = events.as_slice() else {
+            panic!("expected a single Failed event, got {events:?}");
+        };
+        assert_eq!(
+            error.kind,
+            ProviderErrorKind::NotFound,
+            "a missing-model 404 without previous_response_id stays NotFound"
         );
     }
 
