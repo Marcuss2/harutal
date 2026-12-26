@@ -815,7 +815,7 @@ mod tests {
     fn permission_matrix_covers_all_modes_and_tools() {
         let fixture = fixture();
         let context_calls = [
-            HostToolCall::ContextStats(ContextStatsArgs { range: None }),
+            HostToolCall::ContextStats(ContextStatsArgs::default()),
             HostToolCall::ContextCompact(ContextCompactArgs {
                 ranges: None,
                 drop_images_before: None,

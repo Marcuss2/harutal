@@ -2064,7 +2064,7 @@ mod tests {
         let stats = pipeline
             .invoke(
                 CallId::try_new("call_stats".to_owned()).unwrap(),
-                HostToolCall::ContextStats(ContextStatsArgs { range: None }),
+                HostToolCall::ContextStats(ContextStatsArgs::default()),
                 CancelToken::new(),
             )
             .await
@@ -2186,6 +2186,9 @@ mod tests {
                         to: BlockId::new(0),
                         chars: 0,
                         tool_results: 0,
+                        blocks_total: 0,
+                        blocks_offset: 0,
+                        truncated: false,
                         blocks: Vec::<BlockStatsRow>::new(),
                         summaries: Vec::new(),
                     }),

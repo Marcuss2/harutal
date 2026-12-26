@@ -3451,7 +3451,7 @@ mod tests {
         let (dir, executor) = workspace();
         let error = run(
             &executor,
-            HostToolCall::ContextStats(ContextStatsArgs { range: None }),
+            HostToolCall::ContextStats(ContextStatsArgs::default()),
         )
         .unwrap_err();
         assert!(matches!(error, ToolError::Validation { .. }));

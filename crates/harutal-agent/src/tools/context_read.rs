@@ -25,6 +25,12 @@ use crate::redactor::SecretRedactor;
 
 /// Default Unicode-character offset for `context.recall` (0).
 pub const DEFAULT_RECALL_OFFSET: u64 = 0;
+/// Default number of block rows returned for a `context.stats` range (40).
+pub const DEFAULT_STATS_RANGE_LIMIT: u32 = 40;
+/// Maximum number of block rows returned for a `context.stats` range (200).
+pub const MAX_STATS_RANGE_LIMIT: u32 = 200;
+/// Default number of block rows skipped before a `context.stats` range page (0).
+pub const DEFAULT_STATS_RANGE_OFFSET: u32 = 0;
 /// Default Unicode-character page size for `context.recall` (8,000).
 pub const DEFAULT_RECALL_LIMIT: u64 = 8_000;
 /// Maximum Unicode-character page size for `context.recall` (16,000).
@@ -118,14 +124,15 @@ impl ContextTools {
             range: None,
         };
         if let Some(range) = args.range {
+            let (offset, limit) = resolve_stats_window(args)?;
             let mut chars = 0u64;
             let mut tool_results = 0u32;
-            let mut blocks = Vec::new();
+            let mut rows = Vec::new();
             for block in &history.live_blocks {
                 if range.contains(block.block_id) {
                     chars = chars.saturating_add(block.chars);
                     tool_results = tool_results.saturating_add(block.tool_results);
-                    blocks.push(BlockStatsRow {
+                    rows.push(BlockStatsRow {
                         id: block.block_id,
                         chars: block.chars,
                         measured_tokens: block.measured_tokens,
@@ -135,6 +142,14 @@ impl ContextTools {
                     });
                 }
             }
+            let blocks_total = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            let start = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(rows.len());
+            let take = usize::try_from(limit).unwrap_or(usize::MAX);
+            let end = start.saturating_add(take).min(rows.len());
+            let truncated = end < rows.len();
+            let blocks: Vec<BlockStatsRow> = rows.drain(start..end).collect();
             let mut summaries = Vec::new();
             for summary in &history.live_summaries {
                 if summary.block_range.intersects(&range) {
@@ -149,8 +164,15 @@ impl ContextTools {
                 to: range.to,
                 chars,
                 tool_results,
+                blocks_total,
+                blocks_offset: offset,
+                truncated,
                 blocks,
                 summaries,
+            });
+        } else if args.limit.is_some() || args.offset.is_some() {
+            return Err(ToolError::Validation {
+                message: "context.stats limit and offset require range".to_owned(),
             });
         }
         Ok(stats)
@@ -213,6 +235,24 @@ impl ContextTools {
         })?;
         Ok(prefix.events)
     }
+}
+
+/// Validates `context.stats` range paging arguments and returns `(offset, limit)`.
+///
+/// # Errors
+///
+/// Returns [`ToolError::Validation`] when `limit` is zero or above [`MAX_STATS_RANGE_LIMIT`].
+pub fn resolve_stats_window(args: &ContextStatsArgs) -> Result<(u32, u32), ToolError> {
+    let offset = args.offset.unwrap_or(DEFAULT_STATS_RANGE_OFFSET);
+    let limit = args.limit.unwrap_or(DEFAULT_STATS_RANGE_LIMIT);
+    if limit == 0 || limit > MAX_STATS_RANGE_LIMIT {
+        return Err(ToolError::Validation {
+            message: format!(
+                "context.stats limit must be between 1 and {MAX_STATS_RANGE_LIMIT}; got {limit}"
+            ),
+        });
+    }
+    Ok((offset, limit))
 }
 
 /// Validates recall paging arguments and returns the effective `(offset, limit)` window.
@@ -505,6 +545,24 @@ fn context_stats_type() -> ValueType {
                             "Number of un-dropped outer tool results.",
                         ),
                         field(
+                            "blocks_total",
+                            ValueType::Int,
+                            true,
+                            "Number of live blocks inside the range, before paging.",
+                        ),
+                        field(
+                            "blocks_offset",
+                            ValueType::Int,
+                            true,
+                            "Number of live block rows skipped before `blocks`.",
+                        ),
+                        field(
+                            "truncated",
+                            ValueType::Bool,
+                            true,
+                            "Whether more live block rows remain after `blocks`.",
+                        ),
+                        field(
                             "blocks",
                             list(object(
                                 "BlockStatsRow",
@@ -588,18 +646,32 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             name: canonical_tool_name("context.stats"),
             display_name: "context.stats".to_owned(),
             description: "Return exact context budget and compaction statistics.".to_owned(),
-            params: vec![param(
-                "range",
-                object(
-                    "ContextStatsRange",
-                    vec![
-                        field("from", ValueType::Str, true, "Inclusive start block id."),
-                        field("to", ValueType::Str, true, "Inclusive end block id."),
-                    ],
+            params: vec![
+                param(
+                    "range",
+                    object(
+                        "ContextStatsRange",
+                        vec![
+                            field("from", ValueType::Str, true, "Inclusive start block id."),
+                            field("to", ValueType::Str, true, "Inclusive end block id."),
+                        ],
+                    ),
+                    false,
+                    "Optional inclusive block range for detail.",
                 ),
-                false,
-                "Optional inclusive block range for detail.",
-            )],
+                param(
+                    "limit",
+                    ValueType::Int,
+                    false,
+                    "Optional maximum number of block rows returned for the range (default 40, max 200).",
+                ),
+                param(
+                    "offset",
+                    ValueType::Int,
+                    false,
+                    "Optional number of block rows to skip in the range (default 0).",
+                ),
+            ],
             returns: context_stats_type(),
             annotations: ToolAnnotations {
                 read_only: true,
@@ -919,8 +991,12 @@ mod tests {
             vec!["context.stats", "context.compact", "context.recall"]
         );
         let stats = &descriptors[0];
-        assert_eq!(stats.params.len(), 1);
-        assert_eq!(stats.params[0].name, "range");
+        let stats_params: Vec<&str> = stats
+            .params
+            .iter()
+            .map(|param| param.name.as_str())
+            .collect();
+        assert_eq!(stats_params, vec!["range", "limit", "offset"]);
         assert!(stats.annotations.read_only, "stats is read-only");
         let compact = &descriptors[1];
         let compact_params: Vec<&str> = compact
@@ -959,7 +1035,7 @@ mod tests {
         );
         let context = tools(&root, SecretRedactor::empty());
         let stats = context
-            .stats(&tool_context(session_id), &ContextStatsArgs { range: None })
+            .stats(&tool_context(session_id), &ContextStatsArgs::default())
             .unwrap();
         assert_eq!(stats.last_input_tokens, None);
         assert_eq!(stats.context_window.get(), 1_000_000);
@@ -986,6 +1062,132 @@ mod tests {
         assert!(wire["compactable"]["to"].is_null(), "empty to is null");
         assert_eq!(wire["effective_input_tokens"], 869_952);
         assert_eq!(wire["reminder_ratio"], 0.4);
+    }
+
+    #[test]
+    fn stats_range_pages_block_rows_with_a_default_limit_and_validates_the_window() {
+        let root = tempfile::tempdir().unwrap();
+        let session_id = session(9);
+        let mut events = vec![SessionEvent::TurnStart { turn_id: turn_id() }];
+        for index in 0..5u64 {
+            let seq = index * 2 + 1;
+            events.push(assistant(&format!("answer {index}")));
+            events.push(block_completed(
+                index,
+                seq,
+                seq,
+                0,
+                &format!("answer {index}"),
+            ));
+        }
+        write_session(root.path(), session_id, events);
+        let context = tools(&root, SecretRedactor::empty());
+        let ctx = tool_context(session_id);
+        let range = BlockRange::new(BlockId::new(0), BlockId::new(4)).unwrap();
+
+        let all = context
+            .stats(
+                &ctx,
+                &ContextStatsArgs {
+                    range: Some(range),
+                    ..ContextStatsArgs::default()
+                },
+            )
+            .unwrap()
+            .range
+            .unwrap();
+        assert_eq!(all.blocks_total, 5);
+        assert_eq!(all.blocks_offset, 0);
+        assert!(!all.truncated);
+        assert_eq!(all.blocks.len(), 5);
+        assert_eq!(all.blocks[0].id, BlockId::new(0));
+
+        let page = context
+            .stats(
+                &ctx,
+                &ContextStatsArgs {
+                    range: Some(range),
+                    limit: Some(2),
+                    offset: None,
+                },
+            )
+            .unwrap()
+            .range
+            .unwrap();
+        assert_eq!(page.blocks_total, 5);
+        assert!(page.truncated);
+        assert_eq!(
+            page.blocks.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![BlockId::new(0), BlockId::new(1)]
+        );
+        assert_eq!(page.chars, all.chars, "totals cover the whole range");
+
+        let second = context
+            .stats(
+                &ctx,
+                &ContextStatsArgs {
+                    range: Some(range),
+                    limit: Some(2),
+                    offset: Some(2),
+                },
+            )
+            .unwrap()
+            .range
+            .unwrap();
+        assert_eq!(second.blocks_offset, 2);
+        assert!(second.truncated);
+        assert_eq!(
+            second.blocks.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![BlockId::new(2), BlockId::new(3)]
+        );
+
+        let last = context
+            .stats(
+                &ctx,
+                &ContextStatsArgs {
+                    range: Some(range),
+                    limit: Some(2),
+                    offset: Some(4),
+                },
+            )
+            .unwrap()
+            .range
+            .unwrap();
+        assert!(!last.truncated);
+        assert_eq!(
+            last.blocks.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![BlockId::new(4)]
+        );
+
+        let zero = context.stats(
+            &ctx,
+            &ContextStatsArgs {
+                range: Some(range),
+                limit: Some(0),
+                offset: None,
+            },
+        );
+        assert!(matches!(zero, Err(ToolError::Validation { .. })));
+
+        let huge = context.stats(
+            &ctx,
+            &ContextStatsArgs {
+                range: Some(range),
+                limit: Some(MAX_STATS_RANGE_LIMIT + 1),
+                offset: None,
+            },
+        );
+        assert!(matches!(huge, Err(ToolError::Validation { .. })));
+
+        let without_range = context.stats(
+            &ctx,
+            &ContextStatsArgs {
+                range: None,
+                limit: Some(2),
+                offset: None,
+            },
+        );
+        assert!(matches!(without_range, Err(ToolError::Validation { .. })));
     }
 
     #[test]
@@ -1034,9 +1236,7 @@ mod tests {
         );
         let context = tools(&root, SecretRedactor::empty());
         let ctx = tool_context(session_id);
-        let stats = context
-            .stats(&ctx, &ContextStatsArgs { range: None })
-            .unwrap();
+        let stats = context.stats(&ctx, &ContextStatsArgs::default()).unwrap();
         assert_eq!(stats.last_input_tokens, Some(500_000));
         assert_eq!(stats.images.count, 1);
         assert_eq!(stats.images.bytes, 123);
@@ -1054,6 +1254,7 @@ mod tests {
                 &ctx,
                 &ContextStatsArgs {
                     range: Some(BlockRange::new(BlockId::new(0), BlockId::new(1)).unwrap()),
+                    ..ContextStatsArgs::default()
                 },
             )
             .unwrap();
@@ -1075,6 +1276,7 @@ mod tests {
                 &ctx,
                 &ContextStatsArgs {
                     range: Some(BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap()),
+                    ..ContextStatsArgs::default()
                 },
             )
             .unwrap();
@@ -1126,6 +1328,7 @@ mod tests {
                 &tool_context(measured_session),
                 &ContextStatsArgs {
                     range: Some(BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap()),
+                    ..ContextStatsArgs::default()
                 },
             )
             .unwrap();
@@ -1152,6 +1355,7 @@ mod tests {
                 &tool_context(inexact_session),
                 &ContextStatsArgs {
                     range: Some(BlockRange::new(BlockId::new(0), BlockId::new(1)).unwrap()),
+                    ..ContextStatsArgs::default()
                 },
             )
             .unwrap();
@@ -1176,10 +1380,7 @@ mod tests {
             ],
         );
         let cleared = context
-            .stats(
-                &tool_context(cleared_session),
-                &ContextStatsArgs { range: None },
-            )
+            .stats(&tool_context(cleared_session), &ContextStatsArgs::default())
             .unwrap();
         assert_eq!(
             cleared.last_input_tokens, None,
@@ -1514,7 +1715,7 @@ mod tests {
         );
         let context = tools(&root, SecretRedactor::empty());
         let stats = context
-            .stats(&tool_context(session_id), &ContextStatsArgs { range: None })
+            .stats(&tool_context(session_id), &ContextStatsArgs::default())
             .unwrap();
         assert_eq!(stats.compactable.count, 1);
         assert_eq!(stats.compactable.from(), Some(BlockId::new(0)));

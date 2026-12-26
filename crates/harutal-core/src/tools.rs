@@ -242,11 +242,17 @@ pub struct ShellExecArgs {
 }
 
 /// Arguments for `context.stats`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextStatsArgs {
     /// Optional inclusive block range for per-block and per-summary detail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<BlockRange>,
+    /// Optional maximum number of block rows returned for the range (default 40, max 200).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Optional number of block rows to skip in the range (default 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 /// One inclusive range of a `context.compact` call.
@@ -723,7 +729,7 @@ mod tests {
                 "shell.exec",
             ),
             (
-                HostToolCall::ContextStats(ContextStatsArgs { range: None }),
+                HostToolCall::ContextStats(ContextStatsArgs::default()),
                 "context.stats",
             ),
             (

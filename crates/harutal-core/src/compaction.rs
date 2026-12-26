@@ -439,7 +439,13 @@ pub struct RangeStats {
     pub chars: u64,
     /// Number of currently un-dropped outer tool results in the range.
     pub tool_results: u32,
-    /// Live block rows inside the range, in block-id order.
+    /// Number of live blocks inside the range, before paging.
+    pub blocks_total: u32,
+    /// Number of live block rows skipped before `blocks`.
+    pub blocks_offset: u32,
+    /// Whether more live block rows remain after `blocks`.
+    pub truncated: bool,
+    /// Live block rows inside the range, in block-id order, paged by `offset`/`limit`.
     pub blocks: Vec<BlockStatsRow>,
     /// Live summary rows intersecting the range, in projected order.
     pub summaries: Vec<SummaryStatsRow>,
