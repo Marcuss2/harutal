@@ -3184,6 +3184,7 @@ mod tests {
                 state: ResponsesRequestState::Stateless,
             },
             reasoning: None,
+            prompt_cache_key: None,
         });
         let mut events = log.envelopes();
         events.push(EventEnvelope::new(
@@ -3889,6 +3890,7 @@ mod tests {
                 state: ResponsesRequestState::Stateless,
             },
             reasoning: None,
+            prompt_cache_key: None,
         });
         log.push(SessionEvent::ResponseChain {
             chain_id: chain_id(),
@@ -3994,6 +3996,7 @@ mod tests {
                 },
             },
             reasoning: None,
+            prompt_cache_key: None,
         });
         let state_events = state_changed.envelopes();
         let history =
@@ -4040,6 +4043,7 @@ mod tests {
                 },
             },
             reasoning: None,
+            prompt_cache_key: None,
         });
         log.push(SessionEvent::ResponseChain {
             chain_id: chain_id(),
@@ -4063,6 +4067,7 @@ mod tests {
                 },
             },
             reasoning: None,
+            prompt_cache_key: None,
         });
         log.push(SessionEvent::RequestFailed {
             request_id: second_request,
@@ -4098,6 +4103,7 @@ mod tests {
                 },
             },
             reasoning: None,
+            prompt_cache_key: None,
         });
         advanced.push(SessionEvent::ResponseChain {
             chain_id: chain_id(),
@@ -4135,6 +4141,7 @@ mod tests {
                 },
             },
             reasoning: None,
+            prompt_cache_key: None,
         });
         log.push(SessionEvent::ResponseChain {
             chain_id: chain_id(),
@@ -4153,6 +4160,7 @@ mod tests {
                 state: ResponsesRequestState::Stateless,
             },
             reasoning: None,
+            prompt_cache_key: None,
         });
         let events = log.envelopes();
         let history = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
@@ -4174,6 +4182,7 @@ mod tests {
             origin: chat_origin,
             protocol: RequestProtocol::ChatCompletions,
             reasoning: None,
+            prompt_cache_key: None,
         });
         chat.push(SessionEvent::ResponseChain {
             chain_id: chain_id(),
@@ -4192,6 +4201,7 @@ mod tests {
                 state: ResponsesRequestState::Stateless,
             },
             reasoning: None,
+            prompt_cache_key: None,
         });
         let chat_events = chat.envelopes();
         let history =

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Harutal">
+  <title>Harutal</title>
+  <path fill="currentColor" d="M8 8 H16 V16 L24 24 V40 L16 48 V56 H8 Z"/>
+  <path fill="currentColor" d="M56 8 H48 V16 L40 24 V40 L48 48 V56 H56 Z"/>
+  <rect fill="currentColor" x="28" y="24" width="8" height="16"/>
+</svg>

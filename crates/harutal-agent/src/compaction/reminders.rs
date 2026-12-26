@@ -670,6 +670,7 @@ mod tests {
                     state: ResponsesRequestState::Stateless,
                 },
                 reasoning: None,
+                prompt_cache_key: None,
             },
             SessionEvent::ResponseChain {
                 chain_id: chain_id(1),

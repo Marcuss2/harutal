@@ -659,6 +659,11 @@ pub struct ProviderConfig {
     /// Transient-failure retry count (0..=10, default 3).
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
+    /// Send a stable `prompt_cache_key` (the session id) on every request (ADR 0032).
+    ///
+    /// Off by default: the field is sent only to providers that document support for it.
+    #[serde(default)]
+    pub prompt_cache_key: bool,
     /// User capability overrides keyed by wire model id.
     #[serde(default)]
     pub models: BTreeMap<ModelId, ModelConfig>,
@@ -1855,6 +1860,18 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         user_editable: true,
     },
     SettingSpec {
+        path: "providers.<name>.prompt_cache_key",
+        section: SettingSection::Provider,
+        key: "prompt_cache_key",
+        label: "Prompt cache key",
+        value_type: SettingType::Boolean,
+        default: SettingDefault::Bool(false),
+        help: "Send a stable prompt_cache_key (the session id) on every request so providers with automatic prefix caching can reuse the conversation prefix; enable only for providers that support the field.",
+        validation: SettingValidation::ANY,
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
         path: "providers.<name>.models",
         section: SettingSection::Provider,
         key: "models",
@@ -2051,6 +2068,7 @@ mod tests {
             credential: credential(),
             timeout_ms: DEFAULT_PROVIDER_TIMEOUT_MS,
             max_retries: DEFAULT_MAX_RETRIES,
+            prompt_cache_key: false,
             models: BTreeMap::new(),
         }
     }
@@ -2169,6 +2187,27 @@ mod tests {
             .unwrap()
             .response_state = ResponseState::Stateless;
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn prompt_cache_key_defaults_off_and_round_trips_when_enabled() {
+        let config: ConfigV1 = toml::from_str(
+            "version = 1\n[providers.p]\nbase_url = \"https://example.com/v1\"\ncredential = \"credential:p\"\n",
+        )
+        .unwrap();
+        assert!(!config.providers[&provider_id("p")].prompt_cache_key);
+        let mut enabled = ConfigV1::default();
+        let mut entry = provider(ApiProtocol::Responses, ResponseState::Autodetect);
+        entry.prompt_cache_key = true;
+        enabled.providers.insert(provider_id("p"), entry);
+        enabled.validate().unwrap();
+        let text = toml::to_string(&enabled).unwrap();
+        assert!(text.contains("prompt_cache_key = true"));
+        let parsed: ConfigV1 = toml::from_str(&text).unwrap();
+        assert!(parsed.providers[&provider_id("p")].prompt_cache_key);
+        let spec = setting_spec("providers.<name>.prompt_cache_key").expect("spec");
+        assert_eq!(spec.value_type, SettingType::Boolean);
+        assert_eq!(spec.default, SettingDefault::Bool(false));
     }
 
     #[test]
@@ -2518,6 +2557,7 @@ mod tests {
             "providers.<name>.credential",
             "providers.<name>.timeout_ms",
             "providers.<name>.max_retries",
+            "providers.<name>.prompt_cache_key",
             "providers.<name>.models.<id>.context_window",
             "providers.<name>.models.<id>.max_output_tokens",
             "providers.<name>.models.<id>.tool_calling",

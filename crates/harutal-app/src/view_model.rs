@@ -1779,6 +1779,7 @@ mod tests {
                 },
             },
             reasoning: None,
+            prompt_cache_key: None,
         }
     }
 
@@ -1911,6 +1912,7 @@ mod tests {
                 credential: CredentialRef::parse("credential:canary-secret").unwrap(),
                 timeout_ms: 600_000,
                 max_retries: 3,
+                prompt_cache_key: false,
                 models,
             },
         );

@@ -1056,6 +1056,7 @@ async fn child_c5b_crash_worker() -> HarnessResult<()> {
         credential: CredentialRef::parse("credential:offline")?,
         timeout_ms: 5_000,
         max_retries: 0,
+        prompt_cache_key: false,
         models: BTreeMap::from([(model_id.clone(), model)]),
     };
     let mut config = ConfigV1::default();

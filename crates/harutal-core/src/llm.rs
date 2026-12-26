@@ -16,7 +16,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::compaction::{CONTEXT_WINDOW_BASELINE, DEFAULT_OUTPUT_LIMIT_TOKENS};
 use crate::content::{AssistantPart, OriginIdentity, ProviderItem, UserContentPart};
 use crate::error::CoreError;
-use crate::ids::{BaseUrl, BlockRange, CallId, ModelId, ProviderId, ReasoningLevel, ResponseId};
+use crate::ids::{
+    BaseUrl, BlockRange, CallId, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, ResponseId,
+};
 use crate::tools::{OuterRunCodeCall, RunCodeArgs};
 
 pub use crate::ids::ApiProtocol;
@@ -359,6 +361,10 @@ pub struct GenerateRequest {
     pub reasoning: Option<ReasoningLevel>,
     /// Requested output token limit (clamped to the model maximum).
     pub output_limit: NonZeroU64,
+    /// Stable per-conversation prompt-cache routing key, sent only when the provider opts in
+    /// (`providers.<name>.prompt_cache_key = true`; ADR 0032).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<PromptCacheKey>,
 }
 
 /// Exact provider-reported token usage for one request.

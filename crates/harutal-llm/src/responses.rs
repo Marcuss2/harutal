@@ -136,6 +136,12 @@ pub(crate) fn stream_responses(
         "max_output_tokens".to_owned(),
         Value::from(effective_output_limit.get()),
     );
+    if let Some(key) = &request.prompt_cache_key {
+        body.insert(
+            "prompt_cache_key".to_owned(),
+            Value::String(key.to_string()),
+        );
+    }
     if let Some(level) = &request.reasoning {
         let mut reasoning = Map::new();
         reasoning.insert("effort".to_owned(), Value::String(level.to_string()));
@@ -1417,7 +1423,9 @@ mod tests {
         AssistantPart, ImageMediaType, ImageRef, OriginIdentity, UserContentPart,
     };
     use harutal_core::error::ImageError;
-    use harutal_core::ids::{ApiProtocol, ModelId, ProviderId, ReasoningLevel, Sha256Digest};
+    use harutal_core::ids::{
+        ApiProtocol, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, Sha256Digest,
+    };
     use harutal_core::llm::{HistoryItem, Resolved};
     use harutal_core::tools::OuterRunCodeCall;
     use serde_json::json;
@@ -1467,6 +1475,7 @@ mod tests {
             tool_mode: harutal_core::llm::WireToolMode::CodeMode,
             reasoning: None,
             output_limit: NonZeroU64::new(1024).unwrap(),
+            prompt_cache_key: None,
         }
     }
 
@@ -1900,6 +1909,61 @@ mod tests {
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["role"], "user");
         assert_eq!(input[0]["content"][0]["text"], "next");
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_key_is_sent_only_when_configured() {
+        let server = MockOpenAiServer::start(true).await.unwrap();
+        server.push(
+            "/v1/responses",
+            MockResponse::sse(&completed_sse("resp_keyed", None)),
+        );
+        server.push(
+            "/v1/responses",
+            MockResponse::sse(&completed_sse("resp_plain", None)),
+        );
+        let blobs = default_blobs();
+        let mut keyed = request(
+            origin(&server.base_url()),
+            stateless(),
+            vec![user_text("hello")],
+        );
+        keyed.prompt_cache_key = Some(
+            PromptCacheKey::try_new("0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11".to_owned()).unwrap(),
+        );
+        let events = run_request(keyed, ModelCapabilities::conservative_fallback(), &blobs).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                StreamEvent::Completed { response_id: Some(id), .. } if id.as_ref() == "resp_keyed"
+            )),
+            "the keyed request completes: {events:?}"
+        );
+        let plain = request(
+            origin(&server.base_url()),
+            stateless(),
+            vec![user_text("hello")],
+        );
+        let events = run_request(plain, ModelCapabilities::conservative_fallback(), &blobs).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                StreamEvent::Completed { response_id: Some(id), .. } if id.as_ref() == "resp_plain"
+            )),
+            "the plain request completes: {events:?}"
+        );
+        let captured = server.captured_requests();
+        assert_eq!(captured.len(), 2);
+        let keyed_body = captured[0].json().unwrap();
+        assert_eq!(
+            keyed_body["prompt_cache_key"],
+            json!("0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11")
+        );
+        let plain_body = captured[1].json().unwrap();
+        assert!(
+            plain_body.get("prompt_cache_key").is_none(),
+            "no prompt_cache_key is sent unless the provider opts in"
+        );
     }
 
     #[tokio::test]

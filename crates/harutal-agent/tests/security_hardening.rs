@@ -808,6 +808,7 @@ fn generate_request(base_url: &str, protocol: RequestProtocol) -> GenerateReques
         tool_mode: WireToolMode::CodeMode,
         reasoning: None,
         output_limit: NonZeroU64::new(1024).unwrap(),
+        prompt_cache_key: None,
     }
 }
 

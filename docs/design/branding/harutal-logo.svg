@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Harutal">
+  <title>Harutal</title>
+  <style>
+    .mark-ink { fill: #141619; }
+    .mark-accent { fill: #254EDB; }
+    @media (prefers-color-scheme: dark) {
+      .mark-ink { fill: #E6E9EF; }
+      .mark-accent { fill: #3B66FF; }
+    }
+  </style>
+  <!-- Clamping harness rails -->
+  <path class="mark-ink" d="M8 8 H16 V16 L24 24 V40 L16 48 V56 H8 Z"/>
+  <path class="mark-ink" d="M56 8 H48 V16 L40 24 V40 L48 48 V56 H56 Z"/>
+  <!-- Compacted core block -->
+  <rect class="mark-accent" x="28" y="24" width="8" height="16"/>
+</svg>

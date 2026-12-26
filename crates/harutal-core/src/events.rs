@@ -39,8 +39,8 @@ use crate::content::{AssistantPart, OriginIdentity, ProgramValue, ProviderItem, 
 use crate::error::{SessionDiagnostic, ToolError};
 use crate::ids::{
     ApiProtocol, ApprovalId, BlockId, BlockRange, CallId, ChainId, CompactionId, MillisTimestamp,
-    ModelId, ProviderId, ReasoningLevel, RequestId, ResponseId, Seq, SessionId, Sha256Digest,
-    StepId, ToolName, TurnId,
+    ModelId, PromptCacheKey, ProviderId, ReasoningLevel, RequestId, ResponseId, Seq, SessionId,
+    Sha256Digest, StepId, ToolName, TurnId,
 };
 use crate::llm::{FinishReason, ProviderErrorSummary, RequestProtocol};
 use crate::policy::{ApprovalDecision, SessionGrantKey};
@@ -694,6 +694,9 @@ pub enum SessionEvent {
         protocol: RequestProtocol,
         /// The configured reasoning effort level when one applies.
         reasoning: Option<ReasoningLevel>,
+        /// The prompt-cache routing key sent with this request, when the provider opts in
+        /// (ADR 0032).
+        prompt_cache_key: Option<PromptCacheKey>,
     },
     /// The provider/model used for a request differed from the previous request in this
     /// session (`model/switch`).
@@ -1046,6 +1049,7 @@ impl SessionEvent {
                 origin,
                 protocol,
                 reasoning,
+                prompt_cache_key,
             } => {
                 let mut data = payload_map!(
                     "request_id" => request_id,
@@ -1055,6 +1059,7 @@ impl SessionEvent {
                     "protocol" => protocol,
                 );
                 insert_opt(&mut data, "reasoning", reasoning)?;
+                insert_opt(&mut data, "prompt_cache_key", prompt_cache_key)?;
                 data
             }
             Self::ModelSwitch {
@@ -1390,6 +1395,7 @@ impl SessionEvent {
                     origin: payload.origin,
                     protocol: payload.protocol,
                     reasoning: payload.reasoning,
+                    prompt_cache_key: payload.prompt_cache_key,
                 }
             }
             "model/switch" => {
@@ -1741,6 +1747,8 @@ mod payload {
         pub(super) protocol: RequestProtocol,
         #[serde(default)]
         pub(super) reasoning: Option<ReasoningLevel>,
+        #[serde(default)]
+        pub(super) prompt_cache_key: Option<PromptCacheKey>,
     }
 
     #[derive(Deserialize)]
@@ -2007,6 +2015,10 @@ mod tests {
 
     fn reasoning_level() -> ReasoningLevel {
         ReasoningLevel::try_new("high".to_owned()).unwrap()
+    }
+
+    fn prompt_cache_key() -> PromptCacheKey {
+        PromptCacheKey::try_new("0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11".to_owned()).unwrap()
     }
 
     fn digest() -> Sha256Digest {
@@ -2403,6 +2415,7 @@ mod tests {
                             },
                         },
                         reasoning: Some(reasoning_level()),
+                        prompt_cache_key: Some(prompt_cache_key()),
                     },
                 ),
                 event_json(
@@ -2421,6 +2434,7 @@ mod tests {
                             },
                         },
                         "reasoning": "high",
+                        "prompt_cache_key": "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11",
                     }),
                 ),
             ),
@@ -2438,6 +2452,7 @@ mod tests {
                         },
                         protocol: RequestProtocol::ChatCompletions,
                         reasoning: None,
+                        prompt_cache_key: None,
                     },
                 ),
                 event_json(

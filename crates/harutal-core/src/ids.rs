@@ -424,6 +424,12 @@ non_empty_string_id!(
     /// A non-empty configured reasoning effort level.
     ReasoningLevel
 );
+non_empty_string_id!(
+    /// A non-empty prompt-cache routing key sent as `prompt_cache_key` (ADR 0032).
+    ///
+    /// Harutal uses the session id so every request in one conversation shares a key.
+    PromptCacheKey
+);
 
 /// A normalized HTTP(S) base URL used for provider origin identity.
 ///

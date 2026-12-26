@@ -755,6 +755,8 @@ impl SessionActor {
         let output_limit = capabilities.effective_output_limit(settings.agent.output_limit_tokens);
         let policy = settings.compaction.policy()?;
         let protocol = provider.request_protocol();
+        let prompt_cache_key =
+            crate::turn_loop::provider_prompt_cache_key(provider, self.session_id);
         let cancel = CancelToken::new();
         lock(&self.warning_watchdog).reset(cancel.clone());
         *lock(&self.cancel) = cancel.clone();
@@ -809,6 +811,7 @@ impl SessionActor {
                     sink,
                     prompt,
                     cancel,
+                    prompt_cache_key,
                 });
                 match driver
                     .run(CompactionTrigger::ManualComplete, active_turn)

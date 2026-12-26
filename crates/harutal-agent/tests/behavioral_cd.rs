@@ -792,6 +792,90 @@ return "compact-done""#;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_cache_key_is_sent_only_when_the_provider_opts_in() -> HarnessResult<()> {
+    let mut environment = HarnessEnvironment::new(stateful_options()).await?;
+    let provider_id = ProviderId::try_new("mock".to_owned())?;
+    let key = environment.session_id.to_string();
+    environment
+        .config
+        .providers
+        .get_mut(&provider_id)
+        .ok_or("mock provider missing")?
+        .prompt_cache_key = true;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_1", "First answer.", 1000)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_2", "Second answer.", 1100)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.send_message("two", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 2]);
+    let header_keys: Vec<Option<String>> = events
+        .iter()
+        .filter_map(|envelope| match &envelope.event {
+            SessionEvent::RequestHeader {
+                prompt_cache_key, ..
+            } => Some(prompt_cache_key.as_ref().map(|key| key.to_string())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        header_keys,
+        vec![Some(key.clone()), Some(key.clone())],
+        "every request header records the stable session-wide key"
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["prompt_cache_key"], json!(key));
+    assert_eq!(
+        bodies[1]["prompt_cache_key"],
+        json!(key),
+        "the key is stable across turns of one conversation"
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_cache_key_is_omitted_by_default() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(stateful_options()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_1", "First answer.", 1000)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert!(
+        events.iter().all(|envelope| !matches!(
+            &envelope.event,
+            SessionEvent::RequestHeader {
+                prompt_cache_key: Some(_),
+                ..
+            }
+        )),
+        "no prompt cache key is recorded unless the provider opts in"
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0].get("prompt_cache_key").is_none(),
+        "the default provider configuration sends no prompt_cache_key"
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_previous_response_id_recovers_once_with_full_history() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(stateful_options()).await?;
     environment.server().push(
@@ -1778,6 +1862,7 @@ async fn child_crash_recovered_worker() -> HarnessResult<()> {
         credential: CredentialRef::parse("credential:offline")?,
         timeout_ms: 5_000,
         max_retries: 0,
+        prompt_cache_key: false,
         models: BTreeMap::from([(model_id.clone(), model)]),
     };
     let mut config = ConfigV1::default();

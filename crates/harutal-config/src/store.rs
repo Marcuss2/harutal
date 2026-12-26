@@ -763,6 +763,7 @@ mod tests {
                 credential: CredentialRef::parse("credential:openai").unwrap(),
                 timeout_ms: DEFAULT_PROVIDER_TIMEOUT_MS,
                 max_retries: DEFAULT_MAX_RETRIES,
+                prompt_cache_key: false,
                 models: std::collections::BTreeMap::new(),
             },
         );

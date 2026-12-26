@@ -185,6 +185,7 @@ fn build_chat_request(
         tool_mode,
         reasoning,
         output_limit,
+        prompt_cache_key,
     } = request;
     let ModelCapabilities {
         max_output_tokens,
@@ -213,6 +214,12 @@ fn build_chat_request(
         "max_tokens".to_owned(),
         serde_json::json!(output_limit.get()),
     );
+    if let Some(key) = &prompt_cache_key {
+        body.insert(
+            "prompt_cache_key".to_owned(),
+            Value::String(key.to_string()),
+        );
+    }
     if let Some(level) = &reasoning {
         body.insert(
             "reasoning_effort".to_owned(),
@@ -1000,7 +1007,7 @@ mod tests {
     use harutal_core::content::{AssistantPart, UserContentPart};
     use harutal_core::error::ImageError;
     use harutal_core::ids::{
-        ApiProtocol, BaseUrl, ModelId, ProviderId, ReasoningLevel, Sha256Digest,
+        ApiProtocol, BaseUrl, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, Sha256Digest,
     };
     use harutal_core::tools::OuterRunCodeCall;
     use serde_json::json;
@@ -1052,6 +1059,7 @@ mod tests {
             tool_mode,
             reasoning: reasoning.map(|level| ReasoningLevel::try_new(level.to_owned()).unwrap()),
             output_limit: NonZeroU64::new(output_limit).unwrap(),
+            prompt_cache_key: None,
         }
     }
 
@@ -1109,6 +1117,56 @@ mod tests {
 
     fn call_id(value: &str) -> CallId {
         CallId::try_new(value.to_owned()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_key_is_sent_only_when_configured() {
+        let server = MockOpenAiServer::start(true).await.unwrap();
+        server.push("/v1/chat/completions", MockResponse::sse(CHAT_TEXT_FIXTURE));
+        server.push("/v1/chat/completions", MockResponse::sse(CHAT_TEXT_FIXTURE));
+        let origin = test_origin(&server, "offline", "offline-model");
+        let mut keyed = test_request(
+            origin.clone(),
+            vec![user_message("hello")],
+            WireToolMode::CodeMode,
+            None,
+            4096,
+        );
+        keyed.prompt_cache_key = Some(
+            PromptCacheKey::try_new("0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11".to_owned()).unwrap(),
+        );
+        let capabilities = test_capabilities(1024, ReasoningCapability::Unsupported);
+        let events = run_stream(keyed, capabilities.clone()).await;
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Completed { .. })),
+            "the keyed request completes: {events:?}"
+        );
+        let plain = test_request(
+            origin,
+            vec![user_message("hello")],
+            WireToolMode::CodeMode,
+            None,
+            4096,
+        );
+        let events = run_stream(plain, capabilities).await;
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Completed { .. })),
+            "the plain request completes: {events:?}"
+        );
+        let captured = server.captured_requests();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0].json().unwrap()["prompt_cache_key"],
+            json!("0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11")
+        );
+        assert!(
+            captured[1]
+                .json()
+                .unwrap()
+                .get("prompt_cache_key")
+                .is_none(),
+            "no prompt_cache_key is sent unless the provider opts in"
+        );
     }
 
     #[tokio::test]

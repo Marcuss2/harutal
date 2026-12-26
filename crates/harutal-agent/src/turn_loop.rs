@@ -16,8 +16,8 @@ use harutal_core::events::{
     SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload, TurnEndReason,
 };
 use harutal_core::ids::{
-    BlockId, CallId, ChainId, ProviderId, RequestId, ResponseId, Seq, SessionId, Sha256Digest,
-    StepId, ToolName, TurnId,
+    BlockId, CallId, ChainId, PromptCacheKey, ProviderId, RequestId, ResponseId, Seq, SessionId,
+    Sha256Digest, StepId, ToolName, TurnId,
 };
 use harutal_core::llm::{
     FinishReason, GenerateRequest, HistoryItem, ProviderError, ProviderErrorKind, RequestProtocol,
@@ -218,6 +218,21 @@ fn next_chain_id() -> ChainId {
     ChainId::from_u128(next_uuid_v7_bits())
 }
 
+/// Returns the prompt-cache routing key for one provider, when the provider opts in.
+///
+/// The key is the session id, so every request in one conversation shares it while separate
+/// sessions never collide (ADR 0032).
+pub(crate) fn provider_prompt_cache_key(
+    provider: &ProviderConfig,
+    session_id: SessionId,
+) -> Option<PromptCacheKey> {
+    if provider.prompt_cache_key {
+        PromptCacheKey::try_new(session_id.to_string()).ok()
+    } else {
+        None
+    }
+}
+
 /// Returns the request protocol for one provider.
 ///
 /// `stateless` forces stateless Responses; it is set when `response_state = "autodetect"` has
@@ -322,6 +337,7 @@ struct StepConfig {
     output_limit: NonZeroU64,
     max_output_tokens: NonZeroU64,
     blobs: Arc<BlobStore>,
+    prompt_cache_key: Option<PromptCacheKey>,
 }
 
 struct CompletedAttempt {
@@ -696,6 +712,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
         let mut base_protocol = resolve_base_protocol(provider, detected_stateless);
         let detection_persisted = detected_stateless;
         let reasoning = settings.agent.reasoning.clone();
+        let prompt_cache_key = provider_prompt_cache_key(provider, ctx.session_id);
         let mut step_config = StepConfig {
             origin: origin.clone(),
             policy,
@@ -704,6 +721,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             output_limit,
             max_output_tokens: capabilities.max_output_tokens.value,
             blobs: Arc::clone(&blobs),
+            prompt_cache_key: prompt_cache_key.clone(),
         };
         let mut step_start_seq: Option<Seq> = None;
         let mut overflow_retried = false;
@@ -852,6 +870,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 origin: origin.clone(),
                 protocol: protocol.clone(),
                 reasoning: reasoning.clone(),
+                prompt_cache_key: prompt_cache_key.clone(),
             }])?;
             if step_start_seq.is_none() {
                 step_start_seq = header_seqs.first().copied();
@@ -864,6 +883,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 tool_mode: WireToolMode::CodeMode,
                 reasoning: reasoning.clone(),
                 output_limit,
+                prompt_cache_key: prompt_cache_key.clone(),
             };
             let observer = ActorAttemptObserver::new(Arc::clone(&ctx.sink), request_id);
             let outcome = stream_attempt(
@@ -1551,6 +1571,7 @@ async fn run_complete_driver(
         sink: Arc::clone(&ctx.sink),
         prompt: Arc::clone(prompt),
         cancel: ctx.cancel.clone(),
+        prompt_cache_key: step_config.prompt_cache_key.clone(),
     });
     driver.run(trigger, active_turn).await.map(|_plan| ())
 }

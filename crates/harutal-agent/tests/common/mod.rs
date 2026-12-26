@@ -158,6 +158,7 @@ impl HarnessEnvironment {
             credential: CredentialRef::parse("credential:offline")?,
             timeout_ms: 5_000,
             max_retries: options.max_retries,
+            prompt_cache_key: false,
             models: BTreeMap::from([(model_id.clone(), model)]),
         };
         let mut config = ConfigV1::default();

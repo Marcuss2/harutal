@@ -18,7 +18,7 @@ use harutal_core::events::{
     CompactionStatus, CompactionTrigger, EventEnvelope, PruneAction, SessionEvent, ToolCallPayload,
     ToolOutcome, ToolResultPayload,
 };
-use harutal_core::ids::{BlockId, BlockRange, CallId, CompactionId, Seq, TurnId};
+use harutal_core::ids::{BlockId, BlockRange, CallId, CompactionId, PromptCacheKey, Seq, TurnId};
 use harutal_core::llm::{
     GenerateRequest, HistoryItem, ProviderError, ProviderErrorKind, RequestProtocol,
     ResponsesRequestState, StreamEvent, WireToolMode,
@@ -65,6 +65,8 @@ pub struct CompleteCompactionConfig {
     pub prompt: Arc<Mutex<PromptManager>>,
     /// Stop cancellation token for summarization waits.
     pub cancel: CancelToken,
+    /// Stable per-conversation prompt-cache routing key, when the provider opts in (ADR 0032).
+    pub prompt_cache_key: Option<PromptCacheKey>,
 }
 
 /// Host complete-compaction driver shared by threshold, overflow, and manual Full paths.
@@ -268,6 +270,7 @@ impl CompleteCompactionDriver {
             tool_mode: WireToolMode::None,
             reasoning: None,
             output_limit: self.config.output_limit.min(self.config.max_output_tokens),
+            prompt_cache_key: self.config.prompt_cache_key.clone(),
         };
         let mut stream = self.config.llm.stream(
             request,
@@ -978,6 +981,7 @@ mod tests {
                 credential: CredentialRef::parse("credential:offline").unwrap(),
                 timeout_ms: 5_000,
                 max_retries: 0,
+                prompt_cache_key: false,
                 models: BTreeMap::from([(model_id.clone(), ModelConfig::default())]),
             };
             let mut config = ConfigV1::default();
@@ -1035,6 +1039,7 @@ mod tests {
                 sink,
                 prompt: Arc::clone(&self.prompt),
                 cancel: self.cancel.clone(),
+                prompt_cache_key: None,
             })
         }
 
@@ -1760,6 +1765,7 @@ mod tests {
                     },
                 },
                 reasoning: None,
+                prompt_cache_key: None,
             },
             SessionEvent::ResponseChain {
                 chain_id: ChainId::from_u128(77),

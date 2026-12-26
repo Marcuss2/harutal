@@ -1678,6 +1678,7 @@ impl SettingsState {
             credential,
             timeout_ms: schema::DEFAULT_PROVIDER_TIMEOUT_MS,
             max_retries: schema::DEFAULT_MAX_RETRIES,
+            prompt_cache_key: false,
             models: BTreeMap::new(),
         };
         proposed
@@ -2199,6 +2200,16 @@ impl SettingsState {
                             min: Some(0),
                             max: Some(u64::from(schema::MAX_RETRIES_LIMIT)),
                         },
+                        value.to_string(),
+                        true,
+                        None,
+                        None,
+                    )
+                }
+                "prompt_cache_key" => {
+                    let value = provider_config.prompt_cache_key;
+                    (
+                        RowControl::Bool { value },
                         value.to_string(),
                         true,
                         None,
@@ -3925,6 +3936,14 @@ fn apply_provider_input(
                 value: integer_value(u64::from(value))?,
             });
         }
+        "prompt_cache_key" => {
+            let value = input_bool(input)?;
+            provider.prompt_cache_key = value;
+            edits.push(DocEdit::SetValue {
+                segments: segments.to_vec(),
+                value: Value::from(value),
+            });
+        }
         "models" => return Err("model overrides are edited in the model list".to_owned()),
         _ => return Err(format!("unsupported provider setting `{}`", spec.path)),
     }
@@ -4226,6 +4245,7 @@ fn apply_reset(
                 "response_state" => provider.response_state = ResponseState::default(),
                 "timeout_ms" => provider.timeout_ms = schema::DEFAULT_PROVIDER_TIMEOUT_MS,
                 "max_retries" => provider.max_retries = schema::DEFAULT_MAX_RETRIES,
+                "prompt_cache_key" => provider.prompt_cache_key = false,
                 "base_url" | "credential" => {
                     return Err("required setting has no default to reset to".to_owned());
                 }
@@ -4424,6 +4444,9 @@ fn provider_table(provider: &ProviderConfig) -> Table {
             "max_retries",
             Item::Value(Value::from(i64::from(provider.max_retries))),
         );
+    }
+    if provider.prompt_cache_key {
+        table.insert("prompt_cache_key", Item::Value(Value::from(true)));
     }
     table
 }
@@ -5200,6 +5223,56 @@ credential = "credential:openai"
         let outcome = state2.set_field(&["agent", "model"], SettingInput::Text("other".to_owned()));
         assert!(matches!(outcome, CommitOutcome::Rejected(_)));
         assert_eq!(env2.config_text(), newer);
+    }
+
+    #[test]
+    fn prompt_cache_key_is_off_by_default_and_opt_in_per_provider() {
+        let env = TestEnv::new(BASE_CONFIG);
+        let mut state = env.open();
+        let row = state
+            .provider_rows("openai")
+            .into_iter()
+            .find(|row| row.schema_path == "providers.<name>.prompt_cache_key")
+            .expect("prompt_cache_key row");
+        assert!(row.editable);
+        assert_eq!(row.effective, "false");
+        assert_eq!(row.provenance, Provenance::Default);
+        assert!(matches!(row.control, RowControl::Bool { value: false }));
+        assert!(
+            row.help.contains("session id"),
+            "the help explains the key value: {}",
+            row.help
+        );
+        assert_eq!(
+            state.set_field(
+                &["providers", "openai", "prompt_cache_key"],
+                SettingInput::Bool(true),
+            ),
+            CommitOutcome::Applied
+        );
+        assert!(
+            env.config_text().contains("prompt_cache_key = true"),
+            "the opt-in is written to config: {}",
+            env.config_text()
+        );
+        let row = state
+            .provider_rows("openai")
+            .into_iter()
+            .find(|row| row.schema_path == "providers.<name>.prompt_cache_key")
+            .expect("prompt_cache_key row");
+        assert!(matches!(row.control, RowControl::Bool { value: true }));
+        assert_eq!(row.provenance, Provenance::User);
+        assert_eq!(
+            state.reset_field(&["providers", "openai", "prompt_cache_key"]),
+            CommitOutcome::Applied
+        );
+        assert!(!env.config_text().contains("prompt_cache_key"));
+        let row = state
+            .provider_rows("openai")
+            .into_iter()
+            .find(|row| row.schema_path == "providers.<name>.prompt_cache_key")
+            .expect("prompt_cache_key row");
+        assert_eq!(row.effective, "false");
     }
 
     #[test]

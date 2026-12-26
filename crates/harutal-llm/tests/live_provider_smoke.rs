@@ -183,6 +183,7 @@ fn live_request(
         tool_mode: WireToolMode::CodeMode,
         reasoning,
         output_limit: NonZeroU64::new(512).unwrap(),
+        prompt_cache_key: None,
     }
 }
 
@@ -586,6 +587,7 @@ async fn live_cancellation_and_error_shapes() {
         tool_mode: WireToolMode::CodeMode,
         reasoning: None,
         output_limit: NonZeroU64::new(64).unwrap(),
+        prompt_cache_key: None,
     };
     let invalid_events =
         collect_events(client.stream(invalid_request, &blobs, CancelToken::new())).await;
