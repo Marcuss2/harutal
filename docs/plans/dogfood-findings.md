@@ -43,6 +43,7 @@ freeing 243k at seq 7414), not the freed part.
 | P8 | `cached_input_tokens` is recorded in every `usage` event but never surfaced (stats, reminders, GUI) | **Fixed** — see P3 |
 | P9 | The hover block badge tells the user the block id but cannot copy it | **Fixed** — clicking the chip copies the id and its hint names `context.recall(block_id="b14")` |
 | P10 | A committed compaction card with two summaries painted egui's `First use of ScrollArea ID …` / `Second use of …` clash warning over the summary text: every summary and every prune action inside a card reused one scroll-area salt | **Fixed** — scroll-area salts carry the event seq (`("summary-text", seq)`, `("prune-replacement", seq)`) and each timeline row renders inside its own `push_id` scope |
+| P11 | Every appended event made the GUI re-read and re-parse the whole `events.jsonl`, and each model step read it ~5 more times (`/proc/<pid>/io` showed 23 GB read out of a 17 MB log): a 30 MB log costs ~460 ms of `serde_json` per read plus ~210 ms to re-derive the UI projection, so the whole app was quadratic in the session length. `JsonlLog::read_header()` also loaded the entire file to parse line 1 | **Fixed** — `LogCursor` + `JsonlLog::read_suffix` read only appended events (GUI keeps a cursor per session and coalesces reloads; the agent's `EventCache` serves every per-step read from a cursor), `read_header` reads only line 1, and `docs/design/sessions.md` documents the incremental read rules |
 
 ## Prompt / rubric additions
 

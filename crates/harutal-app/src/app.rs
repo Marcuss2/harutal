@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Key, Modifiers, RichText};
 use harutal_agent::protocol::{SessionCommand, SessionStatus, UiEvent};
@@ -26,7 +26,7 @@ use harutal_core::policy::{ApprovalDecision, PermissionMode};
 use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::{HttpLlmClient, ModelDiscovery, ProviderResolver};
 use harutal_store::fs::SessionDir;
-use harutal_store::jsonl::JsonlLog;
+use harutal_store::jsonl::{JsonlLog, LogCursor};
 use harutal_store::lock::SessionLock;
 use harutal_store::projection::read_session_summary;
 use thiserror::Error;
@@ -52,6 +52,12 @@ use crate::timeline::{TimelineAction, show_timeline};
 use crate::view_model::{
     AppViewModel, Notice, SessionListItem, SessionLoadError, SessionUiStatus, SessionViewModel,
 };
+
+/// Shortest wait between two durable session reloads triggered by appended events.
+const RELOAD_MIN_INTERVAL: Duration = Duration::from_millis(120);
+/// A reload must be followed by this many times its own cost before the next one starts, so a
+/// long session cannot spend the whole UI thread re-deriving its projection.
+const RELOAD_COST_FACTOR: u32 = 4;
 
 /// Installs the host system-font fallback used by native and headless contexts.
 ///
@@ -236,6 +242,13 @@ pub struct HarutalApp {
     session_runtimes: BTreeMap<SessionId, Arc<MontyRuntime>>,
     in_memory_sessions: BTreeMap<SessionId, SessionListItem>,
     full_compaction: BTreeMap<SessionId, FullCompactionTracking>,
+    /// Where the GUI stopped reading each session log, so a reload reads only appended events.
+    session_cursors: BTreeMap<SessionId, LogCursor>,
+    /// Sessions whose appended events still need a durable reload, and whether the reload is
+    /// forced past the reload interval (the session just went idle or ended a turn).
+    pending_reloads: BTreeMap<SessionId, bool>,
+    last_reload_at: Option<Instant>,
+    last_reload_cost: Duration,
     model_refresh_rx: Option<mpsc::UnboundedReceiver<ModelRefreshResult>>,
     closed: bool,
     #[cfg(test)]
@@ -333,6 +346,10 @@ impl HarutalApp {
             session_runtimes: BTreeMap::new(),
             in_memory_sessions: BTreeMap::new(),
             full_compaction: BTreeMap::new(),
+            session_cursors: BTreeMap::new(),
+            pending_reloads: BTreeMap::new(),
+            last_reload_at: None,
+            last_reload_cost: Duration::ZERO,
             model_refresh_rx: None,
             closed: false,
             #[cfg(test)]
@@ -492,6 +509,8 @@ impl HarutalApp {
         let log = JsonlLog::for_session(&dir);
         match log.read_valid_prefix() {
             Ok(prefix) => {
+                self.session_cursors
+                    .insert(session_id, LogCursor::after_prefix(&prefix));
                 let workspace = self
                     .view
                     .workspace
@@ -512,11 +531,32 @@ impl HarutalApp {
         }
     }
 
+    /// Applies events appended to a session log since the last read.
+    ///
+    /// The GUI reloads durable state on every batch of appended events, so re-reading and
+    /// re-parsing the whole `events.jsonl` each time is quadratic in the session length. The
+    /// cursor makes that read proportional to what was appended; anything the cursor cannot
+    /// describe (a repaired, rewritten, or damaged log) falls back to a full strict read.
     fn reload_session(&mut self, session_id: SessionId) {
         let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
         let log = JsonlLog::for_session(&dir);
+        if let Some(mut cursor) = self.session_cursors.get(&session_id).copied()
+            && let Ok(suffix) = log.read_suffix(cursor)
+            && suffix.trailing.is_none()
+        {
+            if !suffix.events.is_empty() {
+                cursor.advance(&suffix);
+                self.session_cursors.insert(session_id, cursor);
+                self.view
+                    .apply_appended_session_events(session_id, &suffix.events);
+                self.view.set_session_load_error(None);
+            }
+            return;
+        }
         match log.read_valid_prefix() {
             Ok(prefix) => {
+                self.session_cursors
+                    .insert(session_id, LogCursor::after_prefix(&prefix));
                 let workspace = self
                     .view
                     .workspace
@@ -527,6 +567,7 @@ impl HarutalApp {
                 self.view.set_session_load_error(None);
             }
             Err(error) => {
+                self.session_cursors.remove(&session_id);
                 let filename = format!("{session_id}/events.jsonl");
                 self.view.set_session_load_error(Some(SessionLoadError::new(
                     Some(session_id),
@@ -656,6 +697,8 @@ impl HarutalApp {
 
     fn close_session(&mut self, session_id: SessionId) {
         self.full_compaction.remove(&session_id);
+        self.session_cursors.remove(&session_id);
+        self.pending_reloads.remove(&session_id);
         if let Some(bridge) = self.bridges.remove(&session_id) {
             let _ignored = self.runtime.block_on(bridge.close());
         }
@@ -1000,7 +1043,7 @@ impl HarutalApp {
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
-        self.drain_bridges();
+        self.drain_bridges(ctx);
         self.poll_model_refresh();
         self.process_settings_effects(ctx);
         self.settings.set_mid_session(self.mid_session_active());
@@ -1031,7 +1074,7 @@ impl HarutalApp {
         }
     }
 
-    fn drain_bridges(&mut self) {
+    fn drain_bridges(&mut self, ctx: &egui::Context) {
         let mut batch: Vec<(SessionId, UiEvent)> = Vec::new();
         let mut disconnected: Vec<SessionId> = Vec::new();
         for (session_id, bridge) in &mut self.bridges {
@@ -1046,7 +1089,7 @@ impl HarutalApp {
                 }
             }
         }
-        let mut durable: BTreeSet<SessionId> = BTreeSet::new();
+        let mut durable: BTreeMap<SessionId, bool> = BTreeMap::new();
         let mut refresh_list = false;
         let mut follow_up: Vec<(SessionId, SessionCommand)> = Vec::new();
         for (session_id, event) in batch {
@@ -1058,9 +1101,13 @@ impl HarutalApp {
                 &mut follow_up,
             );
         }
-        for session_id in durable {
-            self.reload_session(session_id);
+        for (session_id, force) in durable {
+            self.pending_reloads
+                .entry(session_id)
+                .and_modify(|pending| *pending |= force)
+                .or_insert(force);
         }
+        self.flush_pending_reloads(ctx);
         for (session_id, command) in follow_up {
             if matches!(command, SessionCommand::FullCompaction)
                 && self
@@ -1096,11 +1143,39 @@ impl HarutalApp {
         }
     }
 
+    /// Reloads durable session state for the sessions that received appended events.
+    ///
+    /// Reloading re-derives the whole UI projection from the log, which is linear in the session
+    /// length, so reloads are coalesced: a burst of appended events triggers one reload, and the
+    /// next reload waits until the previous one's cost has been amortized. A session that just
+    /// ended a turn or went idle bypasses the wait so its final state is shown immediately.
+    fn flush_pending_reloads(&mut self, ctx: &egui::Context) {
+        if self.pending_reloads.is_empty() {
+            return;
+        }
+        let forced = self.pending_reloads.values().any(|force| *force);
+        if !forced && let Some(last) = self.last_reload_at {
+            let interval =
+                RELOAD_MIN_INTERVAL.max(self.last_reload_cost.saturating_mul(RELOAD_COST_FACTOR));
+            let elapsed = last.elapsed();
+            if let Some(wait) = interval.checked_sub(elapsed) {
+                ctx.request_repaint_after(wait);
+                return;
+            }
+        }
+        let started = Instant::now();
+        for (session_id, _) in std::mem::take(&mut self.pending_reloads) {
+            self.reload_session(session_id);
+        }
+        self.last_reload_cost = started.elapsed();
+        self.last_reload_at = Some(Instant::now());
+    }
+
     fn handle_ui_event(
         &mut self,
         session_id: SessionId,
         event: &UiEvent,
-        durable: &mut BTreeSet<SessionId>,
+        durable: &mut BTreeMap<SessionId, bool>,
         refresh_list: &mut bool,
         follow_up: &mut Vec<(SessionId, SessionCommand)>,
     ) {
@@ -1118,11 +1193,15 @@ impl HarutalApp {
                 }
             }
             UiEvent::EventAppended(session_event) => {
-                durable.insert(session_id);
-                if matches!(
+                let ends_turn = matches!(
                     session_event,
                     harutal_core::events::SessionEvent::TurnEnd { .. }
-                ) {
+                );
+                durable
+                    .entry(session_id)
+                    .and_modify(|force| *force |= ends_turn)
+                    .or_insert(ends_turn);
+                if ends_turn {
                     *refresh_list = true;
                 }
             }
@@ -1138,6 +1217,8 @@ impl HarutalApp {
                 }
                 SessionStatus::Idle | SessionStatus::Closed => {
                     self.view.set_session_running(session_id, false);
+                    // An idle session shows its final durable state immediately.
+                    durable.insert(session_id, true);
                 }
                 SessionStatus::RunningTurn | SessionStatus::AwaitingApproval => {}
             },
@@ -2277,6 +2358,99 @@ mod tests {
             harness.state().settings.model_refresh_status(),
             ModelRefreshStatus::Cancelled { .. }
         ));
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn reload_applies_only_appended_events_and_falls_back_on_a_rewritten_log() {
+        let env = TestEnv::new();
+        let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+        dir.ensure_layout().unwrap();
+        let log = JsonlLog::for_session(&dir);
+        log.create(&SessionHeader::new(
+            session_id,
+            jiff::Timestamp::now(),
+            env.workspace.clone(),
+            "0.0.0",
+        ))
+        .unwrap();
+        let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+        let message = |seq: u64, text: &str| {
+            EventEnvelope::new(
+                Seq(seq),
+                jiff::Timestamp::now(),
+                SessionEvent::UserMessage {
+                    turn_id,
+                    content: vec![UserContentPart::Text {
+                        text: text.to_owned(),
+                    }],
+                },
+            )
+        };
+        log.append_batch(&[message(0, "FIRST_MARKER")]).unwrap();
+
+        let has_user_text = |view: &SessionViewModel, needle: &str| {
+            view.timeline().iter().any(|item| match item {
+                UiTimelineItem::UserMessage { content, .. } => {
+                    content.iter().any(|part| match part {
+                        UserContentPart::Text { text } => text.contains(needle),
+                        UserContentPart::Image(_) => false,
+                    })
+                }
+                _ => false,
+            })
+        };
+        let mut harness = env.harness(true);
+        harness.step();
+        harness.step();
+        let view = harness.state().view.active_session().unwrap();
+        assert!(has_user_text(view, "FIRST_MARKER"));
+        let cursor = harness
+            .state()
+            .session_cursors
+            .get(&session_id)
+            .copied()
+            .expect("opening a session records a log cursor");
+        assert_eq!(
+            cursor.valid_bytes(),
+            fs::metadata(log.path()).unwrap().len()
+        );
+        assert_eq!(cursor.next_seq(), Seq(1));
+
+        log.append_batch(&[message(1, "SECOND_MARKER")]).unwrap();
+        harness.state_mut().reload_session(session_id);
+        let view = harness.state().view.active_session().unwrap();
+        assert!(has_user_text(view, "SECOND_MARKER"));
+        assert!(has_user_text(view, "FIRST_MARKER"));
+        let advanced = harness
+            .state()
+            .session_cursors
+            .get(&session_id)
+            .copied()
+            .unwrap();
+        assert_eq!(advanced.next_seq(), Seq(2));
+        assert_eq!(
+            advanced.valid_bytes(),
+            fs::metadata(log.path()).unwrap().len()
+        );
+
+        // A log that no longer matches the cursor falls back to a full read instead of failing.
+        let valid = fs::read(log.path()).unwrap();
+        let mut damaged = valid.clone();
+        damaged.extend_from_slice(b"{\"partial\":12");
+        fs::write(log.path(), &damaged).unwrap();
+        harness.state_mut().reload_session(session_id);
+        assert!(harness.state().view.session_load_error.is_some());
+        assert!(
+            !harness.state().session_cursors.contains_key(&session_id),
+            "an unreadable tail drops the cursor"
+        );
+        fs::write(log.path(), &valid).unwrap();
+        harness.state_mut().reload_session(session_id);
+        assert!(harness.state().view.session_load_error.is_none());
+        let view = harness.state().view.active_session().unwrap();
+        assert!(has_user_text(view, "SECOND_MARKER"));
         harness.state_mut().shutdown();
     }
 

@@ -556,6 +556,7 @@ impl SessionActor {
                     workspace: self.workspace.clone(),
                     turn_id,
                     log: self.log.clone(),
+                    log_events: crate::turn_loop::EventCache::new(),
                     sink: Arc::clone(&self.sink) as Arc<dyn EventSink>,
                     events: Arc::clone(&events),
                     session: Arc::clone(&self.session),

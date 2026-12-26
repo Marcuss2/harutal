@@ -88,6 +88,18 @@ pub enum StoreError {
         /// Why the record was rejected.
         reason: String,
     },
+    /// An incremental read cursor no longer describes the session log.
+    ///
+    /// This is not log corruption: the caller should fall back to a full
+    /// [`crate::jsonl::JsonlLog::scan`] and take a fresh
+    /// [`crate::jsonl::LogCursor`].
+    #[error("session log {path} cannot be read from the cursor: {reason}")]
+    InvalidCursor {
+        /// The log file path.
+        path: PathBuf,
+        /// Why the cursor was rejected.
+        reason: String,
+    },
     /// The session log has a gap or repeat in its 0-based sequence numbers.
     #[error(
         "session log {path} has a sequence gap at line {line}: expected {expected}, found {found}"

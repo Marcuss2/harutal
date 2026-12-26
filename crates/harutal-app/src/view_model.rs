@@ -605,13 +605,26 @@ impl SessionViewModel {
     /// Replaces durable state from a full session log replay, preserving UI-only drafts and
     /// in-flight provisional streaming output that is not yet committed.
     pub fn apply_events(&mut self, events: &[EventEnvelope]) {
-        let projection = ProjectionEngine::derive_ui_state(events);
         self.raw_events = events.to_vec();
-        let (last_turn_end, interrupted) = derive_turn_state(events);
+        self.rebuild_from_raw_events();
+    }
+
+    /// Applies events appended to the log since the last full replay.
+    ///
+    /// The UI projection is derived from the accumulated event list, so this only avoids the
+    /// re-read and re-parse of the log, not the derivation.
+    pub fn apply_appended_events(&mut self, appended: &[EventEnvelope]) {
+        self.raw_events.extend_from_slice(appended);
+        self.rebuild_from_raw_events();
+    }
+
+    fn rebuild_from_raw_events(&mut self) {
+        let projection = ProjectionEngine::derive_ui_state(&self.raw_events);
+        let (last_turn_end, interrupted) = derive_turn_state(&self.raw_events);
         self.last_turn_end = last_turn_end;
         self.interrupted = interrupted;
-        self.enforcement_violation = derive_enforcement_violation(events);
-        self.block_summaries = collect_block_summaries(events);
+        self.enforcement_violation = derive_enforcement_violation(&self.raw_events);
+        self.block_summaries = collect_block_summaries(&self.raw_events);
         self.apply_projection(projection);
     }
 
@@ -1408,6 +1421,18 @@ impl AppViewModel {
         } else {
             let view = SessionViewModel::from_events(session_id, workspace, events);
             self.views.insert(session_id, view);
+        }
+        self.refresh_top_bar();
+    }
+
+    /// Applies events appended to one session log since its last full replay.
+    pub fn apply_appended_session_events(
+        &mut self,
+        session_id: SessionId,
+        appended: &[EventEnvelope],
+    ) {
+        if let Some(view) = self.views.get_mut(&session_id) {
+            view.apply_appended_events(appended);
         }
         self.refresh_top_bar();
     }

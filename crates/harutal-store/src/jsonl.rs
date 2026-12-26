@@ -10,7 +10,7 @@
 //! sibling `<events>.truncated` crash artifact (no-clobber), then truncates the active log.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use harutal_core::events::{EventEnvelope, LogRecord, SessionHeader};
@@ -54,6 +54,73 @@ impl LogPrefix {
     #[must_use]
     pub fn last_seq(&self) -> Option<Seq> {
         self.events.last().map(|envelope| envelope.seq)
+    }
+}
+
+/// A validated read position at the end of a session log prefix.
+///
+/// A cursor records where a previous read stopped (`valid_bytes`, the end of the last complete
+/// valid line) and which sequence number comes next, so [`JsonlLog::read_suffix`] can read only
+/// the events appended since then instead of re-reading and re-parsing the whole log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogCursor {
+    valid_bytes: u64,
+    next_seq: Seq,
+}
+
+impl LogCursor {
+    /// Creates a cursor positioned at the end of a validated prefix.
+    #[must_use]
+    pub fn after_prefix(prefix: &LogPrefix) -> Self {
+        Self {
+            valid_bytes: prefix.valid_bytes,
+            next_seq: prefix.next_seq(),
+        }
+    }
+
+    /// Returns the byte length of the validated prefix this cursor sits at.
+    #[must_use]
+    pub const fn valid_bytes(&self) -> u64 {
+        self.valid_bytes
+    }
+
+    /// Returns the next gap-free sequence number expected after this cursor.
+    #[must_use]
+    pub const fn next_seq(&self) -> Seq {
+        self.next_seq
+    }
+
+    /// Moves the cursor to the end of the events returned by `suffix`.
+    pub fn advance(&mut self, suffix: &LogSuffix) {
+        self.valid_bytes = suffix.valid_bytes;
+        self.next_seq = Seq(self.next_seq.0.saturating_add(suffix.events.len() as u64));
+    }
+}
+
+/// The events appended to a session log after a [`LogCursor`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogSuffix {
+    /// The gap-free event envelopes appended after the cursor.
+    pub events: Vec<EventEnvelope>,
+    /// Byte length of the validated prefix including `events` (the new cursor position).
+    pub valid_bytes: u64,
+    /// Total byte length of the file at read time.
+    pub total_bytes: u64,
+    /// Repairable trailing corruption after `events`, if any.
+    pub trailing: Option<TrailingCorruption>,
+}
+
+impl LogSuffix {
+    /// Returns `true` when the file is exactly the validated prefix plus `events`.
+    #[must_use]
+    pub fn is_intact(&self) -> bool {
+        self.trailing.is_none() && self.valid_bytes == self.total_bytes
+    }
+
+    /// Returns `true` when nothing was appended since the cursor.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.trailing.is_none()
     }
 }
 
@@ -177,19 +244,25 @@ impl JsonlLog {
     ///
     /// Returns [`StoreError::EmptyLog`], [`StoreError::InvalidHeader`], or [`StoreError::Io`].
     pub fn read_header(&self) -> Result<SessionHeader, StoreError> {
-        let bytes = fs::read(&self.path).map_err(|source| io_error(&self.path, source))?;
-        if bytes.is_empty() {
+        let file = fs::File::open(&self.path).map_err(|source| io_error(&self.path, source))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|source| io_error(&self.path, source))?;
+        if read == 0 {
             return Err(StoreError::EmptyLog {
                 path: self.path.clone(),
             });
         }
-        let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') else {
+        if !line.ends_with(b"\n") {
             return Err(StoreError::InvalidHeader {
                 path: self.path.clone(),
                 reason: "header line is not newline-terminated".to_owned(),
             });
-        };
-        parse_header_line(&bytes[..newline], &self.path)
+        }
+        line.pop();
+        parse_header_line(&line, &self.path)
     }
 
     /// Scans the file and returns the longest valid prefix plus any repairable trailing artifact.
@@ -230,9 +303,34 @@ impl JsonlLog {
                 supported: SessionHeader::CURRENT_FORMAT,
             });
         }
-        let mut offset = header_newline + 1;
         let mut events = Vec::new();
-        let mut line_number = 2usize;
+        let (consumed, trailing) =
+            self.parse_event_lines(bytes, header_newline + 1, Seq(0), 2, &mut events)?;
+        Ok(LogPrefix {
+            header,
+            events,
+            valid_bytes: byte_len(&bytes[..header_newline + 1 + consumed], &self.path)?,
+            total_bytes,
+            trailing,
+        })
+    }
+
+    /// Parses the newline-terminated event lines of `bytes` starting at `start`.
+    ///
+    /// Returns the number of bytes consumed from `start` and any repairable trailing corruption.
+    /// A malformed or unterminated record at the very end of `bytes` is reported as
+    /// [`TrailingCorruption`]; anything earlier is a fatal [`StoreError::CorruptLog`], and a
+    /// sequence number that does not continue `first_seq` is a fatal [`StoreError::SequenceGap`].
+    fn parse_event_lines(
+        &self,
+        bytes: &[u8],
+        start: usize,
+        first_seq: Seq,
+        first_line: usize,
+        events: &mut Vec<EventEnvelope>,
+    ) -> Result<(usize, Option<TrailingCorruption>), StoreError> {
+        let mut offset = start;
+        let mut line_number = first_line;
         let mut trailing = None;
         while offset < bytes.len() {
             let remaining = &bytes[offset..];
@@ -241,7 +339,7 @@ impl JsonlLog {
                 let line = &bytes[offset..offset + relative_end];
                 match parse_event_line(line) {
                     Ok(envelope) => {
-                        let expected = Seq(events.len() as u64);
+                        let expected = Seq(first_seq.0.saturating_add(events.len() as u64));
                         if envelope.seq != expected {
                             return Err(StoreError::SequenceGap {
                                 path: self.path.clone(),
@@ -278,10 +376,90 @@ impl JsonlLog {
                 break;
             }
         }
-        Ok(LogPrefix {
-            header,
+        Ok((offset - start, trailing))
+    }
+
+    /// Reads only the events appended after `cursor` instead of the whole log.
+    ///
+    /// The caller must have validated the prefix the cursor sits at (its header and every event
+    /// before it), for example by taking [`LogCursor::after_prefix`] of a [`JsonlLog::scan`].
+    /// The cursor is rejected when the file shrank or when the byte before it is not a line
+    /// boundary; a sequence number that does not continue [`LogCursor::next_seq`] is a fatal
+    /// [`StoreError::SequenceGap`]. A malformed or unterminated record at the very end of the
+    /// file is reported in [`LogSuffix::trailing`] and the returned `valid_bytes` stops at the
+    /// last complete valid line.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidCursor`] when the cursor no longer describes the file,
+    /// [`StoreError::SequenceGap`] or [`StoreError::CorruptLog`] for a corrupt or gapped
+    /// continuation, or [`StoreError::Io`] when the file cannot be read.
+    pub fn read_suffix(&self, cursor: LogCursor) -> Result<LogSuffix, StoreError> {
+        let mut file = fs::File::open(&self.path).map_err(|source| io_error(&self.path, source))?;
+        let total_bytes = file
+            .metadata()
+            .map_err(|source| io_error(&self.path, source))?
+            .len();
+        if total_bytes == cursor.valid_bytes {
+            return Ok(LogSuffix {
+                events: Vec::new(),
+                valid_bytes: cursor.valid_bytes,
+                total_bytes,
+                trailing: None,
+            });
+        }
+        if cursor.valid_bytes == 0 {
+            return Err(StoreError::InvalidCursor {
+                path: self.path.clone(),
+                reason: "the cursor does not follow a validated header line".to_owned(),
+            });
+        }
+        if total_bytes < cursor.valid_bytes {
+            return Err(StoreError::InvalidCursor {
+                path: self.path.clone(),
+                reason: format!(
+                    "the log is {total_bytes} bytes, shorter than the cursor at {}",
+                    cursor.valid_bytes
+                ),
+            });
+        }
+        file.seek(SeekFrom::Start(cursor.valid_bytes - 1))
+            .map_err(|source| io_error(&self.path, source))?;
+        let mut boundary = [0u8; 1];
+        file.read_exact(&mut boundary)
+            .map_err(|source| io_error(&self.path, source))?;
+        if boundary[0] != b'\n' {
+            return Err(StoreError::InvalidCursor {
+                path: self.path.clone(),
+                reason: format!(
+                    "byte {} is not a line boundary",
+                    cursor.valid_bytes.saturating_sub(1)
+                ),
+            });
+        }
+        let tail_len = usize::try_from(total_bytes - cursor.valid_bytes).unwrap_or(0);
+        let mut bytes = vec![0u8; tail_len];
+        if let Err(source) = file.read_exact(&mut bytes) {
+            return Err(if source.kind() == std::io::ErrorKind::UnexpectedEof {
+                StoreError::InvalidCursor {
+                    path: self.path.clone(),
+                    reason: "the log shrank while it was being read".to_owned(),
+                }
+            } else {
+                io_error(&self.path, source)
+            });
+        }
+        let mut events = Vec::new();
+        let first_line = usize::try_from(cursor.next_seq.0)
+            .unwrap_or(usize::MAX)
+            .saturating_add(2);
+        let (consumed, trailing) =
+            self.parse_event_lines(&bytes, 0, cursor.next_seq, first_line, &mut events)?;
+        Ok(LogSuffix {
             events,
-            valid_bytes: byte_len(&bytes[..offset], &self.path)?,
+            valid_bytes: cursor
+                .valid_bytes
+                .saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX)),
             total_bytes,
             trailing,
         })
@@ -1245,6 +1423,150 @@ mod tests {
         let prefix = log.read_valid_prefix().unwrap();
         assert_eq!(prefix.events.len(), 2);
         assert_eq!(prefix.next_seq(), Seq(2));
+    }
+
+    #[test]
+    fn suffix_read_returns_only_the_appended_events() {
+        let (_temp, _dir, log) = new_log();
+        log.append_batch(&[turn_start(0), turn_end(1)]).unwrap();
+        let prefix = log.read_valid_prefix().unwrap();
+        let mut cursor = LogCursor::after_prefix(&prefix);
+        assert_eq!(cursor.next_seq(), Seq(2));
+        assert_eq!(cursor.valid_bytes(), prefix.valid_bytes);
+
+        log.append_batch(&[turn_start(2), turn_end(3), turn_start(4)])
+            .unwrap();
+        let suffix = log.read_suffix(cursor).unwrap();
+        assert!(suffix.trailing.is_none());
+        assert!(suffix.is_intact());
+        assert_eq!(
+            suffix.events,
+            vec![turn_start(2), turn_end(3), turn_start(4)]
+        );
+        assert_eq!(suffix.valid_bytes, suffix.total_bytes);
+        cursor.advance(&suffix);
+        assert_eq!(cursor.next_seq(), Seq(5));
+        assert_eq!(cursor.valid_bytes(), suffix.total_bytes);
+
+        let unchanged = log.read_suffix(cursor).unwrap();
+        assert!(unchanged.is_empty());
+        assert_eq!(unchanged.valid_bytes, cursor.valid_bytes());
+        assert_eq!(
+            log.read_valid_prefix().unwrap().events.len(),
+            5,
+            "the full read still sees every event"
+        );
+    }
+
+    #[test]
+    fn suffix_read_reports_a_malformed_trailing_line_with_its_line_number() {
+        let (_temp, _dir, log) = new_log();
+        log.append_batch(&[turn_start(0)]).unwrap();
+        let cursor = LogCursor::after_prefix(&log.read_valid_prefix().unwrap());
+        let valid_bytes = fs::metadata(log.path()).unwrap().len();
+        let mut file = OpenOptions::new().append(true).open(log.path()).unwrap();
+        file.write_all(b"{not-json\n").unwrap();
+        drop(file);
+
+        let suffix = log.read_suffix(cursor).unwrap();
+        assert!(suffix.events.is_empty());
+        assert_eq!(suffix.valid_bytes, valid_bytes);
+        assert_eq!(suffix.total_bytes, valid_bytes + 10);
+        assert_eq!(
+            suffix.trailing,
+            Some(TrailingCorruption::MalformedLine {
+                line: 3,
+                bytes: 10,
+                reason: suffix_trailing_reason(&suffix),
+            })
+        );
+        assert!(!suffix.is_intact());
+    }
+
+    fn suffix_trailing_reason(suffix: &LogSuffix) -> String {
+        match suffix.trailing.as_ref() {
+            Some(TrailingCorruption::MalformedLine { reason, .. }) => reason.clone(),
+            other => panic!("expected a malformed trailing line, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn suffix_read_rejects_a_cursor_that_no_longer_describes_the_file() {
+        let (_temp, _dir, log) = new_log();
+        log.append_batch(&[turn_start(0), turn_end(1)]).unwrap();
+        let prefix = log.read_valid_prefix().unwrap();
+        let cursor = LogCursor::after_prefix(&prefix);
+
+        let mid_line = LogCursor::after_prefix(&LogPrefix {
+            valid_bytes: prefix.valid_bytes - 3,
+            ..prefix.clone()
+        });
+        assert!(matches!(
+            log.read_suffix(mid_line).unwrap_err(),
+            StoreError::InvalidCursor { .. }
+        ));
+        let before_header = LogCursor::after_prefix(&LogPrefix {
+            valid_bytes: 0,
+            ..prefix.clone()
+        });
+        assert!(matches!(
+            log.read_suffix(before_header).unwrap_err(),
+            StoreError::InvalidCursor { .. }
+        ));
+        let past_end = LogCursor::after_prefix(&LogPrefix {
+            valid_bytes: prefix.total_bytes + 1,
+            ..prefix
+        });
+        assert!(matches!(
+            log.read_suffix(past_end).unwrap_err(),
+            StoreError::InvalidCursor { .. }
+        ));
+
+        log.append_batch(&[turn_start(2)]).unwrap();
+        assert_eq!(
+            log.read_suffix(cursor).unwrap().events,
+            vec![turn_start(2)],
+            "the cursor still works after another append"
+        );
+    }
+
+    #[test]
+    fn suffix_read_rejects_a_sequence_gap() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::new(temp.path());
+        dir.ensure_layout().unwrap();
+        let mut bytes = header_line(&header());
+        bytes.push_str(&event_line(&turn_start(0)));
+        let log = raw_log(&dir, bytes.as_bytes());
+        let cursor = LogCursor::after_prefix(&log.scan().unwrap());
+        let mut file = OpenOptions::new().append(true).open(log.path()).unwrap();
+        file.write_all(event_line(&turn_end(2)).as_bytes()).unwrap();
+        drop(file);
+        assert!(matches!(
+            log.read_suffix(cursor).unwrap_err(),
+            StoreError::SequenceGap {
+                expected,
+                found,
+                line: 3,
+                ..
+            } if expected == Seq(1) && found == Seq(2)
+        ));
+    }
+
+    #[test]
+    fn header_read_takes_only_the_first_line() {
+        let (_temp, _dir, log) = new_log();
+        log.append_batch(&[turn_start(0)]).unwrap();
+        let header = log.read_header().unwrap();
+        assert_eq!(header.session_id, session_id());
+        let mut bytes = fs::read(log.path()).unwrap();
+        bytes.extend_from_slice(b"{not-json\n");
+        fs::write(log.path(), bytes).unwrap();
+        assert_eq!(
+            log.read_header().unwrap().session_id,
+            session_id(),
+            "a damaged tail does not affect the header read"
+        );
     }
 
     #[test]

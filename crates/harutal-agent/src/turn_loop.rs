@@ -27,7 +27,8 @@ use harutal_core::tools::{HostToolCall, RunCodeArgs, RunFailureKind, RunOutcome,
 use harutal_core::traits::{AttemptObserver, BlobReader, CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::{ProviderResolver, ResponseStateCache};
 use harutal_store::blobs::BlobStore;
-use harutal_store::jsonl::JsonlLog;
+use harutal_store::fs::StoreError;
+use harutal_store::jsonl::{JsonlLog, LogCursor};
 use harutal_store::lock::SessionLock;
 use harutal_store::projection::{
     ProjectedHistory, ProjectionEngine, ProviderItemDrop, compute_block_chars,
@@ -59,12 +60,65 @@ pub(crate) struct SessionRuntime {
     pub(crate) state_cache: Arc<ResponseStateCache>,
 }
 
+/// Cached view of the session log that reads only the events appended since the last call.
+///
+/// Every step asks for the full event list several times (system-message check, projection,
+/// request history, after-step decision, block completion). Re-reading and re-parsing the whole
+/// `events.jsonl` at each of those sites is quadratic in the session length, so the cache keeps
+/// the parsed events and continues from a [`LogCursor`] instead.
+#[derive(Debug)]
+pub(crate) struct EventCache {
+    inner: Mutex<EventCacheState>,
+}
+
+#[derive(Debug)]
+struct EventCacheState {
+    cursor: Option<LogCursor>,
+    events: Arc<Vec<EventEnvelope>>,
+}
+
+impl EventCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(EventCacheState {
+                cursor: None,
+                events: Arc::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Returns every event currently in `log`, reading only what was appended since the last call.
+    ///
+    /// A cursor that no longer describes the file, or a log whose tail is truncated, falls back to
+    /// a full strict read so callers see exactly the errors a direct
+    /// [`JsonlLog::read_valid_prefix`] would return.
+    pub(crate) fn events(&self, log: &JsonlLog) -> Result<Arc<Vec<EventEnvelope>>, StoreError> {
+        let mut state = lock(&self.inner);
+        if let Some(mut cursor) = state.cursor
+            && let Ok(suffix) = log.read_suffix(cursor)
+            && suffix.trailing.is_none()
+        {
+            if !suffix.events.is_empty() {
+                cursor.advance(&suffix);
+                state.cursor = Some(cursor);
+                Arc::make_mut(&mut state.events).extend(suffix.events);
+            }
+            return Ok(Arc::clone(&state.events));
+        }
+        let prefix = log.read_valid_prefix()?;
+        state.cursor = Some(LogCursor::after_prefix(&prefix));
+        state.events = Arc::new(prefix.events);
+        Ok(Arc::clone(&state.events))
+    }
+}
+
 /// Shared state one turn future owns while it runs steps.
 pub(crate) struct TurnContext {
     pub(crate) session_id: SessionId,
     pub(crate) workspace: PathBuf,
     pub(crate) turn_id: TurnId,
     pub(crate) log: JsonlLog,
+    pub(crate) log_events: EventCache,
     pub(crate) sink: Arc<dyn EventSink>,
     pub(crate) events: Arc<Mutex<Vec<UiEvent>>>,
     pub(crate) session: Arc<Mutex<SessionRuntime>>,
@@ -77,6 +131,13 @@ pub(crate) struct TurnContext {
     pub(crate) warning_watchdog: Arc<Mutex<WarningWatchdog>>,
     pub(crate) _writer_lock: Arc<SessionLock>,
     pub(crate) cancel: CancelToken,
+}
+
+impl TurnContext {
+    /// Returns every event currently in the session log, reading only appended events.
+    fn events(&self) -> Result<Arc<Vec<EventEnvelope>>, AgentError> {
+        Ok(self.log_events.events(&self.log)?)
+    }
 }
 
 /// Locks a mutex, recovering the guard after a panic in a previous holder.
@@ -738,7 +799,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
         let mut detection_eligible = false;
 
         let (completed, protocol, projected, request_id, attempts) = loop {
-            let events = ctx.log.read_valid_prefix()?.events;
+            let events = ctx.events()?;
             let mut projected =
                 ProjectionEngine::derive_model_history(&events, &origin, Some(ctx.turn_id));
             let has_first_block = events.iter().any(|envelope| {
@@ -776,7 +837,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                     }
                 }
                 if snapshot_changed || warnings_changed {
-                    let refreshed_events = ctx.log.read_valid_prefix()?.events;
+                    let refreshed_events = ctx.events()?;
                     projected = ProjectionEngine::derive_model_history(
                         &refreshed_events,
                         &origin,
@@ -793,7 +854,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                     reason,
                     previous_response_id,
                 }])?;
-                let refreshed = ctx.log.read_valid_prefix()?.events;
+                let refreshed = ctx.events()?;
                 projected =
                     ProjectionEngine::derive_model_history(&refreshed, &origin, Some(ctx.turn_id));
             }
@@ -810,7 +871,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 }])?;
                 return Ok(());
             }
-            let events = ctx.log.read_valid_prefix()?.events;
+            let events = ctx.events()?;
             let stateful = is_stateful(&base_protocol);
             let (protocol, mut history) = build_request_history(
                 &events,
@@ -991,7 +1052,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                             }])?;
                             return Ok(());
                         }
-                        let events = ctx.log.read_valid_prefix()?.events;
+                        let events = ctx.events()?;
                         let current = ProjectionEngine::derive_model_history(
                             &events,
                             &origin,
@@ -1013,7 +1074,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                         // falls back to stateless only after a second expiry with no successful
                         // continuation anywhere in this session.
                         if autodetect && is_stateful(&protocol) {
-                            let events = ctx.log.read_valid_prefix()?.events;
+                            let events = ctx.events()?;
                             detection_eligible =
                                 expiry_recoveries(&events) >= 2 && !chain_ever_continued(&events);
                             if detection_eligible {
@@ -1476,7 +1537,7 @@ fn evaluate_after_step_decision(
     step_start_seq: Option<Seq>,
     final_text: bool,
 ) -> Result<ReminderDecision, AgentError> {
-    let events = ctx.log.read_valid_prefix()?.events;
+    let events = ctx.events()?;
     let outcome = step_compaction_outcome(&events, step_start_seq);
     let projected =
         ProjectionEngine::derive_model_history(&events, &step_config.origin, Some(ctx.turn_id));
@@ -1510,7 +1571,7 @@ fn evaluate_after_step_decision(
 /// Resets reminder/enforcement state when a cancelled step still committed an effective
 /// compaction, without evaluating reminders, violations, or complete triggers.
 fn settle_cancelled_step(ctx: &TurnContext, step_start_seq: Option<Seq>) -> Result<(), AgentError> {
-    let events = ctx.log.read_valid_prefix()?.events;
+    let events = ctx.events()?;
     if step_compaction_outcome(&events, step_start_seq) == StepCompactionOutcome::Committed {
         lock(&ctx.reminders).reset();
     }
@@ -1626,7 +1687,7 @@ fn ensure_system_message(
     system_prompt: &str,
     prompt_sha256: Sha256Digest,
 ) -> Result<(), AgentError> {
-    let events = ctx.log.read_valid_prefix()?.events;
+    let events = ctx.events()?;
     let latest_sha = events.iter().rev().find_map(|env| match &env.event {
         SessionEvent::SystemMessage { sha256, .. } => Some(*sha256),
         _ => None,
@@ -1650,7 +1711,7 @@ fn append_block_completed(
     text: &str,
     has_tools: bool,
 ) -> Result<(), AgentError> {
-    let events = ctx.log.read_valid_prefix()?.events;
+    let events = ctx.events()?;
     let block_id = next_block_id(&events);
     let tools = collect_tools(&events, first_seq, last_seq);
     let chars = compute_block_chars(&events, first_seq, last_seq, block_id);
@@ -1911,6 +1972,60 @@ mod tests {
                 payload,
             },
         )
+    }
+
+    #[test]
+    fn event_cache_reads_only_the_events_appended_since_the_last_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = harutal_store::fs::SessionDir::new(temp.path().join("session"));
+        dir.ensure_layout().unwrap();
+        let log = JsonlLog::for_session(&dir);
+        let session_id: SessionId = "00000000-0000-7000-8000-000000000001".parse().unwrap();
+        let turn_id: TurnId = "00000000-0000-7000-8000-000000000010".parse().unwrap();
+        log.create(&harutal_core::events::SessionHeader::new(
+            session_id,
+            jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            PathBuf::from("/workspace"),
+            "0.0.0",
+        ))
+        .unwrap();
+        log.append_batch(&[envelope(0, SessionEvent::TurnStart { turn_id })])
+            .unwrap();
+
+        let cache = EventCache::new();
+        let first = cache.events(&log).unwrap();
+        assert_eq!(first.len(), 1);
+        let repeated = cache.events(&log).unwrap();
+        assert_eq!(repeated.len(), 1);
+
+        log.append_batch(&[envelope(
+            1,
+            SessionEvent::TurnEnd {
+                turn_id,
+                reason: TurnEndReason::Complete,
+            },
+        )])
+        .unwrap();
+        let appended = cache.events(&log).unwrap();
+        assert_eq!(appended.len(), 2);
+        assert_eq!(appended[1].seq, Seq(1));
+        assert_eq!(
+            appended[0], first[0],
+            "earlier events are kept from the previous read"
+        );
+
+        // A log whose cursor no longer matches is re-read from the start.
+        let path = log.path();
+        let bytes = std::fs::read(path).unwrap();
+        let mut damaged = bytes.clone();
+        damaged.extend_from_slice(b"{not-json\n");
+        std::fs::write(path, &damaged).unwrap();
+        assert!(matches!(
+            cache.events(&log).unwrap_err(),
+            StoreError::TruncatedLog { .. }
+        ));
+        std::fs::write(path, &bytes).unwrap();
+        assert_eq!(cache.events(&log).unwrap().len(), 2);
     }
 
     #[test]
