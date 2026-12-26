@@ -61,3 +61,12 @@ depends = [
 [tasks.hooks]
 description = "Install prek git hooks (pre-commit and pre-push)"
 run = "prek install --overwrite"
+
+[tasks.build]
+description = "Build the Harutal desktop app and Monty worker"
+run = "cargo build -p harutal-app -p harutal-runtime --locked"
+
+[tasks.app]
+description = "Build and launch the Harutal desktop app"
+depends = ["build"]
+run = "cargo run -p harutal-app --locked"

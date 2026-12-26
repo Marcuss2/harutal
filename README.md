@@ -91,6 +91,8 @@ Tooling and tasks are managed with [`mise`](https://mise.jdx.dev) (`mise.toml`) 
 mise install
 mise run hooks    # install pre-commit and pre-push git hooks (prek.toml)
 mise run check    # mise-fmt, fmt, typos, clippy, test, doc, deny, machete
+mise run build    # build the desktop app and its Monty worker
+mise run app      # build and launch the Harutal desktop GUI
 ```
 
 See [AGENTS.md](AGENTS.md) for the rules that apply to coding agents and contributors.
