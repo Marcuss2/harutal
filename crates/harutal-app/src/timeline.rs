@@ -227,7 +227,108 @@ enum RowKind {
     FileEdits {
         id: String,
         files: Vec<FileEditStat>,
+        block_id: Option<BlockId>,
     },
+}
+
+/// The block a timeline row belongs to, shown as a small badge while the row is hovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowBlock {
+    /// The row belongs to this completed block.
+    Block(BlockId),
+    /// The row is part of the pre-b0 header: leading content before block `b0`.
+    PreB0,
+}
+
+impl RowBlock {
+    /// Returns the short badge label for this block reference.
+    fn label(self) -> String {
+        match self {
+            Self::Block(block_id) => block_id.to_string(),
+            Self::PreB0 => "pre-b0".to_owned(),
+        }
+    }
+}
+
+/// Returns the block a timeline row belongs to, or the pre-b0 header exception.
+fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<RowBlock> {
+    let summaries = &session.block_summaries;
+    let first_block_seq = summaries.values().map(|summary| summary.first_seq).min();
+    let block_for_seq = |seq: Seq| -> Option<RowBlock> {
+        if let Some(summary) = summaries
+            .values()
+            .find(|summary| summary.first_seq <= seq && seq <= summary.last_seq)
+        {
+            return Some(RowBlock::Block(summary.block_id));
+        }
+        match first_block_seq {
+            Some(first) if seq.0 < first.0 => Some(RowBlock::PreB0),
+            _ => None,
+        }
+    };
+    match row {
+        RowKind::Instructions => Some(RowBlock::PreB0),
+        RowKind::Item(index) => match session.timeline().get(*index)? {
+            UiTimelineItem::AssistantMessage { block_id, seq, .. } => block_id
+                .map(RowBlock::Block)
+                .or_else(|| block_for_seq(*seq)),
+            UiTimelineItem::Program { block_id, .. } => block_id.map(RowBlock::Block),
+            UiTimelineItem::HostTool { block_id, seq, .. } => block_id
+                .map(RowBlock::Block)
+                .or_else(|| block_for_seq(*seq)),
+            UiTimelineItem::UserMessage { seq, .. } => block_for_seq(*seq).or_else(|| {
+                // A user message precedes the block that answers it.
+                summaries
+                    .values()
+                    .filter(|summary| summary.first_seq > *seq)
+                    .min_by_key(|summary| summary.first_seq)
+                    .map(|summary| RowBlock::Block(summary.block_id))
+            }),
+            UiTimelineItem::Approval { seq, .. }
+            | UiTimelineItem::RuntimeReset { seq, .. }
+            | UiTimelineItem::Retry { seq, .. }
+            | UiTimelineItem::RequestFailure { seq, .. }
+            | UiTimelineItem::Reminder { seq, .. }
+            | UiTimelineItem::Diagnostic { seq, .. } => block_for_seq(*seq),
+            UiTimelineItem::Compaction(_) => None,
+        },
+        RowKind::ProgramGroup { program, .. } => match session.timeline().get(*program)? {
+            UiTimelineItem::Program { block_id, .. } => block_id.map(RowBlock::Block),
+            _ => None,
+        },
+        RowKind::FileEdits { block_id, .. } => block_id.map(RowBlock::Block),
+        RowKind::AppNotice(_)
+        | RowKind::Streaming
+        | RowKind::Interrupted
+        | RowKind::SessionNotice(_)
+        | RowKind::EmptyHint
+        | RowKind::ProviderDropSummary { .. } => None,
+    }
+}
+
+/// Paints the small hover badge naming the block a row belongs to.
+fn paint_row_block_badge(ui: &Ui, row_rect: Rect, block: RowBlock) {
+    let label = block.label();
+    let font = egui::FontId::monospace(11.0);
+    let text_color = ui.visuals().weak_text_color();
+    let galley = ui.painter().layout_no_wrap(label, font, text_color);
+    let padding = egui::vec2(5.0, 2.0);
+    let size = galley.size() + padding * 2.0;
+    let pos = egui::pos2(row_rect.right() - size.x - 6.0, row_rect.top() + 3.0);
+    let badge = Rect::from_min_size(pos, size);
+    let painter = ui.painter();
+    painter.rect_filled(
+        badge,
+        4.0,
+        ui.visuals().extreme_bg_color.gamma_multiply(0.92),
+    );
+    painter.rect_stroke(
+        badge,
+        4.0,
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(badge.min + padding, galley, text_color);
 }
 
 /// Added/removed line counts for one file edited by the tools in a program step.
@@ -373,6 +474,10 @@ fn build_rows(app: &AppViewModel, session: &SessionViewModel) -> Vec<RowKind> {
             let nested = nested_by_program.remove(&index).unwrap_or_default();
             let edits = collect_file_edits(&nested, timeline);
             let edit_id = call_id.to_string();
+            let edit_block = match &timeline[index] {
+                UiTimelineItem::Program { block_id, .. } => *block_id,
+                _ => None,
+            };
             rows.push(RowKind::ProgramGroup {
                 program: index,
                 nested,
@@ -381,6 +486,7 @@ fn build_rows(app: &AppViewModel, session: &SessionViewModel) -> Vec<RowKind> {
                 rows.push(RowKind::FileEdits {
                     id: edit_id,
                     files: edits,
+                    block_id: edit_block,
                 });
             }
         } else {
@@ -607,6 +713,17 @@ fn render_session_timeline(
                         rendered_heights.insert(*index, (consumed - spacing).max(1.0));
                     }
                     None => rendered_load_height = Some((consumed - spacing).max(1.0)),
+                }
+                if let Some(index) = position
+                    && let Some(block) = row_block(&rows[*index], session)
+                {
+                    let row_rect = Rect::from_min_max(
+                        egui::pos2(ui.max_rect().left(), before),
+                        egui::pos2(ui.max_rect().right(), after),
+                    );
+                    if ui.rect_contains_pointer(row_rect) {
+                        paint_row_block_badge(ui, row_rect, block);
+                    }
                 }
                 // `ui.cursor()` is in screen coordinates, shifted by the scroll offset;
                 // keep the manual content cursor in content coordinates so later rows
@@ -986,7 +1103,7 @@ fn render_row(
             records,
             reasons,
         } => render_provider_drop_summary(ui, *total, *records, reasons),
-        RowKind::FileEdits { id, files } => render_file_edits(ui, id, files),
+        RowKind::FileEdits { id, files, .. } => render_file_edits(ui, id, files),
     }
 }
 
@@ -4141,6 +4258,124 @@ mod tests {
         assert!(
             rendered.len() >= 2,
             "scrolled timeline should render multiple visible rows, not only the first: {rendered:?}"
+        );
+    }
+
+    fn two_block_events() -> Vec<EventEnvelope> {
+        let block = |seq: u64, block_id: u64, first: u64, last: u64, preview: &str| {
+            env(
+                seq,
+                SessionEvent::BlockCompleted {
+                    block_id: BlockId::new(block_id),
+                    first_seq: Seq(first),
+                    last_seq: Seq(last),
+                    chars: 100,
+                    tool_results: 0,
+                    tools: BTreeMap::new(),
+                    preview: preview.to_owned(),
+                },
+            )
+        };
+        vec![
+            user_message(
+                0,
+                vec![UserContentPart::Text {
+                    text: "first prompt".to_owned(),
+                }],
+            ),
+            env(
+                1,
+                SessionEvent::AssistantMessage {
+                    turn_id: turn_id(),
+                    step_id: step_id(),
+                    content: vec![AssistantPart::Text {
+                        text: "first answer".to_owned(),
+                    }],
+                    provider_items: Vec::new(),
+                    finish_reason: None,
+                },
+            ),
+            block(2, 0, 1, 1, "first answer"),
+            user_message(
+                3,
+                vec![UserContentPart::Text {
+                    text: "second prompt".to_owned(),
+                }],
+            ),
+            env(
+                4,
+                SessionEvent::AssistantMessage {
+                    turn_id: turn_id(),
+                    step_id: step_id(),
+                    content: vec![AssistantPart::Text {
+                        text: "second answer".to_owned(),
+                    }],
+                    provider_items: Vec::new(),
+                    finish_reason: None,
+                },
+            ),
+            block(5, 1, 4, 4, "second answer"),
+        ]
+    }
+
+    #[test]
+    fn row_block_maps_messages_to_blocks_and_the_pre_b0_header() {
+        let events = two_block_events();
+        let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        let app = app_with(session);
+        let session = app.active_session().unwrap();
+        let rows = build_rows(&app, session);
+        let labels: Vec<Option<String>> = rows
+            .iter()
+            .map(|row| row_block(row, session).map(RowBlock::label))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                Some("pre-b0".to_owned()),
+                Some("b0".to_owned()),
+                Some("b1".to_owned()),
+                Some("b1".to_owned()),
+            ],
+            "leading messages are the pre-b0 header, assistant messages carry their own block"
+        );
+    }
+
+    #[test]
+    fn hovering_a_message_paints_its_block_badge() {
+        let events = two_block_events();
+        let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        let app = app_with(session);
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(vec2(900.0, 800.0))
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                let _ = show_timeline(ui, &app, None, &events);
+            });
+        harness.run();
+        let idle = collect_shape_text(&harness.output().shapes);
+        assert!(
+            !idle.lines().any(|line| line == "b0"),
+            "no block badge before hovering: {idle}"
+        );
+        harness.get_by_label_contains("second answer").hover();
+        for _ in 0..4 {
+            harness.step();
+        }
+        let hovered = collect_shape_text(&harness.output().shapes);
+        assert!(
+            hovered.lines().any(|line| line == "b1"),
+            "hovering the response message shows its block: {hovered}"
+        );
+        harness.get_by_label_contains("first prompt").hover();
+        for _ in 0..4 {
+            harness.step();
+        }
+        let header = collect_shape_text(&harness.output().shapes);
+        assert!(
+            header.lines().any(|line| line == "pre-b0"),
+            "hovering pre-b0 content shows the header exception: {header}"
         );
     }
 
