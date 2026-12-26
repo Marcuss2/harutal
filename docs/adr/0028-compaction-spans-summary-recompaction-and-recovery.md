@@ -4,6 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0004](0004-openai-wire-protocol.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0018](0018-v1-image-input.md), [ADR 0020](0020-code-mode-runtime-refinements.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](0026-stateful-responses.md), [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md)
+- **Amended by:** [ADR 0035](0035-block-id-spelling.md) — block ids are written `block N` (`bN` accepted as an alias)
 - **Related:** [design/agent-runtime.md](../design/agent-runtime.md), [design/sessions.md](../design/sessions.md), [design/llm.md](../design/llm.md), [design/tools.md](../design/tools.md), [design/gui.md](../design/gui.md), [design/compaction-behavioral-tests.md](../design/compaction-behavioral-tests.md)
 
 ## Context

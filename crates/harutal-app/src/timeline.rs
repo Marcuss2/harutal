@@ -246,7 +246,7 @@ enum RowKind {
 enum RowBlock {
     /// The row belongs to this completed block.
     Block(BlockId),
-    /// The row is part of the pre-b0 header: leading content before block `b0`.
+    /// The row is part of the pre-block-0 header: leading content before `block 0`.
     PreB0,
 }
 
@@ -255,12 +255,12 @@ impl RowBlock {
     fn label(self) -> String {
         match self {
             Self::Block(block_id) => block_id.to_string(),
-            Self::PreB0 => "pre-b0".to_owned(),
+            Self::PreB0 => "before block 0".to_owned(),
         }
     }
 }
 
-/// Returns the block a timeline row belongs to, or the pre-b0 header exception.
+/// Returns the block a timeline row belongs to, or the pre-block-0 header exception.
 fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<RowBlock> {
     let summaries = &session.block_summaries;
     let first_block_seq = summaries.values().map(|summary| summary.first_seq).min();
@@ -350,7 +350,7 @@ impl RowBlock {
                 format!("Click to copy {block_id} · context.recall(block_id=\"{block_id}\")")
             }
             Self::PreB0 => {
-                "pre-b0 header (content before block b0) — not part of a block".to_owned()
+                "the header before block 0 (instructions, leading user messages, runtime resets) — not part of a block".to_owned()
             }
         }
     }
@@ -1694,7 +1694,7 @@ fn render_program_card(
         details.push((format_duration(*duration), weak));
     }
     if let Some(block_id) = block_id {
-        details.push((format!("block {block_id}"), weak));
+        details.push((block_id.to_string(), weak));
         details.push((
             block_tool_counts(*block_id, nested, timeline, block_summaries),
             weak,
@@ -2031,7 +2031,7 @@ fn host_tool_preview(call: &HostToolCall) -> String {
         HostToolCall::FsEdit(args) => args.path.clone(),
         HostToolCall::ShellExec(args) => args.command.clone(),
         HostToolCall::ContextStats(args) => match &args.range {
-            Some(range) => format!("{}..{}", range.from, range.to),
+            Some(range) => format!("block {}..{}", range.from.as_u64(), range.to.as_u64()),
             None => "all".to_owned(),
         },
         HostToolCall::ContextCompact(args) => {
@@ -2378,7 +2378,7 @@ fn render_prune(ui: &mut Ui, prune: &harutal_store::projection::UiCompactionPrun
         } => {
             ui.label(
                 RichText::new(format!(
-                    "seq {} · target seq {} · tool results dropped for block {block_id}",
+                    "seq {} · target seq {} · tool results dropped for {block_id}",
                     prune.seq, prune.target_seq
                 ))
                 .small(),
@@ -2416,7 +2416,10 @@ fn render_compaction_summary(ui: &mut Ui, summary: &UiCompactionSummary) {
         ui.label(
             RichText::new(format!(
                 "blocks {}–{} · anchor seq {} · {} chars",
-                summary.block_range.from, summary.block_range.to, summary.anchor_seq, summary.chars
+                summary.block_range.from.as_u64(),
+                summary.block_range.to.as_u64(),
+                summary.anchor_seq,
+                summary.chars
             ))
             .small(),
         );
@@ -3564,7 +3567,7 @@ mod tests {
                 SessionEvent::ToolResult {
                     call_id: outer,
                     outcome: ToolOutcome::Ok(ToolResultPayload::RunCode {
-                        text: "[truncated: 4 lines / 400 bytes omitted]\n[block b0]".to_owned(),
+                        text: "[truncated: 4 lines / 400 bytes omitted]\n[block 0]".to_owned(),
                     }),
                     duration: Duration::from_millis(2_000),
                 },
@@ -3588,12 +3591,12 @@ mod tests {
         assert!(text.contains("run_code"), "{text}");
         assert!(text.contains("ok"), "{text}");
         assert!(text.contains("1.5 s"), "{text}");
-        assert!(text.contains("block b0"), "{text}");
+        assert!(text.contains("block 0"), "{text}");
         assert!(
             text.contains("2 tool calls (fs.edit ×1, shell.exec ×1)"),
             "{text}"
         );
-        assert!(text.contains("[block b0]"), "{text}");
+        assert!(text.contains("[block 0]"), "{text}");
         assert!(
             !text.contains("print('hi')"),
             "program details start collapsed: {text}"
@@ -3738,8 +3741,8 @@ mod tests {
             .click();
         harness.run();
         let expanded = collect_shape_text(&harness.output().shapes);
-        assert!(expanded.contains("[summary b0–b1]"), "{expanded}");
-        assert!(expanded.contains("blocks b0–b1"), "{expanded}");
+        assert!(expanded.contains("[summary block 0–1]"), "{expanded}");
+        assert!(expanded.contains("blocks 0–1"), "{expanded}");
         assert!(expanded.contains("17 chars"), "{expanded}");
         assert!(expanded.contains("freed 420 chars"), "{expanded}");
         assert!(expanded.contains("model: gpt-5.2"), "{expanded}");
@@ -4388,12 +4391,12 @@ mod tests {
         assert_eq!(
             labels,
             vec![
-                Some("pre-b0".to_owned()),
-                Some("b0".to_owned()),
-                Some("b1".to_owned()),
-                Some("b1".to_owned()),
+                Some("before block 0".to_owned()),
+                Some("block 0".to_owned()),
+                Some("block 1".to_owned()),
+                Some("block 1".to_owned()),
             ],
-            "leading messages are the pre-b0 header, assistant messages carry their own block"
+            "leading messages are the pre-block-0 header, assistant messages carry their own block"
         );
     }
 
@@ -4433,7 +4436,7 @@ mod tests {
         for _ in 0..4 {
             harness.step();
         }
-        let badge = badge_text_position(&harness.output().shapes, "b1").expect("b1 badge");
+        let badge = badge_text_position(&harness.output().shapes, "block 1").expect("b1 badge");
         harness
             .input_mut()
             .events
@@ -4455,7 +4458,7 @@ mod tests {
                 .commands
                 .iter()
                 .any(|command| {
-                    matches!(command, egui::OutputCommand::CopyText(text) if text == "b1")
+                    matches!(command, egui::OutputCommand::CopyText(text) if text == "block 1")
                 }),
             "clicking the badge copies the block id"
         );
@@ -4476,7 +4479,7 @@ mod tests {
         harness.run();
         let idle = collect_shape_text(&harness.output().shapes);
         assert!(
-            !idle.lines().any(|line| line == "b0"),
+            !idle.lines().any(|line| line == "block 0"),
             "no block badge before hovering: {idle}"
         );
         harness.get_by_label_contains("second answer").hover();
@@ -4485,7 +4488,7 @@ mod tests {
         }
         let hovered = collect_shape_text(&harness.output().shapes);
         assert!(
-            hovered.lines().any(|line| line == "b1"),
+            hovered.lines().any(|line| line == "block 1"),
             "hovering the response message shows its block: {hovered}"
         );
         harness.get_by_label_contains("first prompt").hover();
@@ -4494,8 +4497,8 @@ mod tests {
         }
         let header = collect_shape_text(&harness.output().shapes);
         assert!(
-            header.lines().any(|line| line == "pre-b0"),
-            "hovering pre-b0 content shows the header exception: {header}"
+            header.lines().any(|line| line == "before block 0"),
+            "hovering pre-block-0 content shows the header exception: {header}"
         );
     }
 

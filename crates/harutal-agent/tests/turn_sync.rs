@@ -518,7 +518,7 @@ async fn overflow_runs_complete_compaction_and_retries_once() -> HarnessResult<(
     );
     let retry = bodies[4]["input"].to_string();
     assert!(retry.contains("<compacted-summary>"));
-    assert!(retry.contains("[summary b0–b0]"));
+    assert!(retry.contains("[summary block 0]"));
     assert!(bodies[4].to_string().contains("Do two steps"));
     harness.close().await?;
     Ok(())
@@ -849,7 +849,7 @@ async fn manual_full_compaction_while_idle() -> HarnessResult<()> {
     assert_eq!(bodies.len(), 5);
     let follow_up_input = bodies[4]["input"].to_string();
     assert!(follow_up_input.contains("<compacted-summary>"));
-    assert!(follow_up_input.contains("[summary b0–b1]"));
+    assert!(follow_up_input.contains("[summary block 0–1]"));
     harness.close().await?;
     Ok(())
 }
@@ -1039,7 +1039,7 @@ async fn stateful_tool_step_continuation_sends_function_call_output_delta() -> H
     let output = input[0]["output"]
         .as_str()
         .ok_or("function_call_output output")?;
-    assert!(output.contains("[block b0]"));
+    assert!(output.contains("[block 0]"));
     assert!(output.contains('x'));
     assert!(!bodies[1]["input"].to_string().contains("Run a tool"));
     assert_eq!(

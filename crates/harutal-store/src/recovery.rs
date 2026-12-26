@@ -885,7 +885,7 @@ mod tests {
             })
             .unwrap();
         assert!(result.contains("INTERRUPTED"));
-        assert!(result.ends_with("[block b0]"));
+        assert!(result.ends_with("[block 0]"));
         let provider_items = history
             .items
             .iter()
@@ -969,7 +969,7 @@ mod tests {
             *chars,
             ("working".chars().count()
                 + "print(1)".chars().count()
-                + "done\n[block b0]".chars().count()) as u64
+                + "done\n[block 0]".chars().count()) as u64
         );
         assert!(matches!(
             &appended[0],

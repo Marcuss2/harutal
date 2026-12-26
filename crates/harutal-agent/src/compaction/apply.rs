@@ -173,7 +173,7 @@ mod tests {
                     target_seq: Seq(3),
                     action: PruneAction::ToolResultsDropped {
                         block_id: BlockId::new(0),
-                        replacement_text: "[block b0 · tool result dropped]".to_owned(),
+                        replacement_text: "[block 0 · tool result dropped]".to_owned(),
                     },
                 },
                 SessionEvent::CompactionEnd {

@@ -3135,7 +3135,7 @@ mod tests {
                     39,
                     "block/completed",
                     json!({
-                        "block_id": "b2",
+                        "block_id": "block 2",
                         "first_seq": 4,
                         "last_seq": 9,
                         "chars": 512,
@@ -3267,7 +3267,7 @@ mod tests {
                         "effective_input_tokens": 869_952,
                         "images": {"count": 1, "bytes": 4321},
                         "compactable": {
-                            "span": {"from": "b0", "to": "b2"},
+                            "span": {"from": "block 0", "to": "block 2"},
                             "count": 3,
                             "chars": 1234,
                             "tool_results": 4,
@@ -3303,7 +3303,7 @@ mod tests {
                         target_seq: Seq(5),
                         action: PruneAction::ToolResultsDropped {
                             block_id: BlockId::new(1),
-                            replacement_text: "[block b1 · tool result dropped]".to_owned(),
+                            replacement_text: "[block 1 · tool result dropped]".to_owned(),
                         },
                     },
                 ),
@@ -3315,8 +3315,8 @@ mod tests {
                         "target_seq": 5,
                         "action": {
                             "kind": "tool_results_dropped",
-                            "block_id": "b1",
-                            "replacement_text": "[block b1 · tool result dropped]",
+                            "block_id": "block 1",
+                            "replacement_text": "[block 1 · tool result dropped]",
                         },
                     }),
                 ),
@@ -3368,7 +3368,7 @@ mod tests {
                     "compaction/summary",
                     json!({
                         "compaction_id": COMPACTION_ID,
-                        "block_range": {"from": "b0", "to": "b3"},
+                        "block_range": {"from": "block 0", "to": "block 3"},
                         "anchor_seq": 0,
                         "shadowed_seqs": [0, 1, 2],
                         "text": "summary",
@@ -3398,7 +3398,7 @@ mod tests {
                     "compaction/summary",
                     json!({
                         "compaction_id": COMPACTION_ID,
-                        "block_range": {"from": "b2", "to": "b2"},
+                        "block_range": {"from": "block 2", "to": "block 2"},
                         "anchor_seq": 8,
                         "shadowed_seqs": [],
                         "text": "short",
@@ -3679,7 +3679,7 @@ mod tests {
                 "compaction/summary",
                 json!({
                     "compaction_id": COMPACTION_ID,
-                    "block_range": {"from": "b3", "to": "b0"},
+                    "block_range": {"from": "block 3", "to": "block 0"},
                     "anchor_seq": 0,
                     "shadowed_seqs": [],
                     "text": "summary",
@@ -3693,7 +3693,7 @@ mod tests {
                 0,
                 "compaction/summary",
                 json!({
-                    "block_range": {"from": "b0", "to": "b1"},
+                    "block_range": {"from": "block 0", "to": "block 1"},
                     "anchor_seq": 0,
                     "shadowed_seqs": [],
                     "text": "summary",

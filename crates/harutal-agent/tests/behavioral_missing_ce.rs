@@ -51,10 +51,10 @@ const RESPONSES_PATH: &str = "/v1/responses";
 const SOFT_INPUT: u64 = 400_000;
 const REMINDER_NEEDLE: &str = "Context usage is 400000 of 869952 effective input tokens";
 
-const E3_DROP_PROGRAM: &str = r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "drop_tool_results": True}])
+const E3_DROP_PROGRAM: &str = r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "drop_tool_results": True}])
 return res"#;
 
-const E4_SUMMARY_PROGRAM: &str = r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "E4-SUMMARY-TEXT"}])
+const E4_SUMMARY_PROGRAM: &str = r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "E4-SUMMARY-TEXT"}])
 return res"#;
 
 #[derive(Debug, Clone)]
@@ -756,7 +756,7 @@ async fn c3_stop_command_settles_two_run_code_calls_and_orders_next_request() ->
         "second cancelled result replayed"
     );
     assert!(
-        outputs[1].1.contains("[block b0]"),
+        outputs[1].1.contains("[block 0]"),
         "footer on last outer result"
     );
     let input = responses_input(&bodies[1])?;
@@ -1013,7 +1013,7 @@ async fn c5b_child_crash_after_tool_result_recovers_block_turn_and_drops_opaque_
     );
     let footer_at = outputs[0]
         .1
-        .find("[block b0]")
+        .find("[block 0]")
         .ok_or_else(|| io::Error::other("footer"))?;
     let runtime_at = outputs[0]
         .1
@@ -1177,7 +1177,7 @@ return "E1-RETURN""#;
         "log result is not truncated"
     );
     assert!(
-        !original.contains("[block b0]"),
+        !original.contains("[block 0]"),
         "footer is not an event mutation"
     );
     let outputs = function_call_outputs(&bodies[1])?;
@@ -1185,16 +1185,16 @@ return "E1-RETURN""#;
     assert_eq!(outputs[0].0, "call_e1", "replayed call id");
     let output = &outputs[0].1;
     assert!(
-        output.ends_with("\n[block b0]"),
+        output.ends_with("\n[block 0]"),
         "bare footer at the very end"
     );
     assert_eq!(
-        output.matches("[block b0]").count(),
+        output.matches("[block 0]").count(),
         1,
         "footer appears once"
     );
     let truncated = output
-        .strip_suffix("\n[block b0]")
+        .strip_suffix("\n[block 0]")
         .ok_or_else(|| io::Error::other("footer suffix"))?;
     assert!(
         truncated.len() <= 64 * 1024,
@@ -1453,11 +1453,11 @@ async fn run_e3_multi_call(protocol: ApiProtocol) -> HarnessResult<()> {
                 "second result replayed"
             );
             assert!(
-                !outputs[0].1.contains("[block b0]"),
+                !outputs[0].1.contains("[block 0]"),
                 "first outer result has no footer"
             );
             assert!(
-                outputs[1].1.ends_with("\n[block b0]"),
+                outputs[1].1.ends_with("\n[block 0]"),
                 "only the last outer result has the footer"
             );
         }
@@ -1481,11 +1481,11 @@ async fn run_e3_multi_call(protocol: ApiProtocol) -> HarnessResult<()> {
                 "second result replayed"
             );
             assert!(
-                !outputs[0].1.contains("[block b0]"),
+                !outputs[0].1.contains("[block 0]"),
                 "first outer result has no footer"
             );
             assert!(
-                outputs[1].1.ends_with("\n[block b0]"),
+                outputs[1].1.ends_with("\n[block 0]"),
                 "only the last outer result has the footer"
             );
         }
@@ -1523,11 +1523,11 @@ async fn run_e3_multi_call(protocol: ApiProtocol) -> HarnessResult<()> {
         "second original result absent after drop"
     );
     assert!(
-        !dropped_first.1.contains("[block b0]"),
+        !dropped_first.1.contains("[block 0]"),
         "dropped first result has no footer"
     );
     assert!(
-        !dropped_second.1.contains("[block b0]"),
+        !dropped_second.1.contains("[block 0]"),
         "dropped second result has no footer"
     );
     harness.close().await?;
@@ -1669,7 +1669,7 @@ async fn run_e4_summary_multimodal(protocol: ApiProtocol) -> HarnessResult<()> {
                 .ok_or_else(|| io::Error::other("summary part"))?;
             assert!(
                 summary_part.starts_with(
-                    "<compacted-summary>\nE4-SUMMARY-TEXT\n</compacted-summary>\n[summary b0–b1]"
+                    "<compacted-summary>\nE4-SUMMARY-TEXT\n</compacted-summary>\n[summary block 0–1]"
                 ),
                 "summary is native user text"
             );
@@ -1725,7 +1725,7 @@ async fn run_e4_summary_multimodal(protocol: ApiProtocol) -> HarnessResult<()> {
                 .ok_or_else(|| io::Error::other("summary part"))?;
             assert!(
                 summary_part.starts_with(
-                    "<compacted-summary>\nE4-SUMMARY-TEXT\n</compacted-summary>\n[summary b0–b1]"
+                    "<compacted-summary>\nE4-SUMMARY-TEXT\n</compacted-summary>\n[summary block 0–1]"
                 ),
                 "summary is native user text"
             );
@@ -1856,10 +1856,10 @@ async fn run_e4_runtime_suffix(protocol: ApiProtocol) -> HarnessResult<()> {
             let content = last["content"]
                 .as_str()
                 .ok_or_else(|| io::Error::other("tool content"))?;
-            assert!(content.contains("[block b0]"), "footer present");
+            assert!(content.contains("[block 0]"), "footer present");
             assert!(content.contains(REMINDER_NEEDLE), "reminder text present");
             let footer_at = content
-                .find("[block b0]")
+                .find("[block 0]")
                 .ok_or_else(|| io::Error::other("footer"))?;
             let runtime_at = content
                 .find("<harutal-runtime>")
@@ -1904,10 +1904,10 @@ async fn run_e4_runtime_suffix(protocol: ApiProtocol) -> HarnessResult<()> {
             let output = last["output"]
                 .as_str()
                 .ok_or_else(|| io::Error::other("tool output"))?;
-            assert!(output.contains("[block b0]"), "footer present");
+            assert!(output.contains("[block 0]"), "footer present");
             assert!(output.contains(REMINDER_NEEDLE), "reminder text present");
             let footer_at = output
-                .find("[block b0]")
+                .find("[block 0]")
                 .ok_or_else(|| io::Error::other("footer"))?;
             let runtime_at = output
                 .find("<harutal-runtime>")

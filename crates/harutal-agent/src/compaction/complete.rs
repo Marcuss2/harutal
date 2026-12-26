@@ -1291,7 +1291,7 @@ mod tests {
                 .iter()
                 .map(|block| block.chars)
                 .collect::<Vec<_>>(),
-            vec![100, 100, 100, 100, 100]
+            vec![99, 99, 99, 99, 99]
         );
         push_summary(&fixture, "resp_1", "S1");
 
@@ -1318,7 +1318,7 @@ mod tests {
         assert_eq!(row.shadowed_seqs, expected_shadowed);
         assert_eq!(row.text, "S1");
         assert_eq!(row.chars, 2);
-        assert_eq!(row.chars_freed, Some(398));
+        assert_eq!(row.chars_freed, Some(394));
         assert_eq!(last_end_status(&events), Some(CompactionStatus::Ok));
 
         let after = fixture.projection(Some(turn));
@@ -1514,7 +1514,7 @@ mod tests {
                 .iter()
                 .map(unit_chars)
                 .collect::<Vec<_>>(),
-            vec![11, 100, 100]
+            vec![11, 99, 99]
         );
         let old_summary_event_seq = fixture
             .events()
@@ -1551,7 +1551,7 @@ mod tests {
         }
         assert_eq!(merged.text, "NEW_SUMMARY");
         assert_eq!(merged.chars, 11);
-        assert_eq!(merged.chars_freed, Some(100));
+        assert_eq!(merged.chars_freed, Some(99));
 
         let after = fixture.projection(Some(turn));
         assert_eq!(

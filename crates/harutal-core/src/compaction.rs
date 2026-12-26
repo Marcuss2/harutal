@@ -861,7 +861,7 @@ mod tests {
     fn image_drop_cutoff_serializes_as_block_or_active() {
         let block = ImageDropCutoff::BeforeBlock(BlockId(14));
         let json = serde_json::to_string(&block).unwrap();
-        assert_eq!(json, "\"b14\"");
+        assert_eq!(json, "\"block 14\"");
         assert_eq!(
             serde_json::from_str::<ImageDropCutoff>(&json).unwrap(),
             block
@@ -913,8 +913,8 @@ mod tests {
             chars_freed: None,
         };
         let value = serde_json::to_value(&stats).unwrap();
-        assert_eq!(value["compactable"]["from"], "b3");
-        assert_eq!(value["compactable"]["to"], "b87");
+        assert_eq!(value["compactable"]["from"], "block 3");
+        assert_eq!(value["compactable"]["to"], "block 87");
         assert_eq!(value["compactable"]["count"], 85);
         assert_eq!(value["compactable"]["chars"], 240_000);
         assert_eq!(value["compactable"]["tool_results"], 140);
@@ -931,20 +931,20 @@ mod tests {
     #[test]
     fn range_stats_accepts_pre_paging_format_one_records() {
         let legacy = serde_json::json!({
-            "from": "b0",
-            "to": "b1",
+            "from": "block 0",
+            "to": "block 1",
             "chars": 123,
             "tool_results": 2,
             "blocks": [
                 {
-                    "id": "b0",
+                    "id": "block 0",
                     "chars": 100,
                     "tool_results": 1,
                     "tools": { "fs.read": 1 },
                     "preview": "fs.read"
                 },
                 {
-                    "id": "b1",
+                    "id": "block 1",
                     "chars": 23,
                     "tool_results": 1,
                     "tools": {},

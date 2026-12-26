@@ -1931,14 +1931,14 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
             ),
             (
                 "context.stats",
-                vec![("range", json!({"from": "b0", "to": "b2"}))],
+                vec![("range", json!({"from": "block 0", "to": "block 2"}))],
             ),
             (
                 "context.compact",
                 vec![
                     (
                         "ranges",
-                        json!([{"from": "b0", "to": "b2", "remove_block": true, "summary": "s"}]),
+                        json!([{"from": "block 0", "to": "block 2", "remove_block": true, "summary": "s"}]),
                     ),
                     ("drop_images_before", json!("active")),
                 ],
@@ -1946,7 +1946,7 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
             (
                 "context.recall",
                 vec![
-                    ("block_id", json!("b14")),
+                    ("block_id", json!("block 14")),
                     ("offset", json!(0)),
                     ("limit", json!(8000)),
                 ],
@@ -2125,7 +2125,7 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
         let compact = descriptor_by(&descriptors, "context.compact");
         let range_missing = validation_error(validate_kwargs(
             compact,
-            &kwargs(&[("ranges", json!([{"from": "b0"}]))]),
+            &kwargs(&[("ranges", json!([{"from": "block 0"}]))]),
         ));
         assert_eq!(
             range_missing,
@@ -2134,7 +2134,7 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
         let stats = descriptor_by(&descriptors, "context.stats");
         let range_type = validation_error(validate_kwargs(
             stats,
-            &kwargs(&[("range", json!({"from": 1, "to": "b2"}))]),
+            &kwargs(&[("range", json!({"from": 1, "to": "block 2"}))]),
         ));
         assert_eq!(
             range_type,
@@ -2142,14 +2142,19 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
         );
         let range_unknown = validation_error(validate_kwargs(
             stats,
-            &kwargs(&[("range", json!({"from": "b0", "to": "b2", "extra": true}))]),
+            &kwargs(&[(
+                "range",
+                json!({"from": "block 0", "to": "block 2", "extra": true}),
+            )]),
         ));
         assert_eq!(
             range_unknown,
             "tool `context.stats` keyword argument `range` field `extra` is not allowed on ContextStatsRange"
         );
-        let range_not_object =
-            validation_error(validate_kwargs(stats, &kwargs(&[("range", json!("b0"))])));
+        let range_not_object = validation_error(validate_kwargs(
+            stats,
+            &kwargs(&[("range", json!("block 0"))]),
+        ));
         assert_eq!(
             range_not_object,
             "tool `context.stats` keyword argument `range` must be ContextStatsRange, got string"
@@ -2197,7 +2202,7 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
         assert!(
             validate_kwargs(
                 compact,
-                &kwargs(&[("ranges", json!([{"from": "b0", "to": "b1"}]))]),
+                &kwargs(&[("ranges", json!([{"from": "block 0", "to": "block 1"}]))]),
             )
             .is_ok(),
             "omitted optional range fields are accepted"
@@ -2208,8 +2213,8 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
                 &kwargs(&[(
                     "ranges",
                     json!([{
-                        "from": "b0",
-                        "to": "b1",
+                        "from": "block 0",
+                        "to": "block 1",
                         "drop_tool_results": null,
                         "remove_block": null,
                         "summary": null,
@@ -2223,7 +2228,7 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
             compact,
             &kwargs(&[(
                 "ranges",
-                json!([{"from": "b0", "to": "b1", "drop_tool_results": "yes"}]),
+                json!([{"from": "block 0", "to": "block 1", "drop_tool_results": "yes"}]),
             )]),
         ));
         assert_eq!(
@@ -2232,7 +2237,10 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
         );
         let bad_summary = validation_error(validate_kwargs(
             compact,
-            &kwargs(&[("ranges", json!([{"from": "b0", "to": "b1", "summary": 7}]))]),
+            &kwargs(&[(
+                "ranges",
+                json!([{"from": "block 0", "to": "block 1", "summary": 7}]),
+            )]),
         ));
         assert_eq!(
             bad_summary,
@@ -2350,7 +2358,7 @@ async def exec(*, command: str, cwd: str | None = None, timeout_ms: int | None =
                 stats,
                 &stats_base(
                     Some(json!(123)),
-                    json!({"from": "b0", "to": "b2", "count": 1, "chars": 10, "tool_results": 0})
+                    json!({"from": "block 0", "to": "block 2", "count": 1, "chars": 10, "tool_results": 0})
                 )
             )
             .is_ok()

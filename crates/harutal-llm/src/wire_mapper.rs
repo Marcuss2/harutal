@@ -839,7 +839,7 @@ mod tests {
             HistoryItem::CompactedSummary {
                 block_range: block_range(0, 2),
                 text: "summary body".to_owned(),
-                tag: "[summary b0–b2]".to_owned(),
+                tag: "[summary block 0–2]".to_owned(),
             },
             HistoryItem::User {
                 content: vec![text_part("u2")],
@@ -861,7 +861,9 @@ mod tests {
             text_part("before"),
             UserContentPart::Image(image),
             text_part("after"),
-            text_part("<compacted-summary>\nsummary body\n</compacted-summary>\n[summary b0–b2]"),
+            text_part(
+                "<compacted-summary>\nsummary body\n</compacted-summary>\n[summary block 0–2]",
+            ),
             text_part("u2"),
         ];
         assert_eq!(content, &expected);
@@ -881,7 +883,7 @@ mod tests {
             },
             HistoryItem::ToolResult {
                 call_id: call_id("call_1"),
-                content: "result body\n[block b0]".to_owned(),
+                content: "result body\n[block 0]".to_owned(),
                 suffix_notices: vec!["projection notice".to_owned()],
             },
             HistoryItem::RuntimeNotice {
@@ -907,7 +909,7 @@ mod tests {
             panic!("expected tool result");
         };
         assert_eq!(
-            content, "result body\n[block b0]",
+            content, "result body\n[block 0]",
             "content must not be rewritten"
         );
         assert_eq!(
@@ -919,7 +921,7 @@ mod tests {
             ]
         );
         let text = tool_result_text(content, suffix_notices);
-        let footer_at = text.find("[block b0]").unwrap();
+        let footer_at = text.find("[block 0]").unwrap();
         let runtime_at = text.find("<harutal-runtime>").unwrap();
         assert!(
             footer_at < runtime_at,
@@ -927,7 +929,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "result body\n[block b0]\n<harutal-runtime>\nprojection notice\n</harutal-runtime>\n<harutal-runtime>\nworker reset\n</harutal-runtime>\n<harutal-runtime>\ntail reminder\n</harutal-runtime>"
+            "result body\n[block 0]\n<harutal-runtime>\nprojection notice\n</harutal-runtime>\n<harutal-runtime>\nworker reset\n</harutal-runtime>\n<harutal-runtime>\ntail reminder\n</harutal-runtime>"
         );
     }
 
@@ -1062,7 +1064,7 @@ mod tests {
     #[test]
     fn prepare_history_preserves_large_tool_result_without_truncating() {
         let blobs = FakeBlobs::default();
-        let large = format!("{}\n[block b9]", "x".repeat(100_000));
+        let large = format!("{}\n[block 9]", "x".repeat(100_000));
         let history = vec![
             HistoryItem::Assistant {
                 content: vec![assistant_text_part("call")],
@@ -1179,7 +1181,7 @@ mod tests {
             },
             HistoryItem::ToolResult {
                 call_id: call_id("call_1"),
-                content: "first\n[block b0]".to_owned(),
+                content: "first\n[block 0]".to_owned(),
                 suffix_notices: Vec::new(),
             },
             HistoryItem::RuntimeNotice {
@@ -1187,7 +1189,7 @@ mod tests {
             },
             HistoryItem::ToolResult {
                 call_id: call_id("call_2"),
-                content: "second\n[block b0]".to_owned(),
+                content: "second\n[block 0]".to_owned(),
                 suffix_notices: Vec::new(),
             },
         ];
@@ -1238,11 +1240,11 @@ mod tests {
         assert_eq!(messages[3]["tool_call_id"], json!("call_1"));
         assert_eq!(
             messages[3]["content"],
-            json!("first\n[block b0]\n<harutal-runtime>\ntail reminder\n</harutal-runtime>")
+            json!("first\n[block 0]\n<harutal-runtime>\ntail reminder\n</harutal-runtime>")
         );
         assert_eq!(
             messages[4],
-            json!({"role": "tool", "tool_call_id": "call_2", "content": "second\n[block b0]"})
+            json!({"role": "tool", "tool_call_id": "call_2", "content": "second\n[block 0]"})
         );
     }
 
@@ -1355,7 +1357,7 @@ mod tests {
             },
             HistoryItem::ToolResult {
                 call_id: call_id("call_1"),
-                content: "tool output\n[block b0]".to_owned(),
+                content: "tool output\n[block 0]".to_owned(),
                 suffix_notices: Vec::new(),
             },
             HistoryItem::RuntimeNotice {
@@ -1364,7 +1366,7 @@ mod tests {
             HistoryItem::CompactedSummary {
                 block_range: block_range(0, 0),
                 text: "summary".to_owned(),
-                tag: "[summary b0–b0]".to_owned(),
+                tag: "[summary block 0]".to_owned(),
             },
             HistoryItem::User {
                 content: vec![text_part("after summary")],
@@ -1403,14 +1405,14 @@ mod tests {
         assert_eq!(items[4]["call_id"], json!("call_1"));
         assert_eq!(
             items[4]["output"],
-            json!("tool output\n[block b0]\n<harutal-runtime>\nworker reset\n</harutal-runtime>")
+            json!("tool output\n[block 0]\n<harutal-runtime>\nworker reset\n</harutal-runtime>")
         );
         assert_eq!(items[5]["type"], json!("message"));
         assert_eq!(items[5]["role"], json!("user"));
         assert_eq!(
             items[5]["content"][0]["text"],
             json!(
-                "<compacted-summary>\nsummary\n</compacted-summary>\n[summary b0–b0]\nafter summary"
+                "<compacted-summary>\nsummary\n</compacted-summary>\n[summary block 0]\nafter summary"
             )
         );
     }
@@ -1536,8 +1538,8 @@ mod tests {
     fn tool_result_text_appends_suffixes_after_content() {
         let suffix = wrap_runtime_notice("reminder");
         assert_eq!(
-            tool_result_text("result\n[block b4]", std::slice::from_ref(&suffix)),
-            format!("result\n[block b4]\n{suffix}")
+            tool_result_text("result\n[block 4]", std::slice::from_ref(&suffix)),
+            format!("result\n[block 4]\n{suffix}")
         );
         assert_eq!(
             tool_result_text("result\n", std::slice::from_ref(&suffix)),
@@ -1570,7 +1572,7 @@ mod tests {
             HistoryItem::CompactedSummary {
                 block_range: block_range(0, 3),
                 text: "summary body".to_owned(),
-                tag: "[summary b0–b3]".to_owned(),
+                tag: "[summary block 0–3]".to_owned(),
             },
             HistoryItem::User {
                 content: vec![text_part("next")],
@@ -1594,7 +1596,7 @@ mod tests {
             },
             HistoryItem::ToolResult {
                 call_id: call_id("call_1"),
-                content: "first\n[block b1]".to_owned(),
+                content: "first\n[block 1]".to_owned(),
                 suffix_notices: Vec::new(),
             },
             HistoryItem::RuntimeNotice {
@@ -1602,7 +1604,7 @@ mod tests {
             },
             HistoryItem::ToolResult {
                 call_id: call_id("call_2"),
-                content: "second\n[block b1]".to_owned(),
+                content: "second\n[block 1]".to_owned(),
                 suffix_notices: Vec::new(),
             },
             HistoryItem::RuntimeNotice {
@@ -1664,7 +1666,7 @@ mod tests {
         assert_eq!(user_parts[3]["text"], json!("now"));
         assert_eq!(
             user_parts[4]["text"],
-            json!("<compacted-summary>\nsummary body\n</compacted-summary>\n[summary b0–b3]")
+            json!("<compacted-summary>\nsummary body\n</compacted-summary>\n[summary block 0–3]")
         );
         assert_eq!(user_parts[5]["text"], json!("next"));
         assert_eq!(sent["messages"][2]["reasoning_content"], json!("think"));
@@ -1674,13 +1676,13 @@ mod tests {
         );
         let first_tool = sent["messages"][3]["content"].as_str().unwrap();
         assert!(
-            first_tool.starts_with("first\n[block b1]\n<harutal-runtime>"),
+            first_tool.starts_with("first\n[block 1]\n<harutal-runtime>"),
             "runtime suffix must follow footer: {first_tool}"
         );
         assert!(first_tool.contains("worker reset"));
         let second_tool = sent["messages"][4]["content"].as_str().unwrap();
         assert!(
-            second_tool.starts_with("second\n[block b1]\n<harutal-runtime>"),
+            second_tool.starts_with("second\n[block 1]\n<harutal-runtime>"),
             "trailing runtime suffix must follow footer: {second_tool}"
         );
         assert!(second_tool.contains("tail reminder"));
@@ -1725,7 +1727,7 @@ mod tests {
             },
             HistoryItem::ToolResult {
                 call_id: call_id("call_1"),
-                content: "tool output\n[block b0]".to_owned(),
+                content: "tool output\n[block 0]".to_owned(),
                 suffix_notices: Vec::new(),
             },
             HistoryItem::RuntimeNotice {
@@ -1734,7 +1736,7 @@ mod tests {
             HistoryItem::CompactedSummary {
                 block_range: block_range(0, 0),
                 text: "summary".to_owned(),
-                tag: "[summary b0–b0]".to_owned(),
+                tag: "[summary block 0]".to_owned(),
             },
             HistoryItem::User {
                 content: vec![text_part("after")],
@@ -1794,13 +1796,13 @@ mod tests {
         assert_eq!(sent["input"][4]["call_id"], json!("call_1"));
         let output = sent["input"][4]["output"].as_str().unwrap();
         assert!(
-            output.starts_with("tool output\n[block b0]\n<harutal-runtime>"),
+            output.starts_with("tool output\n[block 0]\n<harutal-runtime>"),
             "runtime suffix must follow footer: {output}"
         );
         assert!(output.contains("worker reset"));
         assert_eq!(
             sent["input"][5]["content"][0]["text"],
-            json!("<compacted-summary>\nsummary\n</compacted-summary>\n[summary b0–b0]\nafter")
+            json!("<compacted-summary>\nsummary\n</compacted-summary>\n[summary block 0]\nafter")
         );
     }
 

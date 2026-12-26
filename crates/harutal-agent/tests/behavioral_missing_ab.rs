@@ -592,7 +592,7 @@ async fn a1_interior_user_and_runtime_reset_folded_into_summary() -> HarnessResu
     push_tool(
         &environment,
         "a1_5",
-        r#"res = await tools.context.compact(ranges=[{"from": "b1", "to": "b3", "remove_block": True, "summary": "A1-S1"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 1", "to": "block 3", "remove_block": True, "summary": "A1-S1"}])
 return res"#,
         1_000,
     );
@@ -678,7 +678,7 @@ return res"#,
         "active user message remains"
     );
     assert!(
-        after.contains("[summary b1–b3]"),
+        after.contains("[summary block 1–3]"),
         "summary tag appears at the anchor"
     );
     assert!(
@@ -710,7 +710,7 @@ return res"#,
     let bodies = assert_reopen_strict_requests(&harness, 8)?;
     let rebuilt = input_json(&bodies[7]);
     assert!(
-        rebuilt.contains("[summary b1–b3]"),
+        rebuilt.contains("[summary block 1–3]"),
         "rebuilt projection keeps the summary tag"
     );
     assert!(
@@ -751,7 +751,7 @@ async fn a3a_leading_summary_not_swallowed_by_later_remove_block() -> HarnessRes
     push_tool(
         &environment,
         "a3a_2",
-        r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "A3A-S1"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "A3A-S1"}])
 return res"#,
         1_000,
     );
@@ -761,7 +761,7 @@ return res"#,
     push_tool(
         &environment,
         "a3a_6",
-        r#"res = await tools.context.compact(ranges=[{"from": "b3", "to": "b4", "remove_block": True, "summary": "A3A-S2"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 3", "to": "block 4", "remove_block": True, "summary": "A3A-S2"}])
 return res"#,
         1_000,
     );
@@ -836,8 +836,11 @@ return res"#,
     );
     let after = input_json(&bodies[7]);
     assert!(after.contains("U1-A3A-MARKER"), "U1 remains intact");
-    assert!(after.contains("[summary b0–b1]"), "S1 tag remains intact");
-    assert!(after.contains("[summary b3–b4]"), "S2 tag appears");
+    assert!(
+        after.contains("[summary block 0–1]"),
+        "S1 tag remains intact"
+    );
+    assert!(after.contains("[summary block 3–4]"), "S2 tag appears");
     assert!(after.contains("U2-A3A-MARKER"), "active U2 remains");
     assert!(
         !after.contains("A3A-B3-CONTENT"),
@@ -873,7 +876,7 @@ async fn a3a_steady_state_absorbed_u1_survives_later_remove_block() -> HarnessRe
     push_tool(
         &environment,
         "a3as_3",
-        r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "A3AS-S1"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "A3AS-S1"}])
 return res"#,
         1_000,
     );
@@ -881,7 +884,7 @@ return res"#,
     push_tool(
         &environment,
         "a3as_5",
-        r#"res = await tools.context.compact(ranges=[{"from": "b4", "to": "b4", "remove_block": True, "summary": "A3AS-S2"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 4", "to": "block 4", "remove_block": True, "summary": "A3AS-S2"}])
 return res"#,
         1_000,
     );
@@ -962,10 +965,10 @@ return res"#,
     );
     let after = input_json(&bodies[6]);
     assert!(
-        after.contains("[summary b0–b1]"),
+        after.contains("[summary block 0–1]"),
         "S1 remains intact in the steady state"
     );
-    assert!(after.contains("[summary b4–b4]"), "S2 tag appears");
+    assert!(after.contains("[summary block 4]"), "S2 tag appears");
     assert!(
         !after.contains("U1-A3AS-MARKER"),
         "absorbed U1 stays folded"
@@ -999,8 +1002,8 @@ async fn a3c_multiple_leading_non_active_user_messages_absorbed_from_b0() -> Har
     push_tool(
         &environment,
         "a3c_3",
-        r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "A3C-S1"}])
-rec = await tools.context.recall(block_id="b0")
+        r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "A3C-S1"}])
+rec = await tools.context.recall(block_id="block 0")
 return rec["total_chars"]"#,
         1_000,
     );
@@ -1090,7 +1093,7 @@ return rec["total_chars"]"#,
     );
     let after = input_json(&bodies[6]);
     assert!(
-        after.contains("[summary b0–b1]"),
+        after.contains("[summary block 0–1]"),
         "consolidated summary tag appears"
     );
     assert!(after.contains("U4-A3C-MARKER"), "active U4 remains");
@@ -1133,7 +1136,7 @@ async fn a4_head_absorption_includes_leading_final_text_block_and_interior_user(
     push_tool(
         &environment,
         "a4_3",
-        r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "A4-S1"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "A4-S1"}])
 return res"#,
         1_000,
     );
@@ -1186,7 +1189,7 @@ return res"#,
     );
     let after = input_json(&bodies[4]);
     assert!(
-        after.contains("[summary b0–b1]"),
+        after.contains("[summary block 0–1]"),
         "consolidated summary tag appears"
     );
     assert!(after.contains("U3-A4-MARKER"), "active U3 remains");
@@ -1221,7 +1224,7 @@ async fn a6a_active_user_immediately_before_b0_stays_unshadowed() -> HarnessResu
     push_tool(
         &environment,
         "a6a_2",
-        r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "A6A-S1"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "A6A-S1"}])
 return res"#,
         1_000,
     );
@@ -1273,7 +1276,7 @@ return res"#,
     );
     let after = input_json(&bodies[4]);
     assert!(after.contains("U2-A6A-MARKER"), "active U2 remains");
-    assert!(after.contains("[summary b0–b1]"), "summary tag appears");
+    assert!(after.contains("[summary block 0–1]"), "summary tag appears");
     assert!(!after.contains("A6A-B0-CONTENT"), "b0 content is folded");
     assert!(!after.contains("A6A-B1-CONTENT"), "b1 content is folded");
     let u2_at = after
@@ -1302,7 +1305,7 @@ async fn a6b_range_crossing_active_user_rejected_protected_boundary() -> Harness
         "a6b_4",
         r#"out = []
 try:
-    await tools.context.compact(ranges=[{"from": "b1", "to": "b3", "remove_block": True, "summary": "A6B-BAD"}])
+    await tools.context.compact(ranges=[{"from": "block 1", "to": "block 3", "remove_block": True, "summary": "A6B-BAD"}])
 except Exception as err:
     out.append(str(err))
 return out"#,
@@ -1382,7 +1385,7 @@ async fn a7_complete_compaction_folds_old_user_images_retains_current_prompt() -
     push_tool(
         &environment,
         "a7_2",
-        r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True, "summary": "A7-OLD-SUMMARY"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True, "summary": "A7-OLD-SUMMARY"}])
 return res"#,
         1_000,
     );
@@ -1560,15 +1563,15 @@ return res"#,
     assert!(after.contains("A7-U2-MARKER"), "current prompt U2 remains");
     assert!(!after.contains("A7-U1-MARKER"), "old U1 message is folded");
     assert!(
-        after.contains("[summary b0–b3]"),
+        after.contains("[summary block 0–3]"),
         "first consolidated summary tag appears"
     );
     assert!(
-        after.contains("[summary b4–b5]"),
+        after.contains("[summary block 4–5]"),
         "second consolidated summary tag appears"
     );
     assert!(
-        !after.contains("[summary b0–b0]"),
+        !after.contains("[summary block 0]"),
         "old live summary tag is subsumed"
     );
     assert!(
@@ -1628,8 +1631,8 @@ async fn b2_summaries_only_merge_has_no_live_block_selected() -> HarnessResult<(
     push_tool(
         &environment,
         "b2_summaries",
-        r#"await tools.context.compact(ranges=[{"from": "b0", "to": "b9", "remove_block": True, "summary": "S1-B2-MARKER"}])
-await tools.context.compact(ranges=[{"from": "b10", "to": "b19", "remove_block": True, "summary": "S2-B2-MARKER"}])
+        r#"await tools.context.compact(ranges=[{"from": "block 0", "to": "block 9", "remove_block": True, "summary": "S1-B2-MARKER"}])
+await tools.context.compact(ranges=[{"from": "block 10", "to": "block 19", "remove_block": True, "summary": "S2-B2-MARKER"}])
 return "created""#,
         1_000,
     );
@@ -1638,8 +1641,8 @@ return "created""#,
     push_tool(
         &environment,
         "b2_merge",
-        r#"await tools.context.compact(ranges=[{"from": "b0", "to": "b19", "remove_block": True, "summary": "MERGED-B2"}])
-await tools.context.stats(range={"from": "b0", "to": "b19"})
+        r#"await tools.context.compact(ranges=[{"from": "block 0", "to": "block 19", "remove_block": True, "summary": "MERGED-B2"}])
+await tools.context.stats(range={"from": "block 0", "to": "block 19"})
 return "merged""#,
         1_000,
     );
@@ -1792,7 +1795,7 @@ return "merged""#,
     );
     let after = input_json(&bodies[24]);
     assert!(
-        after.contains("[summary b0–b19]"),
+        after.contains("[summary block 0–19]"),
         "merged summary tag appears"
     );
     assert_eq!(
@@ -1800,8 +1803,14 @@ return "merged""#,
         1,
         "only the merged summary tag is projected"
     );
-    assert!(!after.contains("[summary b0–b9]"), "S1 tag is superseded");
-    assert!(!after.contains("[summary b10–b19]"), "S2 tag is superseded");
+    assert!(
+        !after.contains("[summary block 0–9]"),
+        "S1 tag is superseded"
+    );
+    assert!(
+        !after.contains("[summary block 10–19]"),
+        "S2 tag is superseded"
+    );
     assert!(!after.contains("B2-B0-CONTENT"), "b0 content is folded");
     assert!(!after.contains("B2-B5-CONTENT"), "b5 content is folded");
     assert!(!after.contains("B2-B11-CONTENT"), "b11 content is folded");
@@ -1828,10 +1837,10 @@ async fn b5_context_stats_range_rows_compactable_null_and_last_input_tokens() ->
         &environment,
         "b5_stats1",
         r#"st1 = await tools.context.stats()
-c1 = await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "B5-S1"}])
-st2 = await tools.context.stats(range={"from": "b1", "to": "b4"})
-c2 = await tools.context.compact(ranges=[{"from": "b2", "to": "b7", "remove_block": True, "summary": "B5-S2"}])
-st3 = await tools.context.stats(range={"from": "b0", "to": "b7"})
+c1 = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "B5-S1"}])
+st2 = await tools.context.stats(range={"from": "block 1", "to": "block 4"})
+c2 = await tools.context.compact(ranges=[{"from": "block 2", "to": "block 7", "remove_block": True, "summary": "B5-S2"}])
+st3 = await tools.context.stats(range={"from": "block 0", "to": "block 7"})
 return "done""#,
         777,
     );
@@ -2057,9 +2066,12 @@ return "done""#,
     assert_eq!(st4.compactable.from(), Some(BlockId::new(8)), "from b8");
     assert_eq!(st4.compactable.to(), Some(BlockId::new(8)), "to b8");
     let after = input_json(&bodies[10]);
-    assert!(after.contains("[summary b0–b1]"), "S1 tag remains after S2");
     assert!(
-        after.contains("[summary b2–b7]"),
+        after.contains("[summary block 0–1]"),
+        "S1 tag remains after S2"
+    );
+    assert!(
+        after.contains("[summary block 2–7]"),
         "S2 tag appears after compaction"
     );
     assert!(after.contains("B5-U2-MARKER"), "active U2 remains");

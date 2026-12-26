@@ -789,7 +789,7 @@ mod tests {
                 reason: "nothing to drop".to_owned(),
             },
             CompactionError::UnknownBlock {
-                block_id: "b99".to_owned(),
+                block_id: "block 99".to_owned(),
             },
             CompactionError::InvalidRange {
                 reason: "reversed range".to_owned(),
@@ -866,7 +866,7 @@ mod tests {
                 reason: "nothing to drop".to_owned(),
             }),
             ToolError::Compaction(CompactionError::UnknownBlock {
-                block_id: "b99".to_owned(),
+                block_id: "block 99".to_owned(),
             }),
             ToolError::Compaction(CompactionError::InvalidRange {
                 reason: "reversed range".to_owned(),
@@ -1033,7 +1033,7 @@ mod tests {
             ),
             (
                 CompactionError::UnknownBlock {
-                    block_id: "b99".to_owned(),
+                    block_id: "block 99".to_owned(),
                 },
                 "UNKNOWN_BLOCK",
                 "compaction_unknown_block",

@@ -438,8 +438,18 @@ fn block_range_type() -> ValueType {
     object(
         "BlockRange",
         vec![
-            field("from", ValueType::Str, true, "Inclusive start block id."),
-            field("to", ValueType::Str, true, "Inclusive end block id."),
+            field(
+                "from",
+                ValueType::Str,
+                true,
+                "Inclusive start block id, such as `block 14`.",
+            ),
+            field(
+                "to",
+                ValueType::Str,
+                true,
+                "Inclusive end block id, such as `block 20`.",
+            ),
         ],
     )
 }
@@ -583,8 +593,18 @@ fn context_stats_type() -> ValueType {
                 object(
                     "RangeStats",
                     vec![
-                        field("from", ValueType::Str, true, "Inclusive start block id."),
-                        field("to", ValueType::Str, true, "Inclusive end block id."),
+                        field(
+                            "from",
+                            ValueType::Str,
+                            true,
+                            "Inclusive start block id, such as `block 14`.",
+                        ),
+                        field(
+                            "to",
+                            ValueType::Str,
+                            true,
+                            "Inclusive end block id, such as `block 20`.",
+                        ),
                         field(
                             "chars",
                             ValueType::Int,
@@ -620,7 +640,12 @@ fn context_stats_type() -> ValueType {
                             list(object(
                                 "BlockStatsRow",
                                 vec![
-                                    field("id", ValueType::Str, true, "Stable 0-based block id."),
+                                    field(
+                                        "id",
+                                        ValueType::Str,
+                                        true,
+                                        "Stable 0-based block id, such as `block 14`.",
+                                    ),
                                     field(
                                         "turn_id",
                                         ValueType::Str,
@@ -711,8 +736,8 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                     object(
                         "ContextStatsRange",
                         vec![
-                            field("from", ValueType::Str, true, "Inclusive start block id."),
-                            field("to", ValueType::Str, true, "Inclusive end block id."),
+                            field("from", ValueType::Str, true, "Inclusive start block id, such as `block 14`."),
+                            field("to", ValueType::Str, true, "Inclusive end block id, such as `block 20`."),
                         ],
                     ),
                     false,
@@ -750,8 +775,8 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                     list(object(
                         "ContextCompactRange",
                         vec![
-                            field("from", ValueType::Str, true, "Inclusive start block id."),
-                            field("to", ValueType::Str, true, "Inclusive end block id."),
+                            field("from", ValueType::Str, true, "Inclusive start block id, such as `block 14`."),
+                            field("to", ValueType::Str, true, "Inclusive end block id, such as `block 20`."),
                             field(
                                 "drop_tool_results",
                                 ValueType::Bool,
@@ -779,7 +804,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                     "drop_images_before",
                     ValueType::Union(vec![ValueType::Str, literal(&["active"])]),
                     false,
-                    "Optional image cutoff: a completed block id or `active`.",
+                    "Optional image cutoff: a completed block id (`block 14`) or `active`.",
                 ),
             ],
             returns: context_stats_type(),
@@ -800,7 +825,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                     "block_id",
                     ValueType::Str,
                     true,
-                    "Completed block id to recall.",
+                    "Completed block id to recall, such as `block 14` (`b14` is accepted too).",
                 ),
                 param(
                     "offset",
@@ -1627,7 +1652,7 @@ mod tests {
                     target_seq: Seq(4),
                     action: PruneAction::ToolResultsDropped {
                         block_id: BlockId::new(0),
-                        replacement_text: "[block b0 · tool result dropped]".to_owned(),
+                        replacement_text: "[block 0 · tool result dropped]".to_owned(),
                     },
                 },
                 summary(0, 1, 2, vec![2, 3, 4, 5, 6, 7], "merged summary"),

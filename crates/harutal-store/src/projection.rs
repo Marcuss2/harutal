@@ -96,10 +96,10 @@ pub fn truncate_tool_result(text: &str) -> String {
     }
 }
 
-/// Returns the immutable bare block-id footer for a completed block, such as `[block b14]`.
+/// Returns the immutable bare block-id footer for a completed block, such as `[block 14]`.
 #[must_use]
 pub fn block_footer(block_id: BlockId) -> String {
-    format!("[block {block_id}]")
+    format!("[{block_id}]")
 }
 
 /// Appends the bare block footer to already-truncated result content on its own line.
@@ -115,10 +115,19 @@ pub fn append_block_footer(content: &str, block_id: BlockId) -> String {
     }
 }
 
-/// Returns the immutable bare summary tag for an inclusive block range, such as `[summary b0–b39]`.
+/// Returns the immutable bare summary tag for an inclusive block range, such as
+/// `[summary block 0–39]`, or `[summary block 14]` for a single-block summary.
 #[must_use]
 pub fn summary_tag(range: BlockRange) -> String {
-    format!("[summary {}–{}]", range.from, range.to)
+    if range.from == range.to {
+        format!("[summary {}]", range.from)
+    } else {
+        format!(
+            "[summary block {}–{}]",
+            range.from.as_u64(),
+            range.to.as_u64()
+        )
+    }
 }
 
 /// Renders the deterministic model-visible text for an error tool result.
@@ -2999,9 +3008,9 @@ mod tests {
         else {
             panic!("expected second tool result");
         };
-        assert!(second.ends_with("\n[block b0]"));
+        assert!(second.ends_with("\n[block 0]"));
         assert!(second.contains("[truncated:"));
-        let body = second.strip_suffix("\n[block b0]").unwrap();
+        let body = second.strip_suffix("\n[block 0]").unwrap();
         assert!(body.len() <= MODEL_VISIBLE_TOOL_RESULT_CAP_BYTES);
         let SessionEvent::ToolResult {
             outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
@@ -3039,7 +3048,7 @@ mod tests {
         ));
         let b0_call = log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
         let b0_result = log.push(tool_result_ok("call_0", "r0"));
-        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "b0"));
+        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "block 0"));
         let b1_assistant = log.push(assistant_message(
             turn_id(),
             step2_id(),
@@ -3048,7 +3057,7 @@ mod tests {
         ));
         let _b1_call = log.push(run_code_call("call_1", turn_id(), step2_id(), "print(1)"));
         let b1_result = log.push(tool_result_ok("call_1", "r1"));
-        let _b1_block = log.push(block_completed(1, b1_assistant, b1_result, 1, "b1"));
+        let _b1_block = log.push(block_completed(1, b1_assistant, b1_result, 1, "block 1"));
         let summary_event_seq = log.push(compaction_start(
             compaction_id(),
             CompactionTrigger::ModelBlocks,
@@ -3087,7 +3096,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(summary_item, "[summary b0–b0]");
+        assert_eq!(summary_item, "[summary block 0]");
 
         let changed_origin = OriginIdentity {
             model: ModelId::try_new("other-model".to_owned()).unwrap(),
@@ -3112,7 +3121,7 @@ mod tests {
             compaction2_id(),
             b1_result,
             1,
-            "[block b1 · tool result dropped (call call_1, seq 7); use context.recall(block_id=\"b1\")]",
+            "[block 1 · tool result dropped (call call_1, seq 7); use context.recall(block_id=\"b1\")]",
         ));
         pruned_log.push(compaction_end(compaction2_id(), CompactionStatus::Ok));
         let pruned_events = pruned_log.envelopes();
@@ -3142,7 +3151,7 @@ mod tests {
             })
             .unwrap();
         assert!(dropped.contains("call_1"));
-        assert!(!dropped.contains("[block b1]"));
+        assert!(!dropped.contains("[block 1]"));
     }
 
     #[test]
@@ -3183,7 +3192,7 @@ mod tests {
             })
             .unwrap();
         assert!(result_content.contains("INTERRUPTED"));
-        assert!(result_content.ends_with("[block b0]"));
+        assert!(result_content.ends_with("[block 0]"));
     }
 
     #[test]
@@ -3199,7 +3208,7 @@ mod tests {
         ));
         log.push(run_code_call("call_9", turn_id(), step_id(), "print(9)"));
         let result = log.push(tool_result_ok("call_9", "ok"));
-        log.push(block_completed(0, assistant, result, 1, "b0"));
+        log.push(block_completed(0, assistant, result, 1, "block 0"));
         // The crash happened during the next request: only its header was committed, and
         // recovery appends only `turn/end { interrupted }` (no synthesized block).
         log.push(SessionEvent::RequestHeader {
@@ -3347,7 +3356,7 @@ mod tests {
             compaction2_id(),
             b1_result,
             1,
-            "[block b1 · tool result dropped]",
+            "[block 1 · tool result dropped]",
         ));
         log.push(compaction_end(compaction2_id(), CompactionStatus::Ok));
 
@@ -3387,7 +3396,7 @@ mod tests {
         ));
         let b0_call = log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
         let b0_result = log.push(tool_result_ok("call_0", "r0"));
-        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "b0"));
+        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "block 0"));
         let b1_assistant = log.push(assistant_message(
             turn_id(),
             step2_id(),
@@ -3396,7 +3405,7 @@ mod tests {
         ));
         log.push(run_code_call("call_1", turn_id(), step2_id(), "print(1)"));
         let b1_result = log.push(tool_result_ok("call_1", "r1"));
-        log.push(block_completed(1, b1_assistant, b1_result, 1, "b1"));
+        log.push(block_completed(1, b1_assistant, b1_result, 1, "block 1"));
         log.push(compaction_start(
             compaction_id(),
             CompactionTrigger::ModelBlocks,
@@ -3458,18 +3467,18 @@ mod tests {
         let b0_assistant = log.push(assistant_message(turn_id(), step_id(), "a0", Vec::new()));
         let b0_call = log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
         let b0_result = log.push(tool_result_ok("call_0", "r0"));
-        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "b0"));
+        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "block 0"));
         let b1_assistant = log.push(assistant_message(turn_id(), step2_id(), "a1", Vec::new()));
         let b1_call = log.push(run_code_call("call_1", turn_id(), step2_id(), "print(1)"));
         let b1_result = log.push(tool_result_ok("call_1", "r1"));
-        let b1_block = log.push(block_completed(1, b1_assistant, b1_result, 1, "b1"));
+        let b1_block = log.push(block_completed(1, b1_assistant, b1_result, 1, "block 1"));
         let b2_assistant = log.push(assistant_message(
             turn2_id(),
             step2_id(),
             "final",
             Vec::new(),
         ));
-        let b2_block = log.push(block_completed(2, b2_assistant, b2_assistant, 0, "b2"));
+        let b2_block = log.push(block_completed(2, b2_assistant, b2_assistant, 0, "block 2"));
         log.push(compaction_start(
             compaction_id(),
             CompactionTrigger::ModelBlocks,
@@ -3511,7 +3520,7 @@ mod tests {
             .collect();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].0, "merged summary");
-        assert_eq!(summaries[0].1, "[summary b0–b1]");
+        assert_eq!(summaries[0].1, "[summary block 0–1]");
         assert_eq!(history.live_summaries.len(), 1);
         assert_eq!(history.live_blocks.len(), 1);
         assert_eq!(history.live_blocks[0].block_id, BlockId::new(2));
@@ -3534,11 +3543,11 @@ mod tests {
         let b0_assistant = log.push(assistant_message(turn_id(), step_id(), "a0", Vec::new()));
         let b0_call = log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
         let b0_result = log.push(tool_result_ok("call_0", "r0"));
-        log.push(block_completed(0, b0_assistant, b0_result, 1, "b0"));
+        log.push(block_completed(0, b0_assistant, b0_result, 1, "block 0"));
         let b1_assistant = log.push(assistant_message(turn_id(), step2_id(), "a1", Vec::new()));
         let b1_call = log.push(run_code_call("call_1", turn_id(), step2_id(), "print(1)"));
         let b1_result = log.push(tool_result_ok("call_1", "r1"));
-        log.push(block_completed(1, b1_assistant, b1_result, 1, "b1"));
+        log.push(block_completed(1, b1_assistant, b1_result, 1, "block 1"));
 
         let step3: StepId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c33".parse().unwrap();
         let b2_assistant = log.push(assistant_message(
@@ -3569,7 +3578,7 @@ mod tests {
         ));
         log.push(compaction_end(compaction_id(), CompactionStatus::Ok));
         let b2_result = log.push(tool_result_ok("call_2", "B2-RESULT"));
-        log.push(block_completed(2, b2_assistant, b2_result, 1, "b2"));
+        log.push(block_completed(2, b2_assistant, b2_result, 1, "block 2"));
 
         let step4: StepId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c43".parse().unwrap();
         let b3_assistant = log.push(assistant_message(turn_id(), step4, "merging", Vec::new()));
@@ -3589,7 +3598,7 @@ mod tests {
         ));
         log.push(compaction_end(compaction2_id(), CompactionStatus::Ok));
         let b3_result = log.push(tool_result_ok("call_3", "B3-RESULT"));
-        log.push(block_completed(3, b3_assistant, b3_result, 1, "b3"));
+        log.push(block_completed(3, b3_assistant, b3_result, 1, "block 3"));
 
         let step5: StepId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c53".parse().unwrap();
         let compaction3: CompactionId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c36".parse().unwrap();
@@ -3615,7 +3624,7 @@ mod tests {
         ));
         log.push(compaction_end(compaction3, CompactionStatus::Ok));
         let b4_result = log.push(tool_result_ok("call_4", "B4-RESULT"));
-        log.push(block_completed(4, b4_assistant, b4_result, 1, "b4"));
+        log.push(block_completed(4, b4_assistant, b4_result, 1, "block 4"));
 
         let events = log.envelopes();
         let history = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
@@ -3715,18 +3724,18 @@ mod tests {
         let b0_assistant = log.push(assistant_message(turn_id(), step_id(), "a0", Vec::new()));
         let b0_call = log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
         let b0_result = log.push(tool_result_ok("call_0", "r0"));
-        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "b0"));
+        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "block 0"));
         let b1_assistant = log.push(assistant_message(turn_id(), step2_id(), "a1", Vec::new()));
         let _b1_call = log.push(run_code_call("call_1", turn_id(), step2_id(), "print(1)"));
         let b1_result = log.push(tool_result_ok("call_1", "original result"));
-        let b1_block = log.push(block_completed(1, b1_assistant, b1_result, 1, "b1"));
+        let b1_block = log.push(block_completed(1, b1_assistant, b1_result, 1, "block 1"));
         let b2_assistant = log.push(assistant_message(
             turn2_id(),
             step2_id(),
             "done",
             Vec::new(),
         ));
-        log.push(block_completed(2, b2_assistant, b2_assistant, 0, "b2"));
+        log.push(block_completed(2, b2_assistant, b2_assistant, 0, "block 2"));
         log.push(compaction_start(
             compaction_id(),
             CompactionTrigger::ModelBlocks,
@@ -3739,7 +3748,7 @@ mod tests {
             vec![b0_assistant, b0_call, b0_result, b0_block],
             "sum0",
         ));
-        let placeholder = "[block b1 · tool result dropped (call call_1, seq 9); use context.recall(block_id=\"b1\")]";
+        let placeholder = "[block 1 · tool result dropped (call call_1, seq 9); use context.recall(block_id=\"b1\")]";
         log.push(prune_event(compaction_id(), b1_result, 1, placeholder));
         log.push(compaction_end(compaction_id(), CompactionStatus::Ok));
         let events = log.envelopes();
@@ -3832,7 +3841,7 @@ mod tests {
         let b0_assistant = log.push(assistant_message(turn_id(), step_id(), "a0", Vec::new()));
         let b0_call = log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
         let b0_result = log.push(tool_result_ok("call_0", "r0"));
-        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "b0"));
+        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "block 0"));
         log.push(SessionEvent::Usage {
             request_id: request_id(),
             attempt: NonZeroU32::MIN,
@@ -3843,7 +3852,7 @@ mod tests {
         });
         let b1_assistant = log.push(assistant_message(turn_id(), step2_id(), "a1", Vec::new()));
         let b1_result = log.push(tool_result_ok("call_1", "r1"));
-        log.push(block_completed(1, b1_assistant, b1_result, 1, "b1"));
+        log.push(block_completed(1, b1_assistant, b1_result, 1, "block 1"));
         log.push(SessionEvent::Usage {
             request_id: request_id(),
             attempt: NonZeroU32::MIN,
@@ -4284,7 +4293,7 @@ mod tests {
         let assistant = log.push(assistant_message(turn_id(), step_id(), "a", Vec::new()));
         log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
         let result = log.push(tool_result_ok("call_0", "r0"));
-        log.push(block_completed(0, assistant, result, 1, "b0"));
+        log.push(block_completed(0, assistant, result, 1, "block 0"));
         log.push(SessionEvent::RuntimeReset {
             reason: ResetReason::AppRestart,
         });
@@ -4349,7 +4358,7 @@ mod tests {
             duration: Duration::from_millis(5),
         });
         let result = log.push(tool_result_ok("call_1", "ok"));
-        log.push(block_completed(0, assistant, result, 1, "b0"));
+        log.push(block_completed(0, assistant, result, 1, "block 0"));
         log.push(SessionEvent::TurnEnd {
             turn_id: turn,
             reason: TurnEndReason::Complete,
@@ -4441,7 +4450,7 @@ mod tests {
         assert_eq!(compaction.status, UiCompactionStatus::Committed);
         assert_eq!(compaction.summaries.len(), 1);
         assert!(compaction.summaries[0].active);
-        assert_eq!(compaction.summaries[0].tag, "[summary b0–b0]");
+        assert_eq!(compaction.summaries[0].tag, "[summary block 0]");
         assert!(ui.open_compactions.is_empty());
         assert!(ui.failed_compactions.is_empty());
         assert_eq!(ui.context.active_reminder_tier, Some(ReminderTier::Hard));
@@ -4674,7 +4683,7 @@ mod tests {
             vec![
                 HistoryItem::ToolResult {
                     call_id: call_id("call_1"),
-                    content: "result-text\n[block b0]".to_owned(),
+                    content: "result-text\n[block 0]".to_owned(),
                     suffix_notices: Vec::new(),
                 },
                 HistoryItem::User {

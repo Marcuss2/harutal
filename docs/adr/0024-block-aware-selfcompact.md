@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md)
-- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — enforcement no longer withholds step output; violation is audit-only; [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — summary selection/tags/re-compaction, current-token stats, no-op rejection, head absorption, footers after truncation, multi-call blocks
+- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — enforcement no longer withholds step output; violation is audit-only; [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — summary selection/tags/re-compaction, current-token stats, no-op rejection, head absorption, footers after truncation, multi-call blocks; [ADR 0035](0035-block-id-spelling.md) — block ids are written `block N` (`bN` accepted as an alias)
 - **Related:** [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [design/agent-runtime.md](../design/agent-runtime.md), [design/tools.md](../design/tools.md), [design/sessions.md](../design/sessions.md)
 
 ## Context

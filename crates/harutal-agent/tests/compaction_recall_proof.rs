@@ -1,6 +1,6 @@
 //! Wave 2 compaction + recall vertical proof over the real actor, runtime, store, and strict
 //! loopback provider: multi-step coding work -> `context.compact(remove_block b0..b4)` ->
-//! `context.recall(block_id="b1")` -> continue -> merge `[summary b0–b4]` with `b5..b9`.
+//! `context.recall(block_id="block 1")` -> continue -> merge `[summary block 0–4]` with `b5..b9`.
 
 #[expect(
     dead_code,
@@ -422,7 +422,7 @@ async fn compaction_recall_and_merge_loop_keeps_strict_http_200() -> HarnessResu
     );
     assert!(bodies[6].contains("<compacted-summary>"));
     assert!(bodies[6].contains(FIRST_SUMMARY));
-    assert!(bodies[6].contains("[summary b0–b4]"));
+    assert!(bodies[6].contains("[summary block 0–4]"));
     assert!(
         bodies[6].contains("Implement the feature"),
         "the protected active user message remains"
@@ -435,8 +435,8 @@ async fn compaction_recall_and_merge_loop_keeps_strict_http_200() -> HarnessResu
         bodies[11].contains(SECOND_SUMMARY),
         "the merged summary replaces the first summary in the next request"
     );
-    assert!(bodies[11].contains("[summary b0–b9]"));
-    assert!(!bodies[11].contains("[summary b0–b4]"));
+    assert!(bodies[11].contains("[summary block 0–9]"));
+    assert!(!bodies[11].contains("[summary block 0–4]"));
     assert!(bodies[11].contains("Implement the feature"));
     assert!(
         !bodies[11].contains(MARKER),

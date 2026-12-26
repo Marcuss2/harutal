@@ -1089,7 +1089,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = SessionDir::new(temp.path());
         dir.ensure_layout().unwrap();
-        let event = r#"{"kind":"event","seq":0,"ts":"2026-01-02T03:04:05.006Z","type":"tool/result","data":{"call_id":"0","duration_ms":14,"outcome":{"ok":{"host_tool":{"tool":"context.stats","result":{"last_input_tokens":null,"context_window":1000000,"output_limit_tokens":128000,"effective_input_tokens":869952,"reminder_ratio":0.4,"hard_push_ratio":0.5,"enforce_ratio":0.6,"complete_ratio":0.8,"images":{"count":0,"bytes":0},"compactable":{"from":null,"to":null,"count":0,"chars":0,"tool_results":0},"summaries":{"count":0,"chars":0},"range":{"from":"b0","to":"b1","chars":123,"tool_results":2,"blocks":[{"id":"b0","chars":100,"tool_results":1,"tools":{},"preview":"fs.read"}],"summaries":[]}}}}}}}"#;
+        let event = r#"{"kind":"event","seq":0,"ts":"2026-01-02T03:04:05.006Z","type":"tool/result","data":{"call_id":"0","duration_ms":14,"outcome":{"ok":{"host_tool":{"tool":"context.stats","result":{"last_input_tokens":null,"context_window":1000000,"output_limit_tokens":128000,"effective_input_tokens":869952,"reminder_ratio":0.4,"hard_push_ratio":0.5,"enforce_ratio":0.6,"complete_ratio":0.8,"images":{"count":0,"bytes":0},"compactable":{"from":null,"to":null,"count":0,"chars":0,"tool_results":0},"summaries":{"count":0,"chars":0},"range":{"from":"block 0","to":"block 1","chars":123,"tool_results":2,"blocks":[{"id":"block 0","chars":100,"tool_results":1,"tools":{},"preview":"fs.read"}],"summaries":[]}}}}}}}"#;
         let bytes = format!("{}{event}\n", header_line(&header()));
         let log = raw_log(&dir, bytes.as_bytes());
         let prefix = log.read_valid_prefix().unwrap();

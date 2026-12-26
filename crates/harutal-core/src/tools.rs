@@ -773,7 +773,7 @@ mod tests {
         });
         let value = serde_json::to_value(&call).unwrap();
         assert_eq!(value["tool"], "context.compact");
-        assert_eq!(value["args"]["drop_images_before"], "b5");
+        assert_eq!(value["args"]["drop_images_before"], "block 5");
         let parsed: HostToolCall = serde_json::from_value(value).unwrap();
         assert_eq!(parsed, call);
     }

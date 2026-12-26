@@ -371,7 +371,7 @@ pub fn show_context_meter(
             let compactable = &model.stats.compactable;
             let span = compactable
                 .span
-                .map(|range| format!(" ({}..{})", range.from, range.to))
+                .map(|range| format!(" (block {}..{})", range.from.as_u64(), range.to.as_u64()))
                 .unwrap_or_default();
             ui.label(format!(
                 "Compactable blocks: {} ({} chars, {} tool results){}",
@@ -681,7 +681,7 @@ mod tests {
         assert!(
             harness
                 .query_by_label(
-                    "Compactable blocks: 85 (240,000 chars, 140 tool results) (b3..b87)"
+                    "Compactable blocks: 85 (240,000 chars, 140 tool results) (block 3..87)"
                 )
                 .is_some()
         );

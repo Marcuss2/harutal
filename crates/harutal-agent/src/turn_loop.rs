@@ -462,7 +462,7 @@ pub(crate) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
             format!("{count} opaque provider item(s) dropped from projection ({reason})")
         }
         DiagnosticWarning::CrashRecoveredBlock { block_id } => {
-            format!("block {block_id} was synthesized by crash recovery")
+            format!("{block_id} was synthesized by crash recovery")
         }
         DiagnosticWarning::CredentialFallback { name, message }
         | DiagnosticWarning::CredentialCleanupFailed { name, message } => {

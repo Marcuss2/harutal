@@ -658,7 +658,7 @@ async fn stateful_continuation_sends_previous_response_id_and_new_delta_only() -
     let output = input1[0]["output"]
         .as_str()
         .ok_or("function_call_output output")?;
-    assert!(output.contains("[block b0]"));
+    assert!(output.contains("[block 0]"));
     assert!(
         !bodies[1].to_string().contains("alpha"),
         "continuation omits prior user input"
@@ -696,7 +696,7 @@ async fn compaction_resets_stateful_chain_and_replays_full_history() -> HarnessR
             1000,
         )),
     );
-    let compact_program = r#"await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True, "summary": "S"}])
+    let compact_program = r#"await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True, "summary": "S"}])
 return "compact-done""#;
     environment.server().push(
         "/v1/responses",
@@ -782,7 +782,7 @@ return "compact-done""#;
     let full_text = bodies[2].to_string();
     assert!(full_text.contains("Work on it"));
     assert!(full_text.contains("<compacted-summary>"));
-    assert!(full_text.contains("[summary b0–b0]"));
+    assert!(full_text.contains("[summary block 0]"));
     assert!(
         !full_text.contains("alpha-output"),
         "compacted block content is gone"
@@ -1520,7 +1520,7 @@ async fn opaque_items_survive_earlier_compaction_and_drop_on_alter_or_origin_cha
             "RS_B1",
         )),
     );
-    let compact_b0 = r#"await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True, "summary": "S0"}])
+    let compact_b0 = r#"await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True, "summary": "S0"}])
 return "compact-done""#;
     environment.server().push(
         "/v1/responses",
@@ -1546,7 +1546,7 @@ return "compact-done""#;
             "RS_B2",
         )),
     );
-    let drop_b4 = r#"await tools.context.compact(ranges=[{"from": "b4", "to": "b4", "drop_tool_results": True}])
+    let drop_b4 = r#"await tools.context.compact(ranges=[{"from": "block 4", "to": "block 4", "drop_tool_results": True}])
 return "compact-done""#;
     environment.server().push(
         "/v1/responses",
@@ -1629,7 +1629,7 @@ return "compact-done""#;
         !after_earlier.contains("RS_B0"),
         "shadowed earlier block loses its opaque item"
     );
-    assert!(after_earlier.contains("[summary b0–b0]"));
+    assert!(after_earlier.contains("[summary block 0]"));
     let after_drop = bodies[6].to_string();
     assert!(
         after_drop.contains("RS_B1"),
@@ -2085,7 +2085,7 @@ async fn threshold_retains_newest_block_over_budget_and_folds_summary_whole() ->
             1000,
         )),
     );
-    let compact_b1 = r#"await tools.context.compact(ranges=[{"from": "b1", "to": "b1", "remove_block": True, "summary": "OLD_SUMMARY_MARKER"}])
+    let compact_b1 = r#"await tools.context.compact(ranges=[{"from": "block 1", "to": "block 1", "remove_block": True, "summary": "OLD_SUMMARY_MARKER"}])
 return "compact-done""#;
     environment.server().push(
         "/v1/responses",
@@ -2222,7 +2222,7 @@ return "compact-done""#;
     let final_body = bodies[5].to_string();
     assert!(final_body.contains("<compacted-summary>"));
     assert!(final_body.contains("NEW_SUMMARY_MARKER"));
-    assert!(final_body.contains("[summary b0–b2]"));
+    assert!(final_body.contains("[summary block 0–2]"));
     assert!(final_body.contains("threshold prompt"));
     assert!(
         final_body.contains("ZZZZ"),
@@ -2256,7 +2256,7 @@ async fn threshold_retains_live_summary_whole_when_it_fits_budget() -> HarnessRe
             1000,
         )),
     );
-    let compact_b1 = r#"await tools.context.compact(ranges=[{"from": "b1", "to": "b1", "remove_block": True, "summary": "KEEP_OLD_SUMMARY_MARKER"}])
+    let compact_b1 = r#"await tools.context.compact(ranges=[{"from": "block 1", "to": "block 1", "remove_block": True, "summary": "KEEP_OLD_SUMMARY_MARKER"}])
 return "compact-done""#;
     environment.server().push(
         "/v1/responses",
@@ -2351,9 +2351,9 @@ return "compact-done""#;
     let final_body = bodies[5].to_string();
     assert!(final_body.contains("<compacted-summary>"));
     assert!(final_body.contains("NEW_SUMMARY_MARKER"));
-    assert!(final_body.contains("[summary b0–b0]"));
+    assert!(final_body.contains("[summary block 0]"));
     assert!(final_body.contains("KEEP_OLD_SUMMARY_MARKER"));
-    assert!(final_body.contains("[summary b1–b1]"));
+    assert!(final_body.contains("[summary block 1]"));
     assert!(final_body.contains("b3-output"));
     assert!(!final_body.contains("QQQQ"));
     assert!(!final_body.contains("b1-output"));
@@ -2505,7 +2505,7 @@ async fn overflow_runs_complete_compaction_then_one_full_history_retry() -> Harn
     let retry = bodies[4].to_string();
     assert!(retry.contains("Do two steps"));
     assert!(retry.contains("<compacted-summary>"));
-    assert!(retry.contains("[summary b0–b0]"));
+    assert!(retry.contains("[summary block 0]"));
     assert!(retry.contains("b1-output"));
     assert!(!retry.contains("b0-output"));
     harness.close().await?;
@@ -2623,7 +2623,7 @@ async fn option_a_escalation_keeps_output_and_triggers_complete_after_two_failur
     let invalid_compact = format!(
         r#"caught = ""
 try:
-    await tools.context.compact(ranges=[{{"from": "b0", "to": "b0", "remove_block": True, "summary": "{oversized_summary}"}}])
+    await tools.context.compact(ranges=[{{"from": "block 0", "to": "block 0", "remove_block": True, "summary": "{oversized_summary}"}}])
 except Exception as err:
     caught = str(err)
 return "second-output:" + caught"#
@@ -2824,7 +2824,7 @@ async fn idle_full_retains_current_prompt_and_newest_block() -> HarnessResult<()
             1000,
         )),
     );
-    let compact_b0_b1 = r#"await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "OLD_SUMMARY_MARKER"}])
+    let compact_b0_b1 = r#"await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "OLD_SUMMARY_MARKER"}])
 return "compact-done""#;
     environment.server().push(
         "/v1/responses",
@@ -3016,8 +3016,8 @@ return "compact-done""#;
     assert!(!s2_body.contains("b2-output"));
     assert!(!s2_body.contains("Turn one done."));
     let follow_up = bodies[10].to_string();
-    assert!(follow_up.contains("[summary b0–b4]"));
-    assert!(follow_up.contains("[summary b5–b6]"));
+    assert!(follow_up.contains("[summary block 0–4]"));
+    assert!(follow_up.contains("[summary block 5–6]"));
     assert!(follow_up.contains("second prompt"));
     assert!(follow_up.contains("Turn two done."));
     assert!(follow_up.contains("third prompt"));

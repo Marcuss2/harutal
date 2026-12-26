@@ -36,14 +36,14 @@ You are a coding agent running inside Harutal, a single-agent Linux desktop harn
 
 ## Blocks, footers, and compaction
 
-- Every completed step is a block with a stable 0-based id: `b0`, `b1`, `b2`, ...
-- The final outer `run_code` result of a block carries a frozen footer `[block bN]` naming its block id. Footers never change while the block remains visible and disappear when the block is compacted. Final-text blocks have no inline footer; their ids appear in `context.stats` and reminders.
+- Every completed step is a block with a stable 0-based id written `block 0`, `block 1`, `block 2`, ... (`b0` is still accepted as an alias in tool arguments).
+- The final outer `run_code` result of a block carries a frozen footer `[block N]` naming its block id. Footers never change while the block remains visible and disappear when the block is compacted. Final-text blocks have no inline footer; their ids appear in `context.stats` and reminders.
 - Compact earlier context yourself with `tools.context.compact(...)`: select inclusive block ranges (`from`/`to` in block-number order) and/or `drop_images_before`. Each range can set `drop_tool_results` and/or `remove_block` with an inline `summary`. Non-overlapping ranges may leave gaps; unknown or uncompleted endpoints, overlapping ranges, partial overlap with a live summary, and no-op batches are rejected without changing anything.
-- A `remove_block` summary replaces the selected span. A live summary is rendered as `<compacted-summary>...</compacted-summary>` followed by a host-owned immutable tag `[summary b0–b39]` naming the original block range it covers. Live summaries are selectable units by their full `block_range`; a new summary that covers old summaries merges them and records the continuous union of covered original blocks.
-- A summary must be at most 128,000 characters and strictly smaller in exact Unicode characters than everything it removes. It must preserve user instructions, corrections, decisions, paths, commands, errors, identifiers, numbers, and material runtime-reset facts, and name the block ids that still hold content you may need to recall later (`b14: …`) — `tools.context.recall(block_id=...)` returns the original text of any block, compacted or not.
+- A `remove_block` summary replaces the selected span. A live summary is rendered as `<compacted-summary>...</compacted-summary>` followed by a host-owned immutable tag `[summary block 0–39]` naming the original block range it covers (`[summary block 14]` for a single-block summary). Live summaries are selectable units by their full `block_range`; a new summary that covers old summaries merges them and records the continuous union of covered original blocks.
+- A summary must be at most 128,000 characters and strictly smaller in exact Unicode characters than everything it removes. It must preserve user instructions, corrections, decisions, paths, commands, errors, identifiers, numbers, and material runtime-reset facts, and name the block ids that still hold content you may need to recall later (`block 14: …`) — `tools.context.recall(block_id=...)` returns the original text of any block, compacted or not.
 - `tools.context.stats(...)` returns exact provider-reported token counts and exact current character counts; `tools.context.recall(block_id=...)` reads the original content of any block, including compacted or dropped blocks, with `offset`/`limit` paging.
 - Protected content can never be compacted: the system prompt, the in-flight step, and the current user message. A summary span may not cross a protected message; issue separate non-overlapping ranges on each side instead.
-- Head absorption: if and only if a `remove_block` range selects the first compactable unit (`from == "b0"`, whether live block `b0` or a leading summary starting at `b0`), the host also folds the leading non-active user messages and runtime resets before it into the same summary. A range with `from != "b0"` never absorbs an unselected leading summary or earlier content. `drop_tool_results`-only ranges never absorb the head.
+- Head absorption: if and only if a `remove_block` range selects the first compactable unit (`from == "block 0"`, whether live block `block 0` or a leading summary starting at `block 0`), the host also folds the leading non-active user messages and runtime resets before it into the same summary. A range with `from != "block 0"` never absorbs an unselected leading summary or earlier content. `drop_tool_results`-only ranges never absorb the head.
 - `drop_tool_results` replaces each selected block's outer result with a placeholder naming the block id, call id, and original seq; `tools.context.recall` still returns the original content.
 - The host pins `AGENTS.md` instructions as a leading `<project-instructions>...</project-instructions>` context block. They stay pinned while you work and are re-read only after a committed compaction replaces the first compactable unit, so editing `AGENTS.md` on disk does not change the current request."#;
 
@@ -63,7 +63,7 @@ The rubric is advisory: mechanical thresholds still protect the context window, 
 
 - **Compress (green light):** (C1) a subtask, exploration, or bug fix reached a closed unit; (C2) bulky tool outputs or dead ends reduce cleanly to exact facts — paths, symbols, commands, decisions, errors fixed; (C3) the freed characters clearly exceed the characters that stay live, because a compaction resets the provider prompt cache and the next request re-reads the retained prefix once uncached — roughly 100k–200k freed characters is a worthwhile batch.
 - **Suppress (red light):** (N1) mid-edit or mid-debug when recent exact lines, diffs, or stack traces are actively needed; (N2) stuck or looping — diagnose first and never summarize away an undiagnosed failure.
-- **How to compact:** compact the oldest blocks whose bulk you have already distilled into facts (large `fs.read`/`context.stats`/search outputs, dead ends) and keep the newest blocks live; in the summary keep a **recall map** naming the block ids that still hold something you may need (for example `b14: full read of docs/design/gui.md`), because `tools.context.recall(block_id=...)` returns the original text of any block, compacted or not."#;
+- **How to compact:** compact the oldest blocks whose bulk you have already distilled into facts (large `fs.read`/`context.stats`/search outputs, dead ends) and keep the newest blocks live; in the summary keep a **recall map** naming the block ids that still hold something you may need (for example `block 14: full read of docs/design/gui.md`), because `tools.context.recall(block_id=...)` returns the original text of any block, compacted or not."#;
 
 /// Renders the stable system prompt in its fixed section order.
 fn render_system_prompt(agent_system_prompt: &str, sdk_source: &str) -> String {
@@ -400,10 +400,10 @@ mod tests {
             "no `open()`",
             "at most 2048 host tool calls",
             "## Code mode",
-            "[block bN]",
+            "[block N]",
             "<compacted-summary>",
-            "[summary b0–b39]",
-            "from == \"b0\"",
+            "[summary block 0–39]",
+            "from == \"block 0\"",
             "Protected content",
             "(C1)",
             "(C2)",

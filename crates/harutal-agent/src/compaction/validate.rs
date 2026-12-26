@@ -78,7 +78,7 @@ pub fn derive_active_compaction_map(events: &[EventEnvelope]) -> ActiveCompactio
 #[must_use]
 pub fn dropped_tool_result_placeholder(block_id: BlockId, call_id: &CallId, seq: Seq) -> String {
     format!(
-        "[block {block_id} · tool result dropped (call {call_id}, seq {}); use context.recall(block_id=\"{block_id}\")]",
+        "[{block_id} · tool result dropped (call {call_id}, seq {}); use context.recall(block_id=\"{block_id}\")]",
         seq.0
     )
 }
@@ -116,7 +116,7 @@ pub fn dropped_image_replacement(content: &[UserContentPart]) -> Vec<UserContent
 /// The span covers every sequence in the selected live blocks, each selected live summary's
 /// event seq, anchor seq, and transitive closure, and every currently projected non-active
 /// user message and runtime reset inside the span. When `include_head_prefix` is true (model
-/// `remove_block` with `from == "b0"`, or complete compaction), it also absorbs the leading
+/// `remove_block` with `from == "block 0"`, or complete compaction), it also absorbs the leading
 /// non-active user messages and runtime resets before the first selected unit, stopping at a
 /// protected message or any projected content/live summary.
 ///
@@ -155,11 +155,11 @@ pub fn build_summary_span(
 
     for block_id in selected_blocks {
         let Some(block) = live_blocks.get(block_id) else {
-            return Err(invalid_range(format!("block {block_id} is not live")));
+            return Err(invalid_range(format!("{block_id} is not live")));
         };
         let Some(record) = records.get(block_id) else {
             return Err(invalid_range(format!(
-                "block {block_id} has no block/completed record"
+                "{block_id} has no block/completed record"
             )));
         };
         for value in record.first_seq.0..=record.last_seq.0 {
@@ -1074,7 +1074,7 @@ mod tests {
         assert!(matches!(
             unknown,
             ToolError::Compaction(CompactionError::UnknownBlock { block_id })
-                if block_id == "b2"
+                if block_id == "block 2"
         ));
         let actionless = validate_compaction(
             &events,
@@ -1790,10 +1790,10 @@ mod tests {
                         result_seq
                     )
                 );
-                assert!(replacement_text.contains("block b1"));
+                assert!(replacement_text.contains("block 1"));
                 assert!(replacement_text.contains("call call_1"));
                 assert!(replacement_text.contains(&format!("seq {}", result_seq.0)));
-                assert!(replacement_text.contains("context.recall(block_id=\"b1\")"));
+                assert!(replacement_text.contains("context.recall(block_id=\"block 1\")"));
             }
             other @ PruneAction::ImagesDropped { .. } => {
                 panic!("expected tool-results-dropped prune, got {other:?}")
@@ -2085,7 +2085,7 @@ mod tests {
         assert!(matches!(
             unknown,
             ToolError::Compaction(CompactionError::UnknownBlock { block_id })
-                if block_id == "b9"
+                if block_id == "block 9"
         ));
 
         // Protected active user message is never image-dropped even when before the cutoff.

@@ -3,7 +3,7 @@
 //! Drives a 200-block, multi-turn, image-heavy coding session through the real actor, Monty
 //! runtime, strict loopback provider, and append-only store. The session crosses every
 //! compaction tier (0.40 soft, 0.50 hard, 0.60 Option A violation + recovery, 0.80 complete),
-//! performs multiple summary merges, exercises `from == "b0"` head absorption with an
+//! performs multiple summary merges, exercises `from == "block 0"` head absorption with an
 //! `AGENTS.md` edit/refresh, finishes with idle Full compaction, verifies exact replay parity
 //! after close/reopen, and measures events.jsonl replay and sidebar scan latency.
 
@@ -60,13 +60,13 @@ const TOTAL_REQUESTS: usize = 204;
 const REOPEN_BLOCK_COUNT: usize = 200;
 const FINAL_BLOCK_COUNT: usize = 201;
 
-const COMPACT_B0_B3: &str = r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b3", "remove_block": True, "summary": "S0"}])
+const COMPACT_B0_B3: &str = r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 3", "remove_block": True, "summary": "S0"}])
 return res"#;
-const COMPACT_B5_B6: &str = r#"res = await tools.context.compact(ranges=[{"from": "b5", "to": "b6", "remove_block": True, "summary": "S1"}])
+const COMPACT_B5_B6: &str = r#"res = await tools.context.compact(ranges=[{"from": "block 5", "to": "block 6", "remove_block": True, "summary": "S1"}])
 return res"#;
-const COMPACT_B0_B7: &str = r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b7", "remove_block": True, "summary": "M1"}])
+const COMPACT_B0_B7: &str = r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 7", "remove_block": True, "summary": "M1"}])
 return res"#;
-const COMPACT_B0_B57: &str = r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b57", "remove_block": True, "summary": "M2"}])
+const COMPACT_B0_B57: &str = r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 57", "remove_block": True, "summary": "M2"}])
 return res"#;
 
 struct StressSession {
@@ -1012,7 +1012,7 @@ async fn run_long_session_stress(
         "Option A keeps the violating step visible"
     );
     assert!(
-        texts[5].contains("[summary b0–b3]"),
+        texts[5].contains("[summary block 0–3]"),
         "recovery request shows the model summary"
     );
     for marker in [
@@ -1035,11 +1035,11 @@ async fn run_long_session_stress(
         "complete compaction summarizer prompt"
     );
     assert!(
-        texts[7].contains("[summary b0–b4]"),
+        texts[7].contains("[summary block 0–4]"),
         "complete compaction summary is active"
     );
     assert!(
-        !texts[7].contains("[summary b0–b3]"),
+        !texts[7].contains("[summary block 0–3]"),
         "complete compaction supersedes the model summary"
     );
     assert!(
@@ -1051,7 +1051,7 @@ async fn run_long_session_stress(
         "U1 remains after complete compaction"
     );
     assert!(
-        texts[9].contains("[summary b0–b4]") && texts[9].contains("[summary b5–b6]"),
+        texts[9].contains("[summary block 0–4]") && texts[9].contains("[summary block 5–6]"),
         "leading summary survives compaction after it"
     );
     assert!(
@@ -1071,11 +1071,17 @@ async fn run_long_session_stress(
     assert!(!texts[9].contains("Turn one complete"), "b6 folded into S1");
     assert_eq!(image_data_urls(&bodies[9]), 4, "U1 and U2 images live");
     assert!(
-        texts[59].contains("[summary b0–b7]"),
+        texts[59].contains("[summary block 0–7]"),
         "head-absorbing merge active"
     );
-    assert!(!texts[59].contains("[summary b0–b4]"), "old C0 superseded");
-    assert!(!texts[59].contains("[summary b5–b6]"), "old S1 superseded");
+    assert!(
+        !texts[59].contains("[summary block 0–4]"),
+        "old C0 superseded"
+    );
+    assert!(
+        !texts[59].contains("[summary block 5–6]"),
+        "old S1 superseded"
+    );
     assert!(
         !texts[59].contains("USER-ONE-MARKER"),
         "U1 absorbed into M1"
@@ -1096,11 +1102,11 @@ async fn run_long_session_stress(
     );
     assert_eq!(image_data_urls(&bodies[59]), 2, "only U3 images remain");
     assert!(
-        texts[129].contains("[summary b0–b57]"),
+        texts[129].contains("[summary block 0–57]"),
         "second merge active"
     );
     assert!(
-        !texts[129].contains("[summary b0–b7]"),
+        !texts[129].contains("[summary block 0–7]"),
         "M1 superseded by M2"
     );
     assert!(
@@ -1121,11 +1127,12 @@ async fn run_long_session_stress(
         "second idle Full span covers the current-turn segment"
     );
     assert!(
-        texts[203].contains("[summary b0–b126]") && texts[203].contains("[summary b127–b198]"),
+        texts[203].contains("[summary block 0–126]")
+            && texts[203].contains("[summary block 127–198]"),
         "follow-up request carries both idle Full summaries"
     );
     assert!(
-        !texts[203].contains("[summary b0–b57]"),
+        !texts[203].contains("[summary block 0–57]"),
         "M2 superseded by F1"
     );
     assert!(

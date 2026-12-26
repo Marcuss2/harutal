@@ -1470,7 +1470,7 @@ mod tests {
             },
             HistoryItem::ToolResult {
                 call_id: call_id("call_prior"),
-                content: "ok [block b0]".to_owned(),
+                content: "ok [block 0]".to_owned(),
                 suffix_notices: Vec::new(),
             },
             user_message("second"),
@@ -1506,7 +1506,7 @@ mod tests {
             .find(|message| message["role"] == json!("tool"))
             .unwrap();
         assert_eq!(tool["tool_call_id"], json!("call_prior"));
-        assert_eq!(tool["content"], json!("ok [block b0]"));
+        assert_eq!(tool["content"], json!("ok [block 0]"));
     }
 
     #[tokio::test]

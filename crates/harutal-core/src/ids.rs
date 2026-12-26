@@ -148,12 +148,12 @@ impl FromStr for Sha256Digest {
 #[serde(transparent)]
 pub struct Seq(pub u64);
 
-/// A 0-based block identifier serialized canonically as `b0`, `b1`, `b2`, and so on.
+/// A 0-based block identifier displayed canonically as `block 0`, `block 1`, `block 2`, and so on.
 ///
-/// Parsing rejects leading zeros (`b01`), missing or uppercase `b`, non-digits, and values that
-/// overflow `u64`.
+/// Parsing also accepts the legacy `b0` spelling and an omitted space (`block14`). Leading zeros
+/// (`block 01`), a missing prefix, non-digits, and values that overflow `u64` are rejected.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, AsRef)]
-#[display("b{}", _0)]
+#[display("block {}", _0)]
 pub struct BlockId(
     /// The 0-based numeric block value.
     pub u64,
@@ -172,17 +172,22 @@ impl BlockId {
         self.0
     }
 
-    /// Parses a canonical block identifier such as `b0` or `b14`.
+    /// Parses a block identifier such as `block 14`, `block14`, or the legacy `b14`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidBlockId`] when the input is not canonical lowercase `b`
+    /// Returns [`CoreError::InvalidBlockId`] when the input is not `block <n>` (or `b<n>`)
     /// followed by a decimal `u64` without leading zeros.
     pub fn parse(input: &str) -> Result<Self, CoreError> {
-        let digits = input
-            .strip_prefix('b')
+        let lowered = input.trim().to_ascii_lowercase();
+        let digits = lowered
+            .strip_prefix("block")
+            .or_else(|| lowered.strip_prefix('b'))
+            .map(str::trim_start)
             .ok_or_else(|| CoreError::InvalidBlockId {
-                reason: format!("block id `{input}` must start with lowercase `b`"),
+                reason: format!(
+                    "block id `{input}` must look like `block 14` (the legacy `b14` is accepted too)"
+                ),
             })?;
         if digits.is_empty() {
             return Err(CoreError::InvalidBlockId {
@@ -196,7 +201,9 @@ impl BlockId {
         }
         if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(CoreError::InvalidBlockId {
-                reason: format!("block id `{input}` must contain only decimal digits after `b`"),
+                reason: format!(
+                    "block id `{input}` must contain only decimal digits after `block`"
+                ),
             });
         }
         let value = digits
@@ -816,18 +823,30 @@ mod tests {
 
     #[test]
     fn block_id_parses_canonical_values() {
-        assert_eq!(BlockId::parse("b0").unwrap(), BlockId::new(0));
-        assert_eq!(BlockId::parse("b1").unwrap(), BlockId::new(1));
-        assert_eq!(BlockId::parse("b12").unwrap(), BlockId::new(12));
+        assert_eq!(BlockId::parse("block 0").unwrap(), BlockId::new(0));
+        assert_eq!(BlockId::parse("block 1").unwrap(), BlockId::new(1));
+        assert_eq!(BlockId::parse("block 12").unwrap(), BlockId::new(12));
+        assert_eq!(BlockId::parse("block14").unwrap(), BlockId::new(14));
+        assert_eq!(BlockId::parse("Block 14").unwrap(), BlockId::new(14));
+        assert_eq!(BlockId::parse("  block 14  ").unwrap(), BlockId::new(14));
+        assert_eq!(BlockId::parse("b14").unwrap(), BlockId::new(14));
         assert_eq!(
-            BlockId::parse("b18446744073709551615").unwrap(),
+            BlockId::parse("block 18446744073709551615").unwrap(),
             BlockId::new(u64::MAX)
         );
+        assert_eq!("block 42".parse::<BlockId>().unwrap(), BlockId::from(42));
         assert_eq!("b42".parse::<BlockId>().unwrap(), BlockId::from(42));
-        assert_eq!(BlockId::new(7).to_string(), "b7");
+        assert_eq!(BlockId::new(7).to_string(), "block 7");
         assert_eq!(BlockId::new(7).as_u64(), 7);
         assert_eq!(BlockId::from(3), BlockId::new(3));
-        assert_eq!(serde_json::to_string(&BlockId::new(3)).unwrap(), "\"b3\"");
+        assert_eq!(
+            serde_json::to_string(&BlockId::new(3)).unwrap(),
+            "\"block 3\""
+        );
+        assert_eq!(
+            serde_json::from_str::<BlockId>("\"block 3\"").unwrap(),
+            BlockId::new(3)
+        );
         assert_eq!(
             serde_json::from_str::<BlockId>("\"b3\"").unwrap(),
             BlockId::new(3)
@@ -839,20 +858,23 @@ mod tests {
         for invalid in [
             "",
             "b",
+            "block",
             "0",
             "1",
-            "B0",
+            "14",
+            "block 00",
+            "block 01",
+            "block 007",
+            "block -1",
+            "block +1",
+            "block 1x",
+            "block 0x10",
+            "block 18446744073709551616",
             "b00",
             "b01",
-            "b007",
             "b-1",
-            "b+1",
-            "b 1",
-            "b1 ",
-            " b1",
             "b1x",
-            "b0x10",
-            "b18446744073709551616",
+            "blocks 1",
         ] {
             assert!(
                 BlockId::parse(invalid).is_err(),
@@ -914,7 +936,7 @@ mod tests {
     fn block_range_serde_round_trip_and_validation() {
         let range = BlockRange::new(BlockId::new(0), BlockId::new(3)).unwrap();
         let value = serde_json::to_value(range).unwrap();
-        assert_eq!(value, json!({ "from": "b0", "to": "b3" }));
+        assert_eq!(value, json!({ "from": "block 0", "to": "block 3" }));
         let decoded: BlockRange = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, range);
         assert!(serde_json::from_value::<BlockRange>(json!({ "from": "b4", "to": "b3" })).is_err());
@@ -922,6 +944,10 @@ mod tests {
             serde_json::from_value::<BlockRange>(json!({ "from": "b01", "to": "b3" })).is_err()
         );
         assert!(serde_json::from_value::<BlockRange>(json!({ "from": "b0" })).is_err());
+        assert_eq!(
+            serde_json::from_value::<BlockRange>(json!({ "from": "b0", "to": "b3" })).unwrap(),
+            range
+        );
     }
 
     #[test]

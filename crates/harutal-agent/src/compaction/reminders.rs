@@ -364,8 +364,12 @@ fn reminder_message(
     let compactable = projected.compactable_aggregate();
     let blocks = match (compactable.from(), compactable.to()) {
         (Some(from), Some(to)) => format!(
-            "blocks {from}..{to} ({} blocks, {} chars, {} tool results)",
-            compactable.count, compactable.chars, compactable.tool_results
+            "blocks {}..{} ({} blocks, {} chars, {} tool results)",
+            from.as_u64(),
+            to.as_u64(),
+            compactable.count,
+            compactable.chars,
+            compactable.tool_results
         ),
         _ => format!(
             "no live blocks ({} chars, {} tool results)",

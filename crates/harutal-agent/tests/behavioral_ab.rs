@@ -546,15 +546,15 @@ async fn a1_multi_step_compact_recall_and_merge() -> HarnessResult<()> {
 return res["content"]"#
             .to_owned(),
         r#"return "step-b2""#.to_owned(),
-        r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b2", "remove_block": True, "summary": "Summary of b0-b2: exploration complete."}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 2", "remove_block": True, "summary": "Summary of b0-b2: exploration complete."}])
 return res"#
             .to_owned(),
-        r#"recalled = await tools.context.recall(block_id="b1")
+        r#"recalled = await tools.context.recall(block_id="block 1")
 return recalled["text"]"#
             .to_owned(),
         r#"return "continued-after-recall""#.to_owned(),
         r#"return "step-b6""#.to_owned(),
-        r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b6", "remove_block": True, "summary": "Merged b0-b6 summary after recall."}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 6", "remove_block": True, "summary": "Merged b0-b6 summary after recall."}])
 return res"#
             .to_owned(),
     ];
@@ -754,7 +754,7 @@ return res"#
         "first summary text present"
     );
     assert!(
-        input_json(&bodies[4]).contains("[summary b0–b2]"),
+        input_json(&bodies[4]).contains("[summary block 0–2]"),
         "first summary tag present"
     );
     assert!(
@@ -770,11 +770,11 @@ return res"#
         "merged summary replaces first summary"
     );
     assert!(
-        input_json(&bodies[8]).contains("[summary b0–b6]"),
+        input_json(&bodies[8]).contains("[summary block 0–6]"),
         "merged summary tag present"
     );
     assert!(
-        !input_json(&bodies[8]).contains("[summary b0–b2]"),
+        !input_json(&bodies[8]).contains("[summary block 0–2]"),
         "old summary tag is superseded"
     );
     assert!(
@@ -802,10 +802,10 @@ async fn a2_drop_tool_results_placeholder_and_recall() -> HarnessResult<()> {
         r#"res = await tools.fs.read(path="a2-marker.txt")
 return res["content"]"#
             .to_owned(),
-        r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "drop_tool_results": True}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "drop_tool_results": True}])
 return res"#
             .to_owned(),
-        r#"recalled = await tools.context.recall(block_id="b0")
+        r#"recalled = await tools.context.recall(block_id="block 0")
 return recalled["text"]"#
             .to_owned(),
     ];
@@ -903,7 +903,7 @@ return recalled["text"]"#
         "original result absent from the request"
     );
     assert!(
-        !after_drop.contains("[block b0]"),
+        !after_drop.contains("[block 0]"),
         "dropped result has no block footer"
     );
     assert!(
@@ -940,10 +940,10 @@ async fn a3_drop_images_before_removed_completed_block() -> HarnessResult<()> {
     let tool_programs = [
         r#"return "A3-B0-CONTENT""#.to_owned(),
         r#"return "A3-B1-CONTENT""#.to_owned(),
-        r#"res = await tools.context.compact(ranges=[{"from": "b1", "to": "b1", "remove_block": True, "summary": "S b1"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 1", "to": "block 1", "remove_block": True, "summary": "S b1"}])
 return res"#
             .to_owned(),
-        r#"res = await tools.context.compact(drop_images_before="b1")
+        r#"res = await tools.context.compact(drop_images_before="block 1")
 return res"#
             .to_owned(),
     ];
@@ -1074,7 +1074,7 @@ return res"#
     assert!(after_drop.contains("U1-A3"), "u1 text remains");
     assert!(after_drop.contains("U2-A3"), "u2 text remains");
     assert!(
-        after_drop.contains("[summary b1–b1]"),
+        after_drop.contains("[summary block 1]"),
         "b1 summary remains visible"
     );
     harness.close().await?;
@@ -1317,7 +1317,7 @@ return res["content"]"#,
             "resp_a5_3",
             "call_a5_3",
             "fc_a5_3",
-            r#"res = await tools.context.compact(ranges=[{"from": "b1", "to": "b1", "remove_block": True, "summary": "S b1"}])
+            r#"res = await tools.context.compact(ranges=[{"from": "block 1", "to": "block 1", "remove_block": True, "summary": "S b1"}])
 return res"#,
             1_000,
         )),
@@ -1328,7 +1328,7 @@ return res"#,
             "resp_a5_4",
             "call_a5_4",
             "fc_a5_4",
-            r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "drop_tool_results": True}])
+            r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "drop_tool_results": True}])
 return res"#,
             1_000,
         )),
@@ -1339,7 +1339,7 @@ return res"#,
             "resp_a5_5",
             "call_a5_5",
             "fc_a5_5",
-            r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "S head"}])
+            r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "S head"}])
 return res"#,
             1_000,
         )),
@@ -1439,7 +1439,7 @@ return res"#,
         "v2 is not loaded before head replacement"
     );
     assert!(
-        input_json(&bodies[4]).contains("[summary b1–b1]"),
+        input_json(&bodies[4]).contains("[summary block 1]"),
         "range from b1 creates summary without head absorption"
     );
     assert!(
@@ -1552,11 +1552,11 @@ return res"#,
         "v1 is no longer rendered"
     );
     assert!(
-        after_head.contains("[summary b0–b1]"),
+        after_head.contains("[summary block 0–1]"),
         "consolidated head summary tag present"
     );
     assert!(
-        !after_head.contains("[summary b1–b1]"),
+        !after_head.contains("[summary block 1]"),
         "old S1 tag is superseded"
     );
     assert!(
@@ -1676,7 +1676,7 @@ async fn a6_separated_non_overlapping_ranges_are_atomic() -> HarnessResult<()> {
             "resp_a6_4",
             "call_a6_4",
             "fc_a6_4",
-            r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True, "summary": "A6-LEFT"}, {"from": "b3", "to": "b3", "remove_block": True, "summary": "A6-RIGHT"}])
+            r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True, "summary": "A6-LEFT"}, {"from": "block 3", "to": "block 3", "remove_block": True, "summary": "A6-RIGHT"}])
 return res"#,
             1_000,
         )),
@@ -1767,11 +1767,11 @@ return res"#,
     assert!(final_request.contains("A6-LEFT"), "left summary present");
     assert!(final_request.contains("A6-RIGHT"), "right summary present");
     assert!(
-        final_request.contains("[summary b0–b0]"),
+        final_request.contains("[summary block 0]"),
         "left summary tag present"
     );
     assert!(
-        final_request.contains("[summary b3–b3]"),
+        final_request.contains("[summary block 3]"),
         "right summary tag present"
     );
     assert!(
@@ -1918,7 +1918,7 @@ async fn a7_stateless_reminder_repeats_only_after_the_token_interval() -> Harnes
         .as_str()
         .ok_or_else(|| io::Error::other("second tool output string"))?;
     assert!(
-        second_output.contains("[block b0]"),
+        second_output.contains("[block 0]"),
         "frozen footer precedes the reminder"
     );
     assert!(
@@ -1943,7 +1943,7 @@ async fn a7_stateless_reminder_repeats_only_after_the_token_interval() -> Harnes
     let third_output = third_last["output"]
         .as_str()
         .ok_or_else(|| io::Error::other("third tool output string"))?;
-    assert!(third_output.contains("[block b1]"), "b1 footer present");
+    assert!(third_output.contains("[block 1]"), "b1 footer present");
     assert!(
         !third_output.contains(needle),
         "third request does not repeat the reminder"
@@ -2135,7 +2135,7 @@ async fn a9_settings_change_keeps_agents_pin_until_head_refresh() -> HarnessResu
             "resp_a9_3",
             "call_a9_3",
             "fc_a9_3",
-            r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True, "summary": "A9 head summary"}])
+            r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True, "summary": "A9 head summary"}])
 return res"#,
             1_000,
         )),
@@ -2148,7 +2148,7 @@ return res"#,
             "fc_a9_4",
             r#"out = []
 try:
-    await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True, "summary": "A9 head summary"}])
+    await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True, "summary": "A9 head summary"}])
 except Exception as err:
     out.append(str(err))
 return out"#,
@@ -2309,7 +2309,7 @@ return out"#,
         "v1 is no longer rendered"
     );
     assert!(
-        after_head.contains("[summary b0–b0]"),
+        after_head.contains("[summary block 0]"),
         "head summary tag present"
     );
     assert!(
@@ -2395,15 +2395,15 @@ async fn b1_unknown_reversed_uncompleted_and_in_flight_ranges() -> HarnessResult
             "fc_b1_2",
             r#"out = []
 try:
-    await tools.context.compact(ranges=[{"from": "b99", "to": "b99", "remove_block": True, "summary": "S"}])
+    await tools.context.compact(ranges=[{"from": "block 99", "to": "block 99", "remove_block": True, "summary": "S"}])
 except Exception as err:
     out.append(str(err))
 try:
-    await tools.context.compact(ranges=[{"from": "b1", "to": "b0", "remove_block": True, "summary": "S"}])
+    await tools.context.compact(ranges=[{"from": "block 1", "to": "block 0", "remove_block": True, "summary": "S"}])
 except Exception as err:
     out.append(str(err))
 try:
-    await tools.context.compact(ranges=[{"from": "b0", "to": "b2", "remove_block": True, "summary": "S"}])
+    await tools.context.compact(ranges=[{"from": "block 0", "to": "block 2", "remove_block": True, "summary": "S"}])
 except Exception as err:
     out.append(str(err))
 return out"#,
@@ -2432,7 +2432,7 @@ return out"#,
     assert_eq!(errors.len(), 3, "three rejected compaction calls");
     match &errors[0].1 {
         CompactionError::UnknownBlock { block_id } => {
-            assert_eq!(block_id, "b99", "unknown endpoint rejected");
+            assert_eq!(block_id, "block 99", "unknown endpoint rejected");
         }
         other => panic!("expected UnknownBlock, got {other:?}"),
     }
@@ -2447,7 +2447,10 @@ return out"#,
     }
     match &errors[2].1 {
         CompactionError::UnknownBlock { block_id } => {
-            assert_eq!(block_id, "b2", "in-flight block endpoint is not completed");
+            assert_eq!(
+                block_id, "block 2",
+                "in-flight block endpoint is not completed"
+            );
         }
         other => panic!("expected UnknownBlock for in-flight block, got {other:?}"),
     }
@@ -2522,25 +2525,25 @@ async fn b2_overlapping_and_partial_summary_ranges_with_guidance() -> HarnessRes
         r#"return "B2-B2-CONTENT""#.to_owned(),
         r#"return "B2-B3-CONTENT""#.to_owned(),
         r#"return "B2-B4-CONTENT""#.to_owned(),
-        r#"res = await tools.context.compact(ranges=[{"from": "b1", "to": "b2", "remove_block": True, "summary": "S1 b1-b2"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 1", "to": "block 2", "remove_block": True, "summary": "S1 b1-b2"}])
 return res"#
             .to_owned(),
         r#"out = []
 try:
-    await tools.context.compact(ranges=[{"from": "b0", "to": "b1", "remove_block": True, "summary": "bad left"}])
+    await tools.context.compact(ranges=[{"from": "block 0", "to": "block 1", "remove_block": True, "summary": "bad left"}])
 except Exception as err:
     out.append(str(err))
 try:
-    await tools.context.compact(ranges=[{"from": "b2", "to": "b3", "remove_block": True, "summary": "bad right"}])
+    await tools.context.compact(ranges=[{"from": "block 2", "to": "block 3", "remove_block": True, "summary": "bad right"}])
 except Exception as err:
     out.append(str(err))
 try:
-    await tools.context.compact(ranges=[{"from": "b0", "to": "b3", "remove_block": True, "summary": "overlap one"}, {"from": "b3", "to": "b4", "remove_block": True, "summary": "overlap two"}])
+    await tools.context.compact(ranges=[{"from": "block 0", "to": "block 3", "remove_block": True, "summary": "overlap one"}, {"from": "block 3", "to": "block 4", "remove_block": True, "summary": "overlap two"}])
 except Exception as err:
     out.append(str(err))
 return out"#
             .to_owned(),
-        r#"res = await tools.context.compact(ranges=[{"from": "b1", "to": "b3", "remove_block": True, "summary": "S2 merged b1-b3"}])
+        r#"res = await tools.context.compact(ranges=[{"from": "block 1", "to": "block 3", "remove_block": True, "summary": "S2 merged b1-b3"}])
 return res"#
             .to_owned(),
     ];
@@ -2670,15 +2673,15 @@ return res"#
         );
     }
     assert!(
-        input_json(&bodies[6]).contains("[summary b1–b2]"),
+        input_json(&bodies[6]).contains("[summary block 1–2]"),
         "request after S1 shows the S1 tag"
     );
     assert!(
-        input_json(&bodies[7]).contains("[summary b1–b2]"),
+        input_json(&bodies[7]).contains("[summary block 1–2]"),
         "rejected batch leaves projection unchanged"
     );
     assert!(
-        !input_json(&bodies[7]).contains("[summary b1–b3]"),
+        !input_json(&bodies[7]).contains("[summary block 1–3]"),
         "rejected merge is not projected"
     );
     let final_request = input_json(&bodies[8]);
@@ -2687,11 +2690,11 @@ return res"#
         "merged summary text present"
     );
     assert!(
-        final_request.contains("[summary b1–b3]"),
+        final_request.contains("[summary block 1–3]"),
         "merged summary tag present"
     );
     assert!(
-        !final_request.contains("[summary b1–b2]"),
+        !final_request.contains("[summary block 1–2]"),
         "S1 tag is superseded"
     );
     assert!(final_request.contains("B2-B0-CONTENT"), "b0 remains live");
@@ -2731,7 +2734,7 @@ return res["content"]"#,
             "fc_b3_2",
             r#"out = []
 try:
-    await tools.context.compact(ranges=[{"from": "b1", "to": "b1", "drop_tool_results": True}])
+    await tools.context.compact(ranges=[{"from": "block 1", "to": "block 1", "drop_tool_results": True}])
 except Exception as err:
     out.append(str(err))
 return out"#,
@@ -2745,9 +2748,9 @@ return out"#,
             "call_run_3",
             "fc_b3_3",
             r#"out = []
-res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "drop_tool_results": True}])
+res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "drop_tool_results": True}])
 try:
-    await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "drop_tool_results": True}])
+    await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "drop_tool_results": True}])
 except Exception as err:
     out.append(str(err))
 return out"#,
@@ -2963,15 +2966,15 @@ async fn b4_missing_oversized_and_non_shrinking_summaries() -> HarnessResult<()>
     let step0 = format!(r#"return "{large}""#);
     let invalid = r#"out = []
 try:
-    await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True}])
+    await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True}])
 except Exception as err:
     out.append(str(err))
 try:
-    await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True, "summary": "__OVERSIZED__"}])
+    await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True, "summary": "__OVERSIZED__"}])
 except Exception as err:
     out.append(str(err))
 try:
-    await tools.context.compact(ranges=[{"from": "b1", "to": "b1", "remove_block": True, "summary": "__SAME__"}])
+    await tools.context.compact(ranges=[{"from": "block 1", "to": "block 1", "remove_block": True, "summary": "__SAME__"}])
 except Exception as err:
     out.append(str(err))
 return out"#
@@ -3116,7 +3119,7 @@ return res["content"]"#,
             "resp_b5_2",
             "call_run_2",
             "fc_b5_2",
-            r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "drop_tool_results": True}])
+            r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "drop_tool_results": True}])
 return res"#,
             1_000,
         )),
@@ -3127,7 +3130,7 @@ return res"#,
             "resp_b5_3",
             "call_run_3",
             "fc_b5_3",
-            r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True, "drop_tool_results": True, "summary": "B5-S"}])
+            r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True, "drop_tool_results": True, "summary": "B5-S"}])
 return res"#,
             1_000,
         )),
@@ -3254,7 +3257,7 @@ return res"#,
         "summary present after combined call"
     );
     assert!(
-        final_request.contains("[summary b0–b0]"),
+        final_request.contains("[summary block 0]"),
         "summary tag present after combined call"
     );
     assert!(
@@ -3308,7 +3311,7 @@ return res["content"]"#,
             "resp_b6_2",
             "call_run_2",
             "fc_b6_2",
-            r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "drop_tool_results": True}], drop_images_before="b0")
+            r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "drop_tool_results": True}], drop_images_before="block 0")
 return res"#,
             1_000,
         )),
@@ -3321,7 +3324,7 @@ return res"#,
             "fc_b6_3",
             r#"out = []
 try:
-    await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "drop_tool_results": True}, {"from": "b1", "to": "b1", "drop_tool_results": True}], drop_images_before="b0")
+    await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "drop_tool_results": True}, {"from": "block 1", "to": "block 1", "drop_tool_results": True}], drop_images_before="block 0")
 except Exception as err:
     out.append(str(err))
 try:
@@ -3741,7 +3744,7 @@ async fn b7_crash_mid_compaction_recovers_failed_and_ignores_partial_summary() -
             "failed compaction summary is ignored in projection"
         );
         assert!(
-            !body_text.contains("[summary b0–"),
+            !body_text.contains("[summary block 0"),
             "failed summary tag is not rendered"
         );
         assert!(
@@ -3815,7 +3818,7 @@ async fn helper_crash_during_compaction_child() -> HarnessResult<()> {
             1_000,
         )),
     );
-    let compact_program = r#"res = await tools.context.compact(ranges=[{"from": "b0", "to": "b0", "remove_block": True, "summary": "partial crash summary"}])
+    let compact_program = r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "remove_block": True, "summary": "partial crash summary"}])
 return res"#;
     environment.server().push(
         "/v1/responses",

@@ -787,8 +787,8 @@ async fn chat_native_role_and_tool_result_ordering_round_trip() {
                 },
             ],
         },
-        tool_result("call_fs", "fs result\n[block b1]", &[]),
-        tool_result("call_shell", "shell result\n[block b1]", &["due reminder"]),
+        tool_result("call_fs", "fs result\n[block 1]", &[]),
+        tool_result("call_shell", "shell result\n[block 1]", &["due reminder"]),
         HistoryItem::RuntimeNotice {
             text: "after tools".to_owned(),
         },
@@ -890,7 +890,7 @@ async fn chat_native_role_and_tool_result_ordering_round_trip() {
     );
     assert_eq!(
         messages[3]["content"],
-        json!("fs result\n[block b1]"),
+        json!("fs result\n[block 1]"),
         "first tool result content unchanged"
     );
     assert_eq!(messages[4]["role"], json!("tool"), "second tool result");
@@ -902,7 +902,7 @@ async fn chat_native_role_and_tool_result_ordering_round_trip() {
     assert_eq!(
         messages[4]["content"],
         json!(
-            "shell result\n[block b1]\n<harutal-runtime>\ndue reminder\n</harutal-runtime>\n<harutal-runtime>\nafter tools\n</harutal-runtime>"
+            "shell result\n[block 1]\n<harutal-runtime>\ndue reminder\n</harutal-runtime>\n<harutal-runtime>\nafter tools\n</harutal-runtime>"
         ),
         "runtime suffixes follow the tool footer"
     );
@@ -972,7 +972,7 @@ async fn responses_native_role_and_tool_result_ordering_round_trip() {
         },
         tool_result(
             "call_offline",
-            "{\"result\": 42}\n[block b0]",
+            "{\"result\": 42}\n[block 0]",
             &["due reminder"],
         ),
         HistoryItem::RuntimeNotice {
@@ -1094,7 +1094,7 @@ async fn responses_native_role_and_tool_result_ordering_round_trip() {
     assert_eq!(
         input[4]["output"],
         json!(
-            "{\"result\": 42}\n[block b0]\n<harutal-runtime>\ndue reminder\n</harutal-runtime>\n<harutal-runtime>\nafter tools\n</harutal-runtime>"
+            "{\"result\": 42}\n[block 0]\n<harutal-runtime>\ndue reminder\n</harutal-runtime>\n<harutal-runtime>\nafter tools\n</harutal-runtime>"
         ),
         "runtime suffixes follow the tool footer"
     );
@@ -1144,8 +1144,8 @@ async fn responses_multi_call_tool_result_ordering_round_trip() {
                 },
             ],
         },
-        tool_result("call_one", "one\n[block b0]", &[]),
-        tool_result("call_two", "two\n[block b0]", &[]),
+        tool_result("call_one", "one\n[block 0]", &[]),
+        tool_result("call_two", "two\n[block 0]", &[]),
         user_text("summarize"),
     ];
     let request = request_for(

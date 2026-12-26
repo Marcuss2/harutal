@@ -362,7 +362,7 @@ async fn live_reasoning_or_opaque_replay_across_two_steps() {
         },
         HistoryItem::ToolResult {
             call_id: tool_call_id,
-            content: "42\n[block b0]".to_owned(),
+            content: "42\n[block 0]".to_owned(),
             suffix_notices: Vec::new(),
         },
         user_text("State the numeric result in one short sentence."),
