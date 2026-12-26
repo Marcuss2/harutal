@@ -362,7 +362,7 @@ pub struct GenerateRequest {
     /// Requested output token limit (clamped to the model maximum).
     pub output_limit: NonZeroU64,
     /// Stable per-conversation prompt-cache routing key, sent only when the provider opts in
-    /// (`providers.<name>.prompt_cache_key = true`; ADR 0032).
+    /// (`providers.<name>.prompt_cache_key = true`; ADR 0033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<PromptCacheKey>,
 }

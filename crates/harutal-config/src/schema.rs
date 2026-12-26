@@ -659,7 +659,7 @@ pub struct ProviderConfig {
     /// Transient-failure retry count (0..=10, default 3).
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
-    /// Send a stable `prompt_cache_key` (the session id) on every request (ADR 0032).
+    /// Send a stable `prompt_cache_key` (the session id) on every request (ADR 0033).
     ///
     /// Off by default: the field is sent only to providers that document support for it.
     #[serde(default)]

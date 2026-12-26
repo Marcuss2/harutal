@@ -65,7 +65,7 @@ pub struct CompleteCompactionConfig {
     pub prompt: Arc<Mutex<PromptManager>>,
     /// Stop cancellation token for summarization waits.
     pub cancel: CancelToken,
-    /// Stable per-conversation prompt-cache routing key, when the provider opts in (ADR 0032).
+    /// Stable per-conversation prompt-cache routing key, when the provider opts in (ADR 0033).
     pub prompt_cache_key: Option<PromptCacheKey>,
 }
 

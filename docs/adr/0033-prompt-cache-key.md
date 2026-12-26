@@ -1,4 +1,4 @@
-# ADR-0032: Per-provider `prompt_cache_key` opt-in for cache-aware requests
+# ADR-0033: Per-provider `prompt_cache_key` opt-in for cache-aware requests
 
 - **Status:** Accepted
 - **Date:** 2026-12-26

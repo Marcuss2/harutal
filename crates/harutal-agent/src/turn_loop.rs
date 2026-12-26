@@ -221,7 +221,7 @@ fn next_chain_id() -> ChainId {
 /// Returns the prompt-cache routing key for one provider, when the provider opts in.
 ///
 /// The key is the session id, so every request in one conversation shares it while separate
-/// sessions never collide (ADR 0032).
+/// sessions never collide (ADR 0033).
 pub(crate) fn provider_prompt_cache_key(
     provider: &ProviderConfig,
     session_id: SessionId,

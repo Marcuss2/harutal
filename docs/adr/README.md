@@ -2,7 +2,7 @@
 
 One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR-NNNN`. A changed decision gets a new ADR; old records normally stay for history, except a record intentionally removed to satisfy a product constraint (noted below).
 
-**[ADR 0017](0017-v1-bootstrap-scope.md) controls v1 scope, amended by [ADR 0018](0018-v1-image-input.md), [ADR 0020](0020-code-mode-runtime-refinements.md), [ADR 0021](0021-credential-fallback.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](0026-stateful-responses.md), [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md), [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md), [ADR 0031](0031-autodetect-responses-state.md), and [ADR 0032](0032-prompt-cache-key.md).** Other records describe the full target architecture; the **V1 role** column shows whether a record is implemented in v1, only partly, or deferred. Post-v1 designs remain valid but must not leak into v1 milestones.
+**[ADR 0017](0017-v1-bootstrap-scope.md) controls v1 scope, amended by [ADR 0018](0018-v1-image-input.md), [ADR 0020](0020-code-mode-runtime-refinements.md), [ADR 0021](0021-credential-fallback.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](0026-stateful-responses.md), [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md), [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md), [ADR 0031](0031-autodetect-responses-state.md), and [ADR 0033](0033-prompt-cache-key.md).** Other records describe the full target architecture; the **V1 role** column shows whether a record is implemented in v1, only partly, or deferred. Post-v1 designs remain valid but must not leak into v1 milestones.
 
 | ADR | Title | Status | V1 role |
 |---|---|---|---|
@@ -36,8 +36,8 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0029](0029-monty-tool-error-projection.md) | Monty builtin-exception tool error projection | Accepted | Core |
 | [0030](0030-monty-taskgroup-v1-scope.md) | Monty TaskGroup deferred from v1 concurrency surface | Accepted | Core subset (gather/create_task) |
 | [0031](0031-autodetect-responses-state.md) | Autodetect Responses state with a per-provider detection cache | Accepted | Core (default `response_state`) |
-| [0032](0032-prompt-cache-key.md) | Per-provider `prompt_cache_key` opt-in for cache-aware requests | Accepted | Core (provider setting) |
 | [0032](0032-warning-storm-watchdog.md) | Aggregate provider-item drop diagnostics and stop warning storms | Accepted | Core diagnostics + GUI timeline |
+| [0033](0033-prompt-cache-key.md) | Per-provider `prompt_cache_key` opt-in for cache-aware requests | Accepted | Core (provider setting) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

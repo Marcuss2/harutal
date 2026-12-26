@@ -695,7 +695,7 @@ pub enum SessionEvent {
         /// The configured reasoning effort level when one applies.
         reasoning: Option<ReasoningLevel>,
         /// The prompt-cache routing key sent with this request, when the provider opts in
-        /// (ADR 0032).
+        /// (ADR 0033).
         prompt_cache_key: Option<PromptCacheKey>,
     },
     /// The provider/model used for a request differed from the previous request in this
