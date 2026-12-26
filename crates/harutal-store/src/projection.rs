@@ -1019,6 +1019,13 @@ fn project(
         }
     }
 
+    let turn_starts: Vec<(Seq, TurnId)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::TurnStart { turn_id } => Some((env.seq, *turn_id)),
+            _ => None,
+        })
+        .collect();
     let mut live_blocks: Vec<LiveBlockInfo> = Vec::new();
     for record in blocks.values() {
         let Some(aux) = block_aux.get(&record.block_id) else {
@@ -1031,6 +1038,11 @@ fn project(
             block_id: record.block_id,
             first_seq: record.first_seq,
             last_seq: record.last_seq,
+            turn_id: turn_starts
+                .iter()
+                .rev()
+                .find(|(seq, _)| *seq <= record.first_seq)
+                .map(|(_, turn_id)| *turn_id),
             chars: block_chars.get(&record.block_id).copied().unwrap_or(0),
             tool_results: block_tool_results
                 .get(&record.block_id)
@@ -1906,6 +1918,8 @@ pub struct UiContextMeter {
     pub last_input_tokens: Option<u64>,
     /// Exact provider-reported cached input tokens of that same usage.
     pub last_cached_input_tokens: Option<u64>,
+    /// The protected current user message sequence number, when one is protected.
+    pub protected_user_seq: Option<Seq>,
     /// Aggregate live compactable blocks.
     pub compactable: CompactableAggregate,
     /// Aggregate live summaries.
@@ -2374,6 +2388,7 @@ fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
     let context = UiContextMeter {
         last_input_tokens: history.last_input_tokens,
         last_cached_input_tokens: history.last_cached_input_tokens,
+        protected_user_seq: history.protected_user_seq,
         compactable: history.compactable_aggregate(),
         summaries: history.summary_aggregate(),
         images: history.images,

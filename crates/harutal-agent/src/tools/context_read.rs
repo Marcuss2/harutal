@@ -112,6 +112,7 @@ impl ContextTools {
         let mut stats = ContextStats {
             last_input_tokens: history.last_input_tokens,
             last_cached_input_tokens: history.last_cached_input_tokens,
+            protected_user_seq: history.protected_user_seq,
             context_window: self.budget.context_window,
             output_limit_tokens: self.budget.output_limit_tokens,
             effective_input_tokens,
@@ -136,6 +137,7 @@ impl ContextTools {
                     tool_results = tool_results.saturating_add(block.tool_results);
                     rows.push(BlockStatsRow {
                         id: block.block_id,
+                        turn_id: block.turn_id,
                         chars: block.chars,
                         measured_tokens: block.measured_tokens,
                         tool_results: block.tool_results,
@@ -428,6 +430,12 @@ fn context_stats_type() -> ValueType {
                 "Exact provider-reported cached input tokens of that usage, or `None`.",
             ),
             field(
+                "protected_user_seq",
+                ValueType::Str,
+                false,
+                "The protected current user message sequence number, when one is protected.",
+            ),
+            field(
                 "context_window",
                 ValueType::Int,
                 true,
@@ -582,6 +590,12 @@ fn context_stats_type() -> ValueType {
                                 "BlockStatsRow",
                                 vec![
                                     field("id", ValueType::Str, true, "Stable 0-based block id."),
+                                    field(
+                                        "turn_id",
+                                        ValueType::Str,
+                                        false,
+                                        "The turn the block was produced in, when known.",
+                                    ),
                                     field(
                                         "chars",
                                         ValueType::Int,
@@ -1134,6 +1148,41 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.last_input_tokens, None);
         assert_eq!(cleared.last_cached_input_tokens, None);
+    }
+
+    #[test]
+    fn stats_reports_block_turn_ids_and_the_protected_user_seq() {
+        let root = tempfile::tempdir().unwrap();
+        let session_id = session(13);
+        write_session(
+            root.path(),
+            session_id,
+            vec![
+                SessionEvent::TurnStart { turn_id: turn_id() },
+                SessionEvent::UserMessage {
+                    turn_id: turn_id(),
+                    content: vec![UserContentPart::Text {
+                        text: "do work".to_owned(),
+                    }],
+                },
+                assistant("answer"),
+                block_completed(0, 2, 2, 0, "answer"),
+            ],
+        );
+        let context = tools(&root, SecretRedactor::empty());
+        let stats = context
+            .stats(
+                &tool_context(session_id),
+                &ContextStatsArgs {
+                    range: Some(BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap()),
+                    ..ContextStatsArgs::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stats.protected_user_seq, Some(Seq(1)));
+        let range = stats.range.unwrap();
+        assert_eq!(range.blocks.len(), 1);
+        assert_eq!(range.blocks[0].turn_id, Some(turn_id()));
     }
 
     #[test]

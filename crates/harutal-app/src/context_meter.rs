@@ -437,6 +437,7 @@ mod tests {
         ContextStats {
             last_input_tokens: last,
             last_cached_input_tokens: None,
+            protected_user_seq: None,
             context_window: window,
             output_limit_tokens: output,
             effective_input_tokens: policy.effective_input_budget(window, output),

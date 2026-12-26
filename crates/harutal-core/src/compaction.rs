@@ -10,7 +10,7 @@ use nutype::nutype;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::CoreError;
-use crate::ids::{BlockId, BlockRange, Seq, ToolName};
+use crate::ids::{BlockId, BlockRange, Seq, ToolName, TurnId};
 
 /// Baseline context window for unknown models: 1,000,000 tokens (ADR 0024).
 pub const CONTEXT_WINDOW_BASELINE: u64 = 1_000_000;
@@ -406,6 +406,9 @@ pub struct ImageAggregate {
 pub struct BlockStatsRow {
     /// Stable 0-based block id.
     pub id: BlockId,
+    /// The turn the block was produced in, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
     /// Exact current projected character count.
     pub chars: u64,
     /// Lazy exact measured tokens from consecutive uncompacted provider usage deltas.
@@ -507,6 +510,9 @@ fn deserialize_compactable<'de, D: Deserializer<'de>>(
 pub struct ContextStats {
     /// Exact provider-reported input tokens, or `None` after compaction until fresh usage.
     pub last_input_tokens: Option<u64>,
+    /// The protected current user message sequence number, when one is protected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_user_seq: Option<Seq>,
     /// Exact provider-reported cached input tokens of that same usage, cleared the same way.
     pub last_cached_input_tokens: Option<u64>,
     /// Model context window `W`.
@@ -550,6 +556,9 @@ pub struct LiveBlockInfo {
     pub first_seq: Seq,
     /// Last event sequence belonging to the block.
     pub last_seq: Seq,
+    /// The turn the block was produced in, when a `turn/start` precedes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
     /// Exact current projected character count.
     pub chars: u64,
     /// Number of currently un-dropped outer tool results in the block.
@@ -837,6 +846,7 @@ mod tests {
         let stats = ContextStats {
             last_input_tokens: Some(412_800),
             last_cached_input_tokens: Some(400_000),
+            protected_user_seq: Some(Seq(5)),
             context_window: w,
             output_limit_tokens: o,
             effective_input_tokens: policy.effective_input_budget(w, o),
@@ -892,6 +902,7 @@ mod tests {
         let stats = ContextStats {
             last_input_tokens: None,
             last_cached_input_tokens: None,
+            protected_user_seq: None,
             context_window: nonzero(1_000_000),
             output_limit_tokens: nonzero(128_000),
             effective_input_tokens: 869_952,
@@ -926,6 +937,7 @@ mod tests {
     #[test]
     fn compactable_unit_reports_its_block_range() {
         let block = CompactableUnit::LiveBlock(LiveBlockInfo {
+            turn_id: None,
             block_id: BlockId(4),
             first_seq: Seq(10),
             last_seq: Seq(12),

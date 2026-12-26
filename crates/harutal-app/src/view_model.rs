@@ -763,6 +763,7 @@ impl SessionViewModel {
         ContextStats {
             last_input_tokens: self.projection.context.last_input_tokens,
             last_cached_input_tokens: self.projection.context.last_cached_input_tokens,
+            protected_user_seq: self.projection.context.protected_user_seq,
             context_window: budget.context_window,
             output_limit_tokens: budget.output_limit_tokens,
             effective_input_tokens: policy

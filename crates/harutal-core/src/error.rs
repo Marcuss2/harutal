@@ -118,7 +118,9 @@ pub enum CompactionError {
         conflict: BlockRange,
     },
     /// The range crosses protected content such as the current user message or system prompt.
-    #[error("compaction range crosses protected content at seq {protected_seq}")]
+    #[error(
+        "compaction range crosses protected content at seq {protected_seq} (the current user message); compact the blocks before it and after it as separate ranges"
+    )]
     ProtectedBoundary {
         /// The sequence of the protected content that would be crossed.
         protected_seq: Seq,

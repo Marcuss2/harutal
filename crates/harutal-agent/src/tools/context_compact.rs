@@ -91,6 +91,7 @@ impl ContextCompactHandler {
         ContextStats {
             last_input_tokens: history.last_input_tokens,
             last_cached_input_tokens: history.last_cached_input_tokens,
+            protected_user_seq: history.protected_user_seq,
             context_window: self.budget.context_window,
             output_limit_tokens: self.budget.output_limit_tokens,
             effective_input_tokens,
