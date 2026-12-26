@@ -307,7 +307,7 @@ fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<RowBlock> {
 }
 
 /// Paints the small hover badge naming the block a row belongs to.
-fn paint_row_block_badge(ui: &Ui, row_rect: Rect, block: RowBlock) {
+fn paint_row_block_badge(ui: &Ui, row_rect: Rect, block: RowBlock) -> Rect {
     let label = block.label();
     let font = egui::FontId::monospace(11.0);
     let text_color = ui.visuals().weak_text_color();
@@ -329,6 +329,21 @@ fn paint_row_block_badge(ui: &Ui, row_rect: Rect, block: RowBlock) {
         egui::StrokeKind::Inside,
     );
     painter.galley(badge.min + padding, galley, text_color);
+    badge
+}
+
+impl RowBlock {
+    /// Returns the hover hint explaining what clicking the badge copies.
+    fn copy_hint(self) -> String {
+        match self {
+            Self::Block(block_id) => {
+                format!("Click to copy {block_id} · context.recall(block_id=\"{block_id}\")")
+            }
+            Self::PreB0 => {
+                "pre-b0 header (content before block b0) — not part of a block".to_owned()
+            }
+        }
+    }
 }
 
 /// Added/removed line counts for one file edited by the tools in a program step.
@@ -722,7 +737,16 @@ fn render_session_timeline(
                         egui::pos2(ui.max_rect().right(), after),
                     );
                     if ui.rect_contains_pointer(row_rect) {
-                        paint_row_block_badge(ui, row_rect, block);
+                        let badge = paint_row_block_badge(ui, row_rect, block);
+                        let response = ui.interact(
+                            badge,
+                            ui.scope_id().with(("row-block-badge", index)),
+                            egui::Sense::click(),
+                        );
+                        if response.clicked() {
+                            ui.ctx().copy_text(block.label());
+                        }
+                        response.on_hover_text(block.copy_hint());
                     }
                 }
                 // `ui.cursor()` is in screen coordinates, shifted by the scroll offset;
@@ -4339,6 +4363,70 @@ mod tests {
                 Some("b1".to_owned()),
             ],
             "leading messages are the pre-b0 header, assistant messages carry their own block"
+        );
+    }
+
+    fn find_text_pos(shape: &egui::epaint::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(shape) if shape.galley.text() == text => {
+                Some(shape.pos + egui::vec2(4.0, 4.0))
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|s| find_text_pos(s, text)),
+            _ => None,
+        }
+    }
+
+    fn badge_text_position(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Option<egui::Pos2> {
+        shapes
+            .iter()
+            .find_map(|clipped| find_text_pos(&clipped.shape, text))
+    }
+
+    #[test]
+    fn clicking_the_hover_block_badge_copies_the_block_id() {
+        let events = two_block_events();
+        let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        let app = app_with(session);
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(vec2(900.0, 800.0))
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                let _ = show_timeline(ui, &app, None, &events);
+            });
+        harness.run();
+        harness.get_by_label_contains("second answer").hover();
+        for _ in 0..4 {
+            harness.step();
+        }
+        let badge = badge_text_position(&harness.output().shapes, "b1").expect("b1 badge");
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(badge));
+        harness.step();
+        for pressed in [true, false] {
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: badge,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+            harness.step();
+        }
+        assert!(
+            harness
+                .output()
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| {
+                    matches!(command, egui::OutputCommand::CopyText(text) if text == "b1")
+                }),
+            "clicking the badge copies the block id"
         );
     }
 
