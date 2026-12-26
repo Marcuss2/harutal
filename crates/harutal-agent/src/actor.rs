@@ -49,8 +49,8 @@ use crate::tools::pipeline::{
     ToolPipelineConfig,
 };
 use crate::turn_loop::{
-    SessionRuntime, TurnContext, UiEmitter, consume_provider_item_drops, diagnostic_warning_text,
-    lock, next_turn_id, push_ui,
+    SessionRuntime, TurnContext, UiEmitter, WarningWatchdog, consume_provider_item_drops,
+    diagnostic_warning_text, lock, next_turn_id, push_ui,
 };
 
 /// Construction inputs for the Wave 1 session actor.
@@ -290,6 +290,7 @@ pub struct SessionActor {
     reset_sink: Arc<SessionResetSink>,
     reminders: Arc<Mutex<ReminderState>>,
     diagnosed_provider_drops: Arc<Mutex<BTreeSet<Seq>>>,
+    warning_watchdog: Arc<Mutex<WarningWatchdog>>,
     live_sender: Option<mpsc::UnboundedSender<UiEvent>>,
     settings_rx: Option<Arc<Mutex<mpsc::UnboundedReceiver<ConfigV1>>>>,
     deps: RuntimeDeps,
@@ -367,10 +368,12 @@ impl SessionActor {
         let pending_approval = Arc::new(Mutex::new(None));
         let approvals = Arc::new(ActorApprovals::new(Arc::clone(&pending_approval)));
         let redactor = shared_redactor(SecretRedactor::empty());
+        let warning_watchdog = Arc::new(Mutex::new(WarningWatchdog::new()));
         let sink = Arc::new(ActorSink::new(
             Arc::clone(&injected_sink),
             pending_approval,
             Arc::clone(&redactor),
+            Arc::clone(&warning_watchdog),
         ));
         reset_sink.set_redactor(Arc::clone(&redactor));
         let fs: Arc<dyn FsToolHandler> = Arc::new(FsExecutor::new(policy.clone()));
@@ -412,6 +415,17 @@ impl SessionActor {
                 sink.append_batch(&initial_events)?;
             }
         }
+        let diagnosed_provider_drops = {
+            let origin = lock(&prompt).origin().clone();
+            let projected = ProjectionEngine::derive_model_history(&prefix.events, &origin, None);
+            Arc::new(Mutex::new(
+                projected
+                    .provider_item_drops
+                    .into_iter()
+                    .map(|drop| drop.seq)
+                    .collect::<BTreeSet<_>>(),
+            ))
+        };
         Ok(Self {
             session_id,
             workspace,
@@ -426,7 +440,8 @@ impl SessionActor {
             cancel,
             reset_sink,
             reminders: Arc::new(Mutex::new(ReminderState::new())),
-            diagnosed_provider_drops: Arc::new(Mutex::new(BTreeSet::new())),
+            diagnosed_provider_drops,
+            warning_watchdog,
             live_sender: None,
             settings_rx: None,
             deps,
@@ -532,6 +547,7 @@ impl SessionActor {
                     SessionEvent::UserMessage { turn_id, content },
                 ])?;
                 let cancel = CancelToken::new();
+                lock(&self.warning_watchdog).reset(cancel.clone());
                 *lock(&self.cancel) = cancel.clone();
                 let (notice_tx, notice_rx) = mpsc::unbounded_channel();
                 self.approvals.set_notifier(Some(notice_tx));
@@ -549,6 +565,7 @@ impl SessionActor {
                     resolver: Arc::clone(&self.resolver),
                     reminders: Arc::clone(&self.reminders),
                     diagnosed_provider_drops: Arc::clone(&self.diagnosed_provider_drops),
+                    warning_watchdog: Arc::clone(&self.warning_watchdog),
                     _writer_lock: self.lock.as_ref().map(Arc::clone).ok_or_else(|| {
                         AgentError::InvalidState(
                             "session actor writer lock is unavailable".to_owned(),
@@ -739,6 +756,7 @@ impl SessionActor {
         let policy = settings.compaction.policy()?;
         let protocol = provider.request_protocol();
         let cancel = CancelToken::new();
+        lock(&self.warning_watchdog).reset(cancel.clone());
         *lock(&self.cancel) = cancel.clone();
         let runtime_handle = tokio::runtime::Handle::try_current().map_err(|error| {
             AgentError::InvalidState(format!(
@@ -758,6 +776,7 @@ impl SessionActor {
         let log = self.log.clone();
         let reminders = Arc::clone(&self.reminders);
         let diagnosed = Arc::clone(&self.diagnosed_provider_drops);
+        let warning_watchdog = Arc::clone(&self.warning_watchdog);
         let max_output_tokens = capabilities.max_output_tokens.value;
         let blobs_ref: Arc<BlobStore> = Arc::clone(&blobs);
         let redactor = Arc::clone(&self.deps.redactor);
@@ -776,7 +795,7 @@ impl SessionActor {
                 Arc::clone(&redactor),
             );
             let result: Result<(), AgentError> = async {
-                consume_provider_item_drops(&emitter, &diagnosed, &drops)?;
+                consume_provider_item_drops(&emitter, &diagnosed, &warning_watchdog, &drops)?;
                 let blobs: Arc<dyn BlobReader> = blobs_ref;
                 let driver = CompleteCompactionDriver::new(CompleteCompactionConfig {
                     log,
@@ -796,13 +815,22 @@ impl SessionActor {
                     .await
                 {
                     Ok(_plan) => {
-                        lock(&reminders).reset();
-                        push_ui(
-                            &task_events,
-                            UiEvent::CompactionProgress {
-                                status: CompactionStatus::Ok,
-                            },
-                        );
+                        if lock(&warning_watchdog).is_tripped() {
+                            push_ui(
+                                &task_events,
+                                UiEvent::CompactionProgress {
+                                    status: CompactionStatus::Cancelled,
+                                },
+                            );
+                        } else {
+                            lock(&reminders).reset();
+                            push_ui(
+                                &task_events,
+                                UiEvent::CompactionProgress {
+                                    status: CompactionStatus::Ok,
+                                },
+                            );
+                        }
                         Ok(())
                     }
                     Err(AgentError::Tool(ToolError::Cancelled)) => {
@@ -882,7 +910,26 @@ impl SessionActor {
             .cloned()
             .map(|warning| SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning)))
             .collect();
+        let was_tripped = lock(&self.warning_watchdog).is_tripped();
         self.sink.append_batch(&events)?;
+        {
+            let watchdog = lock(&self.warning_watchdog);
+            if watchdog.is_tripped() {
+                if was_tripped {
+                    return Ok(Vec::new());
+                }
+                let summary = watchdog.summary_message().map(str::to_owned);
+                drop(watchdog);
+                return Ok(summary
+                    .map(|message| {
+                        vec![redact_ui_event(
+                            &new_runtime_redactor,
+                            UiEvent::Warning(message),
+                        )]
+                    })
+                    .unwrap_or_default());
+            }
+        }
         Ok(diagnostics
             .iter()
             .map(|warning| {
@@ -945,6 +992,7 @@ impl SessionActor {
             active.task.abort();
             drain_live(&active.events, out, self.live_sender.as_ref());
         }
+        lock(&self.warning_watchdog).reset(CancelToken::new());
         self.approvals.set_notifier(None);
         self.sink.set_ui(None);
         self.reset_sink.set_ui(None);
@@ -1192,6 +1240,7 @@ struct ActorSink {
     pending_approval: Arc<Mutex<Option<ApprovalId>>>,
     ui: Mutex<Option<Arc<Mutex<Vec<UiEvent>>>>>,
     redactor: SharedRedactor,
+    watchdog: Arc<Mutex<WarningWatchdog>>,
 }
 
 impl ActorSink {
@@ -1199,12 +1248,14 @@ impl ActorSink {
         inner: Arc<dyn EventSink>,
         pending_approval: Arc<Mutex<Option<ApprovalId>>>,
         redactor: SharedRedactor,
+        watchdog: Arc<Mutex<WarningWatchdog>>,
     ) -> Self {
         Self {
             inner,
             pending_approval,
             ui: Mutex::new(None),
             redactor,
+            watchdog,
         }
     }
 
@@ -1216,6 +1267,10 @@ impl ActorSink {
 impl EventSink for ActorSink {
     fn append_batch(&self, events: &[SessionEvent]) -> Result<Vec<Seq>, ToolError> {
         let events = redact_events(&self.redactor, events);
+        let events = lock(&self.watchdog).filter_batch(events);
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
         let seqs = self.inner.append_batch(&events)?;
         {
             let mut pending = lock(&self.pending_approval);

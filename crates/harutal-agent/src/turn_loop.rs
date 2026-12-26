@@ -74,6 +74,7 @@ pub(crate) struct TurnContext {
     pub(crate) resolver: Arc<dyn ProviderResolver>,
     pub(crate) reminders: Arc<Mutex<ReminderState>>,
     pub(crate) diagnosed_provider_drops: Arc<Mutex<BTreeSet<Seq>>>,
+    pub(crate) warning_watchdog: Arc<Mutex<WarningWatchdog>>,
     pub(crate) _writer_lock: Arc<SessionLock>,
     pub(crate) cancel: CancelToken,
 }
@@ -447,31 +448,164 @@ pub(crate) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
     }
 }
 
-/// Appends `diagnostic/warning { ProviderItemsDropped }` once per assistant event sequence.
+/// Maximum durable diagnostic warnings accepted within one turn before the watchdog stops it.
+pub(crate) const WARNING_STORM_LIMIT: usize = 8;
+
+/// Counts durable diagnostic warnings in the current turn and suppresses a warning storm.
+///
+/// When a batch would push the turn past [`WARNING_STORM_LIMIT`], the batch's warning events are
+/// replaced by one `runtime_notice` warning explaining the storm and the active turn's cancel
+/// token is tripped. Later warning events in the same turn are dropped so the append-only log
+/// stays readable.
+pub(crate) struct WarningWatchdog {
+    turn_warnings: usize,
+    tripped: bool,
+    summary: Option<String>,
+    cancel: CancelToken,
+}
+
+impl WarningWatchdog {
+    pub(crate) fn new() -> Self {
+        Self {
+            turn_warnings: 0,
+            tripped: false,
+            summary: None,
+            cancel: CancelToken::new(),
+        }
+    }
+
+    /// Starts a fresh warning budget for one turn or full compaction.
+    pub(crate) fn reset(&mut self, cancel: CancelToken) {
+        self.turn_warnings = 0;
+        self.tripped = false;
+        self.summary = None;
+        self.cancel = cancel;
+    }
+
+    pub(crate) fn is_tripped(&self) -> bool {
+        self.tripped
+    }
+
+    /// Returns the one-line summary appended when the watchdog tripped in this turn.
+    pub(crate) fn summary_message(&self) -> Option<&str> {
+        self.summary.as_deref()
+    }
+
+    /// Filters durable warning events out of one batch when the turn's warning budget is exceeded.
+    pub(crate) fn filter_batch(&mut self, events: Vec<SessionEvent>) -> Vec<SessionEvent> {
+        let warning_count = events
+            .iter()
+            .filter(|event| is_diagnostic_warning(event))
+            .count();
+        if warning_count == 0 {
+            return events;
+        }
+        if self.tripped {
+            return events
+                .into_iter()
+                .filter(|event| !is_diagnostic_warning(event))
+                .collect();
+        }
+        if self.turn_warnings.saturating_add(warning_count) <= WARNING_STORM_LIMIT {
+            self.turn_warnings = self.turn_warnings.saturating_add(warning_count);
+            return events;
+        }
+        self.tripped = true;
+        self.cancel.cancel();
+        let total = self.turn_warnings.saturating_add(warning_count);
+        let first_warning = events
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning)) => {
+                    Some(diagnostic_warning_text(warning))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "unknown warning".to_owned());
+        let summary = format!(
+            "Warning storm: {total} warnings were produced in one turn (limit {WARNING_STORM_LIMIT}); the active operation was stopped and further warnings were suppressed to protect the session log. First warning: {first_warning}"
+        );
+        self.summary = Some(summary.clone());
+        let mut filtered =
+            Vec::with_capacity(events.len().saturating_sub(warning_count).saturating_add(1));
+        let mut summary_inserted = false;
+        for event in events {
+            if is_diagnostic_warning(&event) {
+                if !summary_inserted {
+                    filtered.push(SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                        DiagnosticWarning::RuntimeNotice {
+                            message: summary.clone(),
+                        },
+                    )));
+                    summary_inserted = true;
+                }
+            } else {
+                filtered.push(event);
+            }
+        }
+        self.turn_warnings = total;
+        filtered
+    }
+}
+
+fn is_diagnostic_warning(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::Diagnostic(SessionDiagnostic::Warning(_))
+    )
+}
+
+/// Returns whether the warning-storm watchdog has stopped the current turn.
+fn warning_watchdog_tripped(ctx: &TurnContext) -> bool {
+    lock(&ctx.warning_watchdog).is_tripped()
+}
+
+/// Chooses the turn-end reason for a cancelled operation: a warning-storm stop is an error,
+/// while a user Stop remains a cancellation.
+fn cancel_end_reason(ctx: &TurnContext) -> TurnEndReason {
+    if warning_watchdog_tripped(ctx) {
+        TurnEndReason::Error
+    } else {
+        TurnEndReason::Cancelled
+    }
+}
+
+/// Appends aggregated `diagnostic/warning { ProviderItemsDropped }` records for newly dropped
+/// opaque provider items, one warning per drop reason.
 pub(crate) fn consume_provider_item_drops(
     emitter: &UiEmitter,
     diagnosed: &Arc<Mutex<BTreeSet<Seq>>>,
+    watchdog: &Arc<Mutex<WarningWatchdog>>,
     drops: &[ProviderItemDrop],
 ) -> Result<(), AgentError> {
-    let mut events = Vec::new();
+    let mut totals: BTreeMap<String, usize> = BTreeMap::new();
     {
         let mut seen = lock(diagnosed);
         for drop in drops {
             if !seen.insert(drop.seq) {
                 continue;
             }
-            let warning = DiagnosticWarning::ProviderItemsDropped {
-                count: drop.count,
-                reason: drop.reason.clone(),
-            };
-            emitter.emit(UiEvent::Warning(diagnostic_warning_text(&warning)));
-            events.push(SessionEvent::Diagnostic(SessionDiagnostic::Warning(
-                warning,
-            )));
+            let entry = totals.entry(drop.reason.clone()).or_default();
+            *entry = entry.saturating_add(drop.count);
         }
     }
-    if !events.is_empty() {
-        emitter.append(&events)?;
+    if totals.is_empty() {
+        return Ok(());
+    }
+    let warnings: Vec<DiagnosticWarning> = totals
+        .into_iter()
+        .map(|(reason, count)| DiagnosticWarning::ProviderItemsDropped { count, reason })
+        .collect();
+    let events: Vec<SessionEvent> = warnings
+        .iter()
+        .cloned()
+        .map(|warning| SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning)))
+        .collect();
+    emitter.append(&events)?;
+    if !lock(watchdog).is_tripped() {
+        for warning in &warnings {
+            emitter.emit(UiEvent::Warning(diagnostic_warning_text(warning)));
+        }
     }
     Ok(())
 }
@@ -488,9 +622,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
     let mut pending_tail: Option<HistoryItem> = None;
     loop {
         if ctx.cancel.is_cancelled() {
+            let reason = cancel_end_reason(&ctx);
             emitter.append(&[SessionEvent::TurnEnd {
                 turn_id: ctx.turn_id,
-                reason: TurnEndReason::Cancelled,
+                reason,
             }])?;
             return Ok(());
         }
@@ -522,6 +657,13 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 .map(|warning| SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning)))
                 .collect();
             emitter.append(&events)?;
+            if warning_watchdog_tripped(&ctx) {
+                emitter.append(&[SessionEvent::TurnEnd {
+                    turn_id: ctx.turn_id,
+                    reason: TurnEndReason::Error,
+                }])?;
+                return Ok(());
+            }
             for warning in &pending_warnings {
                 emitter.emit(UiEvent::Warning(diagnostic_warning_text(warning)));
             }
@@ -596,6 +738,13 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                         })
                         .collect();
                     emitter.append(&warning_events)?;
+                    if warning_watchdog_tripped(&ctx) {
+                        emitter.append(&[SessionEvent::TurnEnd {
+                            turn_id: ctx.turn_id,
+                            reason: TurnEndReason::Error,
+                        }])?;
+                        return Ok(());
+                    }
                     for warning in &pending_warnings {
                         emitter.emit(UiEvent::Warning(diagnostic_warning_text(warning)));
                     }
@@ -625,8 +774,16 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             consume_provider_item_drops(
                 &emitter,
                 &ctx.diagnosed_provider_drops,
+                &ctx.warning_watchdog,
                 &projected.provider_item_drops,
             )?;
+            if warning_watchdog_tripped(&ctx) {
+                emitter.append(&[SessionEvent::TurnEnd {
+                    turn_id: ctx.turn_id,
+                    reason: TurnEndReason::Error,
+                }])?;
+                return Ok(());
+            }
             let events = ctx.log.read_valid_prefix()?.events;
             let stateful = is_stateful(&base_protocol);
             let (protocol, mut history) = build_request_history(
@@ -724,9 +881,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             let attempts = observer.current_attempt();
             match outcome {
                 AttemptOutcome::Cancelled => {
+                    let reason = cancel_end_reason(&ctx);
                     emitter.append(&[SessionEvent::TurnEnd {
                         turn_id: ctx.turn_id,
-                        reason: TurnEndReason::Cancelled,
+                        reason,
                     }])?;
                     return Ok(());
                 }
@@ -741,9 +899,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 }
                 AttemptOutcome::Failed(error) => {
                     if error.kind == ProviderErrorKind::Cancelled {
+                        let reason = cancel_end_reason(&ctx);
                         emitter.append(&[SessionEvent::TurnEnd {
                             turn_id: ctx.turn_id,
-                            reason: TurnEndReason::Cancelled,
+                            reason,
                         }])?;
                         return Ok(());
                     }
@@ -776,9 +935,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                                 continue;
                             }
                             Err(AgentError::Tool(ToolError::Cancelled)) => {
+                                let reason = cancel_end_reason(&ctx);
                                 emitter.append(&[SessionEvent::TurnEnd {
                                     turn_id: ctx.turn_id,
-                                    reason: TurnEndReason::Cancelled,
+                                    reason,
                                 }])?;
                                 return Ok(());
                             }
@@ -942,9 +1102,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             )?;
             if ctx.cancel.is_cancelled() {
                 settle_cancelled_step(&ctx, step_start_seq)?;
+                let reason = cancel_end_reason(&ctx);
                 emitter.append(&[SessionEvent::TurnEnd {
                     turn_id: ctx.turn_id,
-                    reason: TurnEndReason::Cancelled,
+                    reason,
                 }])?;
                 return Ok(());
             }
@@ -956,6 +1117,13 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 step_start_seq,
                 true,
             )?;
+            if warning_watchdog_tripped(&ctx) {
+                emitter.append(&[SessionEvent::TurnEnd {
+                    turn_id: ctx.turn_id,
+                    reason: TurnEndReason::Error,
+                }])?;
+                return Ok(());
+            }
             emitter.append(&[SessionEvent::TurnEnd {
                 turn_id: ctx.turn_id,
                 reason: TurnEndReason::Complete,
@@ -1035,9 +1203,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
         )?;
         if ctx.cancel.is_cancelled() {
             settle_cancelled_step(&ctx, step_start_seq)?;
+            let reason = cancel_end_reason(&ctx);
             emitter.append(&[SessionEvent::TurnEnd {
                 turn_id: ctx.turn_id,
-                reason: TurnEndReason::Cancelled,
+                reason,
             }])?;
             return Ok(());
         }
@@ -1049,6 +1218,13 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             step_start_seq,
             false,
         )?;
+        if warning_watchdog_tripped(&ctx) {
+            emitter.append(&[SessionEvent::TurnEnd {
+                turn_id: ctx.turn_id,
+                reason: TurnEndReason::Error,
+            }])?;
+            return Ok(());
+        }
         pending_tail = decision.tail;
         if let Some(trigger) = decision.complete {
             match run_complete_driver(
@@ -1063,9 +1239,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             {
                 Ok(()) => lock(&ctx.reminders).reset(),
                 Err(AgentError::Tool(ToolError::Cancelled)) => {
+                    let reason = cancel_end_reason(&ctx);
                     emitter.append(&[SessionEvent::TurnEnd {
                         turn_id: ctx.turn_id,
-                        reason: TurnEndReason::Cancelled,
+                        reason,
                     }])?;
                     return Ok(());
                 }
@@ -1079,9 +1256,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 }
             }
         } else if ctx.cancel.is_cancelled() {
+            let reason = cancel_end_reason(&ctx);
             emitter.append(&[SessionEvent::TurnEnd {
                 turn_id: ctx.turn_id,
-                reason: TurnEndReason::Cancelled,
+                reason,
             }])?;
             return Ok(());
         }
@@ -1277,6 +1455,7 @@ fn evaluate_after_step_decision(
     consume_provider_item_drops(
         emitter,
         &ctx.diagnosed_provider_drops,
+        &ctx.warning_watchdog,
         &projected.provider_item_drops,
     )?;
     let decision = {
@@ -1603,4 +1782,44 @@ fn bound_result_text(text: String) -> String {
     let mut bounded = text[..end].to_owned();
     bounded.push_str("\n[tool result truncated at 1 MiB]");
     bounded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn warning(message: &str) -> SessionEvent {
+        SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+            DiagnosticWarning::RuntimeNotice {
+                message: message.to_owned(),
+            },
+        ))
+    }
+
+    #[test]
+    fn warning_watchdog_budgets_a_turn_and_resets() {
+        let mut watchdog = WarningWatchdog::new();
+        let cancel = CancelToken::new();
+        watchdog.reset(cancel.clone());
+        for _ in 0..WARNING_STORM_LIMIT {
+            let kept = watchdog.filter_batch(vec![warning("one")]);
+            assert_eq!(kept.len(), 1);
+        }
+        assert!(!watchdog.is_tripped());
+        let kept = watchdog.filter_batch(vec![warning("one"), warning("two")]);
+        assert!(watchdog.is_tripped());
+        assert!(cancel.is_cancelled());
+        assert_eq!(kept.len(), 1);
+        assert!(matches!(
+            &kept[0],
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::RuntimeNotice { message }
+            )) if message.contains("Warning storm")
+        ));
+        assert!(watchdog.filter_batch(vec![warning("three")]).is_empty());
+        watchdog.reset(CancelToken::new());
+        assert!(!watchdog.is_tripped());
+        assert!(watchdog.summary_message().is_none());
+        assert_eq!(watchdog.filter_batch(vec![warning("four")]).len(), 1);
+    }
 }

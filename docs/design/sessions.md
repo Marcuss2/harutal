@@ -112,9 +112,13 @@ A top-level `run_code` call is a `tool/call` (`ToolCallPayload::RunCode`) whose 
 | Type | Data |
 |---|---|
 | `diagnostic/error` (`error`) | `DiagnosticError` — typed domain error record (`Image(ImageError)` \| `Provider(ProviderError)` \| `Store` \| `Config` \| `Runtime`) |
-| `diagnostic/warning` (`warning`) | `DiagnosticWarning` — typed warning record (sub-1M context window, `O >= W - B`, `AGENTS.md` truncation/invalid UTF-8, dropped `ProviderItem`s, credential fallback/cleanup) |
+| `diagnostic/warning` (`warning`) | `DiagnosticWarning` — typed warning record (sub-1M context window, `O >= W - B`, `AGENTS.md` truncation/invalid UTF-8, dropped `ProviderItem`s, credential fallback/cleanup, warning-storm summary) |
 
 Diagnostics never contain resolved secret values. `error`/`warning` fields are sanitized before append.
+
+Provider-item drops are reported at most once per drop reason per projection pass: the durable `provider_items_dropped` warning's `count` is the total dropped items for that reason, not one event per assistant sequence. The actor seeds its diagnosed sequence set from the existing projection on open, so restarting the app does not re-emit historical drops (ADR 0032).
+
+A per-turn warning-storm watchdog runs before durable append: more than 8 `diagnostic/warning` events in one turn replace the offending batch's warnings with a single `runtime_notice` summary, cancel the active operation, and end the turn as `error`; later warnings in that turn are dropped (ADR 0032).
 
 ## Content parts and provider items
 

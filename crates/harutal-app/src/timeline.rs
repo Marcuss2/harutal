@@ -133,11 +133,19 @@ enum RowKind {
     AppNotice(Notice),
     Instructions,
     Item(usize),
-    ProgramGroup { program: usize, nested: Vec<usize> },
+    ProgramGroup {
+        program: usize,
+        nested: Vec<usize>,
+    },
     Streaming,
     Interrupted,
     SessionNotice(Notice),
     EmptyHint,
+    ProviderDropSummary {
+        total: usize,
+        records: usize,
+        reasons: BTreeMap<String, usize>,
+    },
 }
 
 fn build_rows(app: &AppViewModel, session: &SessionViewModel) -> Vec<RowKind> {
@@ -172,11 +180,43 @@ fn build_rows(app: &AppViewModel, session: &SessionViewModel) -> Vec<RowKind> {
             attached.insert(index);
         }
     }
-    for (index, item) in timeline.iter().enumerate() {
+    let mut index = 0;
+    while index < timeline.len() {
         if attached.contains(&index) {
+            index += 1;
             continue;
         }
-        if let UiTimelineItem::Program { .. } = item {
+        if let UiTimelineItem::Diagnostic {
+            diagnostic: SessionDiagnostic::Warning(DiagnosticWarning::ProviderItemsDropped { .. }),
+            ..
+        } = &timeline[index]
+        {
+            let mut total = 0usize;
+            let mut records = 0usize;
+            let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+            while let Some(UiTimelineItem::Diagnostic {
+                diagnostic:
+                    SessionDiagnostic::Warning(DiagnosticWarning::ProviderItemsDropped {
+                        count,
+                        reason,
+                    }),
+                ..
+            }) = timeline.get(index)
+            {
+                total = total.saturating_add(*count);
+                records = records.saturating_add(1);
+                let entry = reasons.entry(reason.clone()).or_default();
+                *entry = entry.saturating_add(*count);
+                index += 1;
+            }
+            rows.push(RowKind::ProviderDropSummary {
+                total,
+                records,
+                reasons,
+            });
+            continue;
+        }
+        if let UiTimelineItem::Program { .. } = &timeline[index] {
             let nested = nested_by_program.remove(&index).unwrap_or_default();
             rows.push(RowKind::ProgramGroup {
                 program: index,
@@ -185,6 +225,7 @@ fn build_rows(app: &AppViewModel, session: &SessionViewModel) -> Vec<RowKind> {
         } else {
             rows.push(RowKind::Item(index));
         }
+        index += 1;
     }
     if has_streaming {
         rows.push(RowKind::Streaming);
@@ -298,6 +339,11 @@ fn render_row(ui: &mut Ui, row: &RowKind, session: &SessionViewModel, session_di
                 );
             });
         }
+        RowKind::ProviderDropSummary {
+            total,
+            records,
+            reasons,
+        } => render_provider_drop_summary(ui, *total, *records, reasons),
     }
 }
 
@@ -1677,6 +1723,33 @@ fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
     }
 }
 
+fn render_provider_drop_summary(
+    ui: &mut Ui,
+    total: usize,
+    records: usize,
+    reasons: &BTreeMap<String, usize>,
+) {
+    ui.group(|ui| {
+        ui.label(RichText::new("Warning").strong().color(WARN_COLOR));
+        let detail = if records <= 1 && reasons.len() <= 1 {
+            let reason = reasons.keys().next().map_or("unknown", String::as_str);
+            format!("{total} provider items were dropped: {reason}.")
+        } else {
+            let reason_text = reasons
+                .iter()
+                .map(|(reason, count)| format!("{reason}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{total} provider items were dropped across {records} records ({reason_text}).")
+        };
+        ui.add(
+            egui::Label::new(RichText::new(detail))
+                .selectable(true)
+                .wrap(),
+        );
+    });
+}
+
 fn render_load_error(ui: &mut Ui, error: &SessionLoadError, actions: &mut Vec<TimelineAction>) {
     ui.group(|ui| {
         ui.label(
@@ -2855,6 +2928,33 @@ mod tests {
         assert_eq!(format_bytes(512), "512 bytes");
         assert_eq!(format_bytes(2_048), "2.0 KiB");
         assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MiB");
+    }
+
+    #[test]
+    fn consecutive_provider_drop_warnings_render_one_summary() {
+        let warning = |count, reason: &str| {
+            SessionEvent::Diagnostic(harutal_core::error::SessionDiagnostic::Warning(
+                DiagnosticWarning::ProviderItemsDropped {
+                    count,
+                    reason: reason.to_owned(),
+                },
+            ))
+        };
+        let events = vec![
+            env(0, warning(2, "shadowed")),
+            env(1, warning(1, "origin_mismatch")),
+            env(2, warning(1, "origin_mismatch")),
+        ];
+        let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        let app = app_with(session);
+        let text = render_text_with_size(&app, None, &events, vec2(900.0, 400.0));
+        assert_eq!(text.matches("Warning").count(), 1, "{text}");
+        assert!(
+            text.contains(
+                "4 provider items were dropped across 3 records (origin_mismatch: 2, shadowed: 2)."
+            ),
+            "{text}"
+        );
     }
 
     #[test]

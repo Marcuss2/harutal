@@ -24,6 +24,7 @@ harutal-core
 - Projections (model history, UI, token estimates) are derived from events; never persist projection state as authority.
 - A compaction is bracketed (`compaction/start` → prune/summary events → `compaction/end`). Only transactions closed by `compaction/end { status: "ok" }` take effect; unclosed starts are finalized as failed on recovery and their partial events are ignored by projection.
 - One writer per session; crash recovery keeps the longest valid gap-free prefix.
+- Provider-item drop diagnostics aggregate by reason (one warning per reason per pass, count = total items) and historical drops are not re-diagnosed on reopen. A per-turn watchdog budgets durable diagnostic warnings at 8: a batch that would exceed the cumulative budget is replaced by one `runtime_notice` summary and the active operation is cancelled (a turn ends as `error`) (ADR 0032).
 - See [design/sessions.md](design/sessions.md).
 
 ## Config and credentials

@@ -36,6 +36,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0029](0029-monty-tool-error-projection.md) | Monty builtin-exception tool error projection | Accepted | Core |
 | [0030](0030-monty-taskgroup-v1-scope.md) | Monty TaskGroup deferred from v1 concurrency surface | Accepted | Core subset (gather/create_task) |
 | [0031](0031-autodetect-responses-state.md) | Autodetect Responses state with a per-provider detection cache | Accepted | Core (default `response_state`) |
+| [0032](0032-warning-storm-watchdog.md) | Aggregate provider-item drop diagnostics and stop warning storms | Accepted | Core diagnostics + GUI timeline |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

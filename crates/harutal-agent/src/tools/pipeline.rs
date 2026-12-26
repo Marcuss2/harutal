@@ -50,6 +50,10 @@ pub struct StepContext {
 pub trait EventSink: Send + Sync {
     /// Appends one atomic batch, assigning gap-free sequence numbers and timestamps.
     ///
+    /// A session actor may suppress diagnostic warning events when the warning-storm watchdog
+    /// trips, so returned sequence numbers are not guaranteed to correspond one-to-one with
+    /// the input slice when it contains warnings.
+    ///
     /// # Errors
     ///
     /// Returns a typed error when the batch cannot be appended.

@@ -1505,6 +1505,158 @@ async fn provider_item_drops_are_diagnosed_once_and_update_settings_warns() -> H
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_item_drops_aggregate_and_do_not_repeat_after_reopen() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    for (index, text) in [
+        "First answer.",
+        "Second answer.",
+        "Third answer.",
+        "Fourth answer.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        environment.server().push(
+            "/v1/responses",
+            MockResponse::sse(&final_text_sse(&format!("resp_agg_{index}"), text)),
+        );
+    }
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("One", Vec::new()).await?;
+    harness.send_message("Two", Vec::new()).await?;
+    let mut updated = harness.environment().config.clone();
+    updated.agent.system_prompt = "Changed prompt for aggregation.".to_owned();
+    updated.validate()?;
+    harness.update_settings(updated).await?;
+    harness.send_message("Three", Vec::new()).await?;
+    let events = harness.events()?;
+    let drops: Vec<(usize, String)> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::ProviderItemsDropped { count, reason },
+            )) => Some((*count, reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        drops,
+        vec![(2, "origin_mismatch".to_owned())],
+        "two prior assistant messages must be summarized in one warning"
+    );
+    harness.reopen().await?;
+    harness.send_message("Four", Vec::new()).await?;
+    let events = harness.events()?;
+    let drops = events
+        .iter()
+        .filter(|env| {
+            matches!(
+                &env.event,
+                SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                    DiagnosticWarning::ProviderItemsDropped { .. }
+                ))
+            )
+        })
+        .count();
+    assert_eq!(
+        drops, 1,
+        "reopening must not repeat already diagnosed drops"
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warning_storm_watchdog_stops_turn_and_suppresses_log_clutter() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    let mut response = MockResponse::sse(&final_text_sse("resp_storm", "never finishes"));
+    response.chunk_delay = Duration::from_millis(500);
+    environment.server().push("/v1/responses", response);
+    let mut actor = SessionActor::new(environment.actor_config())?;
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (settings_tx, settings_rx) = tokio::sync::mpsc::unbounded_channel();
+    let settings_rx = std::sync::Arc::new(std::sync::Mutex::new(settings_rx));
+    let task = tokio::spawn(async move {
+        actor
+            .handle_with_events(
+                SessionCommand::SendMessage {
+                    text: "warning storm".to_owned(),
+                    images: Vec::new(),
+                },
+                events_tx,
+                Some(settings_rx),
+            )
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .map_err(|error| AgentError::InvalidState(format!("stream event timeout: {error}")))?
+            .ok_or_else(|| AgentError::InvalidState("event channel closed".to_owned()))?;
+        if matches!(event, UiEvent::StreamDelta { .. }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for stream"
+        );
+    }
+    for index in 0..9 {
+        let mut updated: ConfigV1 = environment.actor_config().config;
+        updated.agent.system_prompt = format!("storm prompt {index}");
+        updated.validate()?;
+        settings_tx.send(updated).unwrap();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .map_err(|error| AgentError::InvalidState(format!("watchdog turn timeout: {error}")))?
+        .map_err(|error| AgentError::InvalidState(format!("watchdog task failed: {error}")))?;
+    assert!(result.is_ok(), "watchdog turn failed: {result:?}");
+    let events = harutal_store::jsonl::JsonlLog::for_session(&environment.session_dir)
+        .read_valid_prefix()?
+        .events;
+    let warnings: Vec<&DiagnosticWarning> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning)) => Some(warning),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        warnings.iter().any(|warning| matches!(
+            warning,
+            DiagnosticWarning::RuntimeNotice { message } if message.contains("Warning storm")
+        )),
+        "storm summary must be recorded: {warnings:?}"
+    );
+    let settings_warnings = warnings
+        .iter()
+        .filter(|warning| {
+            matches!(
+                warning,
+                DiagnosticWarning::RuntimeNotice { message }
+                    if message == "Settings updated; changes apply to the next request."
+            )
+        })
+        .count();
+    assert_eq!(settings_warnings, 8, "only the budgeted warnings are kept");
+    assert!(
+        events.iter().any(|env| matches!(
+            &env.event,
+            SessionEvent::TurnEnd {
+                reason: TurnEndReason::Error,
+                ..
+            }
+        )),
+        "watchdog stop must end the turn as an error"
+    );
+    environment.runtime.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_compaction_reaps_finished_active_task_before_check() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
     environment.server().push(

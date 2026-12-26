@@ -12,7 +12,7 @@ use harutal_agent::protocol::{
     AgentError, SessionCommand, SessionCommandHandler, UiEvent, UserImageAttachment,
 };
 use harutal_agent::tools::pipeline::EventSink;
-use harutal_agent::{SessionActorConfig, SessionEventSink, SessionResetSink};
+use harutal_agent::{SessionActor, SessionActorConfig, SessionEventSink, SessionResetSink};
 use harutal_config::credentials::CredentialRef;
 use harutal_config::schema::{ConfigV1, ModelConfig, ProviderConfig, ResponseState};
 use harutal_config::xdg::XdgRoots;
@@ -400,6 +400,16 @@ impl<A: SessionCommandHandler> ActorHarness<A> {
             .iter()
             .map(CapturedRequest::json)
             .collect::<Result<_, _>>()?)
+    }
+}
+
+impl ActorHarness<SessionActor> {
+    /// Closes the current actor and reopens a fresh actor over the same session environment.
+    pub async fn reopen(&self) -> HarnessResult<()> {
+        let mut actor = self.actor.lock().await;
+        actor.close().await?;
+        *actor = SessionActor::new(self.environment.actor_config())?;
+        Ok(())
     }
 }
 
