@@ -70,6 +70,11 @@ tracing = "0.1.44"
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.30.0", features = ["v7", "serde"] }
 
+# Local dev/test builds: line tables only. Full DWARF made the integration test binaries
+# 700 MB-1.2 GB each, so every `cargo test` link wrote tens of GB (and btrfs churned metadata).
+[profile.dev]
+debug = 1
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
