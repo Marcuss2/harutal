@@ -785,8 +785,24 @@ fn build_block_aux(
     let mut aux = BTreeMap::new();
     for record in blocks.values() {
         let block_id = record.block_id;
-        let shadowed = (record.first_seq.0..=record.last_seq.0)
-            .any(|value| compaction.shadowed_seqs.contains(&Seq(value)))
+        // A block is shadowed only by an active summary's block range or by shadowing of one
+        // of its own model-visible content events. A nested compaction transaction or summary
+        // event that happens to sit inside the block's seq range (for example the summary
+        // created by this block) must not shadow the block by itself: merging that summary
+        // later adds its event seq to the shadowed closure, which would otherwise drop the
+        // still-live creating block.
+        let content_shadowed = events.iter().any(|env| {
+            in_seq_range(env.seq, record.first_seq, record.last_seq)
+                && matches!(
+                    env.event,
+                    SessionEvent::AssistantMessage { .. }
+                        | SessionEvent::ToolCall { .. }
+                        | SessionEvent::ToolResult { .. }
+                        | SessionEvent::RuntimeReset { .. }
+                )
+                && compaction.shadowed_seqs.contains(&env.seq)
+        });
+        let shadowed = content_shadowed
             || compaction
                 .active_summaries
                 .values()
@@ -3481,6 +3497,126 @@ mod tests {
             CompactableUnit::LiveBlock(_)
         ));
         let _ = b2_block;
+    }
+
+    #[test]
+    fn merging_summary_does_not_shadow_creating_block_outside_range() {
+        let mut log = LogBuilder::new();
+        log.push(user_message(turn_id(), "turns"));
+        let b0_assistant = log.push(assistant_message(turn_id(), step_id(), "a0", Vec::new()));
+        let b0_call = log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
+        let b0_result = log.push(tool_result_ok("call_0", "r0"));
+        log.push(block_completed(0, b0_assistant, b0_result, 1, "b0"));
+        let b1_assistant = log.push(assistant_message(turn_id(), step2_id(), "a1", Vec::new()));
+        let b1_call = log.push(run_code_call("call_1", turn_id(), step2_id(), "print(1)"));
+        let b1_result = log.push(tool_result_ok("call_1", "r1"));
+        log.push(block_completed(1, b1_assistant, b1_result, 1, "b1"));
+
+        let step3: StepId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c33".parse().unwrap();
+        let b2_assistant = log.push(assistant_message(
+            turn_id(),
+            step3,
+            "compacting",
+            Vec::new(),
+        ));
+        log.push(run_code_call("call_2", turn_id(), step3, "compact()"));
+        log.push(compaction_start(
+            compaction_id(),
+            CompactionTrigger::ModelBlocks,
+        ));
+        let s1 = log.push(summary_event(
+            compaction_id(),
+            0,
+            1,
+            b0_assistant,
+            vec![
+                b0_assistant,
+                b0_call,
+                b0_result,
+                b1_assistant,
+                b1_call,
+                b1_result,
+            ],
+            "first summary",
+        ));
+        log.push(compaction_end(compaction_id(), CompactionStatus::Ok));
+        let b2_result = log.push(tool_result_ok("call_2", "B2-RESULT"));
+        log.push(block_completed(2, b2_assistant, b2_result, 1, "b2"));
+
+        let step4: StepId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c43".parse().unwrap();
+        let b3_assistant = log.push(assistant_message(turn_id(), step4, "merging", Vec::new()));
+        log.push(run_code_call("call_3", turn_id(), step4, "merge()"));
+        log.push(compaction_start(
+            compaction2_id(),
+            CompactionTrigger::ModelBlocks,
+        ));
+        // The merged summary names S1's own event seq, which lies inside b2's seq range.
+        let s2 = log.push(summary_event(
+            compaction2_id(),
+            0,
+            1,
+            b0_assistant,
+            vec![s1],
+            "merged summary",
+        ));
+        log.push(compaction_end(compaction2_id(), CompactionStatus::Ok));
+        let b3_result = log.push(tool_result_ok("call_3", "B3-RESULT"));
+        log.push(block_completed(3, b3_assistant, b3_result, 1, "b3"));
+
+        let step5: StepId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c53".parse().unwrap();
+        let compaction3: CompactionId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c36".parse().unwrap();
+        let b4_assistant = log.push(assistant_message(
+            turn_id(),
+            step5,
+            "merging again",
+            Vec::new(),
+        ));
+        log.push(run_code_call("call_4", turn_id(), step5, "merge2()"));
+        log.push(compaction_start(
+            compaction3,
+            CompactionTrigger::ModelBlocks,
+        ));
+        // The second merge names S2's event seq, inside b3's seq range.
+        log.push(summary_event(
+            compaction3,
+            0,
+            1,
+            b0_assistant,
+            vec![s2],
+            "merged summary again",
+        ));
+        log.push(compaction_end(compaction3, CompactionStatus::Ok));
+        let b4_result = log.push(tool_result_ok("call_4", "B4-RESULT"));
+        log.push(block_completed(4, b4_assistant, b4_result, 1, "b4"));
+
+        let events = log.envelopes();
+        let history = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
+        let live_ids: Vec<BlockId> = history
+            .live_blocks
+            .iter()
+            .map(|block| block.block_id)
+            .collect();
+        assert_eq!(
+            live_ids,
+            vec![BlockId::new(2), BlockId::new(3), BlockId::new(4)]
+        );
+        for marker in ["B2-RESULT", "B3-RESULT", "B4-RESULT"] {
+            assert!(
+                history.items.iter().any(|item| matches!(
+                    item,
+                    HistoryItem::ToolResult { content, .. } if content.starts_with(marker)
+                )),
+                "live block result {marker} stays projected"
+            );
+        }
+        assert!(history.items.iter().any(|item| matches!(
+            item,
+            HistoryItem::Assistant { content, .. }
+                if content.iter().any(|part| matches!(
+                    part,
+                    AssistantPart::Text { text } if text == "compacting"
+                ))
+        )));
     }
 
     #[test]

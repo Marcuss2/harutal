@@ -105,6 +105,8 @@ pub enum NoticeLevel {
     Error,
     /// A sanitized warning shown inline.
     Warning,
+    /// A sanitized success confirmation shown inline.
+    Success,
 }
 
 /// One transient, sanitized error or warning from a live UI event.
@@ -131,6 +133,15 @@ impl Notice {
     pub fn warning(message: impl Into<String>) -> Self {
         Self {
             level: NoticeLevel::Warning,
+            message: message.into(),
+        }
+    }
+
+    /// Creates a success notice.
+    #[must_use]
+    pub fn success(message: impl Into<String>) -> Self {
+        Self {
+            level: NoticeLevel::Success,
             message: message.into(),
         }
     }
@@ -451,6 +462,8 @@ pub struct SessionLoadError {
     pub filename: String,
     /// Sanitized diagnostic message.
     pub diagnostic: String,
+    /// Whether explicit tail repair is allowed for this error (truncated trailing record only).
+    pub repairable: bool,
 }
 
 impl SessionLoadError {
@@ -460,11 +473,13 @@ impl SessionLoadError {
         session_id: Option<SessionId>,
         filename: impl Into<String>,
         diagnostic: impl Into<String>,
+        repairable: bool,
     ) -> Self {
         Self {
             session_id,
             filename: filename.into(),
             diagnostic: diagnostic.into(),
+            repairable,
         }
     }
 }
@@ -2513,6 +2528,7 @@ mod tests {
             Some(session_id()),
             "events.jsonl",
             "sequence gap",
+            false,
         )));
         assert_eq!(
             app.session_load_error.as_ref().unwrap().filename,

@@ -26,7 +26,7 @@ pub enum PermissionMode {
 pub enum SessionGrantKey {
     /// Exact `shell.exec` command string and resolved working directory.
     ShellExec {
-        /// Exact command string shown on the approval card.
+        /// Exact command string bound by the grant (display may redact resolved secrets).
         command: String,
         /// Resolved canonical working directory.
         resolved_cwd: PathBuf,

@@ -54,7 +54,7 @@ Two housekeeping findings accompanied these: ADR 0010 was intentionally removed 
 ### 5. Shell execution and session approvals
 
 - `shell.exec` runs `/bin/bash --noprofile --norc -c <command>` (not a login shell). Profile/rc files are never sourced, preventing environment re-injection and profile output noise.
-- **Allow for session** grants only the identical tool call: the exact tool name and canonical arguments shown on the approval card. For `shell.exec` that is the exact command string and resolved cwd; it is not a prefix, glob, command family, or all-shell grant. Any different arguments re-prompt.
+- **Allow for session** grants only the identical tool call: the exact tool name and canonical arguments represented by the approval card (resolved secrets are redacted in the display, but the grant binds the raw canonical arguments). For `shell.exec` that is the exact command string and resolved cwd; it is not a prefix, glob, command family, or all-shell grant. Any different arguments re-prompt.
 - Session grants live in memory, are logged, and are cleared at session end and on permission-mode changes. A grant only satisfies the approval gate; it never overrides hard denials (read-only mode, `.git` write protection for file tools, credentials-file protection, workspace containment). An approved shell command still runs as the user without an OS sandbox.
 
 ### 6. Credentials: stale entries, precedence, and file creation

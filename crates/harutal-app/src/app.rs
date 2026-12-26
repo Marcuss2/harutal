@@ -27,6 +27,7 @@ use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::{HttpLlmClient, ModelDiscovery, ProviderResolver};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::JsonlLog;
+use harutal_store::lock::SessionLock;
 use harutal_store::projection::read_session_summary;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -505,6 +506,7 @@ impl HarutalApp {
                     Some(session_id),
                     filename,
                     error.to_string(),
+                    error.is_repairable(),
                 )));
             }
         }
@@ -530,6 +532,65 @@ impl HarutalApp {
                     Some(session_id),
                     filename,
                     error.to_string(),
+                    error.is_repairable(),
+                )));
+            }
+        }
+    }
+
+    /// Explicitly repairs a repairable truncated session log for the active session.
+    ///
+    /// Repair is refused unless the active session's load error is marked repairable. Any open
+    /// actor/bridge for the session is closed first so no writer or lock can race the repair.
+    /// The store preserves the exact unreadable trailing bytes in `events.jsonl.truncated` and
+    /// truncates only the trailing bytes; an existing artifact is never overwritten.
+    fn repair_active_session_log(&mut self, session_id: SessionId) {
+        if self.view.active_session_id != Some(session_id) {
+            return;
+        }
+        let Some(error) = self.view.session_load_error.as_ref() else {
+            return;
+        };
+        if error.session_id != Some(session_id) || !error.repairable {
+            return;
+        }
+        if self.bridges.contains_key(&session_id) || self.session_runtimes.contains_key(&session_id)
+        {
+            self.close_session(session_id);
+        }
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        let log = JsonlLog::for_session(&dir);
+        let _writer_lock = match SessionLock::acquire_writer(&dir) {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.view.push_notice(Notice::error(format!(
+                    "Could not lock the session for repair: {error}"
+                )));
+                return;
+            }
+        };
+        match log.repair_truncated_tail() {
+            Ok(report) => {
+                let message = match report.preserved_artifact.as_deref() {
+                    Some(artifact) => format!(
+                        "Repaired truncated log: preserved {} bytes in {} and truncated events.jsonl to {} bytes ({} valid events).",
+                        report.preserved_bytes,
+                        artifact.display(),
+                        report.valid_bytes,
+                        report.valid_events,
+                    ),
+                    None => format!(
+                        "Log was already intact ({} valid events); no bytes were removed.",
+                        report.valid_events,
+                    ),
+                };
+                self.push_session_notice(session_id, Notice::success(message));
+                self.reload_session(session_id);
+                self.refresh_session_list();
+            }
+            Err(error) => {
+                self.view.push_notice(Notice::error(format!(
+                    "Could not repair the truncated log: {error}"
                 )));
             }
         }
@@ -1343,6 +1404,11 @@ impl eframe::App for HarutalApp {
                     let logs_dir = self.xdg.logs_dir();
                     (self.open_logs)(&logs_dir);
                 }
+                TimelineAction::RepairTruncatedLog => {
+                    if let Some(session_id) = self.view.active_session_id {
+                        self.repair_active_session_log(session_id);
+                    }
+                }
             }
         }
         if self.settings_open {
@@ -1470,6 +1536,7 @@ mod tests {
         CompactionStatus, EventEnvelope, SessionEvent, SessionHeader, TurnEndReason,
     };
     use harutal_core::ids::{ApiProtocol, BaseUrl};
+    use harutal_core::ids::{Seq, TurnId};
     use harutal_llm::test_support::{MockOpenAiServer, MockResponse};
     use harutal_store::projection::UiTimelineItem;
     use serde_json::{Value, json};
@@ -1477,6 +1544,7 @@ mod tests {
 
     use super::*;
     use crate::composer::LocalImageCandidate;
+    use crate::view_model::NoticeLevel;
 
     struct NoKeychain;
 
@@ -1789,6 +1857,32 @@ mod tests {
             }
             _ => false,
         })
+    }
+
+    fn write_truncated_session_log(env: &TestEnv, tail: &[u8]) -> (SessionId, PathBuf, Vec<u8>) {
+        let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+        dir.ensure_layout().unwrap();
+        let log = JsonlLog::for_session(&dir);
+        log.create(&SessionHeader::new(
+            session_id,
+            jiff::Timestamp::now(),
+            env.workspace.clone(),
+            "0.0.0",
+        ))
+        .unwrap();
+        let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+        log.append_batch(&[EventEnvelope::new(
+            Seq(0),
+            jiff::Timestamp::now(),
+            SessionEvent::TurnStart { turn_id },
+        )])
+        .unwrap();
+        let valid_prefix = fs::read(log.path()).unwrap();
+        let mut damaged = valid_prefix.clone();
+        damaged.extend_from_slice(tail);
+        fs::write(log.path(), &damaged).unwrap();
+        (session_id, log.path().to_path_buf(), valid_prefix)
     }
 
     #[test]
@@ -2208,6 +2302,175 @@ mod tests {
         );
         assert_eq!(fs::read(log.path()).unwrap(), damaged);
         assert_ne!(original, damaged);
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn repairable_truncated_log_repair_preserves_tail_and_reloads_session() {
+        let env = TestEnv::new();
+        let tail: &[u8] = b"{\"partial\":12";
+        let (session_id, path, valid_prefix) = write_truncated_session_log(&env, tail);
+        let artifact = path.with_file_name("events.jsonl.truncated");
+        let mut harness = env.harness(true);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().view.active_session_id, Some(session_id));
+        let load_error = harness.state().view.session_load_error.as_ref().unwrap();
+        assert!(load_error.repairable);
+        assert!(harness.query_by_label("Repair truncated log").is_some());
+        click_button(&mut harness, "Repair truncated log");
+        harness.step();
+        assert_eq!(fs::read(&path).unwrap(), valid_prefix);
+        assert_eq!(fs::read(&artifact).unwrap(), tail);
+        assert!(harness.state().view.session_load_error.is_none());
+        assert!(harness.state().view.session(session_id).is_some());
+        assert!(
+            harness
+                .state()
+                .view
+                .sessions
+                .iter()
+                .any(|item| item.session_id == session_id)
+        );
+        let success = harness
+            .state()
+            .view
+            .notices
+            .iter()
+            .find(|notice| notice.level == NoticeLevel::Success)
+            .unwrap();
+        assert!(
+            success.message.contains("events.jsonl.truncated"),
+            "{}",
+            success.message
+        );
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn repair_failure_keeps_log_and_existing_artifact_untouched() {
+        let env = TestEnv::new();
+        let tail: &[u8] = b"{torn trailing line\n";
+        let (session_id, path, _valid_prefix) = write_truncated_session_log(&env, tail);
+        let artifact = path.with_file_name("events.jsonl.truncated");
+        let existing: &[u8] = b"older preserved bytes";
+        fs::write(&artifact, existing).unwrap();
+        let damaged = fs::read(&path).unwrap();
+        let mut harness = env.harness(true);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().view.active_session_id, Some(session_id));
+        assert!(
+            harness
+                .state()
+                .view
+                .session_load_error
+                .as_ref()
+                .is_some_and(|error| error.repairable)
+        );
+        click_button(&mut harness, "Repair truncated log");
+        harness.step();
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        assert_eq!(fs::read(&artifact).unwrap(), existing);
+        assert!(
+            harness
+                .state()
+                .view
+                .session_load_error
+                .as_ref()
+                .is_some_and(|error| error.repairable)
+        );
+        assert!(harness.state().view.session(session_id).is_none());
+        assert!(harness.state().view.notices.iter().any(|notice| {
+            notice.level == NoticeLevel::Error && notice.message.contains("Could not repair")
+        }));
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn repair_refuses_while_another_writer_holds_the_session_lock() {
+        let env = TestEnv::new();
+        let tail: &[u8] = b"{torn trailing line\n";
+        let (session_id, path, _valid_prefix) = write_truncated_session_log(&env, tail);
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+        let _held = SessionLock::acquire_writer(&dir).unwrap();
+        let damaged = fs::read(&path).unwrap();
+        let mut harness = env.harness(true);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().view.active_session_id, Some(session_id));
+        assert!(
+            harness
+                .state()
+                .view
+                .session_load_error
+                .as_ref()
+                .is_some_and(|error| error.repairable)
+        );
+        click_button(&mut harness, "Repair truncated log");
+        harness.step();
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        assert!(
+            harness
+                .state()
+                .view
+                .session_load_error
+                .as_ref()
+                .is_some_and(|error| error.repairable)
+        );
+        assert!(harness.state().view.notices.iter().any(|notice| {
+            notice.level == NoticeLevel::Error
+                && notice.message.contains("Could not lock the session")
+        }));
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn mid_log_corruption_is_not_repairable_and_offers_no_repair_button() {
+        let env = TestEnv::new();
+        let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+        dir.ensure_layout().unwrap();
+        let log = JsonlLog::for_session(&dir);
+        log.create(&SessionHeader::new(
+            session_id,
+            jiff::Timestamp::now(),
+            env.workspace.clone(),
+            "0.0.0",
+        ))
+        .unwrap();
+        let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+        log.append_batch(&[
+            EventEnvelope::new(
+                Seq(0),
+                jiff::Timestamp::now(),
+                SessionEvent::TurnStart { turn_id },
+            ),
+            EventEnvelope::new(
+                Seq(1),
+                jiff::Timestamp::now(),
+                SessionEvent::TurnEnd {
+                    turn_id,
+                    reason: TurnEndReason::Complete,
+                },
+            ),
+        ])
+        .unwrap();
+        let valid = String::from_utf8(fs::read(log.path()).unwrap()).unwrap();
+        let lines: Vec<&str> = valid.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let corrupted = format!("{}\n{}\n{{not json}}\n{}\n", lines[0], lines[1], lines[2]);
+        fs::write(log.path(), corrupted.as_bytes()).unwrap();
+        let damaged = fs::read(log.path()).unwrap();
+        let mut harness = env.harness(true);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().view.active_session_id, Some(session_id));
+        let load_error = harness.state().view.session_load_error.as_ref().unwrap();
+        assert!(!load_error.repairable);
+        assert!(harness.query_by_label("Repair truncated log").is_none());
+        assert!(harness.query_by_label("Open logs").is_some());
+        assert_eq!(fs::read(log.path()).unwrap(), damaged);
         harness.state_mut().shutdown();
     }
 

@@ -1747,16 +1747,17 @@ return "merged""#,
         merge_stats.summaries.chars, 9,
         "merged summary char total is exact"
     );
-    // The block that created S1 and S2 contains their compaction/summary event seqs; once the
-    // merge shadows those events, that block is no longer live, so only b21 and b22 remain.
+    // The block that created S1 and S2 contains their compaction/summary event seqs, but a
+    // nested compaction summary event being shadowed does not shadow its creating block. That
+    // block (b20) remains live alongside b21 and b22.
     assert_eq!(
-        merge_stats.compactable.count, 2,
-        "later live blocks remain compactable after the summary-creating block is shadowed"
+        merge_stats.compactable.count, 3,
+        "the summary-creating block and later live blocks remain compactable"
     );
     assert_eq!(
         merge_stats.compactable.from(),
-        Some(BlockId::new(21)),
-        "first live block is b21"
+        Some(BlockId::new(20)),
+        "first live block is b20"
     );
     assert_eq!(
         merge_stats.compactable.to(),

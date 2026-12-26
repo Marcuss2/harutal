@@ -44,7 +44,7 @@ const BACKSLASH_CODE: u32 = 0x5c;
 const CSI_OPEN_CODE: u32 = 0x5b;
 const OSC_OPEN_CODE: u32 = 0x5d;
 const ST_STRING_CODES: [u32; 4] = [0x50, 0x58, 0x5e, 0x5f];
-const REPLACEMENT_CHAR: char = char::from_u32(0xFFFD).unwrap();
+const REPLACEMENT_CHAR: char = '\u{FFFD}';
 
 /// The minimal non-interactive environment passed to `shell.exec` children.
 ///

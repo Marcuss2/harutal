@@ -7,6 +7,7 @@ pub mod events;
 pub mod ids;
 pub mod llm;
 pub mod policy;
+pub mod redactor;
 pub mod tools;
 pub mod traits;
 

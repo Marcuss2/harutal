@@ -66,6 +66,8 @@ const DIFF_HUNK_COLOR: Color32 = Color32::from_rgb(110, 160, 220);
 pub enum TimelineAction {
     /// Open the session logs directory without modifying the log.
     OpenLogs,
+    /// Explicitly repair a truncated trailing record, preserving its bytes first.
+    RepairTruncatedLog,
 }
 
 /// Renders the virtualized conversation timeline for the active session.
@@ -83,6 +85,9 @@ pub fn show_timeline(
 ) -> Vec<TimelineAction> {
     let mut actions = Vec::new();
     if let Some(error) = &app.session_load_error {
+        for notice in &app.notices {
+            render_notice(ui, notice);
+        }
         render_load_error(ui, error, &mut actions);
         return actions;
     }
@@ -363,6 +368,7 @@ fn render_notice(ui: &mut Ui, notice: &Notice) {
     let (label, color) = match notice.level {
         NoticeLevel::Error => ("Error", ERROR_COLOR),
         NoticeLevel::Warning => ("Warning", WARN_COLOR),
+        NoticeLevel::Success => ("Success", OK_COLOR),
     };
     ui.group(|ui| {
         ui.label(RichText::new(label).strong().color(color));
@@ -1692,11 +1698,24 @@ fn render_load_error(ui: &mut Ui, error: &SessionLoadError, actions: &mut Vec<Ti
                 .selectable(true)
                 .wrap(),
         );
-        ui.label(
-            RichText::new("The log was not modified. Open the logs folder for diagnostics.")
+        if error.repairable {
+            ui.label(
+                RichText::new(
+                    "The log was not modified. Repair preserves the unreadable trailing bytes in events.jsonl.truncated and truncates only those trailing bytes.",
+                )
                 .small()
                 .weak(),
-        );
+            );
+            if ui.button("Repair truncated log").clicked() {
+                actions.push(TimelineAction::RepairTruncatedLog);
+            }
+        } else {
+            ui.label(
+                RichText::new("The log was not modified. Open the logs folder for diagnostics.")
+                    .small()
+                    .weak(),
+            );
+        }
         if ui.button("Open logs").clicked() {
             actions.push(TimelineAction::OpenLogs);
         }
@@ -2086,6 +2105,7 @@ mod tests {
             session_id: Some(session_id()),
             filename: "events.jsonl".to_owned(),
             diagnostic: "line 3: malformed event envelope".to_owned(),
+            repairable: false,
         });
         let text = render_text(&app, None, &[]);
         assert!(text.contains("Session could not be loaded"), "{text}");
@@ -2106,6 +2126,36 @@ mod tests {
         harness.get_by_label("Open logs").click();
         harness.run();
         assert_eq!(harness.state(), &vec![TimelineAction::OpenLogs]);
+    }
+
+    #[test]
+    fn repairable_load_error_shows_repair_action_and_tail_explanation() {
+        let session = SessionViewModel::from_events(session_id(), workspace(), &[]);
+        let mut app = app_with(session);
+        app.session_load_error = Some(SessionLoadError {
+            session_id: Some(session_id()),
+            filename: "events.jsonl".to_owned(),
+            diagnostic: "malformed trailing line 3".to_owned(),
+            repairable: true,
+        });
+        let text = render_text(&app, None, &[]);
+        assert!(text.contains("events.jsonl.truncated"), "{text}");
+        assert!(text.contains("only those trailing bytes"), "{text}");
+
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, actions: &mut Vec<TimelineAction>| {
+                    actions.extend(show_timeline(ui, &app, None, &[]));
+                },
+                Vec::new(),
+            );
+        harness.run();
+        assert!(harness.query_by_label("Open logs").is_some());
+        harness.get_by_label("Repair truncated log").click();
+        harness.run();
+        assert_eq!(harness.state(), &vec![TimelineAction::RepairTruncatedLog]);
     }
 
     #[test]

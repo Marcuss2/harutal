@@ -1,0 +1,474 @@
+//! Central host redaction pass over session events and UI events.
+//!
+//! Every `SessionEvent` appended by the session actor is passed through the shared
+//! [`SecretRedactor`] before it reaches the durable sink or the UI event buffer. The pass is
+//! structural: identifiers, sequence numbers, digests, and provider origin identity are left
+//! untouched so replay and projection semantics stay intact, while all content, diagnostic,
+//! path, payload, and opaque JSON string fields are scrubbed.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use harutal_core::compaction::ContextStats;
+use harutal_core::content::{AssistantPart, ProgramValue, UserContentPart};
+use harutal_core::error::{
+    CompactionError, DiagnosticError, DiagnosticWarning, ImageError, SessionDiagnostic, ToolError,
+};
+use harutal_core::events::{
+    CompactionStatus, ProgramOutcome, PruneAction, SessionEvent, ToolCallPayload, ToolOutcome,
+    ToolResultPayload,
+};
+use harutal_core::llm::ProviderErrorSummary;
+use harutal_core::policy::SessionGrantKey;
+use harutal_core::redactor::SecretRedactor;
+use harutal_core::tools::{HostToolCall, HostToolOutput};
+
+use crate::protocol::UiEvent;
+
+/// Shared, replaceable redactor handle used by the actor sink and turn loop.
+pub(crate) type SharedRedactor = Arc<Mutex<SecretRedactor>>;
+
+/// Creates a shared redactor handle.
+pub(crate) fn shared_redactor(redactor: SecretRedactor) -> SharedRedactor {
+    Arc::new(Mutex::new(redactor))
+}
+
+/// Replaces the redactor behind a shared handle after settings rebuild.
+pub(crate) fn replace_redactor(shared: &SharedRedactor, redactor: SecretRedactor) {
+    let mut guard = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = redactor;
+}
+
+/// Redacts one event through a shared redactor handle.
+pub(crate) fn redact_event(shared: &SharedRedactor, event: &SessionEvent) -> SessionEvent {
+    let guard = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut redacted = event.clone();
+    redact_event_in_place(&mut redacted, &guard);
+    redacted
+}
+
+/// Redacts a batch of events through a shared redactor handle.
+pub(crate) fn redact_events(shared: &SharedRedactor, events: &[SessionEvent]) -> Vec<SessionEvent> {
+    let guard = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    events
+        .iter()
+        .map(|event| {
+            let mut redacted = event.clone();
+            redact_event_in_place(&mut redacted, &guard);
+            redacted
+        })
+        .collect()
+}
+
+/// Redacts one UI event through a shared redactor handle.
+pub(crate) fn redact_ui_event(shared: &SharedRedactor, event: UiEvent) -> UiEvent {
+    let guard = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    redact_ui_event_in_place(event, &guard)
+}
+
+fn redact_ui_event_in_place(mut redacted: UiEvent, redactor: &SecretRedactor) -> UiEvent {
+    if redactor.is_empty() {
+        return redacted;
+    }
+    match &mut redacted {
+        UiEvent::StreamDelta { text, .. } => redact_str(redactor, text),
+        UiEvent::EventAppended(inner) => redact_event_in_place(inner, redactor),
+        UiEvent::Error(message)
+        | UiEvent::Warning(message)
+        | UiEvent::CommandError { message, .. } => redact_str(redactor, message),
+        UiEvent::ApprovalRequired(_)
+        | UiEvent::StatusChanged(_)
+        | UiEvent::CompactionProgress { .. } => {}
+    }
+    redacted
+}
+
+fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
+    if redactor.is_empty() {
+        return;
+    }
+    match event {
+        SessionEvent::SystemMessage { text, .. }
+        | SessionEvent::ProgramStart { code: text, .. }
+        | SessionEvent::ProgramOutput { text, .. }
+        | SessionEvent::BlockCompleted { preview: text, .. }
+        | SessionEvent::CompactionReminder { message: text, .. } => redact_str(redactor, text),
+        SessionEvent::InstructionsSnapshot { files, text, .. } => {
+            for file in files {
+                redact_path(redactor, file);
+            }
+            redact_str(redactor, text);
+        }
+        SessionEvent::TurnStart { .. }
+        | SessionEvent::TurnEnd { .. }
+        | SessionEvent::RequestHeader { .. }
+        | SessionEvent::RequestAttempt { .. }
+        | SessionEvent::Usage { .. }
+        | SessionEvent::ResponseChain { .. }
+        | SessionEvent::ResponseChainReset { .. }
+        | SessionEvent::RuntimeReset { .. }
+        | SessionEvent::ApprovalDecided { .. }
+        | SessionEvent::CompactionStart { .. }
+        | SessionEvent::CompactionViolation { .. } => {}
+        SessionEvent::UserMessage { content, .. } => {
+            for part in content {
+                redact_user_part(redactor, part);
+            }
+        }
+        SessionEvent::AssistantMessage {
+            content,
+            provider_items,
+            ..
+        } => {
+            for part in content {
+                redact_assistant_part(redactor, part);
+            }
+            for item in provider_items {
+                redact_json(redactor, &mut item.payload.0);
+            }
+        }
+        SessionEvent::RequestRetry { error, .. } | SessionEvent::RequestFailed { error, .. } => {
+            redact_provider_error_summary(redactor, error);
+        }
+        SessionEvent::ToolCall { payload, .. } => redact_tool_call_payload(redactor, payload),
+        SessionEvent::ToolResult { outcome, .. } => redact_tool_outcome(redactor, outcome),
+        SessionEvent::ProgramEnd { outcome, .. } => redact_program_outcome(redactor, outcome),
+        SessionEvent::ApprovalRequested {
+            call,
+            grant_key,
+            reason,
+            ..
+        } => {
+            redact_host_tool_call(redactor, call);
+            redact_grant_key(redactor, grant_key);
+            if let Some(reason) = reason {
+                redact_str(redactor, reason);
+            }
+        }
+        SessionEvent::CompactionPrune { action, .. } => redact_prune_action(redactor, action),
+        SessionEvent::CompactionSummary {
+            text,
+            chars,
+            chars_freed,
+            ..
+        } => {
+            let before = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
+            redact_str(redactor, text);
+            let after = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
+            if before != after {
+                *chars = after;
+                if let Some(freed) = chars_freed {
+                    *freed = freed.saturating_add(before).saturating_sub(after);
+                }
+            }
+        }
+        SessionEvent::CompactionEnd { status, .. } => {
+            if let CompactionStatus::Failed { error } = status {
+                redact_str(redactor, error);
+            }
+        }
+        SessionEvent::Diagnostic(diagnostic) => redact_diagnostic(redactor, diagnostic),
+        SessionEvent::Unknown { data, .. } => redact_json(redactor, data),
+    }
+}
+
+fn redact_str(redactor: &SecretRedactor, text: &mut String) {
+    redactor.redact_in_place(text);
+}
+
+fn redact_opt(redactor: &SecretRedactor, text: &mut Option<String>) {
+    if let Some(text) = text {
+        redact_str(redactor, text);
+    }
+}
+
+fn redact_path(redactor: &SecretRedactor, path: &mut PathBuf) {
+    let redacted = redactor.redact(path.to_string_lossy().as_ref());
+    if redacted != path.to_string_lossy() {
+        *path = PathBuf::from(redacted);
+    }
+}
+
+fn redact_json(redactor: &SecretRedactor, value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => redact_str(redactor, text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json(redactor, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                redact_json(redactor, item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_user_part(redactor: &SecretRedactor, part: &mut UserContentPart) {
+    match part {
+        UserContentPart::Text { text } => redact_str(redactor, text),
+        UserContentPart::Image(image) => redact_opt(redactor, &mut image.name),
+    }
+}
+
+fn redact_assistant_part(redactor: &SecretRedactor, part: &mut AssistantPart) {
+    match part {
+        AssistantPart::Text { text } | AssistantPart::Reasoning { text } => {
+            redact_str(redactor, text);
+        }
+    }
+}
+
+fn redact_program_value(redactor: &SecretRedactor, value: &mut ProgramValue) {
+    match value {
+        ProgramValue::Str(text) => redact_str(redactor, text),
+        ProgramValue::List(items) => {
+            for item in items {
+                redact_program_value(redactor, item);
+            }
+        }
+        ProgramValue::Map(map) => {
+            let entries = std::mem::take(map);
+            for (mut key, mut item) in entries {
+                redact_str(redactor, &mut key);
+                redact_program_value(redactor, &mut item);
+                map.insert(key, item);
+            }
+        }
+        ProgramValue::Bool(_) | ProgramValue::Int(_) | ProgramValue::Float(_) => {}
+    }
+}
+
+fn redact_program_outcome(redactor: &SecretRedactor, outcome: &mut ProgramOutcome) {
+    match outcome {
+        ProgramOutcome::Ok { value } => {
+            if let Some(value) = value {
+                redact_program_value(redactor, value);
+            }
+        }
+        ProgramOutcome::Error { message } => redact_str(redactor, message),
+        ProgramOutcome::Timeout
+        | ProgramOutcome::Abort
+        | ProgramOutcome::OutputLimit
+        | ProgramOutcome::WorkerExit { .. } => {}
+    }
+}
+
+fn redact_tool_call_payload(redactor: &SecretRedactor, payload: &mut ToolCallPayload) {
+    match payload {
+        ToolCallPayload::RunCode(args) => redact_str(redactor, &mut args.code),
+        ToolCallPayload::HostTool { call, .. } => redact_host_tool_call(redactor, call),
+    }
+}
+
+fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
+    match call {
+        HostToolCall::FsRead(args) => redact_str(redactor, &mut args.path),
+        HostToolCall::FsList(args) => redact_opt(redactor, &mut args.path),
+        HostToolCall::FsGlob(args) => {
+            redact_str(redactor, &mut args.pattern);
+            redact_opt(redactor, &mut args.path);
+        }
+        HostToolCall::FsGrep(args) => {
+            redact_str(redactor, &mut args.pattern);
+            redact_opt(redactor, &mut args.path);
+            redact_opt(redactor, &mut args.glob);
+        }
+        HostToolCall::FsWrite(args) => {
+            redact_str(redactor, &mut args.path);
+            redact_str(redactor, &mut args.content);
+        }
+        HostToolCall::FsEdit(args) => {
+            redact_str(redactor, &mut args.path);
+            redact_opt(redactor, &mut args.old_string);
+            redact_opt(redactor, &mut args.new_string);
+            if let Some(edits) = &mut args.edits {
+                for edit in edits {
+                    redact_str(redactor, &mut edit.old_string);
+                    redact_str(redactor, &mut edit.new_string);
+                }
+            }
+        }
+        HostToolCall::ShellExec(args) => {
+            redact_str(redactor, &mut args.command);
+            redact_opt(redactor, &mut args.cwd);
+        }
+        HostToolCall::ContextStats(_) | HostToolCall::ContextRecall(_) => {}
+        HostToolCall::ContextCompact(args) => {
+            if let Some(ranges) = &mut args.ranges {
+                for range in ranges {
+                    redact_opt(redactor, &mut range.summary);
+                }
+            }
+        }
+    }
+}
+
+fn redact_tool_outcome(redactor: &SecretRedactor, outcome: &mut ToolOutcome) {
+    match outcome {
+        ToolOutcome::Ok(payload) => redact_tool_result_payload(redactor, payload),
+        ToolOutcome::Err(error) => redact_tool_error(redactor, error),
+    }
+}
+
+fn redact_tool_result_payload(redactor: &SecretRedactor, payload: &mut ToolResultPayload) {
+    match payload {
+        ToolResultPayload::RunCode { text } => redact_str(redactor, text),
+        ToolResultPayload::HostTool(output) => redact_host_tool_output(redactor, output),
+    }
+}
+
+fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutput) {
+    match output {
+        HostToolOutput::FsRead(output) => redact_str(redactor, &mut output.content),
+        HostToolOutput::FsList(output) => {
+            for entry in &mut output.entries {
+                redact_str(redactor, &mut entry.name);
+            }
+        }
+        HostToolOutput::FsGlob(output) => {
+            for path in &mut output.paths {
+                redact_str(redactor, path);
+            }
+        }
+        HostToolOutput::FsGrep(output) => {
+            for matched in &mut output.matches {
+                redact_str(redactor, &mut matched.path);
+                redact_str(redactor, &mut matched.text);
+            }
+        }
+        HostToolOutput::FsWrite(output) => redact_opt(redactor, &mut output.diff),
+        HostToolOutput::FsEdit(output) => redact_str(redactor, &mut output.diff),
+        HostToolOutput::ShellExec(output) => {
+            redact_str(redactor, &mut output.stdout);
+            redact_str(redactor, &mut output.stderr);
+        }
+        HostToolOutput::ContextStats(stats) | HostToolOutput::ContextCompact(stats) => {
+            redact_context_stats(redactor, stats);
+        }
+        HostToolOutput::ContextRecall(output) => redact_str(redactor, &mut output.text),
+    }
+}
+
+fn redact_context_stats(redactor: &SecretRedactor, stats: &mut ContextStats) {
+    if let Some(range) = &mut stats.range {
+        for block in &mut range.blocks {
+            redact_str(redactor, &mut block.preview);
+        }
+    }
+}
+
+fn redact_tool_error(redactor: &SecretRedactor, error: &mut ToolError) {
+    match error {
+        ToolError::NotText { path, .. } | ToolError::PathEscape { path } => {
+            redact_path(redactor, path);
+        }
+        ToolError::PermissionDenied { reason, .. } => redact_str(redactor, reason),
+        ToolError::ApprovalDenied { .. }
+        | ToolError::ToolCallLimit { .. }
+        | ToolError::Cancelled
+        | ToolError::Interrupted => {}
+        ToolError::Validation { message } | ToolError::Io { message } => {
+            redact_str(redactor, message);
+        }
+        ToolError::Compaction(error) => redact_compaction_error(redactor, error),
+    }
+}
+
+fn redact_compaction_error(redactor: &SecretRedactor, error: &mut CompactionError) {
+    match error {
+        CompactionError::Noop { reason } | CompactionError::InvalidRange { reason } => {
+            redact_str(redactor, reason);
+        }
+        CompactionError::UnknownBlock { block_id } => redact_str(redactor, block_id),
+        CompactionError::PartialSummaryOverlap { .. }
+        | CompactionError::ProtectedBoundary { .. }
+        | CompactionError::SummaryNotSmaller { .. }
+        | CompactionError::SummaryTooLarge { .. } => {}
+    }
+}
+
+fn redact_prune_action(redactor: &SecretRedactor, action: &mut PruneAction) {
+    match action {
+        PruneAction::ToolResultsDropped {
+            replacement_text, ..
+        } => redact_str(redactor, replacement_text),
+        PruneAction::ImagesDropped { replacement } => {
+            for part in replacement {
+                redact_user_part(redactor, part);
+            }
+        }
+    }
+}
+
+fn redact_grant_key(redactor: &SecretRedactor, key: &mut SessionGrantKey) {
+    match key {
+        SessionGrantKey::ShellExec {
+            command,
+            resolved_cwd,
+        } => {
+            redact_str(redactor, command);
+            redact_path(redactor, resolved_cwd);
+        }
+        SessionGrantKey::OutsideWorkspaceRead { canonical_path, .. }
+        | SessionGrantKey::OutsideWorkspaceWrite { canonical_path, .. } => {
+            redact_path(redactor, canonical_path);
+        }
+    }
+}
+
+fn redact_provider_error_summary(redactor: &SecretRedactor, summary: &mut ProviderErrorSummary) {
+    redact_str(redactor, &mut summary.message);
+    redact_opt(redactor, &mut summary.provider_request_id);
+}
+
+fn redact_diagnostic(redactor: &SecretRedactor, diagnostic: &mut SessionDiagnostic) {
+    match diagnostic {
+        SessionDiagnostic::Warning(warning) => redact_warning(redactor, warning),
+        SessionDiagnostic::Error(error) => redact_diagnostic_error(redactor, error),
+    }
+}
+
+fn redact_warning(redactor: &SecretRedactor, warning: &mut DiagnosticWarning) {
+    match warning {
+        DiagnosticWarning::ContextWindowBelowBaseline { .. }
+        | DiagnosticWarning::OutputLimitExceedsBudget { .. }
+        | DiagnosticWarning::CrashRecoveredBlock { .. } => {}
+        DiagnosticWarning::AgentsMdTruncated { file, .. }
+        | DiagnosticWarning::AgentsMdInvalidUtf8 { file } => redact_path(redactor, file),
+        DiagnosticWarning::ProviderItemsDropped { reason, .. } => redact_str(redactor, reason),
+        DiagnosticWarning::CredentialFallback { name, message }
+        | DiagnosticWarning::CredentialCleanupFailed { name, message } => {
+            redact_str(redactor, name);
+            redact_str(redactor, message);
+        }
+        DiagnosticWarning::RuntimeNotice { message } => redact_str(redactor, message),
+    }
+}
+
+fn redact_diagnostic_error(redactor: &SecretRedactor, error: &mut DiagnosticError) {
+    match error {
+        DiagnosticError::Image { error } => {
+            if let ImageError::Invalid { reason } = error {
+                redact_str(redactor, reason);
+            }
+        }
+        DiagnosticError::Provider { error } => {
+            redact_str(redactor, &mut error.message);
+            redact_opt(redactor, &mut error.provider_request_id);
+        }
+        DiagnosticError::Store { message }
+        | DiagnosticError::Config { message }
+        | DiagnosticError::Runtime { message } => redact_str(redactor, message),
+    }
+}

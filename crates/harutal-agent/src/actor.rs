@@ -37,6 +37,9 @@ use crate::prompt::PromptManager;
 use crate::protocol::{
     AgentError, SessionCommand, SessionCommandHandler, SessionStatus, UiEvent, UserImageAttachment,
 };
+use crate::redact::{
+    SharedRedactor, redact_event, redact_events, redact_ui_event, replace_redactor, shared_redactor,
+};
 use crate::redactor::SecretRedactor;
 use crate::tools::context_compact::ContextCompactHandler;
 use crate::tools::context_read::ContextBudget;
@@ -85,6 +88,7 @@ pub struct SessionResetSink {
     sink: Arc<dyn EventSink>,
     error: Mutex<Option<ToolError>>,
     ui: Mutex<Option<Arc<Mutex<Vec<UiEvent>>>>>,
+    redactor: Mutex<SharedRedactor>,
 }
 
 impl SessionResetSink {
@@ -96,12 +100,18 @@ impl SessionResetSink {
             sink,
             error: Mutex::new(None),
             ui: Mutex::new(None),
+            redactor: Mutex::new(shared_redactor(SecretRedactor::empty())),
         }
     }
 
     /// Forwards recorded `runtime/reset` events to the active turn UI buffer.
     pub(crate) fn set_ui(&self, buffer: Option<Arc<Mutex<Vec<UiEvent>>>>) {
         *lock(&self.ui) = buffer;
+    }
+
+    /// Shares the actor's redactor so reset events use the same host pass.
+    pub(crate) fn set_redactor(&self, redactor: SharedRedactor) {
+        *lock(&self.redactor) = redactor;
     }
 
     /// Takes the first sink failure observed while recording a runtime reset.
@@ -117,6 +127,10 @@ impl ResetSink for SessionResetSink {
             return;
         }
         let event = SessionEvent::RuntimeReset { reason };
+        let event = {
+            let shared = lock(&self.redactor).clone();
+            redact_event(&shared, &event)
+        };
         match self.sink.append_batch(std::slice::from_ref(&event)) {
             Ok(_seqs) => {
                 if let Some(buffer) = lock(&self.ui).clone() {
@@ -143,6 +157,7 @@ struct RuntimeDeps {
     approvals: Arc<ActorApprovals>,
     clock: Arc<dyn ProgramClockPause>,
     resolver: Arc<dyn ProviderResolver>,
+    redactor: SharedRedactor,
 }
 
 impl RuntimeDeps {
@@ -164,6 +179,7 @@ impl RuntimeDeps {
                 }
             }
         }
+        replace_redactor(&self.redactor, redactor.clone());
         let capabilities = self
             .resolver
             .capabilities(&config.agent.provider, &config.agent.model);
@@ -231,6 +247,7 @@ impl RuntimeDeps {
             settings: config.clone(),
             blobs,
             warnings,
+            redactor: Arc::clone(&self.redactor),
         })
     }
 }
@@ -348,7 +365,13 @@ impl SessionActor {
         recover_writer(&log, Timestamp::now())?;
         let pending_approval = Arc::new(Mutex::new(None));
         let approvals = Arc::new(ActorApprovals::new(Arc::clone(&pending_approval)));
-        let sink = Arc::new(ActorSink::new(Arc::clone(&injected_sink), pending_approval));
+        let redactor = shared_redactor(SecretRedactor::empty());
+        let sink = Arc::new(ActorSink::new(
+            Arc::clone(&injected_sink),
+            pending_approval,
+            Arc::clone(&redactor),
+        ));
+        reset_sink.set_redactor(Arc::clone(&redactor));
         let fs: Arc<dyn FsToolHandler> = Arc::new(FsExecutor::new(policy.clone()));
         let deps = RuntimeDeps {
             session_id,
@@ -360,6 +383,7 @@ impl SessionActor {
             approvals: Arc::clone(&approvals),
             clock,
             resolver: Arc::clone(&resolver),
+            redactor,
         };
         let session = Arc::new(Mutex::new(deps.build(&initial_config, None)?));
         let prompt = {
@@ -518,6 +542,7 @@ impl SessionActor {
                     sink: Arc::clone(&self.sink) as Arc<dyn EventSink>,
                     events: Arc::clone(&events),
                     session: Arc::clone(&self.session),
+                    redactor: Arc::clone(&self.deps.redactor),
                     code_runtime: Arc::clone(&self.runtime),
                     llm: Arc::clone(&self.llm),
                     resolver: Arc::clone(&self.resolver),
@@ -734,6 +759,7 @@ impl SessionActor {
         let diagnosed = Arc::clone(&self.diagnosed_provider_drops);
         let max_output_tokens = capabilities.max_output_tokens.value;
         let blobs_ref: Arc<BlobStore> = Arc::clone(&blobs);
+        let redactor = Arc::clone(&self.deps.redactor);
         let writer_lock = self.lock.as_ref().map(Arc::clone).ok_or_else(|| {
             AgentError::InvalidState(
                 "cannot start full compaction without the session writer lock".to_owned(),
@@ -743,7 +769,11 @@ impl SessionActor {
         let task_events = Arc::clone(&events);
         let task = runtime_handle.spawn(async move {
             let _writer_lock = writer_lock;
-            let emitter = UiEmitter::new(Arc::clone(&sink), Arc::clone(&task_events));
+            let emitter = UiEmitter::new(
+                Arc::clone(&sink),
+                Arc::clone(&task_events),
+                Arc::clone(&redactor),
+            );
             let result: Result<(), AgentError> = async {
                 consume_provider_item_drops(&emitter, &diagnosed, &drops)?;
                 let blobs: Arc<dyn BlobReader> = blobs_ref;
@@ -839,6 +869,7 @@ impl SessionActor {
         };
         let new_runtime = self.deps.build(new_config, Some(&existing_prompt))?;
         let prompt = Arc::clone(&new_runtime.prompt);
+        let new_runtime_redactor = Arc::clone(&new_runtime.redactor);
         let mut diagnostics = new_runtime.warnings.clone();
         diagnostics.extend(lock(&prompt).take_pending_warnings());
         diagnostics.push(DiagnosticWarning::RuntimeNotice {
@@ -853,7 +884,12 @@ impl SessionActor {
         self.sink.append_batch(&events)?;
         Ok(diagnostics
             .iter()
-            .map(|warning| UiEvent::Warning(diagnostic_warning_text(warning)))
+            .map(|warning| {
+                redact_ui_event(
+                    &new_runtime_redactor,
+                    UiEvent::Warning(diagnostic_warning_text(warning)),
+                )
+            })
             .collect())
     }
 
@@ -1154,14 +1190,20 @@ struct ActorSink {
     inner: Arc<dyn EventSink>,
     pending_approval: Arc<Mutex<Option<ApprovalId>>>,
     ui: Mutex<Option<Arc<Mutex<Vec<UiEvent>>>>>,
+    redactor: SharedRedactor,
 }
 
 impl ActorSink {
-    fn new(inner: Arc<dyn EventSink>, pending_approval: Arc<Mutex<Option<ApprovalId>>>) -> Self {
+    fn new(
+        inner: Arc<dyn EventSink>,
+        pending_approval: Arc<Mutex<Option<ApprovalId>>>,
+        redactor: SharedRedactor,
+    ) -> Self {
         Self {
             inner,
             pending_approval,
             ui: Mutex::new(None),
+            redactor,
         }
     }
 
@@ -1172,10 +1214,11 @@ impl ActorSink {
 
 impl EventSink for ActorSink {
     fn append_batch(&self, events: &[SessionEvent]) -> Result<Vec<Seq>, ToolError> {
-        let seqs = self.inner.append_batch(events)?;
+        let events = redact_events(&self.redactor, events);
+        let seqs = self.inner.append_batch(&events)?;
         {
             let mut pending = lock(&self.pending_approval);
-            for event in events {
+            for event in &events {
                 match event {
                     SessionEvent::ApprovalRequested { approval_id, .. } => {
                         *pending = Some(*approval_id);
@@ -1192,7 +1235,7 @@ impl EventSink for ActorSink {
         let buffer = lock(&self.ui).clone();
         if let Some(buffer) = buffer {
             let mut guard = lock(&buffer);
-            for event in events {
+            for event in &events {
                 guard.push(UiEvent::EventAppended(event.clone()));
             }
         }
@@ -1203,7 +1246,7 @@ impl EventSink for ActorSink {
 /// Lazy JSONL event sink that serializes and validates every append.
 pub struct SessionEventSink {
     log: JsonlLog,
-    append_lock: Mutex<()>,
+    writer: Mutex<Option<JsonlWriter>>,
 }
 
 impl SessionEventSink {
@@ -1212,7 +1255,7 @@ impl SessionEventSink {
     pub fn new(log: JsonlLog) -> Self {
         Self {
             log,
-            append_lock: Mutex::new(()),
+            writer: Mutex::new(None),
         }
     }
 
@@ -1228,15 +1271,34 @@ impl EventSink for SessionEventSink {
         if events.is_empty() {
             return Ok(Vec::new());
         }
-        // Serialize the open/read/append sequence across every caller sharing this sink so two
-        // concurrent appends can never observe the same next sequence number.
-        let _append_guard = lock(&self.append_lock);
-        // Reopen from the on-disk prefix on every append so a direct recovery append (writer open)
-        // can never leave a cached sequence number stale.
-        let mut writer = JsonlWriter::open(self.log.clone()).map_err(|error| ToolError::Io {
-            message: error.to_string(),
-        })?;
-        let next = writer.next_seq();
+        // Serialize the append across every caller sharing this sink so two concurrent appends
+        // can never observe the same next sequence number.
+        let mut cached = lock(&self.writer);
+        let current_len = match std::fs::metadata(self.log.path()) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                return Err(ToolError::Io {
+                    message: error.to_string(),
+                });
+            }
+        };
+        // Reuse the cached writer only while the on-disk log still has the exact length expected
+        // after this handle's last append. Any external append or repair changes the length,
+        // forcing a full reopen and sequence revalidation before the next append. This sink is
+        // single-writer by contract (the actor holds the session writer lock); external appends
+        // must not interleave between this check and the write itself.
+        let cache = match cached.as_mut() {
+            Some(writer) if writer.file_len() == current_len => writer,
+            _ => {
+                let writer =
+                    JsonlWriter::open(self.log.clone()).map_err(|error| ToolError::Io {
+                        message: error.to_string(),
+                    })?;
+                cached.insert(writer)
+            }
+        };
+        let next = cache.next_seq();
         let envelopes: Vec<EventEnvelope> = events
             .iter()
             .enumerate()
@@ -1249,10 +1311,61 @@ impl EventSink for SessionEventSink {
                 )
             })
             .collect();
-        writer
-            .append_batch(&envelopes)
-            .map_err(|error| ToolError::Io {
-                message: error.to_string(),
-            })
+        match cache.append_batch(&envelopes) {
+            Ok(seqs) => Ok(seqs),
+            Err(error) => {
+                *cached = None;
+                Err(ToolError::Io {
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harutal_core::ids::TurnId;
+
+    fn header() -> SessionHeader {
+        let session_id: SessionId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11".parse().unwrap();
+        SessionHeader::new(
+            session_id,
+            Timestamp::now(),
+            PathBuf::from("/workspace"),
+            "0.0.0",
+        )
+    }
+
+    fn turn_start() -> SessionEvent {
+        let turn_id: TurnId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c12".parse().unwrap();
+        SessionEvent::TurnStart { turn_id }
+    }
+
+    #[test]
+    fn event_sink_reopens_cached_writer_after_external_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::new(temp.path().join("session"));
+        dir.ensure_layout().unwrap();
+        let log = JsonlLog::for_session(&dir);
+        log.create(&header()).unwrap();
+
+        let sink = SessionEventSink::new(log.clone());
+        assert_eq!(sink.append_batch(&[turn_start()]).unwrap(), vec![Seq(0)]);
+
+        let mut external = JsonlWriter::open(log.clone()).unwrap();
+        let external_envelope = EventEnvelope::new(Seq(1), Timestamp::now(), turn_start());
+        assert_eq!(
+            external.append_batch(&[external_envelope]).unwrap(),
+            vec![Seq(1)]
+        );
+
+        assert_eq!(sink.append_batch(&[turn_start()]).unwrap(), vec![Seq(2)]);
+        assert_eq!(sink.append_batch(&[turn_start()]).unwrap(), vec![Seq(3)]);
+
+        let prefix = log.scan().unwrap();
+        let seqs: Vec<u64> = prefix.events.iter().map(|event| event.seq.0).collect();
+        assert_eq!(seqs, vec![0, 1, 2, 3]);
     }
 }

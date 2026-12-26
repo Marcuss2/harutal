@@ -33,6 +33,8 @@ use serde::{Deserialize, Serialize, Serializer};
 const KEYCHAIN_SERVICE: &str = "harutal";
 /// Maximum accepted credential name length in bytes.
 const MAX_CREDENTIAL_NAME_LEN: usize = 64;
+/// Maximum fallback credentials file size read into memory (1 MiB).
+const MAX_FALLBACK_FILE_BYTES: u64 = 1024 * 1024;
 /// Maximum accepted environment variable name length in bytes.
 const MAX_ENV_VAR_NAME_LEN: usize = 128;
 /// Fallback file schema version written and accepted by this module.
@@ -1020,6 +1022,11 @@ fn open_fallback_checked(path: &Path) -> Result<Option<(File, usize)>, Credentia
                 mode: stat.st_mode & 0o777,
             },
         });
+    }
+    if stat.st_size < 0
+        || u64::try_from(stat.st_size).is_ok_and(|size| size > MAX_FALLBACK_FILE_BYTES)
+    {
+        return Err(malformed(path, "credentials file exceeds the 1 MiB limit"));
     }
     let size = usize::try_from(stat.st_size).unwrap_or(0);
     Ok(Some((File::from(fd), size)))

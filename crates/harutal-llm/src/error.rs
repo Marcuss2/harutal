@@ -3,6 +3,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harutal_core::llm::{ProviderError, ProviderErrorKind};
+use harutal_core::redactor::SecretRedactor;
 use harutal_core::traits::CancelToken;
 use serde_json::Value;
 
@@ -64,7 +65,7 @@ pub const MAX_HTTP_ERROR_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// # Errors
 ///
 /// Returns a `Cancelled` provider error when `cancel` fires before the body finishes.
-pub async fn read_http_error_body(
+pub(crate) async fn read_http_error_body(
     response: &mut reqwest::Response,
     cancel: &CancelToken,
 ) -> Result<String, ProviderError> {
@@ -815,20 +816,20 @@ fn classify_stream_kind(fields: &ErrorFields) -> ProviderErrorKind {
 }
 
 fn redact_known_secrets(text: &str, secrets: &[&str]) -> String {
-    let mut sorted: Vec<&str> = secrets
+    let filtered: Vec<&str> = secrets
         .iter()
         .copied()
         .filter(|secret| !secret.is_empty() && *secret != REDACTED && *secret != REDACTED_URL)
         .collect();
-    sorted.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
-    sorted.dedup();
-    let mut result = text.to_owned();
-    for secret in sorted {
-        if result.contains(secret) {
-            result = result.replace(secret, REDACTED);
-        }
+    if filtered.is_empty() {
+        return text.to_owned();
     }
-    result
+    match SecretRedactor::new(filtered) {
+        Ok(redactor) => redactor.redact(text),
+        // The filtered list is non-empty and contains no empty entries, so construction cannot
+        // fail; fail closed instead of ever returning an unredacted provider error.
+        Err(_) => REDACTED.to_owned(),
+    }
 }
 
 fn redact_urls(text: &str) -> String {

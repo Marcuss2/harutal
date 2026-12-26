@@ -523,8 +523,31 @@ impl MontyRuntime {
         })
     }
 
-    /// Closes idle workers in the pool.
+    /// Cancels active runs, discards every checked-out session worker, and closes the pool.
     pub async fn close(&self) {
+        let slots: Vec<Arc<SessionSlot>> = {
+            let guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().map(Arc::clone).collect()
+        };
+        for slot in &slots {
+            let active_cancel = slot
+                .active_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(cancel) = active_cancel {
+                cancel.cancel();
+            }
+        }
+        for slot in &slots {
+            let mut worker = slot.run_lock.lock().await;
+            worker.discard().await;
+            slot.worker_pid.store(0, Ordering::Release);
+            slot.has_prior_state.store(false, Ordering::Release);
+        }
         self.pool.close().await;
     }
 
@@ -2053,6 +2076,90 @@ mod tests {
         );
         assert_eq!(recorder.events(), vec![(session_id, ResetReason::Stop)]);
         runtime.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_cancels_active_run_and_discards_worker() {
+        let recorder = Arc::new(ResetRecorder::default());
+        let runtime = new_runtime(test_tools(), Some(Arc::clone(&recorder))).await;
+        let session_id = session(21);
+        let host = TestHost::new(session_id).with_delay(Duration::from_secs(5));
+        let started = Arc::clone(&host.started);
+        let runtime_clone = Arc::clone(&runtime);
+        let handle = tokio::spawn(async move {
+            runtime_clone
+                .run(
+                    spec(
+                        session_id,
+                        "await tools.fs.read(path='slow')",
+                        10_000,
+                        RunLimits::default(),
+                    ),
+                    &host,
+                    CancelToken::new(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("host call never started");
+        let pid = runtime.worker_pid(session_id).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), runtime.close())
+            .await
+            .expect("close must cancel the active run promptly");
+        let outcome = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("active run did not settle after close")
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                RunOutcome::Failure {
+                    kind: RunFailureKind::Abort,
+                    ..
+                }
+            ),
+            "expected abort, got {outcome:?}"
+        );
+        assert!(
+            wait_process_gone(pid).await,
+            "worker pid {pid} survived close"
+        );
+        assert_eq!(runtime.worker_pid(session_id), None);
+        assert!(!runtime.has_prior_program_state(session_id));
+        assert_eq!(recorder.events(), vec![(session_id, ResetReason::Stop)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_discards_idle_worker_without_reset_event() {
+        let recorder = Arc::new(ResetRecorder::default());
+        let runtime = new_runtime(Vec::new(), Some(Arc::clone(&recorder))).await;
+        let session_id = session(22);
+        let host = TestHost::new(session_id);
+        let outcome = runtime
+            .run(
+                spec(session_id, "1 + 1", 5_000, RunLimits::default()),
+                &host,
+                CancelToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(outcome, RunOutcome::Success { .. }),
+            "expected success, got {outcome:?}"
+        );
+        let pid = runtime.worker_pid(session_id).unwrap();
+        assert!(runtime.has_prior_program_state(session_id));
+        runtime.close().await;
+        assert!(
+            wait_process_gone(pid).await,
+            "worker pid {pid} survived close"
+        );
+        assert_eq!(runtime.worker_pid(session_id), None);
+        assert!(!runtime.has_prior_program_state(session_id));
+        assert!(
+            recorder.events().is_empty(),
+            "close must not emit runtime/reset events"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

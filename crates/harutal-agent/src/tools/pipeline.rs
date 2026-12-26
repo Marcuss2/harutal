@@ -610,6 +610,7 @@ impl ToolPipeline {
         cancel: &CancelToken,
     ) -> Result<ApprovalOutcome, ToolError> {
         let approval_id = next_approval_id();
+        let prompt = redact_approval_prompt(&self.redactor, prompt);
         let reason = prompt.reason.clone();
         if let Some(guard) = guard.as_mut() {
             let event = SessionEvent::ApprovalRequested {
@@ -732,6 +733,12 @@ fn sink_error(error: &ToolError) -> ToolError {
     ToolError::Io {
         message: format!("failed to append tool events: {error}"),
     }
+}
+
+fn redact_approval_prompt(redactor: &SecretRedactor, mut prompt: ApprovalPrompt) -> ApprovalPrompt {
+    prompt.call = redact_call(redactor, prompt.call);
+    prompt.reason = redactor.redact(&prompt.reason);
+    prompt
 }
 
 fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
@@ -1924,7 +1931,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_prompt_shows_exact_command_while_log_redacts_it() {
+    async fn approval_prompt_and_log_redact_secrets() {
         let redactor = SecretRedactor::new(["prompt-canary"]).unwrap();
         let h = harness(
             PermissionMode::WorkspaceWrite,
@@ -1951,8 +1958,8 @@ mod tests {
         match &prompts[0].call {
             HostToolCall::ShellExec(args) => {
                 assert_eq!(
-                    args.command, "printf prompt-canary",
-                    "card shows exact command"
+                    args.command, "printf [REDACTED]",
+                    "approval card is sanitized of secrets"
                 );
             }
             other => panic!("unexpected prompt call: {other:?}"),

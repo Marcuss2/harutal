@@ -258,7 +258,7 @@ pub fn no_sandbox_caveat(call: &HostToolCall) -> String {
 #[must_use]
 pub fn session_grant_explanation(data: &ApprovalCardData) -> String {
     match &data.grant_key {
-        SessionGrantKey::ShellExec { .. } => "Allow for session applies only to this exact call: the identical command + cwd shown above (never a prefix, wildcard, or all shell commands). A different command or cwd asks again. Cleared when the permission mode changes or the session ends. Never bypasses hard denials."
+        SessionGrantKey::ShellExec { .. } => "Allow for session applies only to this exact call: the identical command + cwd shown above (never a prefix, wildcard, or all shell commands). Resolved secrets are redacted in this display, but the grant still binds the exact raw command and cwd. A different command or cwd asks again. Cleared when the permission mode changes or the session ends. Never bypasses hard denials."
             .to_owned(),
         SessionGrantKey::OutsideWorkspaceRead { tool, .. } => format!(
             "Allow for session applies only to this exact call: {} on the identical canonical path shown above. A different tool or path asks again. Cleared when the permission mode changes or the session ends. Never bypasses hard denials.",

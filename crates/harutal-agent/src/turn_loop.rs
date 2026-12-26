@@ -40,6 +40,7 @@ use crate::compaction::reminders::{
 };
 use crate::prompt::PromptManager;
 use crate::protocol::{AgentError, StreamChannel, UiEvent};
+use crate::redact::{SharedRedactor, redact_ui_event};
 use crate::tools::pipeline::{EventSink, StepContext, ToolPipeline};
 
 /// Maximum bytes retained in a logged outer `run_code` tool result.
@@ -54,6 +55,7 @@ pub(crate) struct SessionRuntime {
     pub(crate) settings: ConfigV1,
     pub(crate) blobs: Arc<BlobStore>,
     pub(crate) warnings: Vec<DiagnosticWarning>,
+    pub(crate) redactor: SharedRedactor,
 }
 
 /// Shared state one turn future owns while it runs steps.
@@ -65,6 +67,7 @@ pub(crate) struct TurnContext {
     pub(crate) sink: Arc<dyn EventSink>,
     pub(crate) events: Arc<Mutex<Vec<UiEvent>>>,
     pub(crate) session: Arc<Mutex<SessionRuntime>>,
+    pub(crate) redactor: SharedRedactor,
     pub(crate) code_runtime: Arc<dyn CodeRuntime>,
     pub(crate) llm: Arc<dyn LlmClient>,
     pub(crate) resolver: Arc<dyn ProviderResolver>,
@@ -91,11 +94,20 @@ pub(crate) fn push_ui(buffer: &Arc<Mutex<Vec<UiEvent>>>, event: UiEvent) {
 pub(crate) struct UiEmitter {
     sink: Arc<dyn EventSink>,
     events: Arc<Mutex<Vec<UiEvent>>>,
+    redactor: SharedRedactor,
 }
 
 impl UiEmitter {
-    pub(crate) fn new(sink: Arc<dyn EventSink>, events: Arc<Mutex<Vec<UiEvent>>>) -> Self {
-        Self { sink, events }
+    pub(crate) fn new(
+        sink: Arc<dyn EventSink>,
+        events: Arc<Mutex<Vec<UiEvent>>>,
+        redactor: SharedRedactor,
+    ) -> Self {
+        Self {
+            sink,
+            events,
+            redactor,
+        }
     }
 
     pub(crate) fn append(&self, events: &[SessionEvent]) -> Result<Vec<Seq>, AgentError> {
@@ -103,7 +115,7 @@ impl UiEmitter {
     }
 
     pub(crate) fn emit(&self, event: UiEvent) {
-        push_ui(&self.events, event);
+        push_ui(&self.events, redact_ui_event(&self.redactor, event));
     }
 }
 
@@ -323,7 +335,11 @@ pub(crate) fn consume_provider_item_drops(
 
 /// Runs one serialized turn until a final-text step, Stop, step limit, or error.
 pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
-    let emitter = UiEmitter::new(Arc::clone(&ctx.sink), Arc::clone(&ctx.events));
+    let emitter = UiEmitter::new(
+        Arc::clone(&ctx.sink),
+        Arc::clone(&ctx.events),
+        Arc::clone(&ctx.redactor),
+    );
     let mut step_count: u32 = 0;
     let mut first_request_of_turn = true;
     let mut pending_tail: Option<HistoryItem> = None;

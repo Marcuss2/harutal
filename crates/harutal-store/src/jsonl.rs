@@ -484,6 +484,7 @@ impl JsonlLog {
 pub struct JsonlWriter {
     log: JsonlLog,
     next_seq: Seq,
+    file_len: u64,
     poisoned: bool,
 }
 
@@ -497,6 +498,7 @@ impl JsonlWriter {
         let prefix = log.read_valid_prefix()?;
         Ok(Self {
             next_seq: prefix.next_seq(),
+            file_len: prefix.valid_bytes,
             log,
             poisoned: false,
         })
@@ -512,6 +514,15 @@ impl JsonlWriter {
     #[must_use]
     pub fn next_seq(&self) -> Seq {
         self.next_seq
+    }
+
+    /// Returns the file length in bytes expected after this handle's last successful append.
+    ///
+    /// Callers that share a session log with external writers can compare this value with the
+    /// on-disk length and reopen the handle when they differ.
+    #[must_use]
+    pub fn file_len(&self) -> u64 {
+        self.file_len
     }
 
     /// Appends one atomic, gap-free batch using the cached next sequence number.
@@ -550,11 +561,15 @@ impl JsonlWriter {
             seqs.push(envelope.seq);
             expected = Seq(expected.0.saturating_add(1));
         }
+        let written = u64::try_from(buffer.len()).map_err(|error| StoreError::Serialize {
+            reason: format!("append batch does not fit in u64: {error}"),
+        })?;
         if let Err(error) = self.log.append_lines(&buffer) {
             self.poisoned = true;
             return Err(error);
         }
         self.next_seq = expected;
+        self.file_len = self.file_len.saturating_add(written);
         Ok(seqs)
     }
 }
@@ -1176,11 +1191,18 @@ mod tests {
         let (_temp, _dir, log) = new_log();
         let mut writer = JsonlWriter::open(log.clone()).unwrap();
         assert_eq!(writer.next_seq(), Seq(0));
+        assert_eq!(
+            writer.file_len(),
+            fs::metadata(log.path()).unwrap().len(),
+            "open tracks the on-disk prefix length"
+        );
         assert_eq!(writer.log().path(), log.path());
         assert_eq!(writer.append_batch(&[turn_start(0)]).unwrap(), vec![Seq(0)]);
         assert_eq!(writer.next_seq(), Seq(1));
+        assert_eq!(writer.file_len(), fs::metadata(log.path()).unwrap().len());
         assert_eq!(writer.append_batch(&[turn_end(1)]).unwrap(), vec![Seq(1)]);
         assert_eq!(writer.next_seq(), Seq(2));
+        assert_eq!(writer.file_len(), fs::metadata(log.path()).unwrap().len());
         let error = writer.append_batch(&[turn_start(3)]).unwrap_err();
         assert!(matches!(
             error,
@@ -1192,6 +1214,7 @@ mod tests {
         ));
         assert_eq!(writer.next_seq(), Seq(2));
         assert!(writer.append_batch(&[]).unwrap().is_empty());
+        assert_eq!(writer.file_len(), fs::metadata(log.path()).unwrap().len());
         let prefix = log.read_valid_prefix().unwrap();
         assert_eq!(prefix.events.len(), 2);
         assert_eq!(prefix.next_seq(), Seq(2));
