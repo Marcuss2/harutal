@@ -29,6 +29,7 @@ Without the field, a permanently stateless session pays full prefill for its sta
 - Default configurations send nothing new, so existing providers and recorded fixtures are unchanged; enabling it is one GUI toggle or one `prompt_cache_key = true` line per provider.
 - Changing or deleting the key (or starting a new session) resets cache routing for the provider; a compaction still changes the prefix, so the first request after it is a cache write regardless of the key.
 - `request/header` events gain one optional field; older logs decode unchanged.
+- **Amendment 2026-12-26 (dogfooding).** The default stays `false`: a strict provider that rejects unknown parameters must not receive the field unless the user opts in (see Alternatives). The Responses-state autodetect downgrade warning now names `providers.<name>.prompt_cache_key` when it is off, because a stateless session resends the full history on every step and the live session measured 99.8 % cached input tokens with the key set.
 
 ## Alternatives considered
 

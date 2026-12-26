@@ -34,14 +34,14 @@ freeing 243k at seq 7414), not the freed part.
 | # | Finding | Status |
 |---|---|---|
 | P1 | `response_state = "stateful"` was dead weight and silent: 468 `expiry_recovery` resets and 470 failed requests in this session | **Fixed** — ADR 0031 `autodetect` + per-provider detection cache (`de6e24f`), keep-stateful-unless-never-continued (`660f41e`), continuation 404 reclassification (`f23d721`). Evidence: the autodetect warning fired at seq 8267 and after it 132 requests served 132 steps with zero `request/failed` |
-| P2 | `block/completed.preview` is degenerate for tool blocks (`"run_code"`), gutting `context.stats(range)` | Open |
-| P3 | Cache-reset cost invisible: no `cached_input_tokens` in `ContextStats`/reminders, no `chars_freed` from `context.compact` | Open |
-| P4 | Head absorption / protected-boundary ergonomics: no `turn_id` per block row, no `protected_user_seq`, `PROTECTED_BOUNDARY` names only a seq | Open |
-| P5 | Monty environment undiscoverable: module allowlist, cwd/`open()` rules and limits are not in the prompt; `__import__("x")` routes to the host-tool dispatcher (`unknown tool '__import__'`) and reports every module as present | Open |
-| P6 | Small items: `context.stats(range)` accepts unknown endpoints, `block.chars` ≠ `context.recall.total_chars` is undocumented, tool errors only reach the model as `TOOL_ERROR {json}` text, rubric C3 is in tokens while tools report chars | Open |
-| P7 | `context.stats(range)` has no row limit: 723 blocks → one row per block in a single result | Open |
-| P8 | `cached_input_tokens` is recorded in every `usage` event but never surfaced (stats, reminders, GUI) | Open |
-| P9 | The hover block badge tells the user the block id but cannot copy it | Open |
+| P2 | `block/completed.preview` is degenerate for tool blocks (`"run_code"`), gutting `context.stats(range)` | **Fixed** — preview is now the assistant text, else `tool_name first_argument` of the first nested host call, else the first code line |
+| P3 | Cache-reset cost invisible: no `cached_input_tokens` in `ContextStats`/reminders, no `chars_freed` from `context.compact` | **Fixed** — `last_cached_input_tokens` in stats/reminders/GUI meter, `chars_freed` from `context.compact` |
+| P4 | Head absorption / protected-boundary ergonomics: no `turn_id` per block row, no `protected_user_seq`, `PROTECTED_BOUNDARY` names only a seq | **Fixed** — block rows carry `turn_id`, stats carries `protected_user_seq`, the error suggests splitting the range |
+| P5 | Monty environment undiscoverable: module allowlist, cwd/`open()` rules and limits are not in the prompt; `__import__("x")` routes to the host-tool dispatcher (`unknown tool '__import__'`) and reports every module as present | **Fixed** — the SDK runtime notes list the sandbox rules, the importable modules and the limits; `__import__` works natively in the pinned Monty (a missing module raises `ModuleNotFoundError`), so no runtime change was needed |
+| P6 | Small items: `context.stats(range)` accepts unknown endpoints, `block.chars` ≠ `context.recall.total_chars` is undocumented, tool errors only reach the model as `TOOL_ERROR {json}` text, rubric C3 is in tokens while tools report chars | **Partly fixed** — endpoints validated (`UNKNOWN_BLOCK`), recall char difference documented, C3 rewritten in chars; the tool-error JSON envelope is still text-only |
+| P7 | `context.stats(range)` has no row limit: 723 blocks → one row per block in a single result | **Fixed** — `limit` default 40 (max 200) + `offset`, `blocks_total`, `truncated` |
+| P8 | `cached_input_tokens` is recorded in every `usage` event but never surfaced (stats, reminders, GUI) | **Fixed** — see P3 |
+| P9 | The hover block badge tells the user the block id but cannot copy it | **Fixed** — clicking the chip copies the id and its hint names `context.recall(block_id="b14")` |
 
 ## Prompt / rubric additions
 

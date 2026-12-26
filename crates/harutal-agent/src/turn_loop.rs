@@ -314,8 +314,16 @@ fn record_response_state_detection(
             provider_id.as_ref()
         )));
     }
+    let cache_hint = if provider.prompt_cache_key {
+        String::new()
+    } else {
+        format!(
+            " Stateless requests resend the full history, so enabling `providers.{}.prompt_cache_key` lets the provider serve the stable prefix from its prompt cache.",
+            provider_id.as_ref()
+        )
+    };
     let message = format!(
-        "Response state autodetect: provider `{}` has rejected every `previous_response_id` chain continuation without ever continuing one, so it does not keep stored responses; this session now uses stateless Responses and the detection is remembered for the provider.",
+        "Response state autodetect: provider `{}` has rejected every `previous_response_id` chain continuation without ever continuing one, so it does not keep stored responses; this session now uses stateless Responses and the detection is remembered for the provider.{cache_hint}",
         provider_id.as_ref()
     );
     emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Warning(
