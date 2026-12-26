@@ -10,7 +10,7 @@ The system prompt is assembled in a stable order:
 
 1. Harutal harness instructions: code mode, `run_code`, the generated SDK, block footer/summary tag syntax and ids for compaction, protected-prompt and head-absorption rules, and tool-use rules.
 2. The configured agent `system_prompt`.
-3. The generated Python SDK and runtime notes for the active tools, plus the coding SelfCompact rubric (below).
+3. The generated Python SDK and runtime notes for the active tools (the sandbox rules: no `open()`/`subprocess`/`os.environ`, cwd `/`; the importable standard-library modules; the per-program 2048 host-tool-call limit and the 300 s default timeout), plus the coding SelfCompact rubric (below).
 
 Immediately **after** the system prompt and tools (`run_code` + generated SDK), the host pins the `AGENTS.md` chain (user config root, then workspace root to cwd, plus optional `AGENTS.local.md`) as a leading `<project-instructions>...</project-instructions>` context block recorded by `instructions/snapshot` (omitted when no files exist). Once `b0` exists, `AGENTS.md` stays pinned across normal steps so editing `AGENTS.md` on disk does not gratuitously bust the KV cache or invalidate `ProviderItem`s; whenever a committed compaction replaces the **first compactable unit** (`b0` or the leading summary starting at `b0`), the host re-reads `AGENTS.md` from disk and appends a new `instructions/snapshot` if it changed.
 

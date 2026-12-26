@@ -48,7 +48,13 @@ You are a coding agent running inside Harutal, a single-agent Linux desktop harn
 - The host pins `AGENTS.md` instructions as a leading `<project-instructions>...</project-instructions>` context block. They stay pinned while you work and are re-read only after a committed compaction replaces the first compactable unit, so editing `AGENTS.md` on disk does not change the current request."#;
 
 /// Runtime notes placed directly above the generated Python SDK source.
-const SDK_RUNTIME_NOTES: &str = "The generated module below is the complete Python SDK for the active host tools. Bindings are async keyword-only functions that return typed dictionaries; call them through the `tools` namespace exactly as declared.";
+const SDK_RUNTIME_NOTES: &str = r#"The generated module below is the complete Python SDK for the active host tools. Bindings are async keyword-only functions that return typed dictionaries; call them through the `tools` namespace exactly as declared.
+
+## Runtime environment
+
+- Python 3 subset in a sandboxed worker: no `open()`, no `subprocess`, no network, no `os.environ`; the working directory is `/`. Read and write files with `tools.fs.*` and run commands with `tools.shell.exec`.
+- Importable standard-library modules: `annotationlib`, `asyncio`, `base64`, `binascii`, `bisect`, `collections`, `copy`, `csv`, `dataclasses`, `datetime`, `decimal`, `fnmatch`, `functools`, `hashlib`, `itertools`, `json`, `math`, `os` (path helpers only), `os.path`, `pathlib`, `random`, `re`, `statistics`, `sys`, `time`, `tomllib`, `typing`, `unicodedata`. Any other import raises `ModuleNotFoundError`.
+- Limits: at most 2048 host tool calls per program (exceeding that raises uncatchable `TOOL_CALL_LIMIT` and ends the program), a default program timeout of 300 s, and a bounded log/result buffer."#;
 
 /// Advisory coding `SelfCompact` rubric placed after the generated Python SDK.
 const SELF_COMPACT_RUBRIC: &str = r#"## Coding SelfCompact rubric
@@ -389,6 +395,10 @@ mod tests {
 
         for needle in [
             "run_code",
+            "ModuleNotFoundError",
+            "Importable standard-library modules",
+            "no `open()`",
+            "at most 2048 host tool calls",
             "## Code mode",
             "[block bN]",
             "<compacted-summary>",
