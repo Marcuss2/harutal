@@ -1845,6 +1845,24 @@ mod tests {
         }
     }
 
+    fn scroll_timeline_to_top(harness: &mut Harness<'_, HarutalApp>) {
+        for _ in 0..40 {
+            let pointer = egui::pos2(640.0, 450.0);
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::PointerMoved(pointer));
+            harness.input_mut().events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.step();
+        }
+    }
+
     fn has_label_contains(harness: &Harness<'_, HarutalApp>, needle: &str) -> bool {
         harness.query_all_by_label_contains(needle).next().is_some()
     }
@@ -1995,6 +2013,7 @@ mod tests {
         let blob_path = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id)
             .blob_path(&image_ref.sha256);
         assert!(blob_path.is_file());
+        scroll_timeline_to_top(&mut harness);
         assert!(
             has_label_contains(&harness, "shot.png"),
             "timeline shows the image caption"
@@ -2088,6 +2107,7 @@ mod tests {
         )));
         assert_eq!(view.raw_events().len(), events.len());
         assert_eq!(view.status, SessionUiStatus::Idle);
+        scroll_timeline_to_top(&mut reopened);
         assert!(has_label_contains(&reopened, "shot.png"));
         reopened.state_mut().shutdown();
     }

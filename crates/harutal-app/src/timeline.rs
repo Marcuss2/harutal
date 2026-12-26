@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use egui::{Color32, RichText, ScrollArea, Ui};
+use egui::{Color32, Rect, RichText, ScrollArea, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use harutal_core::content::{AssistantPart, ImageRef, UserContentPart};
 use harutal_core::error::{
@@ -53,6 +53,12 @@ const SUMMARY_TEXT_MAX_HEIGHT: f32 = 240.0;
 const RAW_EVENT_MAX_HEIGHT: f32 = 260.0;
 const DEFAULT_ROW_HEIGHT: f32 = 96.0;
 const VIEWPORT_OVERSCAN: f32 = 48.0;
+/// Default number of trailing rows loaded before older history is requested.
+const TIMELINE_WINDOW_INITIAL: usize = 40;
+/// Rows added each time earlier history is loaded.
+const TIMELINE_WINDOW_CHUNK: usize = 40;
+/// Width of the turn minimap strip in logical pixels.
+const MINIMAP_WIDTH: f32 = 16.0;
 const WARN_COLOR: Color32 = Color32::from_rgb(220, 170, 60);
 const ERROR_COLOR: Color32 = Color32::from_rgb(220, 80, 70);
 const OK_COLOR: Color32 = Color32::from_rgb(90, 180, 110);
@@ -60,6 +66,76 @@ const INFO_COLOR: Color32 = Color32::from_rgb(86, 148, 230);
 const DIFF_ADDED_COLOR: Color32 = Color32::from_rgb(90, 180, 110);
 const DIFF_REMOVED_COLOR: Color32 = Color32::from_rgb(220, 100, 90);
 const DIFF_HUNK_COLOR: Color32 = Color32::from_rgb(110, 160, 220);
+
+/// Per-session timeline view state kept in egui temporary memory.
+#[derive(Debug, Clone)]
+struct TimelineState {
+    /// Number of trailing rows currently loaded (`0` means the default window).
+    loaded: usize,
+    /// Full row count observed on the previous frame.
+    prev_total_rows: usize,
+    /// Scroll offset in window content coordinates from the previous frame.
+    offset: f32,
+    /// Scroll viewport height from the previous frame.
+    viewport_height: f32,
+    /// Whether the viewport was at the bottom (following the conversation).
+    following: bool,
+    /// Explicit scroll offset to apply on this frame (after loading earlier rows).
+    pending_offset: Option<f32>,
+    /// Full row index to jump to on this frame (turn minimap click).
+    scroll_to_row: Option<usize>,
+    /// Measured content height from the previous frame.
+    last_content_height: f32,
+    /// Measured height of the "load earlier" row.
+    load_row_height: Option<f32>,
+    /// Whether the "load earlier" row was clicked on the previous frame.
+    load_requested: bool,
+    /// The collapsible currently auto-opened while following.
+    auto_open_key: Option<AutoOpenKey>,
+    /// A collapsible that must be opened the next time it renders.
+    pending_open: Option<AutoOpenKey>,
+    /// A collapsible that must be closed the next time it renders.
+    pending_close: Option<AutoOpenKey>,
+}
+
+impl Default for TimelineState {
+    fn default() -> Self {
+        Self {
+            loaded: 0,
+            prev_total_rows: 0,
+            offset: 0.0,
+            viewport_height: 0.0,
+            following: true,
+            pending_offset: None,
+            scroll_to_row: None,
+            last_content_height: 0.0,
+            load_row_height: None,
+            load_requested: false,
+            auto_open_key: None,
+            pending_open: None,
+            pending_close: None,
+        }
+    }
+}
+
+/// Identity of one collapsible block that auto-opens while following the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoOpenKey {
+    /// The provisional streaming reasoning block.
+    StreamingReasoning,
+    /// A committed reasoning part inside an assistant message.
+    Reasoning {
+        /// Sequence number of the assistant message.
+        seq: u64,
+        /// Part index inside the assistant message.
+        part: usize,
+    },
+    /// A `run_code` program card.
+    Program {
+        /// Outer call identifier.
+        call_id: String,
+    },
+}
 
 /// Actions the timeline emits to the app shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,27 +331,155 @@ fn render_session_timeline(
         });
         return;
     }
+    let state_id = egui::Id::unique(("harutal_timeline_state", session.session_id));
+    let mut state: TimelineState = ui
+        .ctx()
+        .data(|data| data.get_temp(state_id).unwrap_or_default());
     let heights_id = egui::Id::unique(("harutal_timeline_row_heights", session.session_id));
     let heights: HashMap<usize, f32> = ui.ctx().data(|data| {
         data.get_temp::<HashMap<usize, f32>>(heights_id)
             .unwrap_or_default()
     });
     let spacing = ui.spacing().item_spacing.y;
-    let total: f32 = rows
-        .iter()
-        .enumerate()
-        .map(|(index, _)| heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing)
-        .sum();
+    let total_rows = rows.len();
+
+    // Progressive loading: only the newest window of rows is in the scroll area, so the
+    // scrollbar stays short and earlier history is loaded on demand.
+    if state.loaded == 0 {
+        state.loaded = TIMELINE_WINDOW_INITIAL;
+    }
+    if !state.following && state.prev_total_rows > 0 && total_rows > state.prev_total_rows {
+        // New rows arrived while the user reads older history: grow the window by the same
+        // amount so the rows on screen do not shift.
+        state.loaded = state
+            .loaded
+            .saturating_add(total_rows - state.prev_total_rows)
+            .min(total_rows);
+    }
+    state.prev_total_rows = total_rows;
+    if let Some(target) = state.scroll_to_row {
+        let needed = total_rows.saturating_sub(target);
+        if needed > state.loaded {
+            state.loaded = needed;
+        }
+    }
+    let mut loaded = state.loaded.min(total_rows).max(1);
+    let mut window_start = total_rows - loaded;
+    let pointer_over_timeline = ui.rect_contains_pointer(ui.max_rect());
+    let scrolling_up = pointer_over_timeline && ui.input(|input| input.smooth_scroll_delta.y > 0.0);
+    if window_start > 0 && (state.load_requested || (state.offset <= 0.5 && scrolling_up)) {
+        let new_loaded = (loaded + TIMELINE_WINDOW_CHUNK).min(total_rows);
+        let new_start = total_rows - new_loaded;
+        let added: f32 = (new_start..window_start)
+            .map(|index| heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing)
+            .sum();
+        state.pending_offset = Some(state.offset + added);
+        loaded = new_loaded;
+        window_start = new_start;
+    }
+    state.load_requested = false;
+    state.loaded = loaded;
+
+    // Prefix sums over every row let the minimap place turn markers without rendering them.
+    let mut row_tops: Vec<f32> = Vec::with_capacity(total_rows);
+    let mut total_all = 0.0_f32;
+    for index in 0..total_rows {
+        row_tops.push(total_all);
+        total_all += heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing;
+    }
+    if let Some(target) = state.scroll_to_row.take() {
+        let mut y = if window_start > 0 {
+            state.load_row_height.unwrap_or(DEFAULT_ROW_HEIGHT) + spacing
+        } else {
+            0.0
+        };
+        for index in window_start..target.min(total_rows) {
+            y += heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing;
+        }
+        state.pending_offset = Some((y - spacing).max(0.0));
+        state.following = false;
+    }
+
+    // While following the conversation, exactly one collapsible is auto-opened: the item that
+    // is currently streaming. When the next reasoning starts the previous one closes.
+    let target = if state.following {
+        active_collapse_key(session, &rows)
+    } else {
+        state.auto_open_key.clone()
+    };
+    if target != state.auto_open_key {
+        if let Some(previous) = state.auto_open_key.take() {
+            state.pending_close = Some(previous);
+        }
+        if let Some(key) = &target {
+            state.pending_open = Some(key.clone());
+        }
+        state.auto_open_key = target;
+    }
+
+    let window_top_full = row_tops.get(window_start).copied().unwrap_or(0.0);
+    let viewport_center_full = window_top_full + state.offset + state.viewport_height * 0.5;
+
     let mut rendered_heights: BTreeMap<usize, f32> = BTreeMap::new();
-    ScrollArea::vertical()
-        .id_salt("harutal_timeline")
-        .auto_shrink([false, false])
-        .show_viewport(ui, |ui, viewport| {
+    let mut rendered_load_height: Option<f32> = None;
+    egui::Panel::left(egui::Id::unique((
+        "harutal_turn_minimap",
+        session.session_id,
+    )))
+    .resizable(false)
+    .exact_size(MINIMAP_WIDTH + 8.0)
+    .show_separator_line(false)
+    .frame(egui::Frame::NONE)
+    .show(ui, |ui| {
+        if let Some(row_index) = draw_turn_minimap(
+            ui,
+            session,
+            &rows,
+            &row_tops,
+            total_all,
+            viewport_center_full,
+            &state,
+        ) {
+            state.scroll_to_row = Some(row_index);
+        }
+    });
+    {
+        let mut positions: Vec<Option<usize>> = Vec::with_capacity(loaded + 1);
+        if window_start > 0 {
+            positions.push(None);
+        }
+        positions.extend((window_start..total_rows).map(Some));
+        let total = (positions
+            .iter()
+            .map(|position| match position {
+                Some(index) => heights.get(index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing,
+                None => state.load_row_height.unwrap_or(DEFAULT_ROW_HEIGHT) + spacing,
+            })
+            .sum::<f32>()
+            - spacing)
+            .max(0.0);
+        let mut area = ScrollArea::vertical()
+            .id_salt("harutal_timeline")
+            .auto_shrink([false, false]);
+        let mut pinned = false;
+        if let Some(offset) = state.pending_offset.take() {
+            area = area.vertical_scroll_offset(offset);
+        } else if state.following {
+            // Keep the newest rows pinned to the bottom, including on the first frame.
+            let bottom = (total - ui.available_height()).max(0.0);
+            area = area.vertical_scroll_offset(bottom);
+            pinned = true;
+        }
+        let output = area.show_viewport(ui, |ui, viewport| {
             ui.set_min_height(total);
             let mut cursor = 0.0_f32;
-            for (index, row) in rows.iter().enumerate() {
-                let estimated =
-                    heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing;
+            for position in &positions {
+                let estimated = match position {
+                    Some(index) => {
+                        heights.get(index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing
+                    }
+                    None => state.load_row_height.unwrap_or(DEFAULT_ROW_HEIGHT) + spacing,
+                };
                 let top = cursor;
                 let bottom = top + estimated;
                 if bottom < viewport.min.y - VIEWPORT_OVERSCAN
@@ -288,17 +492,49 @@ fn render_session_timeline(
                 let before = ui.cursor().top();
                 ui.scope(|ui| {
                     ui.style_mut().interaction.selectable_labels = true;
-                    render_row(ui, row, session, session_dir);
+                    match position {
+                        Some(index) => {
+                            render_row(ui, &rows[*index], session, session_dir, &mut state);
+                        }
+                        None => {
+                            if ui
+                                .button(format!(
+                                    "Load earlier messages ({window_start} older rows)"
+                                ))
+                                .clicked()
+                            {
+                                state.load_requested = true;
+                            }
+                        }
+                    }
                 });
                 let after = ui.cursor().top();
                 let consumed = (after - before).max(1.0);
-                rendered_heights.insert(index, (consumed - spacing).max(1.0));
+                match position {
+                    Some(index) => {
+                        rendered_heights.insert(*index, (consumed - spacing).max(1.0));
+                    }
+                    None => rendered_load_height = Some((consumed - spacing).max(1.0)),
+                }
                 // `ui.cursor()` is in screen coordinates, shifted by the scroll offset;
                 // keep the manual content cursor in content coordinates so later rows
                 // are not wrongly skipped once the timeline is scrolled.
                 cursor = top + consumed;
             }
         });
+        let offset = output.state.clamped_offset().y;
+        let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
+        let content_grew = output.content_size.y > state.last_content_height + 0.5;
+        state.last_content_height = output.content_size.y;
+        state.offset = offset;
+        state.viewport_height = output.inner_rect.height();
+        let at_bottom = offset >= max_offset - 1.0;
+        state.following = at_bottom || (pinned && content_grew);
+        if pinned && !at_bottom && content_grew {
+            // The content grew this frame (for example an expanded section); catch up next frame.
+            state.pending_offset = Some(max_offset);
+        }
+    }
     if !rendered_heights.is_empty() {
         ui.ctx().data_mut(|data| {
             let stored = data.get_temp_mut_or_default::<HashMap<usize, f32>>(heights_id);
@@ -307,9 +543,232 @@ fn render_session_timeline(
             }
         });
     }
+    if rendered_load_height.is_some() {
+        state.load_row_height = rendered_load_height;
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(state_id, state));
 }
 
-fn render_row(ui: &mut Ui, row: &RowKind, session: &SessionViewModel, session_dir: Option<&Path>) {
+/// Renders the narrow turn minimap strip to the left of the timeline.
+///
+/// Each user message is one marker; the turn at the viewport center is highlighted. Clicking a
+/// marker returns the full row index to scroll to.
+fn turn_markers(
+    session: &SessionViewModel,
+    rows: &[RowKind],
+    row_tops: &[f32],
+    total_height: f32,
+) -> Vec<(usize, f32, String)> {
+    let timeline = session.timeline();
+    let total_height = total_height.max(1.0);
+    let mut turns: Vec<(usize, f32, String)> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let RowKind::Item(item_index) = row
+            && let Some(UiTimelineItem::UserMessage { content, .. }) = timeline.get(*item_index)
+        {
+            let top = row_tops.get(index).copied().unwrap_or(0.0);
+            turns.push((
+                index,
+                (top / total_height).clamp(0.0, 1.0),
+                turn_preview(content),
+            ));
+        }
+    }
+    turns
+}
+
+fn draw_turn_minimap(
+    ui: &mut Ui,
+    session: &SessionViewModel,
+    rows: &[RowKind],
+    row_tops: &[f32],
+    total_height: f32,
+    viewport_center_full: f32,
+    state: &TimelineState,
+) -> Option<usize> {
+    let turns = turn_markers(session, rows, row_tops, total_height);
+    if turns.is_empty() {
+        return None;
+    }
+    let height = ui.available_height().max(1.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(MINIMAP_WIDTH, height), egui::Sense::click());
+    let total_height = total_height.max(1.0);
+    let marker_y = |fraction: f32| rect.top() + fraction.clamp(0.0, 1.0) * rect.height();
+    let viewport_center_fraction = (viewport_center_full / total_height).clamp(0.0, 1.0);
+    let active = turns
+        .iter()
+        .rposition(|(_, fraction, _)| *fraction <= viewport_center_fraction);
+    let hovered = response.hover_pos().and_then(|pointer| {
+        turns
+            .iter()
+            .enumerate()
+            .min_by(|(_, (_, left, _)), (_, (_, right, _))| {
+                let left_distance = (marker_y(*left) - pointer.y).abs();
+                let right_distance = (marker_y(*right) - pointer.y).abs();
+                left_distance
+                    .partial_cmp(&right_distance)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(index, _)| index)
+    });
+    let painter = ui.painter_at(rect);
+    let guide = ui.visuals().weak_text_color().gamma_multiply(0.25);
+    let active_color = ui.visuals().strong_text_color();
+    let idle_color = ui.visuals().weak_text_color().gamma_multiply(0.7);
+    let width = MINIMAP_WIDTH * 0.45;
+    let dash_height = (rect.height() / (turns.len() as f32 * 2.2)).clamp(2.5, 9.0);
+    let center_x = rect.center().x;
+    let first = marker_y(turns[0].1);
+    let last = marker_y(turns[turns.len() - 1].1);
+    painter.line_segment(
+        [
+            egui::pos2(center_x, first),
+            egui::pos2(center_x, last.max(first)),
+        ],
+        egui::Stroke::new(1.0, guide),
+    );
+    for (index, (_, top, _)) in turns.iter().enumerate() {
+        let y = marker_y(*top);
+        let is_active = active == Some(index);
+        let is_hovered = hovered == Some(index);
+        let (half_height, half_width) = if is_active || is_hovered {
+            (dash_height * 0.75, width * 0.62)
+        } else {
+            (dash_height * 0.5, width * 0.5)
+        };
+        let color = if is_active {
+            active_color
+        } else if is_hovered {
+            ui.visuals().strong_text_color().gamma_multiply(0.8)
+        } else {
+            idle_color
+        };
+        painter.rect_filled(
+            Rect::from_center_size(
+                egui::pos2(
+                    center_x,
+                    y.clamp(rect.top() + half_height, rect.bottom() - half_height),
+                ),
+                egui::vec2(half_width * 2.0, half_height * 2.0),
+            ),
+            half_width,
+            color,
+        );
+    }
+    let mut jumped = None;
+    if let Some(index) = hovered {
+        let (_, _, preview) = &turns[index];
+        response
+            .clone()
+            .on_hover_text(format!("Turn {} · {preview}", index + 1));
+        if response.clicked() {
+            jumped = Some(turns[index].0);
+        }
+    }
+    let _ = state;
+    jumped
+}
+
+/// One-line preview of a user message used as the turn minimap tooltip.
+fn turn_preview(content: &[UserContentPart]) -> String {
+    let mut text = String::new();
+    for part in content {
+        match part {
+            UserContentPart::Text { text: part_text } => {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(part_text);
+            }
+            UserContentPart::Image(_) => {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str("[image]");
+            }
+        }
+    }
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut preview: String = collapsed.chars().take(64).collect();
+    if collapsed.chars().count() > 64 {
+        preview.push('…');
+    }
+    if preview.is_empty() {
+        preview.push_str("(empty message)");
+    }
+    preview
+}
+
+/// Returns the collapsible block that should be open while following the conversation.
+fn active_collapse_key(session: &SessionViewModel, rows: &[RowKind]) -> Option<AutoOpenKey> {
+    if !session.streaming_reasoning.is_empty() {
+        return Some(AutoOpenKey::StreamingReasoning);
+    }
+    if !session.is_active() {
+        // Nothing is live: committed details stay collapsed by default.
+        return None;
+    }
+    let timeline = session.timeline();
+    for row in rows.iter().rev() {
+        match row {
+            RowKind::ProgramGroup { program, .. } => {
+                if let Some(UiTimelineItem::Program {
+                    call_id,
+                    outcome: None,
+                    ..
+                }) = timeline.get(*program)
+                {
+                    return Some(AutoOpenKey::Program {
+                        call_id: call_id.to_string(),
+                    });
+                }
+                return None;
+            }
+            RowKind::Item(index) => {
+                if let Some(UiTimelineItem::AssistantMessage { seq, content, .. }) =
+                    timeline.get(*index)
+                    && let Some(part) = content
+                        .iter()
+                        .rposition(|part| matches!(part, AssistantPart::Reasoning { .. }))
+                {
+                    return Some(AutoOpenKey::Reasoning { seq: seq.0, part });
+                }
+                return None;
+            }
+            RowKind::Streaming => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Returns the one-frame open override for a collapsible header matching the pending auto-open
+/// state.
+///
+/// `None` leaves the header's own click-to-toggle state alone.
+fn auto_open_override(key: &AutoOpenKey, state: &mut TimelineState) -> Option<bool> {
+    if state.pending_open.as_ref() == Some(key) {
+        state.pending_open = None;
+        if state.pending_close.as_ref() == Some(key) {
+            state.pending_close = None;
+        }
+        return Some(true);
+    }
+    if state.pending_close.as_ref() == Some(key) {
+        state.pending_close = None;
+        return Some(false);
+    }
+    None
+}
+
+fn render_row(
+    ui: &mut Ui,
+    row: &RowKind,
+    session: &SessionViewModel,
+    session_dir: Option<&Path>,
+    state: &mut TimelineState,
+) {
     match row {
         RowKind::AppNotice(notice) | RowKind::SessionNotice(notice) => render_notice(ui, notice),
         RowKind::Instructions => {
@@ -319,17 +778,22 @@ fn render_row(ui: &mut Ui, row: &RowKind, session: &SessionViewModel, session_di
         }
         RowKind::Item(index) => {
             if let Some(item) = session.timeline().get(*index) {
-                render_timeline_item(ui, item, session, session_dir);
+                render_timeline_item(ui, item, session, session_dir, state);
             }
         }
         RowKind::ProgramGroup { program, nested } => {
             let timeline = session.timeline();
             if let Some(item) = timeline.get(*program) {
-                render_program_card(ui, item, nested, timeline, &session.block_summaries);
+                render_program_card(ui, item, nested, timeline, &session.block_summaries, state);
             }
         }
         RowKind::Streaming => {
-            render_streaming_assistant(ui, &session.streaming_reasoning, &session.streaming_text);
+            render_streaming_assistant(
+                ui,
+                &session.streaming_reasoning,
+                &session.streaming_text,
+                state,
+            );
         }
         RowKind::Interrupted => render_interrupted(ui),
         RowKind::EmptyHint => {
@@ -346,12 +810,12 @@ fn render_row(ui: &mut Ui, row: &RowKind, session: &SessionViewModel, session_di
         } => render_provider_drop_summary(ui, *total, *records, reasons),
     }
 }
-
 fn render_timeline_item(
     ui: &mut Ui,
     item: &UiTimelineItem,
     session: &SessionViewModel,
     session_dir: Option<&Path>,
+    state: &mut TimelineState,
 ) {
     match item {
         UiTimelineItem::UserMessage {
@@ -365,9 +829,16 @@ fn render_timeline_item(
             content,
             shadowed,
             ..
-        } => render_assistant_message(ui, content, *shadowed, *seq),
+        } => render_assistant_message(ui, content, *shadowed, *seq, state),
         UiTimelineItem::Program { .. } => {
-            render_program_card(ui, item, &[], session.timeline(), &session.block_summaries);
+            render_program_card(
+                ui,
+                item,
+                &[],
+                session.timeline(),
+                &session.block_summaries,
+                state,
+            );
         }
         UiTimelineItem::HostTool { .. } => render_host_tool(ui, item),
         UiTimelineItem::Approval {
@@ -688,7 +1159,13 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn render_assistant_message(ui: &mut Ui, content: &[AssistantPart], shadowed: bool, seq: Seq) {
+fn render_assistant_message(
+    ui: &mut Ui,
+    content: &[AssistantPart],
+    shadowed: bool,
+    seq: Seq,
+    state: &mut TimelineState,
+) {
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Assistant").strong());
@@ -699,7 +1176,11 @@ fn render_assistant_message(ui: &mut Ui, content: &[AssistantPart], shadowed: bo
         for (index, part) in content.iter().enumerate() {
             match part {
                 AssistantPart::Reasoning { text } => {
-                    render_reasoning(ui, text, ("reasoning", seq.0, index as u64));
+                    let key = AutoOpenKey::Reasoning {
+                        seq: seq.0,
+                        part: index,
+                    };
+                    render_reasoning(ui, text, ("reasoning", seq.0, index as u64), &key, state);
                 }
                 AssistantPart::Text { text } => render_markdown(ui, text),
             }
@@ -707,9 +1188,17 @@ fn render_assistant_message(ui: &mut Ui, content: &[AssistantPart], shadowed: bo
     });
 }
 
-fn render_reasoning(ui: &mut Ui, text: &str, id_salt: (&'static str, u64, u64)) {
+fn render_reasoning(
+    ui: &mut Ui,
+    text: &str,
+    id_salt: (&'static str, u64, u64),
+    key: &AutoOpenKey,
+    state: &mut TimelineState,
+) {
+    let open = auto_open_override(key, state);
     egui::CollapsingHeader::new("Reasoning")
         .default_open(false)
+        .open(open)
         .id_salt(id_salt)
         .show(ui, |ui| {
             ui.add(
@@ -720,14 +1209,20 @@ fn render_reasoning(ui: &mut Ui, text: &str, id_salt: (&'static str, u64, u64)) 
         });
 }
 
-fn render_streaming_assistant(ui: &mut Ui, reasoning: &str, text: &str) {
+fn render_streaming_assistant(ui: &mut Ui, reasoning: &str, text: &str, state: &mut TimelineState) {
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Assistant").strong());
             ui.label(RichText::new("streaming…").small().weak());
         });
         if !reasoning.is_empty() {
-            render_reasoning(ui, reasoning, ("reasoning-stream", 0, 0));
+            render_reasoning(
+                ui,
+                reasoning,
+                ("reasoning-stream", 0, 0),
+                &AutoOpenKey::StreamingReasoning,
+                state,
+            );
         }
         if !text.is_empty() {
             render_markdown(ui, text);
@@ -743,6 +1238,7 @@ fn render_program_card(
     nested: &[usize],
     timeline: &[UiTimelineItem],
     block_summaries: &BTreeMap<BlockId, BlockSummary>,
+    state: &mut TimelineState,
 ) {
     let UiTimelineItem::Program {
         call_id,
@@ -791,8 +1287,15 @@ fn render_program_card(
                 ui.label(RichText::new(footer).monospace().strong());
             }
         });
+        let open = auto_open_override(
+            &AutoOpenKey::Program {
+                call_id: call_id.to_string(),
+            },
+            state,
+        );
         egui::CollapsingHeader::new("Details")
-            .default_open(true)
+            .default_open(false)
+            .open(open)
             .id_salt(("program-details", call_id.to_string()))
             .show(ui, |ui| {
                 ui.label(RichText::new("Python").small().weak());
@@ -1057,7 +1560,7 @@ fn render_host_tool(ui: &mut Ui, item: &UiTimelineItem) {
             }
         });
         egui::CollapsingHeader::new("Details")
-            .default_open(true)
+            .default_open(false)
             .id_salt(("host-tool", seq.0, call_id.to_string()))
             .show(ui, |ui| {
                 ui.label(RichText::new("Arguments").small().weak());
@@ -2411,7 +2914,10 @@ mod tests {
         assert!(first.contains("partial one"), "{first}");
         assert!(first.contains("streaming…"), "{first}");
         assert!(first.contains("Reasoning"), "{first}");
-        assert!(!first.contains("live thought"), "{first}");
+        assert!(
+            first.contains("live thought"),
+            "the active streaming reasoning auto-opens while following: {first}"
+        );
         app.active_session_mut().unwrap().streaming_text = "partial two".to_owned();
         let second = render_text(&app, None, &events);
         assert!(second.contains("committed message"), "{second}");
@@ -2567,19 +3073,61 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("[block b0]"), "{text}");
-        assert!(text.contains("print('hi')"), "{text}");
-        assert!(text.contains("[stdout]"), "{text}");
-        assert!(text.contains("Result"), "{text}");
-        assert!(text.contains('7'), "{text}");
-        assert!(text.contains("nested · fs.edit"), "{text}");
-        assert!(text.contains("nested · shell.exec"), "{text}");
-        assert!(text.contains("Arguments"), "{text}");
-        assert!(text.contains("-old"), "{text}");
-        assert!(text.contains("+new"), "{text}");
-        assert!(text.contains("Command: echo hi"), "{text}");
-        assert!(text.contains("Cwd: (workspace default)"), "{text}");
-        assert!(text.contains("exit code 0"), "{text}");
-        assert!(text.contains("timeout: no"), "{text}");
+        assert!(
+            !text.contains("print('hi')"),
+            "program details start collapsed: {text}"
+        );
+        assert!(
+            !text.contains("Arguments"),
+            "nested tool details start collapsed: {text}"
+        );
+
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(vec2(1100.0, 2400.0))
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                let _ = show_timeline(ui, &app, None, &events);
+            });
+        harness.run();
+        {
+            let mut details = harness.get_all_by_label("Details");
+            details.next().expect("program details header").click();
+        }
+        harness.run();
+        let expanded = collect_shape_text(&harness.output().shapes);
+        assert!(expanded.contains("print('hi')"), "{expanded}");
+        assert!(expanded.contains("[stdout]"), "{expanded}");
+        assert!(expanded.contains("Result"), "{expanded}");
+        assert!(expanded.contains('7'), "{expanded}");
+        assert!(expanded.contains("nested · fs.edit"), "{expanded}");
+        assert!(expanded.contains("nested · shell.exec"), "{expanded}");
+        assert!(
+            !expanded.contains("Arguments"),
+            "nested tool details stay collapsed until opened: {expanded}"
+        );
+        {
+            let mut details = harness.get_all_by_label("Details");
+            details.next().expect("program details header");
+            details.next().expect("fs.edit details header").click();
+        }
+        harness.run();
+        let nested = collect_shape_text(&harness.output().shapes);
+        assert!(nested.contains("Arguments"), "{nested}");
+        assert!(nested.contains("-old"), "{nested}");
+        assert!(nested.contains("+new"), "{nested}");
+        {
+            let mut details = harness.get_all_by_label("Details");
+            details.next().expect("program details header");
+            details.next().expect("fs.edit details header");
+            details.next().expect("shell.exec details header").click();
+        }
+        harness.run();
+        let shell = collect_shape_text(&harness.output().shapes);
+        assert!(shell.contains("Command: echo hi"), "{shell}");
+        assert!(shell.contains("Cwd: (workspace default)"), "{shell}");
+        assert!(shell.contains("exit code 0"), "{shell}");
+        assert!(shell.contains("timeout: no"), "{shell}");
     }
 
     #[test]
@@ -2868,9 +3416,46 @@ mod tests {
         assert!(text.contains("Show instructions"), "{text}");
     }
 
-    #[test]
-    fn virtualization_renders_only_visible_rows() {
-        let events: Vec<EventEnvelope> = (0..60)
+    fn render_frames_with(
+        app: &AppViewModel,
+        session_dir: Option<&Path>,
+        raw: &[EventEnvelope],
+        size: egui::Vec2,
+        frames: usize,
+        events: impl Fn(usize) -> Vec<egui::Event>,
+    ) -> String {
+        let ctx = egui::Context::default();
+        crate::app::install_system_fonts(&ctx);
+        let mut text = String::new();
+        for frame in 0..frames {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                events: events(frame),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_timeline(ui, app, session_dir, raw);
+                });
+            });
+            text = collect_shape_text(&output.shapes);
+            output.drop_without_applying_deltas();
+        }
+        text
+    }
+
+    fn wheel_up() -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn many_messages(count: u64) -> (Vec<EventEnvelope>, AppViewModel) {
+        let events: Vec<EventEnvelope> = (0..count)
             .map(|index| {
                 user_message(
                     index,
@@ -2882,10 +3467,149 @@ mod tests {
             .collect();
         let session = SessionViewModel::from_events(session_id(), workspace(), &events);
         let app = app_with(session);
+        (events, app)
+    }
+
+    #[test]
+    fn timeline_loads_progressively_from_the_newest_rows() {
+        let (events, app) = many_messages(60);
         let text = render_text_with_size(&app, None, &events, vec2(900.0, 400.0));
-        assert!(text.contains("message 0"), "{text}");
-        assert!(text.contains("message 1"), "{text}");
-        assert!(!text.contains("message 59"), "{text}");
+        assert!(text.contains("message 59"), "{text}");
+        assert!(
+            !text.contains("message 0"),
+            "older history starts unloaded: {text}"
+        );
+    }
+
+    #[test]
+    fn scrolling_up_loads_earlier_rows() {
+        let (events, app) = many_messages(60);
+        let text = render_frames_with(&app, None, &events, vec2(900.0, 400.0), 40, |_| {
+            vec![egui::Event::PointerMoved(pos2(450.0, 200.0)), wheel_up()]
+        });
+        let rendered: Vec<usize> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("message "))
+            .filter_map(|index| index.parse::<usize>().ok())
+            .collect();
+        assert!(
+            rendered.contains(&0),
+            "scrolling up loads and reaches the first message: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn turn_minimap_markers_cover_every_user_message() {
+        let (events, app) = many_messages(12);
+        let session = app.active_session().expect("session");
+        let rows = build_rows(&app, session);
+        let row_tops: Vec<f32> = (0..rows.len()).map(|index| index as f32 * 100.0).collect();
+        let total = rows.len() as f32 * 100.0;
+        let markers = turn_markers(session, &rows, &row_tops, total);
+        assert_eq!(markers.len(), 12, "one marker per user message");
+        assert_eq!(markers[0].2, "message 0");
+        assert_eq!(markers[11].2, "message 11");
+        for pair in markers.windows(2) {
+            assert!(pair[0].1 < pair[1].1, "markers are ordered top to bottom");
+        }
+        assert!(markers.iter().all(|(_, y, _)| (0.0..=1.0).contains(y)));
+        let _ = (events, &app);
+    }
+
+    #[test]
+    fn turn_minimap_click_jumps_to_an_earlier_turn() {
+        let (events, app) = many_messages(60);
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(vec2(900.0, 400.0))
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                let _ = show_timeline(ui, &app, None, &events);
+            });
+        harness.run();
+        let at_bottom = collect_shape_text(&harness.output().shapes);
+        assert!(at_bottom.contains("message 59"), "{at_bottom}");
+        let point = pos2(8.0, 45.0);
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(point));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        let jumped = collect_shape_text(&harness.output().shapes);
+        let rendered: Vec<usize> = jumped
+            .lines()
+            .filter_map(|line| line.strip_prefix("message "))
+            .filter_map(|index| index.parse::<usize>().ok())
+            .collect();
+        assert!(
+            rendered.iter().any(|index| *index <= 5),
+            "clicking the top minimap marker jumps to an early turn: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn following_auto_opens_the_streaming_reasoning_and_closes_it_on_the_next_one() {
+        let events = [env(
+            0,
+            SessionEvent::AssistantMessage {
+                turn_id: turn_id(),
+                step_id: step_id(),
+                content: vec![AssistantPart::Reasoning {
+                    text: "first thought".to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        )];
+        let mut session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        session.streaming_reasoning = "second thought".to_owned();
+        let app = app_with(session);
+        let text = render_frames_with(&app, None, &events, vec2(900.0, 800.0), 20, |_| Vec::new());
+        assert!(
+            text.contains("second thought"),
+            "the streaming reasoning auto-opens while following: {text}"
+        );
+        assert!(
+            !text.contains("first thought"),
+            "the previous reasoning closes when the next one starts: {text}"
+        );
+    }
+
+    #[test]
+    fn details_start_collapsed_when_not_following_live_output() {
+        let events = [env(
+            0,
+            SessionEvent::AssistantMessage {
+                turn_id: turn_id(),
+                step_id: step_id(),
+                content: vec![AssistantPart::Reasoning {
+                    text: "settled thought".to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        )];
+        let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        let app = app_with(session);
+        let text = render_text(&app, None, &events);
+        assert!(text.contains("Reasoning"), "{text}");
+        assert!(
+            !text.contains("settled thought"),
+            "committed reasoning stays collapsed on the first frame: {text}"
+        );
     }
 
     #[test]
