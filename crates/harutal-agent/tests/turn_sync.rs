@@ -1221,6 +1221,111 @@ async fn cancelled_full_compaction_returns_to_idle_and_keeps_the_history() -> Ha
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn threshold_complete_compaction_with_a_single_block_continues_the_turn() -> HarnessResult<()>
+{
+    // A 200k window with the default 128k output reserve gives E = 69,952, so a step reporting
+    // 60,000 input tokens crosses `complete_ratio` (0.80) after the very first block.
+    let options = HarnessOptions {
+        context_window: std::num::NonZeroU64::new(200_000).unwrap_or(std::num::NonZeroU64::MIN),
+        ..HarnessOptions::default()
+    };
+    let environment = HarnessEnvironment::new(options).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_a",
+            "call_a",
+            "fc_a",
+            "return \"a\"",
+            60_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_b",
+            "call_b",
+            "fc_b",
+            "return \"b\"",
+            60_000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_summary", "S")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_done", "Done.")),
+    );
+
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let events = harness.send_message("Work", Vec::new()).await?;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            UiEvent::EventAppended(SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            })
+        )),
+        "a threshold complete compaction with nothing eligible does not fail the turn"
+    );
+    assert!(
+        events.iter().any(|event| match event {
+            UiEvent::Warning(message) => message.contains("nothing eligible to summarize"),
+            _ => false,
+        }),
+        "the user is told why nothing was compacted"
+    );
+    harness.assert_gap_free()?;
+    let log = harness.events()?;
+    assert_eq!(
+        compaction_starts(&log),
+        vec![CompactionTrigger::Threshold, CompactionTrigger::Threshold],
+        "the first trigger found nothing eligible; the second had two blocks"
+    );
+    let ends = compaction_ends(&log);
+    assert!(
+        matches!(ends.first(), Some(CompactionStatus::Failed { .. })),
+        "the audited no-op is a failed transaction: {ends:?}"
+    );
+    assert_eq!(ends.get(1), Some(&CompactionStatus::Ok));
+    let summaries: Vec<BlockRange> = log
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::CompactionSummary {
+                block_range, text, ..
+            } => {
+                assert_eq!(text, "S");
+                Some(*block_range)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![BlockRange::new(BlockId::new(0), BlockId::new(0))?],
+        "only the earlier block is summarized"
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(
+        bodies.len(),
+        4,
+        "two tool steps, one summary request, the final text step"
+    );
+    assert!(
+        bodies[3]["input"]
+            .to_string()
+            .contains("<compacted-summary>"),
+        "the turn finishes on the compacted history"
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stateful_tool_step_continuation_sends_function_call_output_delta() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(stateful_options()).await?;
     environment.server().push(

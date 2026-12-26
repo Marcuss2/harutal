@@ -92,8 +92,10 @@ impl CompleteCompactionDriver {
     /// # Errors
     ///
     /// Returns [`AgentError::Tool`] with [`CompactionError::Noop`] when no segment contains an
-    /// eligible block or live summary (nothing is appended). Returns a typed error and appends a
-    /// failed transaction when a span is empty, the summarizer fails, or the returned text is
+    /// eligible block or live summary. An automatic trigger (`threshold`, `overflow`) records that
+    /// attempt as a failed transaction; an explicit `manual_complete` Full compaction appends
+    /// nothing, because the typed no-op is answered in the UI. Returns a typed error and appends
+    /// a failed transaction when a span is empty, the summarizer fails, or the returned text is
     /// oversized or does not strictly shrink. Returns [`ToolError::Cancelled`] and appends a
     /// cancelled transaction when Stop cancels summarization. Also returns store, provider, and
     /// sink errors unchanged.
@@ -116,9 +118,22 @@ impl CompleteCompactionDriver {
         {
             Ok(planned) => planned,
             Err(PlanError::Noop(reason)) => {
-                return Err(AgentError::Tool(ToolError::Compaction(
-                    CompactionError::Noop { reason },
-                )));
+                let error =
+                    AgentError::Tool(ToolError::Compaction(CompactionError::Noop { reason }));
+                if trigger == CompactionTrigger::ManualComplete {
+                    // An explicit Full compaction answers the user directly: the typed no-op
+                    // needs no durable transaction.
+                    return Err(error);
+                }
+                // An automatic trigger acted on its own, so the log records that it found
+                // nothing eligible to summarize.
+                let message = error.to_string();
+                return self.fail(
+                    compaction_id,
+                    trigger,
+                    CompactionStatus::Failed { error: message },
+                    error,
+                );
             }
             Err(PlanError::Failed(error)) => {
                 let message = error.to_string();

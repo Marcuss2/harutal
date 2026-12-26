@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use harutal_config::schema::{ConfigV1, ProviderConfig, ResponseState};
 use harutal_core::compaction::CompactionPolicy;
 use harutal_core::content::{AssistantPart, OriginIdentity, ProgramValue, ProviderItem};
-use harutal_core::error::{DiagnosticWarning, SessionDiagnostic, ToolError};
+use harutal_core::error::{CompactionError, DiagnosticWarning, SessionDiagnostic, ToolError};
 use harutal_core::events::{
     ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope, ProgramOutcome,
     SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload, TurnEndReason,
@@ -1327,6 +1327,17 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             .await
             {
                 Ok(()) => lock(&ctx.reminders).reset(),
+                // A threshold trigger that finds nothing eligible to summarize (only the newest
+                // block exists, and it is always retained) is not a turn failure: the host records
+                // the failed transaction, keeps the reminder state, and lets the turn continue so
+                // the next completed block makes a prefix eligible.
+                Err(AgentError::Tool(ToolError::Compaction(CompactionError::Noop { reason })))
+                    if trigger == CompactionTrigger::Threshold =>
+                {
+                    emitter.emit(UiEvent::Warning(format!(
+                        "Complete compaction had nothing eligible to summarize ({reason}); continuing without compacting."
+                    )));
+                }
                 Err(AgentError::Tool(ToolError::Cancelled)) => {
                     let reason = cancel_end_reason(&ctx);
                     emitter.append(&[SessionEvent::TurnEnd {
