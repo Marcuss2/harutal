@@ -75,6 +75,12 @@ impl ContextCompactHandler {
         Ok(prefix.events)
     }
 
+    /// Exact projected character count of the current model-visible history.
+    fn projected_chars(events: &[EventEnvelope]) -> u64 {
+        let origin = projection_origin();
+        ProjectionEngine::derive_model_history(events, &origin, None).current_projected_chars
+    }
+
     fn stats_from_events(&self, events: &[EventEnvelope]) -> ContextStats {
         let origin = projection_origin();
         let history = ProjectionEngine::derive_model_history(events, &origin, None);
@@ -96,6 +102,7 @@ impl ContextCompactHandler {
             compactable: history.compactable_aggregate(),
             summaries: history.summary_aggregate(),
             range: None,
+            chars_freed: None,
         }
     }
 }
@@ -107,6 +114,7 @@ impl CompactionHandler for ContextCompactHandler {
         args: ContextCompactArgs,
     ) -> Result<ContextStats, ToolError> {
         let events = self.read_events(ctx.session_id)?;
+        let before_chars = Self::projected_chars(&events);
         let compaction_id = next_compaction_id();
         let plan = validate_compaction(
             &events,
@@ -146,7 +154,9 @@ impl CompactionHandler for ContextCompactHandler {
             }
         }
         let events = self.read_events(ctx.session_id)?;
-        Ok(self.stats_from_events(&events))
+        let mut stats = self.stats_from_events(&events);
+        stats.chars_freed = Some(before_chars.saturating_sub(Self::projected_chars(&events)));
+        Ok(stats)
     }
 }
 
@@ -447,6 +457,11 @@ mod tests {
         assert_eq!(stats.images.count, 0);
         assert_eq!(stats.effective_input_tokens, 869_952);
         assert_eq!(stats.range, None);
+        assert!(
+            stats.chars_freed.is_some_and(|freed| freed > 0),
+            "compaction reports the exact freed characters: {:?}",
+            stats.chars_freed
+        );
         let events = fixture.events();
         let compaction_end_seq = events
             .iter()

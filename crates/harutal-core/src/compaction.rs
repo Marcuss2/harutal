@@ -536,6 +536,9 @@ pub struct ContextStats {
     /// Optional per-block and per-summary detail for a requested range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<RangeStats>,
+    /// Exact characters freed by the committed compaction (`context.compact` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars_freed: Option<u64>,
 }
 
 /// Recorded information about one live block, as derived by projection.
@@ -856,6 +859,7 @@ mod tests {
                 chars: 7_200,
             },
             range: None,
+            chars_freed: None,
         };
         let value = serde_json::to_value(&stats).unwrap();
         assert_eq!(value["compactable"]["from"], "b3");
@@ -899,6 +903,7 @@ mod tests {
             compactable: CompactableAggregate::default(),
             summaries: SummaryAggregate::default(),
             range: None,
+            chars_freed: None,
         };
         let value = serde_json::to_value(&stats).unwrap();
         assert_eq!(value["compactable"]["from"], serde_json::Value::Null);

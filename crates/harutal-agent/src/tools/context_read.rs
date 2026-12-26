@@ -123,6 +123,7 @@ impl ContextTools {
             compactable: history.compactable_aggregate(),
             summaries: history.summary_aggregate(),
             range: None,
+            chars_freed: None,
         };
         if let Some(range) = args.range {
             let (offset, limit) = resolve_stats_window(args)?;
@@ -531,6 +532,12 @@ fn context_stats_type() -> ValueType {
                 ),
                 true,
                 "Live summary aggregate.",
+            ),
+            field(
+                "chars_freed",
+                ValueType::Int,
+                false,
+                "Exact characters freed by the committed compaction (`context.compact` only).",
             ),
             field(
                 "range",

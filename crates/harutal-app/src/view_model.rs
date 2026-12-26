@@ -775,6 +775,7 @@ impl SessionViewModel {
             compactable: self.projection.context.compactable,
             summaries: self.projection.context.summaries,
             range: None,
+            chars_freed: None,
         }
     }
 

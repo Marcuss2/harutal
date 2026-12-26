@@ -960,6 +960,7 @@ mod tests {
             compactable: Default::default(),
             summaries: Default::default(),
             range: None,
+            chars_freed: None,
         };
         for (output, expected) in [
             (

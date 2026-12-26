@@ -2193,6 +2193,7 @@ mod tests {
                         blocks: Vec::<BlockStatsRow>::new(),
                         summaries: Vec::new(),
                     }),
+                    chars_freed: None,
                 })
             }
         }
