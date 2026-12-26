@@ -605,10 +605,6 @@ pub enum ToolCallPayload {
 /// The successful payload of a `tool/result` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "host tool outputs are inline so the wire union mirrors the event schema"
-)]
 pub enum ToolResultPayload {
     /// The text result of an outer `run_code` call.
     RunCode {

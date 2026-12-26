@@ -385,8 +385,14 @@ fn reminder_message(
             "Context usage is {input_tokens} of {effective_input_tokens} effective input tokens ({percent}%). Compaction enforcement is active for the next step: you must commit a valid, effective tools.context.compact(...) in that step. Rejected or no-op calls do not count. If the step ends without a committed compaction, a compaction violation is logged and complete compaction will run automatically after one more failing step."
         ),
     };
+    let cache = match projected.last_cached_input_tokens {
+        Some(cached) => format!(
+            "; last request cached {cached} of {input_tokens} input tokens (a compaction resets the cached prefix, so the next request re-reads the retained context uncached)"
+        ),
+        None => String::new(),
+    };
     format!(
-        "{header}\nCurrent context: {blocks}; summaries: {} ({} chars); images: {} ({} bytes).\n{CONTEXT_HINTS}\n{RUBRIC}",
+        "{header}\nCurrent context: {blocks}; summaries: {} ({} chars); images: {} ({} bytes){cache}.\n{CONTEXT_HINTS}\n{RUBRIC}",
         summaries.count, summaries.chars, images.count, images.bytes
     )
 }
@@ -533,6 +539,44 @@ mod tests {
             outcome,
         }
     }
+    #[test]
+    fn reminder_text_reports_the_last_cached_input_tokens() {
+        let fixture = LogFixture::new();
+        fixture.append(&[
+            SessionEvent::TurnStart { turn_id: turn_id() },
+            user_message("work"),
+            SessionEvent::Usage {
+                request_id: request_id(),
+                attempt: std::num::NonZeroU32::MIN,
+                input_tokens: SOFT,
+                output_tokens: 1,
+                reasoning_tokens: None,
+                cached_input_tokens: Some(SOFT - 1_000),
+            },
+        ]);
+        let projected = fixture.projection(Some(turn_id()));
+        let policy = CompactionPolicy::default();
+        let mut state = ReminderState::new();
+        let result = evaluate_after_step(
+            after_step(
+                &projected,
+                &policy,
+                false,
+                false,
+                StepCompactionOutcome::NoAttempt,
+            ),
+            &mut state,
+        );
+        let tail = result.tail.expect("soft reminder tail");
+        let HistoryItem::RuntimeNotice { text } = &tail else {
+            panic!("tail must be a runtime notice");
+        };
+        assert!(
+            text.contains(&format!("cached {} of {SOFT} input tokens", SOFT - 1_000)),
+            "{text}"
+        );
+    }
+
     #[test]
     fn stateless_reminder_repeats_only_after_the_token_interval() {
         let fixture = LogFixture::new();

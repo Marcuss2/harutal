@@ -436,6 +436,7 @@ mod tests {
         let output = NonZeroU64::new(output).unwrap();
         ContextStats {
             last_input_tokens: last,
+            last_cached_input_tokens: None,
             context_window: window,
             output_limit_tokens: output,
             effective_input_tokens: policy.effective_input_budget(window, output),

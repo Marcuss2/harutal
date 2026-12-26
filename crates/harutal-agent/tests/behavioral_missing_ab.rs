@@ -286,7 +286,7 @@ fn context_stats_outputs(events: &[EventEnvelope]) -> Vec<ContextStats> {
                         stats,
                     ))),
                 ..
-            } => Some(stats.clone()),
+            } => Some((**stats).clone()),
             _ => None,
         })
         .collect()
@@ -302,7 +302,7 @@ fn context_compact_stats(events: &[EventEnvelope]) -> Vec<ContextStats> {
                         stats,
                     ))),
                 ..
-            } => Some(stats.clone()),
+            } => Some((**stats).clone()),
             _ => None,
         })
         .collect()

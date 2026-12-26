@@ -547,6 +547,8 @@ pub struct ProjectedHistory {
     pub current_projected_chars: u64,
     /// Exact provider-reported input tokens, cleared by a committed compaction until fresh usage.
     pub last_input_tokens: Option<u64>,
+    /// Exact provider-reported cached input tokens of that same usage, cleared the same way.
+    pub last_cached_input_tokens: Option<u64>,
     /// Projected user-message images that were not shadowed or replaced by placeholders.
     pub images: ImageAggregate,
     /// The active tail reminder tier, cleared by a committed compaction.
@@ -1078,7 +1080,7 @@ fn project(
 
     let protected_user_seq = protected_user_seq(events, active_turn);
     let (chain_tip, chain_reset_needed) = derive_chain(events, origin);
-    let last_input_tokens = derive_last_input_tokens(events);
+    let (last_input_tokens, last_cached_input_tokens) = derive_last_usage(events);
     let active_reminder_tier = derive_active_reminder_tier(events);
     let open_turn = derive_open_turn(events);
     let current_projected_chars = items.iter().fold(0u64, |total, item| {
@@ -1097,6 +1099,7 @@ fn project(
         chain_reset_needed,
         current_projected_chars,
         last_input_tokens,
+        last_cached_input_tokens,
         images,
         active_reminder_tier,
         open_turn,
@@ -1380,13 +1383,19 @@ fn derive_measured_tokens(
     result
 }
 
-fn derive_last_input_tokens(events: &[EventEnvelope]) -> Option<u64> {
-    let mut last_usage: Option<(Seq, u64)> = None;
+/// Returns the last provider-reported `(input_tokens, cached_input_tokens)` pair, both cleared
+/// by a committed compaction until fresh usage.
+fn derive_last_usage(events: &[EventEnvelope]) -> (Option<u64>, Option<u64>) {
+    let mut last_usage: Option<(Seq, u64, Option<u64>)> = None;
     let mut last_ok_compaction_end: Option<Seq> = None;
     for env in events {
         match &env.event {
-            SessionEvent::Usage { input_tokens, .. } => {
-                last_usage = Some((env.seq, *input_tokens));
+            SessionEvent::Usage {
+                input_tokens,
+                cached_input_tokens,
+                ..
+            } => {
+                last_usage = Some((env.seq, *input_tokens, *cached_input_tokens));
             }
             SessionEvent::CompactionEnd {
                 status: CompactionStatus::Ok,
@@ -1396,12 +1405,12 @@ fn derive_last_input_tokens(events: &[EventEnvelope]) -> Option<u64> {
         }
     }
     match last_usage {
-        Some((usage_seq, tokens))
+        Some((usage_seq, tokens, cached))
             if last_ok_compaction_end.is_none_or(|end| usage_seq.0 > end.0) =>
         {
-            Some(tokens)
+            (Some(tokens), cached)
         }
-        _ => None,
+        _ => (None, None),
     }
 }
 
@@ -1895,6 +1904,8 @@ pub enum UiTimelineItem {
 pub struct UiContextMeter {
     /// Exact provider-reported input tokens, or `None` before usage or after compaction.
     pub last_input_tokens: Option<u64>,
+    /// Exact provider-reported cached input tokens of that same usage.
+    pub last_cached_input_tokens: Option<u64>,
     /// Aggregate live compactable blocks.
     pub compactable: CompactableAggregate,
     /// Aggregate live summaries.
@@ -2362,6 +2373,7 @@ fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
 
     let context = UiContextMeter {
         last_input_tokens: history.last_input_tokens,
+        last_cached_input_tokens: history.last_cached_input_tokens,
         compactable: history.compactable_aggregate(),
         summaries: history.summary_aggregate(),
         images: history.images,

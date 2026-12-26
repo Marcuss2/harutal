@@ -389,6 +389,8 @@ pub struct TopBarView {
     pub provider_model_configured: bool,
     /// Exact provider-reported input tokens, or `None` when unmeasured.
     pub last_input_tokens: Option<u64>,
+    /// Exact provider-reported cached input tokens of that same usage.
+    pub last_cached_input_tokens: Option<u64>,
     /// Effective input budget `E = max(0, W - O - B)`.
     pub effective_input_tokens: u64,
     /// Effective context window `W`.
@@ -760,6 +762,7 @@ impl SessionViewModel {
         let policy = budget.policy;
         ContextStats {
             last_input_tokens: self.projection.context.last_input_tokens,
+            last_cached_input_tokens: self.projection.context.last_cached_input_tokens,
             context_window: budget.context_window,
             output_limit_tokens: budget.output_limit_tokens,
             effective_input_tokens: policy
@@ -1223,6 +1226,7 @@ impl AppViewModel {
                 stateful_responses: false,
                 provider_model_configured: false,
                 last_input_tokens: None,
+                last_cached_input_tokens: None,
                 effective_input_tokens: 0,
                 context_window: 0,
                 output_limit_tokens: 0,
@@ -1489,14 +1493,16 @@ impl AppViewModel {
         let effective_input_tokens = budget
             .policy
             .effective_input_budget(budget.context_window, budget.output_limit_tokens);
-        let (last_input_tokens, status, active_reminder_tier) = match self.active_session() {
-            Some(view) => (
-                view.projection.context.last_input_tokens,
-                view.status,
-                view.projection.context.active_reminder_tier,
-            ),
-            None => (None, SessionUiStatus::Idle, None),
-        };
+        let (last_input_tokens, last_cached_input_tokens, status, active_reminder_tier) =
+            match self.active_session() {
+                Some(view) => (
+                    view.projection.context.last_input_tokens,
+                    view.projection.context.last_cached_input_tokens,
+                    view.status,
+                    view.projection.context.active_reminder_tier,
+                ),
+                None => (None, None, SessionUiStatus::Idle, None),
+            };
         let context_percent = match last_input_tokens {
             Some(tokens) if effective_input_tokens > 0 => {
                 let percent = tokens as f64 / effective_input_tokens as f64 * 100.0;
@@ -1513,6 +1519,7 @@ impl AppViewModel {
             stateful_responses: self.config.stateful_responses,
             provider_model_configured: self.config.provider_model_configured,
             last_input_tokens,
+            last_cached_input_tokens,
             effective_input_tokens,
             context_window: budget.context_window.get(),
             output_limit_tokens: budget.output_limit_tokens.get(),

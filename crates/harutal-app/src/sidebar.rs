@@ -311,10 +311,16 @@ fn context_pressure_text(top_bar: &TopBarView) -> String {
 
 fn context_pressure_hover(top_bar: &TopBarView) -> String {
     match top_bar.last_input_tokens {
-        Some(tokens) => format!(
-            "exact provider-reported last_input_tokens {tokens} / effective input budget {} (context window {})",
-            top_bar.effective_input_tokens, top_bar.context_window
-        ),
+        Some(tokens) => {
+            let cache = match top_bar.last_cached_input_tokens {
+                Some(cached) => format!(", {cached} of them cached"),
+                None => String::new(),
+            };
+            format!(
+                "exact provider-reported last_input_tokens {tokens}{cache} / effective input budget {} (context window {}); a compaction resets the cached prefix, so the next request re-reads the retained context uncached",
+                top_bar.effective_input_tokens, top_bar.context_window
+            )
+        }
         None => format!(
             "no provider usage recorded yet (or cleared by compaction); effective input budget {}, context window {}",
             top_bar.effective_input_tokens, top_bar.context_window
@@ -412,6 +418,7 @@ mod tests {
             stateful_responses: false,
             provider_model_configured: true,
             last_input_tokens: Some(400_000),
+            last_cached_input_tokens: None,
             effective_input_tokens: 869_952,
             context_window: 1_000_000,
             output_limit_tokens: 128_000,
@@ -589,6 +596,20 @@ mod tests {
         assert!(!text.contains("DANGER"), "{text}");
         assert!(!text.contains("Responses: stateful"), "{text}");
         assert!(text.contains("state: idle"), "{text}");
+    }
+
+    #[test]
+    fn context_pressure_hover_reports_cached_input_tokens() {
+        let mut top_bar = sample_top_bar();
+        top_bar.last_input_tokens = Some(647_976);
+        top_bar.last_cached_input_tokens = Some(647_436);
+        let hover = context_pressure_hover(&top_bar);
+        assert!(hover.contains("647976"), "{hover}");
+        assert!(hover.contains("647436 of them cached"), "{hover}");
+        assert!(hover.contains("resets the cached prefix"), "{hover}");
+        top_bar.last_cached_input_tokens = None;
+        let hover = context_pressure_hover(&top_bar);
+        assert!(!hover.contains("of them cached"), "{hover}");
     }
 
     #[test]

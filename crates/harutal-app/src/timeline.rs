@@ -3063,6 +3063,7 @@ mod tests {
             stateful_responses: false,
             provider_model_configured: true,
             last_input_tokens: Some(400_000),
+            last_cached_input_tokens: None,
             effective_input_tokens: 869_952,
             context_window: 1_000_000,
             output_limit_tokens: 128_000,

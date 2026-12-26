@@ -507,6 +507,8 @@ fn deserialize_compactable<'de, D: Deserializer<'de>>(
 pub struct ContextStats {
     /// Exact provider-reported input tokens, or `None` after compaction until fresh usage.
     pub last_input_tokens: Option<u64>,
+    /// Exact provider-reported cached input tokens of that same usage, cleared the same way.
+    pub last_cached_input_tokens: Option<u64>,
     /// Model context window `W`.
     pub context_window: NonZeroU64,
     /// Requested output reserve `O`.
@@ -831,6 +833,7 @@ mod tests {
         let o = nonzero(128_000);
         let stats = ContextStats {
             last_input_tokens: Some(412_800),
+            last_cached_input_tokens: Some(400_000),
             context_window: w,
             output_limit_tokens: o,
             effective_input_tokens: policy.effective_input_budget(w, o),
@@ -884,6 +887,7 @@ mod tests {
         let policy = CompactionPolicy::default();
         let stats = ContextStats {
             last_input_tokens: None,
+            last_cached_input_tokens: None,
             context_window: nonzero(1_000_000),
             output_limit_tokens: nonzero(128_000),
             effective_input_tokens: 869_952,

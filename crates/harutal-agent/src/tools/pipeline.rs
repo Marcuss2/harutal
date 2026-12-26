@@ -669,7 +669,7 @@ impl ToolPipeline {
             HostToolCall::ContextStats(args) => self
                 .context
                 .stats(ctx, &args)
-                .map(HostToolOutput::ContextStats),
+                .map(|stats| HostToolOutput::ContextStats(Box::new(stats))),
             HostToolCall::ContextRecall(args) => self
                 .context
                 .recall(ctx, &args)
@@ -677,7 +677,7 @@ impl ToolPipeline {
             HostToolCall::ContextCompact(args) => match &self.compactor {
                 Some(compactor) => compactor
                     .compact(ctx, args)
-                    .map(HostToolOutput::ContextCompact),
+                    .map(|stats| HostToolOutput::ContextCompact(Box::new(stats))),
                 None => Err(ToolError::Validation {
                     message: "context.compact is not available until M4".to_owned(),
                 }),
@@ -873,10 +873,10 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
             timed_out: out.timed_out,
         }),
         HostToolOutput::ContextStats(stats) => {
-            HostToolOutput::ContextStats(redact_context_stats(redactor, stats))
+            HostToolOutput::ContextStats(Box::new(redact_context_stats(redactor, *stats)))
         }
         HostToolOutput::ContextCompact(stats) => {
-            HostToolOutput::ContextCompact(redact_context_stats(redactor, stats))
+            HostToolOutput::ContextCompact(Box::new(redact_context_stats(redactor, *stats)))
         }
         HostToolOutput::ContextRecall(out) => HostToolOutput::ContextRecall(ContextRecallOutput {
             block_id: out.block_id,
@@ -2171,6 +2171,7 @@ mod tests {
             ) -> Result<ContextStats, ToolError> {
                 Ok(ContextStats {
                     last_input_tokens: None,
+                    last_cached_input_tokens: None,
                     context_window: NonZeroU64::new(1_000_000).unwrap(),
                     output_limit_tokens: NonZeroU64::new(128_000).unwrap(),
                     effective_input_tokens: 869_952,

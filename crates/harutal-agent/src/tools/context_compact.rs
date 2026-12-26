@@ -84,6 +84,7 @@ impl ContextCompactHandler {
             .effective_input_budget(self.budget.context_window, self.budget.output_limit_tokens);
         ContextStats {
             last_input_tokens: history.last_input_tokens,
+            last_cached_input_tokens: history.last_cached_input_tokens,
             context_window: self.budget.context_window,
             output_limit_tokens: self.budget.output_limit_tokens,
             effective_input_tokens,

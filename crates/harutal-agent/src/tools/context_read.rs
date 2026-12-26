@@ -111,6 +111,7 @@ impl ContextTools {
             .effective_input_budget(self.budget.context_window, self.budget.output_limit_tokens);
         let mut stats = ContextStats {
             last_input_tokens: history.last_input_tokens,
+            last_cached_input_tokens: history.last_cached_input_tokens,
             context_window: self.budget.context_window,
             output_limit_tokens: self.budget.output_limit_tokens,
             effective_input_tokens,
@@ -418,6 +419,12 @@ fn context_stats_type() -> ValueType {
                 ValueType::Int,
                 false,
                 "Exact provider-reported input tokens, or `None`.",
+            ),
+            field(
+                "last_cached_input_tokens",
+                ValueType::Int,
+                false,
+                "Exact provider-reported cached input tokens of that usage, or `None`.",
             ),
             field(
                 "context_window",
@@ -1062,6 +1069,64 @@ mod tests {
         assert!(wire["compactable"]["to"].is_null(), "empty to is null");
         assert_eq!(wire["effective_input_tokens"], 869_952);
         assert_eq!(wire["reminder_ratio"], 0.4);
+    }
+
+    #[test]
+    fn stats_reports_the_last_cached_input_tokens_and_clears_them_on_compaction() {
+        let root = tempfile::tempdir().unwrap();
+        let session_id = session(11);
+        write_session(
+            root.path(),
+            session_id,
+            vec![
+                SessionEvent::TurnStart { turn_id: turn_id() },
+                assistant("hello"),
+                SessionEvent::Usage {
+                    request_id: request_id(),
+                    attempt: NonZeroU32::new(1).unwrap(),
+                    input_tokens: 647_976,
+                    output_tokens: 10,
+                    reasoning_tokens: None,
+                    cached_input_tokens: Some(647_436),
+                },
+                block_completed(0, 1, 1, 0, "hello"),
+            ],
+        );
+        let context = tools(&root, SecretRedactor::empty());
+        let ctx = tool_context(session_id);
+        let stats = context.stats(&ctx, &ContextStatsArgs::default()).unwrap();
+        assert_eq!(stats.last_input_tokens, Some(647_976));
+        assert_eq!(stats.last_cached_input_tokens, Some(647_436));
+
+        let compacted_session = session(12);
+        write_session(
+            root.path(),
+            compacted_session,
+            vec![
+                SessionEvent::TurnStart { turn_id: turn_id() },
+                assistant("hello"),
+                SessionEvent::Usage {
+                    request_id: request_id(),
+                    attempt: NonZeroU32::new(1).unwrap(),
+                    input_tokens: 647_976,
+                    output_tokens: 10,
+                    reasoning_tokens: None,
+                    cached_input_tokens: Some(647_436),
+                },
+                block_completed(0, 1, 1, 0, "hello"),
+                compaction_start(),
+                summary(0, 0, 2, vec![2, 3], "summary b0"),
+                compaction_end(),
+            ],
+        );
+        let cleared = context
+            .stats(
+                &tool_context(compacted_session),
+                &ContextStatsArgs::default(),
+            )
+            .unwrap();
+        assert_eq!(cleared.last_input_tokens, None);
+        assert_eq!(cleared.last_cached_input_tokens, None);
     }
 
     #[test]

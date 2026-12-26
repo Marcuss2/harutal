@@ -523,10 +523,10 @@ pub enum HostToolOutput {
     ShellExec(ShellExecOutput),
     /// `context.stats` result.
     #[serde(rename = "context.stats")]
-    ContextStats(ContextStats),
+    ContextStats(Box<ContextStats>),
     /// `context.compact` result (updated aggregate statistics).
     #[serde(rename = "context.compact")]
-    ContextCompact(ContextStats),
+    ContextCompact(Box<ContextStats>),
     /// `context.recall` result.
     #[serde(rename = "context.recall")]
     ContextRecall(ContextRecallOutput),
@@ -948,6 +948,7 @@ mod tests {
         let policy = CompactionPolicy::default();
         let stats = ContextStats {
             last_input_tokens: None,
+            last_cached_input_tokens: None,
             context_window: NonZeroU64::new(1_000_000).unwrap(),
             output_limit_tokens: NonZeroU64::new(128_000).unwrap(),
             effective_input_tokens: 869_952,
@@ -961,8 +962,14 @@ mod tests {
             range: None,
         };
         for (output, expected) in [
-            (HostToolOutput::ContextStats(stats.clone()), "context.stats"),
-            (HostToolOutput::ContextCompact(stats), "context.compact"),
+            (
+                HostToolOutput::ContextStats(Box::new(stats.clone())),
+                "context.stats",
+            ),
+            (
+                HostToolOutput::ContextCompact(Box::new(stats)),
+                "context.compact",
+            ),
         ] {
             let value = serde_json::to_value(&output).unwrap();
             assert_eq!(value["tool"], expected);
