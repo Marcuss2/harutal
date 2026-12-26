@@ -86,12 +86,6 @@ pub(crate) fn push_ui(buffer: &Arc<Mutex<Vec<UiEvent>>>, event: UiEvent) {
     lock(buffer).push(event);
 }
 
-/// Moves every buffered UI event into `out`.
-pub(crate) fn drain_into(buffer: &Arc<Mutex<Vec<UiEvent>>>, out: &mut Vec<UiEvent>) {
-    let drained = std::mem::take(&mut *lock(buffer));
-    out.extend(drained);
-}
-
 /// Emits durable events through the injected sink and provisional UI events to the buffer.
 #[derive(Clone)]
 pub(crate) struct UiEmitter {

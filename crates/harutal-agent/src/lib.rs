@@ -12,6 +12,7 @@ pub mod tools;
 pub mod turn_loop;
 
 pub use actor::{SessionActor, SessionActorConfig, SessionEventSink, SessionResetSink};
+pub use harutal_runtime::{MontyRuntime, MontyRuntimeConfig};
 pub use policy::{PolicyEngine, PolicyError, ResolvedPath, SessionGrantStore};
 pub use protocol::{
     SessionCommand, SessionCommandHandler, SessionStatus, UiEvent, UserImageAttachment,

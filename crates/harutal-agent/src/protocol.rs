@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use harutal_config::schema::{ConfigError, ConfigV1};
 use harutal_core::error::{ImageError, ToolError};
@@ -12,6 +13,7 @@ use harutal_core::policy::{ApprovalDecision, ApprovalPrompt};
 use harutal_runtime::RuntimeInitError;
 use harutal_store::fs::StoreError;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 /// One user-attached image supplied to the session actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,8 +102,44 @@ pub enum UiEvent {
     },
     /// A sanitized error should be shown inline.
     Error(String),
+    /// A typed command failure suitable for outcome-specific UI handling.
+    CommandError {
+        /// Stable category of the failed command.
+        kind: CommandErrorKind,
+        /// Sanitized error message.
+        message: String,
+    },
     /// A sanitized warning should be shown inline.
     Warning(String),
+}
+
+/// Stable categories for errors returned by a session command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandErrorKind {
+    /// No content was eligible for compaction.
+    NoopCompaction,
+    /// The command was cancelled by Stop.
+    Cancelled,
+    /// Any other typed command failure.
+    Other,
+}
+
+impl UiEvent {
+    /// Converts an actor error into a typed UI command error.
+    #[must_use]
+    pub fn command_error(error: &AgentError) -> Self {
+        let kind = match error {
+            AgentError::Tool(ToolError::Compaction(
+                harutal_core::error::CompactionError::Noop { .. },
+            )) => CommandErrorKind::NoopCompaction,
+            AgentError::Tool(ToolError::Cancelled) => CommandErrorKind::Cancelled,
+            _ => CommandErrorKind::Other,
+        };
+        Self::CommandError {
+            kind,
+            message: error.to_string(),
+        }
+    }
 }
 
 /// Errors returned by the session actor and its construction.
@@ -137,6 +175,30 @@ pub trait SessionCommandHandler: Send {
         &'a mut self,
         command: SessionCommand,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<UiEvent>, AgentError>> + Send + 'a>>;
+
+    /// Handles one command while forwarding UI events as they become available.
+    ///
+    /// The default implementation preserves the older batching behavior for test doubles and
+    /// other command handlers. `SessionActor` overrides it to stream live events.
+    fn handle_with_events<'a>(
+        &'a mut self,
+        command: SessionCommand,
+        events: mpsc::UnboundedSender<UiEvent>,
+        settings: Option<Arc<Mutex<mpsc::UnboundedReceiver<ConfigV1>>>>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            let _settings = settings;
+            let new_events = self.handle(command).await?;
+            for event in new_events {
+                if events.send(event).is_err() {
+                    return Err(AgentError::InvalidState(
+                        "the UI event receiver is closed".to_owned(),
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
 
     /// Closes the actor and releases session resources.
     fn close<'a>(&'a mut self)

@@ -1,0 +1,2368 @@
+//! Native eframe application shell and panel coordination.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use egui::{Key, Modifiers, RichText};
+use harutal_agent::protocol::{SessionCommand, SessionStatus, UiEvent};
+use harutal_agent::tools::pipeline::{EventSink, ProgramClockPause};
+use harutal_agent::{
+    MontyRuntime, MontyRuntimeConfig, SessionActor, SessionActorConfig, SessionEventSink,
+    SessionResetSink,
+};
+use harutal_config::credentials::CredentialStore;
+use harutal_config::schema::{ConfigError, ConfigV1};
+use harutal_config::store::ConfigStore;
+use harutal_config::xdg::XdgRoots;
+use harutal_core::SecretString;
+use harutal_core::ids::{ModelId, ProviderId, SessionId};
+use harutal_core::llm::{
+    DiscoveredModel, ModelCapabilities, ModelDiscoveryRequest, ProviderError, ProviderErrorKind,
+};
+use harutal_core::policy::{ApprovalDecision, PermissionMode};
+use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
+use harutal_llm::{HttpLlmClient, ModelDiscovery, ProviderResolver};
+use harutal_store::fs::SessionDir;
+use harutal_store::jsonl::JsonlLog;
+use harutal_store::projection::read_session_summary;
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+use crate::approval_card::{
+    ApprovalCardAction, ApprovalCardData, ApprovalCardState, show_approval_card,
+};
+use crate::composer::{
+    ComposerEnvironment, ComposerImageLimits, ComposerOutput, ComposerServices, ComposerState,
+    SendRequest, WorkState, show as show_composer,
+};
+use crate::context_meter::{
+    ContextMeterAction, ContextMeterModel, ContextMeterState, FullCompactionOutcome,
+    FullCompactionState, show_context_meter,
+};
+use crate::session_bridge::SessionBridge;
+use crate::settings::{
+    CommitOutcome, ModelRefreshJob, ModelRefreshStatus, SettingsAction, SettingsState, SettingsTab,
+};
+use crate::sidebar::{SidebarAction, pick_workspace_folder, show_sidebar, show_top_bar};
+use crate::timeline::{TimelineAction, show_timeline};
+use crate::view_model::{
+    AppViewModel, Notice, SessionListItem, SessionLoadError, SessionUiStatus, SessionViewModel,
+};
+
+/// Installs the host system-font fallback used by native and headless contexts.
+///
+/// This deliberately avoids bundled font license additions while preserving CJK/IME text.
+pub fn install_system_fonts(context: &egui::Context) {
+    context.add_font_provider(std::sync::Arc::new(
+        egui_system_font_provider::SystemFontProvider::new(),
+    ));
+}
+
+/// Failure to initialize the native application shell.
+#[derive(Debug, Error)]
+pub enum AppInitError {
+    /// XDG paths could not be resolved from the environment.
+    #[error("failed to resolve XDG paths: {0}")]
+    Xdg(#[from] ConfigError),
+    /// The current directory or worker path could not be read.
+    #[error("filesystem access failed: {0}")]
+    Io(#[source] std::io::Error),
+    /// The Tokio runtime could not be started.
+    #[error("failed to start the Tokio runtime: {0}")]
+    Runtime(#[source] std::io::Error),
+    /// The Harutal-owned Monty worker binary was not found.
+    #[error("Monty worker binary not found near {0}; build harutal-monty-worker")]
+    WorkerMissing(PathBuf),
+}
+
+type OpenLogsHandler = Box<dyn FnMut(&Path)>;
+type ModelRefreshResult = (u64, Result<Vec<DiscoveredModel>, ProviderError>);
+
+/// Resolves per-provider credentials and capabilities from live configuration.
+struct AppProviderResolver {
+    config: std::sync::RwLock<ConfigV1>,
+    credentials: CredentialStore,
+    discovery: ModelDiscovery,
+}
+
+impl AppProviderResolver {
+    fn new(config: ConfigV1, credentials: CredentialStore, cache_dir: PathBuf) -> Self {
+        Self {
+            config: std::sync::RwLock::new(config),
+            credentials,
+            discovery: ModelDiscovery::new(cache_dir),
+        }
+    }
+
+    fn set_config(&self, config: ConfigV1) {
+        let mut guard = self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = config;
+    }
+
+    fn config_snapshot(&self) -> ConfigV1 {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn discovered_for(
+        &self,
+        config: &ConfigV1,
+        provider_id: &ProviderId,
+        model_id: &ModelId,
+    ) -> Option<DiscoveredModel> {
+        let provider = config.providers.get(provider_id)?;
+        let request = ModelDiscoveryRequest {
+            provider: provider_id.clone(),
+            base_url: provider.base_url.clone(),
+            api: provider.api,
+        };
+        let models = self.discovery.cached(&request)?;
+        models.into_iter().find(|entry| entry.id == *model_id)
+    }
+
+    fn capabilities_for(
+        &self,
+        config: &ConfigV1,
+        provider_id: &ProviderId,
+        model_id: &ModelId,
+    ) -> ModelCapabilities {
+        let discovered = self.discovered_for(config, provider_id, model_id);
+        config
+            .resolve_model_capabilities(provider_id, model_id, discovered.as_ref())
+            .unwrap_or_else(|_| ModelCapabilities::conservative_fallback())
+    }
+
+    fn agent_capabilities(&self, config: &ConfigV1) -> ModelCapabilities {
+        let discovered = self.discovered_for(config, &config.agent.provider, &config.agent.model);
+        match config.resolve_agent_capabilities(discovered.as_ref()) {
+            Ok(capabilities) => capabilities,
+            Err(_) => self.capabilities_for(config, &config.agent.provider, &config.agent.model),
+        }
+    }
+}
+
+impl ProviderResolver for AppProviderResolver {
+    fn credential(&self, provider: &ProviderId) -> Result<SecretString, ProviderError> {
+        let config = self.config_snapshot();
+        let Some(provider_config) = config.providers.get(provider) else {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Auth,
+                format!("provider `{}` is not configured", provider.as_ref()),
+            ));
+        };
+        self.credentials
+            .resolve_with_source(&provider_config.credential)
+            .map(|resolved| resolved.into_secret())
+            .map_err(|error| {
+                ProviderError::new(
+                    ProviderErrorKind::Auth,
+                    format!("credential unavailable: {error}"),
+                )
+            })
+    }
+
+    fn capabilities(&self, provider: &ProviderId, model: &ModelId) -> ModelCapabilities {
+        let config = self.config_snapshot();
+        self.capabilities_for(&config, provider, model)
+    }
+
+    fn max_retries(&self, provider: &ProviderId) -> u32 {
+        let config = self.config_snapshot();
+        config
+            .providers
+            .get(provider)
+            .map_or(0, |entry| entry.max_retries)
+    }
+
+    fn timeout(&self, provider: &ProviderId) -> Duration {
+        let config = self.config_snapshot();
+        let millis = config
+            .providers
+            .get(provider)
+            .map_or(600_000, |entry| entry.timeout_ms);
+        if millis == 0 {
+            Duration::from_secs(600)
+        } else {
+            Duration::from_millis(millis)
+        }
+    }
+}
+
+struct AppParts {
+    ctx: egui::Context,
+    xdg: XdgRoots,
+    workspace: Option<PathBuf>,
+    runtime: tokio::runtime::Handle,
+    owned_runtime: Option<tokio::runtime::Runtime>,
+    worker_binary: PathBuf,
+    settings: SettingsState,
+    resolver: Arc<AppProviderResolver>,
+    llm: Arc<HttpLlmClient>,
+    open_logs: OpenLogsHandler,
+}
+
+struct FullCompactionTracking {
+    state: FullCompactionState,
+    drive_sent: bool,
+}
+
+/// Native `eframe` application shell owning one open workspace and its session panels.
+pub struct HarutalApp {
+    ctx: egui::Context,
+    xdg: XdgRoots,
+    view: AppViewModel,
+    settings: SettingsState,
+    settings_open: bool,
+    composer_services: ComposerServices,
+    composers: BTreeMap<SessionId, ComposerState>,
+    approval_state: ApprovalCardState,
+    context_meter_state: ContextMeterState,
+    runtime: tokio::runtime::Handle,
+    owned_runtime: Option<tokio::runtime::Runtime>,
+    worker_binary: PathBuf,
+    resolver: Arc<AppProviderResolver>,
+    llm: Arc<HttpLlmClient>,
+    open_logs: OpenLogsHandler,
+    bridges: BTreeMap<SessionId, SessionBridge>,
+    session_runtimes: BTreeMap<SessionId, Arc<MontyRuntime>>,
+    in_memory_sessions: BTreeMap<SessionId, SessionListItem>,
+    full_compaction: BTreeMap<SessionId, FullCompactionTracking>,
+    model_refresh_rx: Option<mpsc::UnboundedReceiver<ModelRefreshResult>>,
+    closed: bool,
+    #[cfg(test)]
+    observed_stream_deltas: usize,
+    #[cfg(test)]
+    observed_stream_text: String,
+}
+
+impl HarutalApp {
+    /// Creates the native application from the current environment and working directory.
+    ///
+    /// Startup reads configuration and session logs only; it never performs network requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppInitError`] when XDG paths, the workspace directory, the Tokio runtime, or
+    /// the Monty worker binary cannot be resolved.
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, AppInitError> {
+        let xdg = XdgRoots::from_env()?;
+        let cwd = std::env::current_dir().map_err(AppInitError::Io)?;
+        let workspace = canonicalize_or(cwd);
+        let worker_binary = resolve_worker_binary()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(AppInitError::Runtime)?;
+        let handle = runtime.handle().clone();
+        let settings = SettingsState::open(
+            ConfigStore::from_roots(&xdg),
+            CredentialStore::with_os_keychain(xdg.credentials_file()),
+            &xdg,
+        );
+        let config = settings.config().clone();
+        let resolver = Arc::new(AppProviderResolver::new(
+            config,
+            CredentialStore::with_os_keychain(xdg.credentials_file()),
+            xdg.cache_dir(),
+        ));
+        let resolver_trait: Arc<dyn ProviderResolver> =
+            Arc::<AppProviderResolver>::clone(&resolver);
+        let llm = Arc::new(HttpLlmClient::new(resolver_trait, xdg.cache_dir()));
+        let open_logs: OpenLogsHandler = Box::new(|path: &Path| open_logs_with_system(path));
+        Ok(Self::from_parts(AppParts {
+            ctx: cc.egui_ctx.clone(),
+            xdg,
+            workspace: Some(workspace),
+            runtime: handle,
+            owned_runtime: Some(runtime),
+            worker_binary,
+            settings,
+            resolver,
+            llm,
+            open_logs,
+        }))
+    }
+
+    fn from_parts(parts: AppParts) -> Self {
+        let AppParts {
+            ctx,
+            xdg,
+            workspace,
+            runtime,
+            owned_runtime,
+            worker_binary,
+            settings,
+            resolver,
+            llm,
+            open_logs,
+        } = parts;
+        let config = settings.config().clone();
+        resolver.set_config(config.clone());
+        let mut view = AppViewModel::new();
+        let capabilities = resolver.agent_capabilities(&config);
+        if let Err(error) = view.apply_config(&config, &capabilities) {
+            view.push_notice(Notice::error(format!("Configuration error: {error}")));
+        }
+        let mut app = Self {
+            ctx,
+            xdg,
+            view,
+            settings,
+            settings_open: false,
+            composer_services: ComposerServices::native(),
+            composers: BTreeMap::new(),
+            approval_state: ApprovalCardState::default(),
+            context_meter_state: ContextMeterState::default(),
+            runtime,
+            owned_runtime,
+            worker_binary,
+            resolver,
+            llm,
+            open_logs,
+            bridges: BTreeMap::new(),
+            session_runtimes: BTreeMap::new(),
+            in_memory_sessions: BTreeMap::new(),
+            full_compaction: BTreeMap::new(),
+            model_refresh_rx: None,
+            closed: false,
+            #[cfg(test)]
+            observed_stream_deltas: 0,
+            #[cfg(test)]
+            observed_stream_text: String::new(),
+        };
+        if let Some(workspace) = workspace {
+            app.open_workspace(workspace);
+        }
+        app
+    }
+
+    /// Closes every session actor and runtime and shuts down an owned Tokio runtime.
+    pub fn shutdown(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.close_all_sessions();
+        self.closed = true;
+        if let Some(runtime) = self.owned_runtime.take() {
+            drop(runtime);
+        }
+    }
+
+    fn open_workspace(&mut self, path: PathBuf) {
+        let canonical = canonicalize_or(path);
+        self.settings.set_workspace(Some(&canonical));
+        self.close_all_sessions();
+        self.composers.clear();
+        self.in_memory_sessions.clear();
+        self.full_compaction.clear();
+        self.view.open_workspace(canonical);
+        self.refresh_session_list();
+        let first = self.view.sessions.first().map(|item| item.session_id);
+        if let Some(session_id) = first {
+            self.select_session(session_id);
+        } else {
+            self.new_session();
+        }
+    }
+
+    fn open_workspace_from_picker(&mut self) {
+        if let Some(path) = pick_workspace_folder() {
+            self.open_workspace(path);
+        }
+    }
+
+    fn refresh_session_list(&mut self) {
+        let Some(workspace) = self.view.workspace.clone() else {
+            self.view.set_sessions(Vec::new());
+            return;
+        };
+        let sessions_root = self.xdg.sessions_dir();
+        let mut items: Vec<SessionListItem> = Vec::new();
+        let mut seen: BTreeSet<SessionId> = BTreeSet::new();
+        match fs::read_dir(&sessions_root) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    let Ok(session_id) = name.parse::<SessionId>() else {
+                        continue;
+                    };
+                    let events_path = path.join("events.jsonl");
+                    if !events_path.is_file() {
+                        continue;
+                    }
+                    let log = JsonlLog::new(events_path);
+                    if let Ok(summary) = read_session_summary(&log)
+                        && canonicalize_or(summary.workspace.clone()) == workspace
+                    {
+                        seen.insert(session_id);
+                        items.push(SessionListItem::from(&summary));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                self.view.push_notice(Notice::error(format!(
+                    "Could not read sessions directory: {error}"
+                )));
+            }
+        }
+        self.in_memory_sessions.retain(|id, _| !seen.contains(id));
+        for (id, item) in &self.in_memory_sessions {
+            if !seen.contains(id) && item.workspace == workspace {
+                items.push(item.clone());
+            }
+        }
+        self.view.set_sessions(items);
+    }
+
+    fn new_session(&mut self) {
+        let Some(workspace) = self.view.workspace.clone() else {
+            return;
+        };
+        let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let now = jiff::Timestamp::now();
+        let item = SessionListItem {
+            session_id,
+            workspace: workspace.clone(),
+            created_at: now,
+            updated_at: now,
+            preview: None,
+            preview_role: None,
+            running: false,
+        };
+        self.in_memory_sessions.insert(session_id, item.clone());
+        self.view.upsert_session_list_item(item);
+        self.view
+            .upsert_session(SessionViewModel::from_events(session_id, workspace, &[]));
+        self.view.select_session(session_id);
+        self.view.set_session_load_error(None);
+        if let Some(composer) = self.composers.get_mut(&session_id) {
+            composer.set_draft(String::new());
+            composer.request_focus();
+        } else {
+            let mut composer = ComposerState::new();
+            composer.request_focus();
+            self.composers.insert(session_id, composer);
+        }
+        self.view.set_session_draft(session_id, String::new());
+    }
+
+    fn select_session(&mut self, session_id: SessionId) {
+        if let Some(active) = self.view.active_session_id
+            && let Some(composer) = self.composers.get(&active)
+        {
+            let draft = composer.draft().to_owned();
+            self.view.set_session_draft(active, draft);
+        }
+        self.view.select_session(session_id);
+        self.view.set_session_load_error(None);
+        if self.view.session(session_id).is_none() {
+            self.load_session_from_log(session_id);
+        }
+        let draft = self.view.active_draft().to_owned();
+        let should_focus = self
+            .view
+            .session(session_id)
+            .is_some_and(|view| view.is_empty());
+        let composer = self.composers.entry(session_id).or_default();
+        composer.set_draft(draft);
+        if should_focus {
+            composer.request_focus();
+        }
+    }
+
+    fn load_session_from_log(&mut self, session_id: SessionId) {
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        let log = JsonlLog::for_session(&dir);
+        match log.read_valid_prefix() {
+            Ok(prefix) => {
+                let workspace = self
+                    .view
+                    .workspace
+                    .clone()
+                    .unwrap_or(prefix.header.workspace);
+                self.view
+                    .apply_session_events(session_id, workspace, &prefix.events);
+            }
+            Err(error) => {
+                let filename = format!("{session_id}/events.jsonl");
+                self.view.set_session_load_error(Some(SessionLoadError::new(
+                    Some(session_id),
+                    filename,
+                    error.to_string(),
+                )));
+            }
+        }
+    }
+
+    fn reload_session(&mut self, session_id: SessionId) {
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        let log = JsonlLog::for_session(&dir);
+        match log.read_valid_prefix() {
+            Ok(prefix) => {
+                let workspace = self
+                    .view
+                    .workspace
+                    .clone()
+                    .unwrap_or(prefix.header.workspace);
+                self.view
+                    .apply_session_events(session_id, workspace, &prefix.events);
+                self.view.set_session_load_error(None);
+            }
+            Err(error) => {
+                let filename = format!("{session_id}/events.jsonl");
+                self.view.set_session_load_error(Some(SessionLoadError::new(
+                    Some(session_id),
+                    filename,
+                    error.to_string(),
+                )));
+            }
+        }
+    }
+
+    fn ensure_bridge(&mut self, session_id: SessionId) -> Result<(), String> {
+        if self.bridges.contains_key(&session_id) {
+            return Ok(());
+        }
+        let Some(workspace) = self.view.workspace.clone() else {
+            return Err("no workspace is open".to_owned());
+        };
+        let config = self.settings.config().clone();
+        config.validate().map_err(|error| error.to_string())?;
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        dir.ensure_layout().map_err(|error| error.to_string())?;
+        let log = JsonlLog::for_session(&dir);
+        let sink = Arc::new(SessionEventSink::new(log));
+        let sink_trait: Arc<dyn EventSink> = Arc::clone(&sink) as Arc<dyn EventSink>;
+        let reset_sink = Arc::new(SessionResetSink::new(session_id, Arc::clone(&sink_trait)));
+        let mut tools = harutal_agent::tools::fs::descriptors();
+        tools.push(harutal_agent::tools::shell::shell_descriptor());
+        tools.extend(harutal_agent::tools::context_read::descriptors());
+        let worker_binary = self.worker_binary.clone();
+        let runtime_handle = self.runtime.clone();
+        let reset_sink_for_runtime = Arc::clone(&reset_sink);
+        let runtime = runtime_handle
+            .block_on(async move {
+                MontyRuntime::new(
+                    MontyRuntimeConfig::new(worker_binary)
+                        .with_tools(tools)
+                        .with_reset_sink(reset_sink_for_runtime),
+                )
+                .await
+            })
+            .map_err(|error| error.to_string())?;
+        let runtime = Arc::new(runtime);
+        let cancel = Arc::new(Mutex::new(CancelToken::new()));
+        let resolver: Arc<dyn ProviderResolver> = Arc::<AppProviderResolver>::clone(&self.resolver);
+        let llm: Arc<dyn LlmClient> = Arc::<HttpLlmClient>::clone(&self.llm);
+        let runtime_trait: Arc<dyn CodeRuntime> = Arc::<MontyRuntime>::clone(&runtime);
+        let clock: Arc<dyn ProgramClockPause> = Arc::<MontyRuntime>::clone(&runtime);
+        let actor_config = SessionActorConfig {
+            session_id,
+            workspace,
+            xdg: self.xdg.clone(),
+            config,
+            worker_binary: self.worker_binary.clone(),
+            resolver,
+            llm,
+            runtime: runtime_trait,
+            clock,
+            sink: sink_trait,
+            cancel: Arc::clone(&cancel),
+            reset_sink,
+        };
+        let actor = SessionActor::new(actor_config).map_err(|error| error.to_string())?;
+        let bridge = SessionBridge::spawn(actor, &self.runtime, self.ctx.clone(), cancel);
+        self.session_runtimes.insert(session_id, runtime);
+        self.bridges.insert(session_id, bridge);
+        Ok(())
+    }
+
+    fn close_session(&mut self, session_id: SessionId) {
+        self.full_compaction.remove(&session_id);
+        if let Some(bridge) = self.bridges.remove(&session_id) {
+            let _ignored = self.runtime.block_on(bridge.close());
+        }
+        if let Some(runtime) = self.session_runtimes.remove(&session_id) {
+            self.runtime.block_on(runtime.close());
+        }
+    }
+
+    fn close_all_sessions(&mut self) {
+        let bridge_ids: Vec<SessionId> = self.bridges.keys().copied().collect();
+        for session_id in bridge_ids {
+            self.close_session(session_id);
+        }
+        let runtime_ids: Vec<SessionId> = self.session_runtimes.keys().copied().collect();
+        for session_id in runtime_ids {
+            if let Some(runtime) = self.session_runtimes.remove(&session_id) {
+                self.runtime.block_on(runtime.close());
+            }
+        }
+    }
+
+    fn push_session_notice(&mut self, session_id: SessionId, notice: Notice) {
+        if let Some(view) = self.view.session_mut(session_id) {
+            view.push_notice(notice);
+        } else {
+            self.view.push_notice(notice);
+        }
+    }
+
+    fn dispatch_send(&mut self, request: SendRequest, ctx: &egui::Context) {
+        let Some(session_id) = self.view.active_session_id else {
+            self.view
+                .push_notice(Notice::error("Select a session before sending a message."));
+            return;
+        };
+        if self.view.session_load_error.is_some() {
+            return;
+        }
+        if let Err(error) = self.ensure_bridge(session_id) {
+            self.push_session_notice(session_id, Notice::error(error));
+            return;
+        }
+        self.reload_session(session_id);
+        self.refresh_session_list();
+        self.view.apply_ui_event(
+            session_id,
+            &UiEvent::StatusChanged(SessionStatus::RunningTurn),
+        );
+        self.view.set_session_running(session_id, true);
+        let command = SessionCommand::SendMessage {
+            text: request.text,
+            images: request.images,
+        };
+        let failed = self
+            .bridges
+            .get(&session_id)
+            .is_none_or(|bridge| bridge.send(command).is_err());
+        if failed {
+            self.view
+                .apply_ui_event(session_id, &UiEvent::StatusChanged(SessionStatus::Idle));
+            self.view.set_session_running(session_id, false);
+            self.push_session_notice(
+                session_id,
+                Notice::error("The session actor stopped before the message could be sent."),
+            );
+        }
+        ctx.request_repaint();
+    }
+
+    fn decide_approval(&mut self, action: ApprovalCardAction, ctx: &egui::Context) {
+        let Some(session_id) = self.view.active_session_id else {
+            return;
+        };
+        if let Some(view) = self.view.session_mut(session_id) {
+            view.pending_approvals
+                .retain(|pending| pending.approval_id != Some(action.approval_id));
+        }
+        self.view.apply_ui_event(
+            session_id,
+            &UiEvent::StatusChanged(SessionStatus::RunningTurn),
+        );
+        let command = SessionCommand::DecideApproval {
+            approval_id: action.approval_id,
+            decision: action.decision,
+        };
+        let failed = self
+            .bridges
+            .get(&session_id)
+            .is_none_or(|bridge| bridge.send(command).is_err());
+        if failed {
+            self.push_session_notice(
+                session_id,
+                Notice::error("No active session actor could receive the approval decision."),
+            );
+        }
+        ctx.request_repaint();
+    }
+
+    fn request_stop(&mut self, ctx: &egui::Context) {
+        let mut stopped_any = false;
+        if matches!(
+            self.settings.model_refresh_status(),
+            ModelRefreshStatus::Running { .. }
+        ) {
+            stopped_any |= self.settings.cancel_model_refresh();
+        }
+        for (session_id, bridge) in &self.bridges {
+            let active = self
+                .view
+                .session(*session_id)
+                .is_some_and(|view| view.is_active())
+                || self
+                    .full_compaction
+                    .get(session_id)
+                    .is_some_and(|track| track.state.is_in_progress());
+            if active {
+                let _ignored = bridge.stop();
+                stopped_any = true;
+            }
+        }
+        if stopped_any {
+            ctx.request_repaint();
+        }
+    }
+
+    fn request_full_compaction(&mut self, ctx: &egui::Context) {
+        let Some(session_id) = self.view.active_session_id else {
+            return;
+        };
+        if self
+            .view
+            .session(session_id)
+            .is_none_or(|view| view.status != SessionUiStatus::Idle)
+        {
+            return;
+        }
+        if let Err(error) = self.ensure_bridge(session_id) {
+            self.push_session_notice(session_id, Notice::error(error));
+            return;
+        }
+        self.reload_session(session_id);
+        self.full_compaction.insert(
+            session_id,
+            FullCompactionTracking {
+                state: FullCompactionState::InProgress,
+                drive_sent: false,
+            },
+        );
+        self.view.apply_ui_event(
+            session_id,
+            &UiEvent::StatusChanged(SessionStatus::Compacting),
+        );
+        let failed = self
+            .bridges
+            .get(&session_id)
+            .is_none_or(|bridge| bridge.send(SessionCommand::FullCompaction).is_err());
+        if failed {
+            self.full_compaction.insert(
+                session_id,
+                FullCompactionTracking {
+                    state: FullCompactionState::Finished(FullCompactionOutcome::Error {
+                        message: "the session actor stopped before compaction could start"
+                            .to_owned(),
+                    }),
+                    drive_sent: false,
+                },
+            );
+            self.view
+                .apply_ui_event(session_id, &UiEvent::StatusChanged(SessionStatus::Idle));
+        }
+        ctx.request_repaint();
+    }
+
+    fn active_approval_data(&self) -> Option<ApprovalCardData> {
+        let pending = self.view.active_session()?.pending_approval()?;
+        let approval_id = pending.approval_id?;
+        let grant_key = pending.grant_key.clone()?;
+        Some(ApprovalCardData {
+            approval_id,
+            prompt: pending.prompt(),
+            grant_key,
+        })
+    }
+
+    fn composer_environment(&self, _session_id: SessionId) -> ComposerEnvironment {
+        let config = self.settings.config();
+        let summary = self.view.config_summary();
+        let mut work = if matches!(
+            self.settings.model_refresh_status(),
+            ModelRefreshStatus::Running { .. }
+        ) {
+            WorkState::ModelDiscovery
+        } else {
+            WorkState::Idle
+        };
+        if work == WorkState::Idle {
+            for item in &self.view.sessions {
+                let Some(view) = self.view.session(item.session_id) else {
+                    continue;
+                };
+                work = match view.status {
+                    SessionUiStatus::Idle => continue,
+                    SessionUiStatus::Streaming => WorkState::Streaming,
+                    SessionUiStatus::Running => WorkState::ProgramRunning,
+                    SessionUiStatus::AwaitingApproval => WorkState::AwaitingApproval,
+                    SessionUiStatus::Compacting => WorkState::Compacting,
+                    SessionUiStatus::Retrying { .. } => WorkState::RetryWait,
+                };
+                break;
+            }
+        }
+        if work == WorkState::Idle
+            && self
+                .full_compaction
+                .values()
+                .any(|track| track.state.is_in_progress())
+        {
+            work = WorkState::Compacting;
+        }
+        ComposerEnvironment {
+            provider_model_configured: summary.provider_model_configured,
+            image_input: summary.image_input,
+            limits: ComposerImageLimits::from(&config.limits),
+            work,
+        }
+    }
+
+    fn context_meter_model_for(&self, session_id: SessionId) -> Option<ContextMeterModel> {
+        let session = self.view.session(session_id)?;
+        let budget = self.view.config_summary().context_budget();
+        let stats = session.context_stats(&budget);
+        let tier = session.projection.context.active_reminder_tier;
+        let idle = session.status == SessionUiStatus::Idle;
+        let full_compaction = self
+            .full_compaction
+            .get(&session_id)
+            .map_or(FullCompactionState::Idle, |track| track.state.clone());
+        Some(ContextMeterModel::new(
+            stats,
+            budget.policy,
+            tier,
+            idle,
+            full_compaction,
+        ))
+    }
+
+    fn mid_session_active(&self) -> bool {
+        if !self.bridges.is_empty() {
+            return true;
+        }
+        self.view
+            .active_session()
+            .is_some_and(|view| !view.is_empty() || view.is_active())
+    }
+
+    fn change_permission_mode(&mut self, mode: PermissionMode) {
+        if mode == self.view.top_bar.permission_mode {
+            return;
+        }
+        let raw = permission_mode_label(mode);
+        let outcome = self.settings.set_text_field(&["permissions", "mode"], raw);
+        self.handle_permission_outcome(outcome);
+    }
+
+    fn handle_permission_outcome(&mut self, outcome: CommitOutcome) {
+        match outcome {
+            CommitOutcome::Applied => {
+                let ctx = self.ctx.clone();
+                self.process_settings_effects(&ctx);
+            }
+            CommitOutcome::Pending(_) => {
+                self.settings_open = true;
+                self.settings.select_tab(SettingsTab::Permissions);
+            }
+            CommitOutcome::Rejected(message) => {
+                self.view.push_notice(Notice::error(format!(
+                    "Permission change rejected: {message}"
+                )));
+            }
+            CommitOutcome::Unchanged => {}
+        }
+    }
+
+    fn process_settings_effects(&mut self, ctx: &egui::Context) {
+        let actions = self.settings.take_actions();
+        for action in actions {
+            match action {
+                SettingsAction::OpenLogs(path) => {
+                    (self.open_logs)(&path);
+                }
+            }
+        }
+        let configs = self.settings.take_applied_configs();
+        for config in configs {
+            self.apply_config_snapshot(&config);
+            let mut closed = Vec::new();
+            for (session_id, bridge) in &self.bridges {
+                if bridge
+                    .send(SessionCommand::UpdateSettings(Box::new(config.clone())))
+                    .is_err()
+                {
+                    closed.push(*session_id);
+                }
+            }
+            for session_id in closed {
+                self.close_session(session_id);
+            }
+        }
+        if let Some(job) = self.settings.take_model_refresh_job() {
+            self.start_model_refresh(&job, ctx);
+        }
+    }
+
+    fn apply_config_snapshot(&mut self, config: &ConfigV1) {
+        self.resolver.set_config(config.clone());
+        let capabilities = self.resolver.agent_capabilities(config);
+        if let Err(error) = self.view.apply_config(config, &capabilities) {
+            self.view
+                .push_notice(Notice::error(format!("Configuration error: {error}")));
+        }
+    }
+
+    fn refresh_config_summary(&mut self) {
+        let config = self.settings.config().clone();
+        self.apply_config_snapshot(&config);
+    }
+
+    fn start_model_refresh(&mut self, job: &ModelRefreshJob, ctx: &egui::Context) {
+        let generation = job.generation();
+        let request = job.request().clone();
+        let credential = job.credential().clone();
+        let cancel = job.cancel();
+        let discovery = ModelDiscovery::new(self.xdg.cache_dir());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let repaint_ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let result = discovery.fetch(&request, &credential, cancel).await;
+            let _ignored = sender.send((generation, result));
+            repaint_ctx.request_repaint();
+        });
+        self.model_refresh_rx = Some(receiver);
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        self.drain_bridges();
+        self.poll_model_refresh();
+        self.process_settings_effects(ctx);
+        self.settings.set_mid_session(self.mid_session_active());
+    }
+
+    fn poll_model_refresh(&mut self) {
+        let mut finished = Vec::new();
+        let mut disconnected = false;
+        if let Some(receiver) = self.model_refresh_rx.as_mut() {
+            loop {
+                match receiver.try_recv() {
+                    Ok((generation, result)) => finished.push((generation, result)),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.model_refresh_rx = None;
+        }
+        for (generation, result) in finished {
+            if self.settings.finish_model_refresh(generation, result) {
+                self.refresh_config_summary();
+            }
+        }
+    }
+
+    fn drain_bridges(&mut self) {
+        let mut batch: Vec<(SessionId, UiEvent)> = Vec::new();
+        let mut disconnected: Vec<SessionId> = Vec::new();
+        for (session_id, bridge) in &mut self.bridges {
+            loop {
+                match bridge.try_recv() {
+                    Ok(event) => batch.push((*session_id, event)),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected.push(*session_id);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut durable: BTreeSet<SessionId> = BTreeSet::new();
+        let mut refresh_list = false;
+        let mut follow_up: Vec<(SessionId, SessionCommand)> = Vec::new();
+        for (session_id, event) in batch {
+            self.handle_ui_event(
+                session_id,
+                &event,
+                &mut durable,
+                &mut refresh_list,
+                &mut follow_up,
+            );
+        }
+        for session_id in durable {
+            self.reload_session(session_id);
+        }
+        for (session_id, command) in follow_up {
+            if matches!(command, SessionCommand::FullCompaction)
+                && self
+                    .full_compaction
+                    .get(&session_id)
+                    .is_none_or(|track| !track.state.is_in_progress())
+            {
+                continue;
+            }
+            let failed = self
+                .bridges
+                .get(&session_id)
+                .is_none_or(|bridge| bridge.send(command).is_err());
+            if failed {
+                if let Some(track) = self.full_compaction.get_mut(&session_id) {
+                    track.state = FullCompactionState::Finished(FullCompactionOutcome::Error {
+                        message: "the session actor stopped before compaction could continue"
+                            .to_owned(),
+                    });
+                    track.drive_sent = false;
+                }
+                self.push_session_notice(
+                    session_id,
+                    Notice::error("The session actor stopped before compaction could continue."),
+                );
+            }
+        }
+        for session_id in disconnected {
+            self.close_session(session_id);
+        }
+        if refresh_list {
+            self.refresh_session_list();
+        }
+    }
+
+    fn handle_ui_event(
+        &mut self,
+        session_id: SessionId,
+        event: &UiEvent,
+        durable: &mut BTreeSet<SessionId>,
+        refresh_list: &mut bool,
+        follow_up: &mut Vec<(SessionId, SessionCommand)>,
+    ) {
+        self.view.apply_ui_event(session_id, event);
+        match event {
+            UiEvent::StreamDelta { text, .. } => {
+                #[cfg(test)]
+                {
+                    self.observed_stream_deltas += 1;
+                    self.observed_stream_text.push_str(text);
+                }
+                #[cfg(not(test))]
+                {
+                    let _ignored = text;
+                }
+            }
+            UiEvent::EventAppended(session_event) => {
+                durable.insert(session_id);
+                if matches!(
+                    session_event,
+                    harutal_core::events::SessionEvent::TurnEnd { .. }
+                ) {
+                    *refresh_list = true;
+                }
+            }
+            UiEvent::StatusChanged(status) => match status {
+                SessionStatus::Compacting => {
+                    if let Some(track) = self.full_compaction.get_mut(&session_id)
+                        && track.state.is_in_progress()
+                        && !track.drive_sent
+                    {
+                        track.drive_sent = true;
+                        follow_up.push((session_id, SessionCommand::FullCompaction));
+                    }
+                }
+                SessionStatus::Idle | SessionStatus::Closed => {
+                    self.view.set_session_running(session_id, false);
+                }
+                SessionStatus::RunningTurn | SessionStatus::AwaitingApproval => {}
+            },
+            UiEvent::CompactionProgress { status } => {
+                self.full_compaction.insert(
+                    session_id,
+                    FullCompactionTracking {
+                        state: FullCompactionState::Finished(FullCompactionOutcome::from_status(
+                            status,
+                        )),
+                        drive_sent: false,
+                    },
+                );
+            }
+            UiEvent::Error(message) => {
+                self.view
+                    .apply_ui_event(session_id, &UiEvent::StatusChanged(SessionStatus::Idle));
+                self.view.set_session_running(session_id, false);
+                if let Some(track) = self.full_compaction.get_mut(&session_id)
+                    && track.state.is_in_progress()
+                {
+                    track.state = FullCompactionState::Finished(FullCompactionOutcome::Error {
+                        message: message.clone(),
+                    });
+                    track.drive_sent = false;
+                }
+            }
+            UiEvent::CommandError { kind, message } => {
+                self.view
+                    .apply_ui_event(session_id, &UiEvent::StatusChanged(SessionStatus::Idle));
+                self.view.set_session_running(session_id, false);
+                if let Some(track) = self.full_compaction.get_mut(&session_id)
+                    && track.state.is_in_progress()
+                {
+                    track.state = FullCompactionState::Finished(match kind {
+                        harutal_agent::protocol::CommandErrorKind::NoopCompaction => {
+                            FullCompactionOutcome::Noop {
+                                reason: message.clone(),
+                            }
+                        }
+                        harutal_agent::protocol::CommandErrorKind::Cancelled => {
+                            FullCompactionOutcome::Cancelled
+                        }
+                        harutal_agent::protocol::CommandErrorKind::Other => {
+                            FullCompactionOutcome::Error {
+                                message: message.clone(),
+                            }
+                        }
+                    });
+                    track.drive_sent = false;
+                }
+            }
+            UiEvent::ApprovalRequired(_) | UiEvent::Warning(_) => {}
+        }
+    }
+
+    fn handle_sidebar_action(&mut self, action: &SidebarAction) {
+        match action {
+            SidebarAction::OpenWorkspace => self.open_workspace_from_picker(),
+            SidebarAction::NewSession => self.new_session(),
+            SidebarAction::SelectSession(session_id) => self.select_session(*session_id),
+            SidebarAction::ToggleSettings => self.settings_open = !self.settings_open,
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let new_session = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::N));
+        let focus_composer = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::K));
+        let toggle_settings =
+            ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma));
+        if new_session {
+            self.new_session();
+        }
+        if focus_composer {
+            self.settings_open = false;
+            if let Some(session_id) = self.view.active_session_id
+                && let Some(composer) = self.composers.get_mut(&session_id)
+            {
+                composer.request_focus();
+            }
+        }
+        if toggle_settings {
+            self.settings_open = !self.settings_open;
+        }
+    }
+}
+
+impl eframe::App for HarutalApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_background(&ctx);
+        self.handle_shortcuts(&ctx);
+
+        egui::Panel::top("harutal_top_bar").show(ui, |ui| {
+            show_top_bar(ui, &self.view.top_bar);
+        });
+
+        let active_id = self.view.active_session_id;
+        let meter_model = active_id.and_then(|id| self.context_meter_model_for(id));
+        let mut meter_action: Option<ContextMeterAction> = None;
+        let mut permission_change: Option<PermissionMode> = None;
+        {
+            let view = &self.view;
+            let meter_state = &mut self.context_meter_state;
+            egui::Panel::bottom("harutal_bottom_bar").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let selected = view.top_bar.permission_mode;
+                    egui::ComboBox::from_label("Permission")
+                        .selected_text(permission_mode_label(selected))
+                        .show_ui(ui, |ui| {
+                            for candidate in [
+                                PermissionMode::ReadOnly,
+                                PermissionMode::WorkspaceWrite,
+                                PermissionMode::DangerFullAccess,
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        selected == candidate,
+                                        permission_mode_label(candidate),
+                                    )
+                                    .clicked()
+                                {
+                                    permission_change = Some(candidate);
+                                }
+                            }
+                        });
+                    ui.separator();
+                    if let Some(model) = &meter_model
+                        && let Some(action) = show_context_meter(ui, meter_state, model)
+                    {
+                        meter_action = Some(action);
+                    }
+                    ui.separator();
+                    ui.label(RichText::new(bottom_model_summary(view)).strong());
+                    ui.separator();
+                    ui.label(format!("status: {}", view.top_bar.status.label()));
+                });
+            });
+        }
+        if let Some(action) = meter_action {
+            match action {
+                ContextMeterAction::RequestFullCompaction => {
+                    self.request_full_compaction(&ctx);
+                }
+                ContextMeterAction::StopCompaction => self.request_stop(&ctx),
+            }
+        }
+        if let Some(mode) = permission_change {
+            self.change_permission_mode(mode);
+        }
+
+        if let Some(data) = self.active_approval_data()
+            && self.approval_state.has_focus(&ctx)
+        {
+            let enter = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+            let escape = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+            if enter || escape {
+                let action = ApprovalCardAction {
+                    approval_id: data.approval_id,
+                    decision: if enter {
+                        ApprovalDecision::Once
+                    } else {
+                        ApprovalDecision::Deny
+                    },
+                    consumed_enter: enter,
+                    consumed_escape: escape,
+                };
+                self.decide_approval(action, &ctx);
+            }
+        }
+
+        if self.view.session_load_error.is_none()
+            && let Some(session_id) = active_id
+        {
+            let env = self.composer_environment(session_id);
+            let composers = &mut self.composers;
+            let services = &mut self.composer_services;
+            let output = egui::Panel::bottom("harutal_composer")
+                .show(ui, |ui| {
+                    composers
+                        .get_mut(&session_id)
+                        .map_or_else(ComposerOutput::default, |composer| {
+                            show_composer(ui, composer, &env, services)
+                        })
+                })
+                .inner;
+            if let Some(composer) = self.composers.get(&session_id) {
+                let draft = composer.draft().to_owned();
+                self.view.set_session_draft(session_id, draft);
+            }
+            if let Some(request) = output.send {
+                self.dispatch_send(request, &ctx);
+            }
+            if output.stop {
+                self.request_stop(&ctx);
+            }
+            if output.open_settings {
+                self.settings_open = true;
+            }
+        }
+
+        if let Some(data) = self.active_approval_data() {
+            let action = egui::Panel::bottom("harutal_approval")
+                .show(ui, |ui| {
+                    show_approval_card(ui, &mut self.approval_state, &data)
+                })
+                .inner;
+            if let Some(action) = action {
+                self.decide_approval(action, &ctx);
+            }
+        }
+
+        let sidebar_actions = egui::Panel::left("harutal_sidebar")
+            .resizable(true)
+            .default_size(260.0)
+            .show(ui, |ui| show_sidebar(ui, &self.view, self.settings_open))
+            .inner;
+        for action in &sidebar_actions {
+            self.handle_sidebar_action(action);
+        }
+
+        let mut open_workspace_clicked = false;
+        let mut close_settings = false;
+        let mut timeline_actions: Vec<TimelineAction> = Vec::new();
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.view.workspace.is_none() && !self.settings_open {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(48.0);
+                    ui.heading("Harutal");
+                    ui.label("A native coding harness. Open a workspace folder to begin.");
+                    ui.label(
+                        RichText::new(
+                            "Configure a provider and model in Settings before sending a message.",
+                        )
+                        .weak(),
+                    );
+                    if ui.button("Open workspace").clicked() {
+                        open_workspace_clicked = true;
+                    }
+                });
+            } else if self.settings_open {
+                ui.horizontal(|ui| {
+                    ui.heading("Settings");
+                    if ui.button("Close settings").clicked() {
+                        close_settings = true;
+                    }
+                });
+                ui.separator();
+                self.settings.ui(ui);
+            } else {
+                let session_dir = active_session_dir(&self.xdg, self.view.active_session_id);
+                timeline_actions = show_timeline(ui, &self.view, session_dir.as_deref(), &[]);
+            }
+        });
+        if open_workspace_clicked {
+            self.open_workspace_from_picker();
+        }
+        if close_settings {
+            self.settings_open = false;
+        }
+        for action in timeline_actions {
+            match action {
+                TimelineAction::OpenLogs => {
+                    let logs_dir = self.xdg.logs_dir();
+                    (self.open_logs)(&logs_dir);
+                }
+            }
+        }
+        if self.settings_open {
+            let escape = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+            if escape {
+                if self.settings.pending_confirmation().is_some() {
+                    self.settings.cancel_pending();
+                } else if matches!(
+                    self.settings.model_refresh_status(),
+                    ModelRefreshStatus::Running { .. }
+                ) {
+                    let _ignored = self.settings.cancel_model_refresh();
+                } else {
+                    self.settings_open = false;
+                }
+            }
+        }
+        self.process_settings_effects(&ctx);
+        if self.approval_state.is_active() && self.active_approval_data().is_none() {
+            self.approval_state.release(&ctx);
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl Drop for HarutalApp {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn canonicalize_or(path: PathBuf) -> PathBuf {
+    fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn permission_mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::ReadOnly => "read-only",
+        PermissionMode::WorkspaceWrite => "workspace-write",
+        PermissionMode::DangerFullAccess => "danger-full-access",
+    }
+}
+
+fn bottom_model_summary(view: &AppViewModel) -> String {
+    let top_bar = &view.top_bar;
+    match (&top_bar.provider, &top_bar.model) {
+        (Some(provider), Some(model)) => {
+            let mut text = format!("{provider} · {model}");
+            if let Some(reasoning) = &top_bar.reasoning {
+                text.push_str(&format!(" · reasoning: {reasoning}"));
+            }
+            text
+        }
+        _ => "No provider/model configured".to_owned(),
+    }
+}
+
+fn active_session_dir(xdg: &XdgRoots, session_id: Option<SessionId>) -> Option<PathBuf> {
+    let session_id = session_id?;
+    Some(
+        SessionDir::for_session(&xdg.sessions_dir(), &session_id)
+            .root()
+            .to_path_buf(),
+    )
+}
+
+fn resolve_worker_binary() -> Result<PathBuf, AppInitError> {
+    if let Some(path) = std::env::var_os("HARUTAL_MONTY_WORKER_BIN") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let executable = std::env::current_exe().map_err(AppInitError::Io)?;
+    if let Some(parent) = executable.parent() {
+        let candidate = parent.join("harutal-monty-worker");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let mut directory = executable.parent();
+    while let Some(path) = directory {
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("debug" | "release")
+        ) {
+            let candidate = path.join("harutal-monty-worker");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        directory = path.parent();
+    }
+    Err(AppInitError::WorkerMissing(executable))
+}
+
+fn open_logs_with_system(path: &Path) {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ignored = std::process::Command::new(program).arg(path).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write as _};
+    use std::time::Instant;
+
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{By, Queryable as _};
+    use harutal_config::credentials::{
+        CredentialName, CredentialRef, EnvSource, EnvVarName, KeychainBackend, KeychainError,
+        SaveDestination,
+    };
+    use harutal_config::schema::{ModelConfig, ProviderConfig, ResponseState};
+    use harutal_core::content::{AssistantPart, UserContentPart};
+    use harutal_core::events::{
+        CompactionStatus, EventEnvelope, SessionEvent, SessionHeader, TurnEndReason,
+    };
+    use harutal_core::ids::{ApiProtocol, BaseUrl};
+    use harutal_llm::test_support::{MockOpenAiServer, MockResponse};
+    use harutal_store::projection::UiTimelineItem;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::composer::LocalImageCandidate;
+
+    struct NoKeychain;
+
+    impl KeychainBackend for NoKeychain {
+        fn get(&self, _name: &CredentialName) -> Result<SecretString, KeychainError> {
+            Err(KeychainError::Unavailable)
+        }
+
+        fn set(&self, _name: &CredentialName, _secret: &SecretString) -> Result<(), KeychainError> {
+            Err(KeychainError::Unavailable)
+        }
+
+        fn delete(&self, _name: &CredentialName) -> Result<(), KeychainError> {
+            Err(KeychainError::Unavailable)
+        }
+    }
+
+    struct NoEnv;
+
+    impl EnvSource for NoEnv {
+        fn get(&self, _variable: &EnvVarName) -> Option<SecretString> {
+            None
+        }
+    }
+
+    struct TestEnv {
+        _temp: TempDir,
+        xdg: XdgRoots,
+        workspace: PathBuf,
+        runtime: tokio::runtime::Runtime,
+        server: MockOpenAiServer,
+        config: ConfigV1,
+        opened_logs: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl TestEnv {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = canonicalize_or(temp.path().join("workspace"));
+            fs::create_dir_all(workspace.join("src")).unwrap();
+            fs::write(
+                workspace.join("src/lib.rs"),
+                "pub fn answer() -> i32 {\n    41\n}\n",
+            )
+            .unwrap();
+            let xdg = XdgRoots::for_home(temp.path()).unwrap();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let server = runtime.block_on(MockOpenAiServer::start(true)).unwrap();
+            let provider_id = ProviderId::try_new("mock".to_owned()).unwrap();
+            let model_id = ModelId::try_new("mock-model".to_owned()).unwrap();
+            let model = ModelConfig {
+                image_input: Some(true),
+                reasoning_replay: Some(false),
+                ..ModelConfig::default()
+            };
+            let provider = ProviderConfig {
+                display_name: "Offline Mock".to_owned(),
+                base_url: BaseUrl::parse(&server.base_url()).unwrap(),
+                api: ApiProtocol::Responses,
+                response_state: ResponseState::Stateless,
+                credential: CredentialRef::parse("credential:offline").unwrap(),
+                timeout_ms: 5_000,
+                max_retries: 0,
+                models: BTreeMap::from([(model_id.clone(), model)]),
+            };
+            let mut config = ConfigV1::default();
+            config.agent.provider = provider_id.clone();
+            config.agent.model = model_id;
+            config.providers.insert(provider_id, provider);
+            config.validate().unwrap();
+            ConfigStore::from_roots(&xdg).save(&config).unwrap();
+            let credentials = CredentialStore::with_env(
+                xdg.credentials_file(),
+                Box::new(NoKeychain),
+                Box::new(NoEnv),
+            );
+            let name = CredentialName::parse("offline").unwrap();
+            let outcome = credentials
+                .save(&name, &SecretString::from("offline-test-secret"))
+                .unwrap();
+            assert_eq!(outcome.destination, SaveDestination::FallbackFile);
+            Self {
+                _temp: temp,
+                xdg,
+                workspace,
+                runtime,
+                server,
+                config,
+                opened_logs: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn harness(&self, open_workspace: bool) -> Harness<'static, HarutalApp> {
+            let xdg = self.xdg.clone();
+            let config = self.config.clone();
+            let workspace = self.workspace.clone();
+            let runtime = self.runtime.handle().clone();
+            let opened_logs = Arc::clone(&self.opened_logs);
+            let worker_binary = resolve_worker_binary().unwrap();
+            Harness::builder()
+                .with_size(egui::Vec2::new(1280.0, 900.0))
+                .with_context_setup(install_system_fonts)
+                .allow_missing_glyphs()
+                .build_eframe(move |cc| {
+                    let settings = SettingsState::open(
+                        ConfigStore::from_roots(&xdg),
+                        CredentialStore::with_env(
+                            xdg.credentials_file(),
+                            Box::new(NoKeychain),
+                            Box::new(NoEnv),
+                        ),
+                        &xdg,
+                    );
+                    let resolver = Arc::new(AppProviderResolver::new(
+                        config.clone(),
+                        CredentialStore::with_env(
+                            xdg.credentials_file(),
+                            Box::new(NoKeychain),
+                            Box::new(NoEnv),
+                        ),
+                        xdg.cache_dir(),
+                    ));
+                    let resolver_trait: Arc<dyn ProviderResolver> =
+                        Arc::<AppProviderResolver>::clone(&resolver);
+                    let llm = Arc::new(HttpLlmClient::new(resolver_trait, xdg.cache_dir()));
+                    let logs = Arc::clone(&opened_logs);
+                    let open_logs: OpenLogsHandler = Box::new(move |path: &Path| {
+                        logs.lock().unwrap().push(path.to_path_buf());
+                    });
+                    HarutalApp::from_parts(AppParts {
+                        ctx: cc.egui_ctx.clone(),
+                        xdg: xdg.clone(),
+                        workspace: open_workspace.then(|| workspace.clone()),
+                        runtime: runtime.clone(),
+                        owned_runtime: None,
+                        worker_binary: worker_binary.clone(),
+                        settings,
+                        resolver,
+                        llm,
+                        open_logs,
+                    })
+                })
+        }
+
+        fn log_events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
+            let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+            JsonlLog::for_session(&dir)
+                .read_valid_prefix()
+                .unwrap()
+                .events
+        }
+    }
+
+    fn sse_frame(event: &str, data: &Value) -> String {
+        format!("event: {event}\ndata: {data}\n\n")
+    }
+
+    fn completed_frame(response_id: &str, input_tokens: u64) -> String {
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": response_id,
+                    "status": "completed",
+                    "usage": {
+                        "input_tokens": input_tokens,
+                        "output_tokens": 20,
+                        "total_tokens": input_tokens + 20,
+                    },
+                },
+            }),
+        )
+    }
+
+    fn tool_call_sse(
+        response_id: &str,
+        call_id: &str,
+        item_id: &str,
+        code: &str,
+        input_tokens: u64,
+    ) -> String {
+        let arguments = serde_json::to_string(&json!({"code": code})).unwrap();
+        let mut sse = String::new();
+        sse.push_str(&sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": item_id,
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": "run_code",
+                    "arguments": arguments,
+                },
+            }),
+        ));
+        sse.push_str(&completed_frame(response_id, input_tokens));
+        sse
+    }
+
+    fn final_text_sse(response_id: &str, text: &str, input_tokens: u64) -> String {
+        let mut sse = String::new();
+        sse.push_str(&sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_final",
+                "output_index": 0,
+                "delta": text,
+            }),
+        ));
+        sse.push_str(&sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "msg_final",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text}],
+                },
+            }),
+        ));
+        sse.push_str(&completed_frame(response_id, input_tokens));
+        sse
+    }
+
+    fn slow_stream_sse(response_id: &str, input_tokens: u64) -> String {
+        let mut sse = String::new();
+        for part in ["Partial ", "stream ", "tail"] {
+            sse.push_str(&sse_frame(
+                "response.output_text.delta",
+                &json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_slow",
+                    "output_index": 0,
+                    "delta": part,
+                }),
+            ));
+        }
+        sse.push_str(&completed_frame(response_id, input_tokens));
+        sse
+    }
+
+    fn sample_png() -> Vec<u8> {
+        let buffer = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        let mut cursor = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(buffer)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
+
+    fn click_button(harness: &mut Harness<'_, HarutalApp>, label: &str) {
+        harness
+            .get(By::new().role(egui::accesskit::Role::Button).label(label))
+            .click_accesskit();
+        harness.step();
+    }
+
+    fn click_button_contains(harness: &mut Harness<'_, HarutalApp>, label: &str) {
+        harness
+            .get(
+                By::new()
+                    .role(egui::accesskit::Role::Button)
+                    .label_contains(label),
+            )
+            .click_accesskit();
+        harness.step();
+    }
+
+    fn pump_until(
+        harness: &mut Harness<'_, HarutalApp>,
+        timeout: Duration,
+        mut condition: impl FnMut(&HarutalApp) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            harness.step();
+            if condition(harness.state()) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the application state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn has_label_contains(harness: &Harness<'_, HarutalApp>, needle: &str) -> bool {
+        harness.query_all_by_label_contains(needle).next().is_some()
+    }
+
+    fn timeline_has_text(view: &SessionViewModel, needle: &str) -> bool {
+        view.timeline().iter().any(|item| match item {
+            UiTimelineItem::AssistantMessage { content, .. } => {
+                content.iter().any(|part| match part {
+                    AssistantPart::Text { text } => text.contains(needle),
+                    AssistantPart::Reasoning { .. } => false,
+                })
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn headless_full_loop_open_attach_stream_approve_compact_stop_and_replay() {
+        let env = TestEnv::new();
+        let workspace = env.workspace.clone();
+        let source_path = workspace.join("src/lib.rs");
+        let program = concat!(
+            "edit = await tools.fs.edit(path=\"src/lib.rs\", old_string=\"41\", new_string=\"42\")\n",
+            "proc = await tools.shell.exec(command=\"cat src/lib.rs\")\n",
+            "return {\"replacements\": edit[\"replacements\"], \"stdout\": proc[\"stdout\"]}"
+        );
+        env.server.push(
+            "/v1/responses",
+            MockResponse::sse(&tool_call_sse(
+                "resp_step_1",
+                "call_run_1",
+                "fc_1",
+                program,
+                120,
+            )),
+        );
+        env.server.push(
+            "/v1/responses",
+            MockResponse::sse(&final_text_sse("resp_step_2", "Done.", 200)),
+        );
+        env.server.push(
+            "/v1/responses",
+            MockResponse::sse(&final_text_sse("resp_summary", "SUMMARY_MARKER", 300)),
+        );
+        let mut slow = MockResponse::sse(&slow_stream_sse("resp_slow", 400));
+        slow.chunk_delay = Duration::from_millis(300);
+        env.server.push("/v1/responses", slow);
+
+        let mut harness = env.harness(false);
+        harness.step();
+        harness.state_mut().open_workspace(workspace.clone());
+        harness.step();
+        let session_id = harness.state().view.active_session_id.unwrap();
+        assert_eq!(harness.state().view.sessions.len(), 1);
+        assert_eq!(
+            harness.state().view.active_session().unwrap().status,
+            SessionUiStatus::Idle
+        );
+        assert!(
+            env.server.captured_requests().is_empty(),
+            "startup must not perform network calls"
+        );
+
+        let composer_env = harness.state().composer_environment(session_id);
+        let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+        composer
+            .attach_candidates(
+                vec![LocalImageCandidate::from_encoded(
+                    Some("shot.png".to_owned()),
+                    sample_png(),
+                )],
+                &composer_env,
+            )
+            .unwrap();
+        composer.set_draft("Edit the file and inspect it");
+        harness.step();
+        assert_eq!(
+            harness.state().composers[&session_id].attachments().len(),
+            1
+        );
+        click_button(&mut harness, "Send");
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.active_approval_data().is_some()
+        });
+        harness.step();
+        let approval = harness.state().active_approval_data().unwrap();
+        assert_eq!(approval.prompt.tool.as_ref(), "shell.exec");
+        assert!(harness.query_by_label("Approval required").is_some());
+        assert!(has_label_contains(&harness, "cat src/lib.rs"));
+        assert!(harness.query_by_label("Allow once").is_some());
+        click_button(&mut harness, "Allow once");
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            let Some(view) = app.view.active_session() else {
+                return false;
+            };
+            view.status == SessionUiStatus::Idle && timeline_has_text(view, "Done.")
+        });
+        assert_eq!(
+            fs::read_to_string(&source_path).unwrap(),
+            "pub fn answer() -> i32 {\n    42\n}\n"
+        );
+        assert!(
+            harness.state().observed_stream_deltas > 0,
+            "stream deltas must reach the app"
+        );
+        assert!(harness.state().observed_stream_text.contains("Done."));
+
+        let events = env.log_events(session_id);
+        let image_ref = events
+            .iter()
+            .find_map(|envelope| match &envelope.event {
+                SessionEvent::UserMessage { content, .. } => {
+                    content.iter().find_map(|part| match part {
+                        UserContentPart::Image(image) => Some(image.clone()),
+                        UserContentPart::Text { .. } => None,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(image_ref.name.as_deref(), Some("shot.png"));
+        let blob_path = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id)
+            .blob_path(&image_ref.sha256);
+        assert!(blob_path.is_file());
+        assert!(
+            has_label_contains(&harness, "shot.png"),
+            "timeline shows the image caption"
+        );
+
+        click_button_contains(&mut harness, "Context ");
+        harness.step();
+        click_button(&mut harness, "Full compaction");
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.full_compaction.get(&session_id).is_some_and(|track| {
+                matches!(
+                    track.state,
+                    FullCompactionState::Finished(FullCompactionOutcome::Completed)
+                )
+            })
+        });
+        let events = env.log_events(session_id);
+        assert!(events.iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::CompactionEnd {
+                status: CompactionStatus::Ok,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::CompactionSummary { text, .. } if text == "SUMMARY_MARKER"
+        )));
+        let view = harness.state().view.active_session().unwrap();
+        assert!(view.timeline().iter().any(|item| matches!(
+            item,
+            UiTimelineItem::Compaction(card)
+                if card.summaries.iter().any(|summary| summary.text == "SUMMARY_MARKER")
+        )));
+
+        let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+        composer.set_draft("Stream slowly");
+        harness.step();
+        click_button(&mut harness, "Send");
+        pump_until(&mut harness, Duration::from_secs(10), |_| {
+            env.server.captured_requests().len() >= 4
+        });
+        std::thread::sleep(Duration::from_millis(350));
+        harness.step();
+        assert!(
+            harness.query_by_label("Stop").is_some(),
+            "composer shows Stop while a turn is active"
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.step();
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.view
+                .active_session()
+                .is_some_and(|view| view.status == SessionUiStatus::Idle)
+        });
+        let events = env.log_events(session_id);
+        assert!(events.iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::TurnEnd {
+                reason: TurnEndReason::Cancelled,
+                ..
+            }
+        )));
+        assert!(!events.iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::AssistantMessage { content, .. }
+                if serde_json::to_string(content)
+                    .is_ok_and(|text| text.contains("Partial"))
+        )));
+
+        let requests_before_reopen = env.server.captured_requests().len();
+        harness.state_mut().shutdown();
+        drop(harness);
+        let mut reopened = env.harness(true);
+        reopened.step();
+        reopened.step();
+        assert_eq!(
+            env.server.captured_requests().len(),
+            requests_before_reopen,
+            "reopen must not perform network calls"
+        );
+        let app = reopened.state();
+        assert_eq!(app.view.active_session_id, Some(session_id));
+        assert!(app.view.session_load_error.is_none());
+        let view = app.view.active_session().unwrap();
+        assert!(timeline_has_text(view, "Done."));
+        assert!(view.timeline().iter().any(|item| matches!(
+            item,
+            UiTimelineItem::Compaction(card)
+                if card.summaries.iter().any(|summary| summary.text == "SUMMARY_MARKER")
+        )));
+        assert_eq!(view.raw_events().len(), events.len());
+        assert_eq!(view.status, SessionUiStatus::Idle);
+        assert!(has_label_contains(&reopened, "shot.png"));
+        reopened.state_mut().shutdown();
+    }
+
+    #[test]
+    fn idle_settings_change_applies_to_next_turn_first_request() {
+        let env = TestEnv::new();
+        env.server.push(
+            "/v1/responses",
+            MockResponse::sse(&final_text_sse("resp_idle_one", "first reply", 100)),
+        );
+        env.server.push(
+            "/v1/responses",
+            MockResponse::sse(&final_text_sse("resp_idle_two", "second reply", 120)),
+        );
+        let mut harness = env.harness(true);
+        harness.step();
+        harness.step();
+        let session_id = harness.state().view.active_session_id.unwrap();
+        let ctx = harness.ctx.clone();
+        harness.state_mut().dispatch_send(
+            SendRequest {
+                text: "first message".to_owned(),
+                images: Vec::new(),
+            },
+            &ctx,
+        );
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.view
+                .session(session_id)
+                .is_some_and(|view| !view.is_active())
+                && env.server.captured_requests().len() == 1
+        });
+        let outcome = harness
+            .state_mut()
+            .settings
+            .set_text_field(&["agent", "system_prompt"], "APP_IDLE_SETTINGS_MARKER");
+        assert_eq!(outcome, CommitOutcome::Applied);
+        harness.step();
+        harness.step();
+        let ctx = harness.ctx.clone();
+        harness.state_mut().dispatch_send(
+            SendRequest {
+                text: "second message".to_owned(),
+                images: Vec::new(),
+            },
+            &ctx,
+        );
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.view
+                .session(session_id)
+                .is_some_and(|view| !view.is_active())
+                && env.server.captured_requests().len() == 2
+        });
+        let requests = env.server.captured_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            !String::from_utf8_lossy(&requests[0].body).contains("APP_IDLE_SETTINGS_MARKER"),
+            "first request must use the original system prompt"
+        );
+        assert!(
+            String::from_utf8_lossy(&requests[1].body).contains("APP_IDLE_SETTINGS_MARKER"),
+            "second request must use the idle settings change"
+        );
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn keyboard_shortcuts_settings_open_logs_and_model_refresh_stop() {
+        let env = TestEnv::new();
+        env.server.push(
+            "/v1/models",
+            MockResponse::json(
+                200,
+                json!({"data": [{"id": "mock-model"}, {"id": "extra-model"}]}),
+            ),
+        );
+        let mut delayed = MockResponse::json(200, json!({"data": []}));
+        delayed.chunk_delay = Duration::from_millis(600);
+        env.server.push("/v1/models", delayed);
+
+        let mut harness = env.harness(true);
+        harness.step();
+        harness.step();
+        assert!(env.server.captured_requests().is_empty());
+        assert_eq!(harness.state().view.sessions.len(), 1);
+        let first_session = harness.state().view.active_session_id.unwrap();
+
+        harness.set_pixels_per_point(2.0);
+        harness.step();
+        assert_eq!(harness.output().pixels_per_point, 2.0);
+        assert!(harness.query_by_label("Harutal").is_some());
+        for _ in 0..4 {
+            harness.step();
+        }
+        let repaint_delay = harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::ZERO, |output| output.repaint_delay);
+        assert!(
+            repaint_delay >= Duration::from_millis(100),
+            "idle frames must not request continuous repaint, got {repaint_delay:?}"
+        );
+
+        harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::N);
+        harness.step();
+        assert_eq!(harness.state().view.sessions.len(), 2);
+        let second_session = harness.state().view.active_session_id.unwrap();
+        assert_ne!(first_session, second_session);
+
+        harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::K);
+        harness.step();
+        harness.step();
+        harness.event(egui::Event::Text("hello".to_owned()));
+        harness.step();
+        assert_eq!(harness.state().composers[&second_session].draft(), "hello");
+
+        harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Comma);
+        harness.step();
+        assert!(harness.state().settings_open);
+        assert!(has_label_contains(&harness, "Settings"));
+        harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Comma);
+        harness.step();
+        assert!(!harness.state().settings_open);
+
+        harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Comma);
+        harness.step();
+        click_button(&mut harness, "Data & About");
+        harness.step();
+        click_button(&mut harness, "Open logs");
+        harness.step();
+        assert!(
+            env.opened_logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| *path == env.xdg.logs_dir())
+        );
+
+        click_button(&mut harness, "Provider & model");
+        harness.step();
+        click_button(&mut harness, "Refresh models");
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            matches!(
+                app.settings.model_refresh_status(),
+                ModelRefreshStatus::Succeeded { count: 2, .. }
+            )
+        });
+        assert!(
+            env.server
+                .captured_requests()
+                .iter()
+                .any(|request| { request.path == "/v1/models" })
+        );
+
+        click_button(&mut harness, "Refresh models");
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            matches!(
+                app.settings.model_refresh_status(),
+                ModelRefreshStatus::Running { .. }
+            )
+        });
+        harness.key_press(egui::Key::Escape);
+        harness.step();
+        assert!(matches!(
+            harness.state().settings.model_refresh_status(),
+            ModelRefreshStatus::Cancelled { .. }
+        ));
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn damaged_session_shows_load_error_and_opens_logs() {
+        let env = TestEnv::new();
+        let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+        dir.ensure_layout().unwrap();
+        let log = JsonlLog::for_session(&dir);
+        log.create(&SessionHeader::new(
+            session_id,
+            jiff::Timestamp::now(),
+            env.workspace.clone(),
+            "0.0.0",
+        ))
+        .unwrap();
+        let original = fs::read(log.path()).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(log.path())
+            .unwrap();
+        file.write_all(b"{not-json\n").unwrap();
+        drop(file);
+        let damaged = fs::read(log.path()).unwrap();
+
+        let mut harness = env.harness(true);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.state().view.active_session_id, Some(session_id));
+        assert!(harness.state().view.session_load_error.is_some());
+        assert!(
+            harness
+                .query_by_label("Session could not be loaded")
+                .is_some()
+        );
+        click_button(&mut harness, "Open logs");
+        harness.step();
+        assert!(
+            env.opened_logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| *path == env.xdg.logs_dir())
+        );
+        assert_eq!(fs::read(log.path()).unwrap(), damaged);
+        assert_ne!(original, damaged);
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn approval_card_keyboard_enter_allows_and_escape_denies() {
+        let env = TestEnv::new();
+        env.server.push(
+            "/v1/responses",
+            MockResponse::sse(&tool_call_sse(
+                "resp_a1",
+                "call_a1",
+                "fc_a1",
+                "proc = await tools.shell.exec(command=\"echo allowed\")\nreturn proc[\"stdout\"]",
+                100,
+            )),
+        );
+        env.server.push(
+            "/v1/responses",
+            MockResponse::sse(&final_text_sse("resp_a2", "Allowed done.", 110)),
+        );
+        env.server.push(
+            "/v1/responses",
+            MockResponse::sse(&tool_call_sse(
+                "resp_b1",
+                "call_b1",
+                "fc_b1",
+                "proc = await tools.shell.exec(command=\"echo denied\")\nreturn proc[\"stdout\"]",
+                120,
+            )),
+        );
+        env.server.push(
+            "/v1/responses",
+            MockResponse::sse(&final_text_sse("resp_b2", "Denied done.", 130)),
+        );
+        let mut harness = env.harness(true);
+        harness.step();
+        harness.step();
+        let session_id = harness.state().view.active_session_id.unwrap();
+
+        let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+        composer.set_draft("Run the allowed shell command");
+        harness.step();
+        click_button(&mut harness, "Send");
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.active_approval_data().is_some()
+        });
+        harness.step();
+        assert!(harness.state().approval_state.has_focus(&harness.ctx));
+        harness.key_press(egui::Key::Enter);
+        harness.step();
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            let Some(view) = app.view.active_session() else {
+                return false;
+            };
+            view.status == SessionUiStatus::Idle && timeline_has_text(view, "Allowed done.")
+        });
+        let events = env.log_events(session_id);
+        assert!(events.iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::ApprovalDecided {
+                decision: ApprovalDecision::Once,
+                ..
+            }
+        )));
+
+        let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+        composer.set_draft("Run the denied shell command");
+        harness.step();
+        click_button(&mut harness, "Send");
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.active_approval_data().is_some()
+        });
+        harness.step();
+        assert!(harness.state().approval_state.has_focus(&harness.ctx));
+        harness.key_press(egui::Key::Escape);
+        harness.step();
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            let Some(view) = app.view.active_session() else {
+                return false;
+            };
+            view.status == SessionUiStatus::Idle && timeline_has_text(view, "Denied done.")
+        });
+        let events = env.log_events(session_id);
+        assert!(events.iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::ApprovalDecided {
+                decision: ApprovalDecision::Deny,
+                ..
+            }
+        )));
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn idle_full_compaction_reports_typed_noop_once() {
+        let env = TestEnv::new();
+        let workspace = env.workspace.clone();
+        let mut harness = env.harness(false);
+        harness.step();
+        harness.state_mut().open_workspace(workspace);
+        harness.step();
+        let session_id = harness.state().view.active_session_id.unwrap();
+        let context = harness.state().ctx.clone();
+        harness.state_mut().request_full_compaction(&context);
+        pump_until(&mut harness, Duration::from_secs(10), |app| {
+            app.full_compaction.get(&session_id).is_some_and(|track| {
+                matches!(
+                    track.state,
+                    FullCompactionState::Finished(FullCompactionOutcome::Noop { .. })
+                )
+            })
+        });
+        let notices = &harness.state().view.active_session().unwrap().notices;
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.message.contains("compaction has no effect"))
+                .count(),
+            1,
+            "no-op is reported once without a duplicate generic error"
+        );
+    }
+
+    #[test]
+    fn stop_covers_work_in_other_sessions() {
+        let env = TestEnv::new();
+        let mut slow = MockResponse::sse(&slow_stream_sse("resp_cross_session", 400));
+        slow.chunk_delay = Duration::from_millis(200);
+        env.server.push("/v1/responses", slow);
+        let mut harness = env.harness(true);
+        harness.step();
+        let first = harness.state().view.active_session_id.unwrap();
+        let composer = harness.state_mut().composers.get_mut(&first).unwrap();
+        composer.set_draft("start background work");
+        harness.step();
+        click_button(&mut harness, "Send");
+        pump_until(&mut harness, Duration::from_secs(5), |app| {
+            app.view.session(first).is_some_and(|view| view.is_active())
+        });
+        harness.state_mut().new_session();
+        let second = harness.state().view.active_session_id.unwrap();
+        assert_ne!(first, second);
+        assert!(
+            matches!(
+                harness.state().composer_environment(second).work,
+                WorkState::Streaming | WorkState::ProgramRunning
+            ),
+            "the second session exposes Stop while the first is active"
+        );
+        let context = harness.state().ctx.clone();
+        harness.state_mut().request_stop(&context);
+        pump_until(&mut harness, Duration::from_secs(5), |app| {
+            app.view
+                .session(first)
+                .is_some_and(|view| view.status == SessionUiStatus::Idle)
+        });
+    }
+}

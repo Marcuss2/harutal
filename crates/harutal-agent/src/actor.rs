@@ -47,7 +47,7 @@ use crate::tools::pipeline::{
 };
 use crate::turn_loop::{
     SessionRuntime, TurnContext, UiEmitter, consume_provider_item_drops, diagnostic_warning_text,
-    drain_into, lock, next_turn_id, push_ui,
+    lock, next_turn_id, push_ui,
 };
 
 /// Construction inputs for the Wave 1 session actor.
@@ -272,6 +272,8 @@ pub struct SessionActor {
     reset_sink: Arc<SessionResetSink>,
     reminders: Arc<Mutex<ReminderState>>,
     diagnosed_provider_drops: Arc<Mutex<BTreeSet<Seq>>>,
+    live_sender: Option<mpsc::UnboundedSender<UiEvent>>,
+    settings_rx: Option<Arc<Mutex<mpsc::UnboundedReceiver<ConfigV1>>>>,
     deps: RuntimeDeps,
     active: Option<ActiveTurn>,
     closed: bool,
@@ -400,6 +402,8 @@ impl SessionActor {
             reset_sink,
             reminders: Arc::new(Mutex::new(ReminderState::new())),
             diagnosed_provider_drops: Arc::new(Mutex::new(BTreeSet::new())),
+            live_sender: None,
+            settings_rx: None,
             deps,
             active: None,
             closed: false,
@@ -490,6 +494,7 @@ impl SessionActor {
                         None => {}
                     }
                 }
+                self.drain_pending_settings(&mut prelude)?;
                 let settings_snapshot = lock(&self.session).settings.clone();
                 let content = self.build_user_content(&settings_snapshot, text, images)?;
                 let turn_id = next_turn_id();
@@ -608,56 +613,34 @@ impl SessionActor {
                         None => {}
                     }
                 }
+                self.drain_pending_settings(&mut out)?;
                 let (active, started) = self.start_full_compaction()?;
                 self.active = Some(active);
                 out.extend(started);
                 Ok(out)
             }
-            SessionCommand::UpdateSettings(config) => {
-                self.ensure_open()?;
-                let new_config = *config;
-                new_config.validate()?;
-                let existing_prompt = {
-                    let session = lock(&self.session);
-                    Arc::clone(&session.prompt)
-                };
-                let new_runtime = self.deps.build(&new_config, Some(&existing_prompt))?;
-                let prompt = Arc::clone(&new_runtime.prompt);
-                let mut diagnostics = new_runtime.warnings.clone();
-                diagnostics.extend(lock(&prompt).take_pending_warnings());
-                diagnostics.push(DiagnosticWarning::RuntimeNotice {
-                    message: "Settings updated; changes apply to the next request.".to_owned(),
-                });
-                *lock(&self.session) = new_runtime;
-                let events: Vec<SessionEvent> = diagnostics
-                    .iter()
-                    .cloned()
-                    .map(|warning| SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning)))
-                    .collect();
-                self.sink.append_batch(&events)?;
-                Ok(diagnostics
-                    .iter()
-                    .map(|warning| UiEvent::Warning(diagnostic_warning_text(warning)))
-                    .collect())
-            }
+            SessionCommand::UpdateSettings(config) => self.apply_settings(&config),
             SessionCommand::Close => self.close_command().await,
         }
     }
 
     async fn drive_into(&mut self, out: &mut Vec<UiEvent>) -> Result<(), AgentError> {
-        let outcome = if let Some(active) = self.active.as_mut() {
-            drive_active(active, out).await
+        let outcome = if let Some(mut active) = self.active.take() {
+            let result = self.drive_active(&mut active, out).await;
+            self.active = Some(active);
+            result
         } else {
             Ok(DriveStatus::Finished)
         };
         match outcome {
             Ok(DriveStatus::AwaitingApproval) => {
                 if let Some(active) = self.active.as_ref() {
-                    push_ui(
-                        &active.events,
+                    push_live(
+                        out,
+                        self.live_sender.as_ref(),
                         UiEvent::StatusChanged(SessionStatus::AwaitingApproval),
                     );
-                    drain_into(&active.events, out);
+                    drain_live(&active.events, out, self.live_sender.as_ref());
                 }
                 self.take_reset_error()?;
                 Ok(())
@@ -681,8 +664,10 @@ impl SessionActor {
             if self.active.is_none() {
                 return Ok(());
             }
-            let outcome = if let Some(active) = self.active.as_mut() {
-                drive_active(active, out).await
+            let outcome = if let Some(mut active) = self.active.take() {
+                let result = self.drive_active(&mut active, out).await;
+                self.active = Some(active);
+                result
             } else {
                 Ok(DriveStatus::Finished)
             };
@@ -798,10 +783,7 @@ impl SessionActor {
                         );
                         Ok(())
                     }
-                    Err(error) => {
-                        push_ui(&task_events, UiEvent::Error(error.to_string()));
-                        Err(error)
-                    }
+                    Err(error) => Err(error),
                 }
             }
             .await;
@@ -817,7 +799,7 @@ impl SessionActor {
             last_notified: None,
         };
         let mut started = Vec::new();
-        drain_into(&events, &mut started);
+        drain_live(&events, &mut started, self.live_sender.as_ref());
         Ok((active, started))
     }
 
@@ -828,16 +810,113 @@ impl SessionActor {
         }
     }
 
+    fn drain_pending_settings(&self, out: &mut Vec<UiEvent>) -> Result<(), AgentError> {
+        let Some(receiver) = self.settings_rx.as_ref() else {
+            return Ok(());
+        };
+        let mut latest = None;
+        {
+            let mut receiver = lock(receiver);
+            while let Ok(config) = receiver.try_recv() {
+                latest = Some(config);
+            }
+        }
+        let Some(config) = latest else {
+            return Ok(());
+        };
+        for warning in self.apply_settings(&config)? {
+            push_live(out, self.live_sender.as_ref(), warning);
+        }
+        Ok(())
+    }
+
+    fn apply_settings(&self, new_config: &ConfigV1) -> Result<Vec<UiEvent>, AgentError> {
+        self.ensure_open()?;
+        new_config.validate()?;
+        let existing_prompt = {
+            let session = lock(&self.session);
+            Arc::clone(&session.prompt)
+        };
+        let new_runtime = self.deps.build(new_config, Some(&existing_prompt))?;
+        let prompt = Arc::clone(&new_runtime.prompt);
+        let mut diagnostics = new_runtime.warnings.clone();
+        diagnostics.extend(lock(&prompt).take_pending_warnings());
+        diagnostics.push(DiagnosticWarning::RuntimeNotice {
+            message: "Settings updated; changes apply to the next request.".to_owned(),
+        });
+        *lock(&self.session) = new_runtime;
+        let events: Vec<SessionEvent> = diagnostics
+            .iter()
+            .cloned()
+            .map(|warning| SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning)))
+            .collect();
+        self.sink.append_batch(&events)?;
+        Ok(diagnostics
+            .iter()
+            .map(|warning| UiEvent::Warning(diagnostic_warning_text(warning)))
+            .collect())
+    }
+
+    async fn drive_active(
+        &self,
+        active: &mut ActiveTurn,
+        out: &mut Vec<UiEvent>,
+    ) -> Result<DriveStatus, AgentError> {
+        let ActiveTurn {
+            done_rx,
+            approval_rx,
+            events,
+            last_notified,
+            ..
+        } = active;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut *done_rx => {
+                    drain_live(events, out, self.live_sender.as_ref());
+                    let outcome = result.map_err(|error| {
+                        AgentError::InvalidState(format!(
+                            "the turn task ended without reporting a result: {error}"
+                        ))
+                    })?;
+                    outcome?;
+                    return Ok(DriveStatus::Finished);
+                }
+                Some(notice) = approval_rx.recv() => {
+                    drain_live(events, out, self.live_sender.as_ref());
+                    if last_notified.as_ref() != Some(&notice.approval_id) {
+                        *last_notified = Some(notice.approval_id);
+                        push_live(out, self.live_sender.as_ref(), UiEvent::ApprovalRequired(notice.prompt));
+                        return Ok(DriveStatus::AwaitingApproval);
+                    }
+                }
+                () = tokio::time::sleep(std::time::Duration::from_millis(16)) => {
+                    if let Some(config) = self.settings_rx.as_ref().and_then(|receiver| lock(receiver).try_recv().ok()) {
+                        let warnings = self.apply_settings(&config)?;
+                        for warning in warnings {
+                            push_live(out, self.live_sender.as_ref(), warning);
+                        }
+                    }
+                    drain_live(events, out, self.live_sender.as_ref());
+                }
+            }
+        }
+    }
+
     fn finish_active(&mut self, out: &mut Vec<UiEvent>) {
         if let Some(active) = self.active.take() {
             active.task.abort();
-            drain_into(&active.events, out);
+            drain_live(&active.events, out, self.live_sender.as_ref());
         }
         self.approvals.set_notifier(None);
         self.sink.set_ui(None);
         self.reset_sink.set_ui(None);
         lock(&self.session).pipeline.clear_step_context();
-        out.push(UiEvent::StatusChanged(SessionStatus::Idle));
+        push_live(
+            out,
+            self.live_sender.as_ref(),
+            UiEvent::StatusChanged(SessionStatus::Idle),
+        );
     }
 
     fn release(&mut self) {
@@ -891,42 +970,75 @@ impl SessionCommandHandler for SessionActor {
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         Box::pin(async move { self.close_command().await.map(|_events| ()) })
     }
-}
 
-async fn drive_active(
-    active: &mut ActiveTurn,
-    out: &mut Vec<UiEvent>,
-) -> Result<DriveStatus, AgentError> {
-    let ActiveTurn {
-        done_rx,
-        approval_rx,
-        events,
-        last_notified,
-        ..
-    } = active;
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut *done_rx => {
-                drain_into(events, out);
-                let outcome = result.map_err(|error| {
-                    AgentError::InvalidState(format!(
-                        "the turn task ended without reporting a result: {error}"
-                    ))
-                })?;
-                outcome?;
-                return Ok(DriveStatus::Finished);
-            }
-            Some(notice) = approval_rx.recv() => {
-                drain_into(events, out);
-                if last_notified.as_ref() != Some(&notice.approval_id) {
-                    *last_notified = Some(notice.approval_id);
-                    out.push(UiEvent::ApprovalRequired(notice.prompt));
-                    return Ok(DriveStatus::AwaitingApproval);
+    fn handle_with_events<'a>(
+        &'a mut self,
+        command: SessionCommand,
+        events: mpsc::UnboundedSender<UiEvent>,
+        settings: Option<Arc<Mutex<mpsc::UnboundedReceiver<ConfigV1>>>>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        Box::pin(async move {
+            let stream = matches!(
+                command,
+                SessionCommand::SendMessage { .. }
+                    | SessionCommand::Stop
+                    | SessionCommand::DecideApproval { .. }
+                    | SessionCommand::FullCompaction
+                    | SessionCommand::Close
+            );
+            let is_close = matches!(command, SessionCommand::Close);
+            self.live_sender = Some(events.clone());
+            self.settings_rx = settings;
+            let result = self.handle_command(command).await;
+            self.live_sender = None;
+            self.settings_rx = None;
+            if !stream && let Ok(new_events) = &result {
+                for event in new_events {
+                    if events.send(event.clone()).is_err() {
+                        return Err(AgentError::InvalidState(
+                            "the UI event receiver is closed".to_owned(),
+                        ));
+                    }
                 }
             }
+            if is_close
+                && result.is_ok()
+                && events
+                    .send(UiEvent::StatusChanged(SessionStatus::Closed))
+                    .is_err()
+            {
+                return Err(AgentError::InvalidState(
+                    "the UI event receiver is closed".to_owned(),
+                ));
+            }
+            result.map(|_| ())
+        })
+    }
+}
+
+fn drain_live(
+    buffer: &Arc<Mutex<Vec<UiEvent>>>,
+    out: &mut Vec<UiEvent>,
+    sender: Option<&mpsc::UnboundedSender<UiEvent>>,
+) {
+    let drained = std::mem::take(&mut *lock(buffer));
+    for event in &drained {
+        if let Some(sender) = sender {
+            let _ignored = sender.send(event.clone());
         }
     }
+    out.extend(drained);
+}
+
+fn push_live(
+    out: &mut Vec<UiEvent>,
+    sender: Option<&mpsc::UnboundedSender<UiEvent>>,
+    event: UiEvent,
+) {
+    if let Some(sender) = sender {
+        let _ignored = sender.send(event.clone());
+    }
+    out.push(event);
 }
 
 struct PendingApproval {

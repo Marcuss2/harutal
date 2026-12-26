@@ -11,8 +11,11 @@ use std::time::Duration;
 
 use common::{ActorHarness, HarnessEnvironment, HarnessOptions, HarnessResult};
 use harutal_agent::SessionActor;
-use harutal_agent::protocol::{AgentError, SessionStatus, UiEvent, UserImageAttachment};
-use harutal_config::schema::ResponseState;
+use harutal_agent::SessionCommandHandler as _;
+use harutal_agent::protocol::{
+    AgentError, SessionCommand, SessionStatus, UiEvent, UserImageAttachment,
+};
+use harutal_config::schema::{ConfigV1, ResponseState};
 use harutal_core::events::{
     ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope, ReminderTier,
     SessionEvent, TurnEndReason, ViolationReason,
@@ -1914,5 +1917,231 @@ async fn cancelled_step_with_committed_compaction_resets_enforcement() -> Harnes
         vec![TurnEndReason::Cancelled, TurnEndReason::Complete]
     );
     harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_aware_handle_streams_deltas_before_turn_completion() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    let mut response = MockResponse::sse(&final_text_sse("resp_live", "Live incremental text"));
+    response.chunk_delay = Duration::from_millis(100);
+    environment.server().push("/v1/responses", response);
+    let mut actor = SessionActor::new(environment.actor_config())?;
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        actor
+            .handle_with_events(
+                SessionCommand::SendMessage {
+                    text: "stream live".to_owned(),
+                    images: Vec::new(),
+                },
+                events_tx,
+                None,
+            )
+            .await
+    });
+    let mut saw_delta = false;
+    while !saw_delta {
+        let event = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .map_err(|error| {
+                AgentError::InvalidState(format!("timed out waiting for a live delta: {error}"))
+            })?
+            .ok_or_else(|| {
+                AgentError::InvalidState("live event channel closed early".to_owned())
+            })?;
+        saw_delta = matches!(event, UiEvent::StreamDelta { .. });
+    }
+    assert!(
+        !task.is_finished(),
+        "delta arrived only after the command completed"
+    );
+    let result = task
+        .await
+        .map_err(|error| AgentError::InvalidState(format!("live actor task failed: {error}")))?;
+    assert!(result.is_ok(), "live turn failed: {result:?}");
+    environment.runtime.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_channel_applies_during_active_turn() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    let mut response = MockResponse::sse(&final_text_sse("resp_settings_live", "settings live"));
+    response.chunk_delay = Duration::from_millis(100);
+    environment.server().push("/v1/responses", response);
+    let mut actor = SessionActor::new(environment.actor_config())?;
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (settings_tx, settings_rx) = tokio::sync::mpsc::unbounded_channel();
+    let settings_rx = std::sync::Arc::new(std::sync::Mutex::new(settings_rx));
+    let task = tokio::spawn(async move {
+        actor
+            .handle_with_events(
+                SessionCommand::SendMessage {
+                    text: "change settings mid-turn".to_owned(),
+                    images: Vec::new(),
+                },
+                events_tx,
+                Some(settings_rx),
+            )
+            .await
+    });
+    let mut updated: ConfigV1 = environment.actor_config().config;
+    updated.agent.system_prompt = "updated during the active turn".to_owned();
+    let mut sent_update = false;
+    let mut saw_warning = false;
+    while !saw_warning {
+        let event = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .map_err(|error| AgentError::InvalidState(format!("settings event timeout: {error}")))?
+            .ok_or_else(|| AgentError::InvalidState("settings event channel closed".to_owned()))?;
+        if matches!(event, UiEvent::StreamDelta { .. }) && !sent_update {
+            settings_tx.send(updated.clone()).unwrap();
+            sent_update = true;
+        }
+        saw_warning =
+            matches!(event, UiEvent::Warning(message) if message.contains("Settings updated"));
+    }
+    assert!(
+        !task.is_finished(),
+        "settings warning arrived after the turn completed"
+    );
+    let result = task.await.map_err(|error| {
+        AgentError::InvalidState(format!("settings actor task failed: {error}"))
+    })?;
+    assert!(result.is_ok(), "settings-aware turn failed: {result:?}");
+    let events = harutal_store::jsonl::JsonlLog::for_session(&environment.session_dir)
+        .read_valid_prefix()?
+        .events;
+    assert!(events.iter().any(|envelope| matches!(
+        envelope.event,
+        SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+            DiagnosticWarning::RuntimeNotice { .. }
+        ))
+    )));
+    environment.runtime.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_channel_applies_before_next_turn_first_request() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_idle_one", "first turn")),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_idle_two", "second turn")),
+    );
+    let mut actor = SessionActor::new(environment.actor_config())?;
+    let (events_tx, _events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (settings_tx, settings_rx) = tokio::sync::mpsc::unbounded_channel();
+    let settings_rx = std::sync::Arc::new(std::sync::Mutex::new(settings_rx));
+    actor
+        .handle_with_events(
+            SessionCommand::SendMessage {
+                text: "first turn".to_owned(),
+                images: Vec::new(),
+            },
+            events_tx.clone(),
+            Some(std::sync::Arc::clone(&settings_rx)),
+        )
+        .await?;
+    let mut updated: ConfigV1 = environment.actor_config().config;
+    updated.agent.system_prompt = "IDLE_SETTINGS_MARKER".to_owned();
+    settings_tx.send(updated).unwrap();
+    actor
+        .handle_with_events(
+            SessionCommand::SendMessage {
+                text: "second turn".to_owned(),
+                images: Vec::new(),
+            },
+            events_tx,
+            Some(std::sync::Arc::clone(&settings_rx)),
+        )
+        .await?;
+    let requests = environment.server().captured_requests();
+    assert_eq!(requests.len(), 2);
+    let first = String::from_utf8_lossy(&requests[0].body);
+    let second = String::from_utf8_lossy(&requests[1].body);
+    assert!(!first.contains("IDLE_SETTINGS_MARKER"));
+    assert!(second.contains("IDLE_SETTINGS_MARKER"));
+    let events = harutal_store::jsonl::JsonlLog::for_session(&environment.session_dir)
+        .read_valid_prefix()?
+        .events;
+    let notice = events.iter().position(|envelope| {
+        matches!(
+            envelope.event,
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::RuntimeNotice { .. }
+            ))
+        )
+    });
+    let second_turn_start = events
+        .iter()
+        .enumerate()
+        .filter(|(_, envelope)| matches!(envelope.event, SessionEvent::TurnStart { .. }))
+        .nth(1)
+        .map(|(index, _)| index);
+    assert!(notice.is_some(), "settings notice missing");
+    assert!(second_turn_start.is_some(), "second turn start missing");
+    assert!(
+        notice.unwrap() < second_turn_start.unwrap(),
+        "settings notice must precede the next turn's first request"
+    );
+    actor.close().await?;
+    environment.runtime.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_aware_handle_forwards_awaiting_approval_status() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_approval_live",
+            "call_approval_live",
+            "fc_approval_live",
+            "return await tools.shell.exec(command=\"sleep 1\")",
+            1000,
+        )),
+    );
+    let mut actor = SessionActor::new(environment.actor_config())?;
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let result = actor
+            .handle_with_events(
+                SessionCommand::SendMessage {
+                    text: "wait for approval".to_owned(),
+                    images: Vec::new(),
+                },
+                events_tx,
+                None,
+            )
+            .await;
+        (actor, result)
+    });
+    let mut saw_prompt = false;
+    let mut saw_status = false;
+    while !(saw_prompt && saw_status) {
+        let event = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .map_err(|error| AgentError::InvalidState(format!("approval event timeout: {error}")))?
+            .ok_or_else(|| AgentError::InvalidState("approval event channel closed".to_owned()))?;
+        saw_prompt |= matches!(event, UiEvent::ApprovalRequired(_));
+        saw_status |= matches!(
+            event,
+            UiEvent::StatusChanged(SessionStatus::AwaitingApproval)
+        );
+    }
+    let (mut actor, result) = task.await.map_err(|error| {
+        AgentError::InvalidState(format!("approval actor task failed: {error}"))
+    })?;
+    assert!(result.is_ok(), "approval turn failed: {result:?}");
+    let _settled = actor.handle(SessionCommand::Stop).await?;
+    actor.close().await?;
+    environment.runtime.close().await;
     Ok(())
 }
