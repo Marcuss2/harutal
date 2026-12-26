@@ -26,8 +26,9 @@ The user confirmed that as of December 2026, the target model class (DeepSeek V4
 
 The harness prompt and reminders include a compact advisory rubric:
 
-- **Compress (green light):** (C1) a subtask, exploration, or bug fix is a closed unit; (C2) bulky tool outputs or dead ends reduce cleanly to exact facts — paths, symbols, commands, decisions, errors fixed; (C3) batch enough freed tokens (roughly 50k–100k) that one cache-prefix reset is worthwhile.
+- **Compress (green light):** (C1) a subtask, exploration, or bug fix is a closed unit; (C2) bulky tool outputs or dead ends reduce cleanly to exact facts — paths, symbols, commands, decisions, errors fixed; (C3) the freed characters clearly exceed the characters that stay live, because a compaction resets the provider prompt cache and the next request re-reads the retained prefix once uncached (roughly 100k–200k freed characters is worthwhile; **amended 2026-12-26** from the original 50k–100k freed *tokens* wording after live measurement — see [dogfood-findings.md](../plans/dogfood-findings.md)).
 - **Suppress (red light):** (N1) mid-edit or mid-debug when recent exact lines, diffs, or stack traces are actively needed; (N2) stuck or looping — diagnose first and do not summarize away an undiagnosed failure.
+- **How to compact:** compact the oldest blocks whose bulk is already distilled into facts, keep the newest blocks live, and keep a **recall map** in the summary naming the block ids that still hold material (`b14: …`) since `context.recall(block_id=...)` returns any block's original text, compacted or not.
 
 The rubric is advisory; mechanical threshold rules still enforce memory bounds. It never overrides user instructions or active-step protection.
 

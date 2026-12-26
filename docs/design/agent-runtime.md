@@ -125,8 +125,9 @@ With no `range`, no per-block/per-summary rows are returned; `last_input_tokens`
 
 The harness prompt and reminder text include a short advisory rubric:
 
-- **Compress (green light):** (C1) a subtask, exploration, or bug fix reached a closed unit; (C2) bulky tool outputs or dead ends reduce cleanly to exact facts — paths, symbols, commands, decisions, errors fixed; (C3) batch enough freed tokens (roughly 50k–100k) that one cache-prefix reset is worthwhile.
+- **Compress (green light):** (C1) a subtask, exploration, or bug fix reached a closed unit; (C2) bulky tool outputs or dead ends reduce cleanly to exact facts — paths, symbols, commands, decisions, errors fixed; (C3) the freed characters clearly exceed the characters that stay live, because a compaction resets the provider prompt cache and the next request re-reads the retained prefix once uncached — roughly 100k–200k freed characters is a worthwhile batch.
 - **Suppress (red light):** (N1) mid-edit or mid-debug when recent exact lines, diffs, or stack traces are actively needed; (N2) stuck or looping — diagnose first and never summarize away an undiagnosed failure.
+- **How to compact:** compact the oldest blocks whose bulk you have already distilled into facts (large `fs.read`/`context.stats`/search outputs, dead ends) and keep the newest blocks live; keep a **recall map** in the summary naming the block ids that still hold something you may need (`b14: full read of docs/design/gui.md`), because `context.recall(block_id=...)` returns the original text of any block, compacted or not.
 
 The rubric is advisory; mechanical thresholds still protect the window and it never overrides user instructions, protected-prompt rules, or required preservation of user corrections and instructions in summaries.
 
