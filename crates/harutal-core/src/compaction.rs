@@ -24,6 +24,9 @@ pub const DEFAULT_SAFETY_MARGIN_TOKENS: u64 = 2_048;
 /// Default cap on a summary's exact Unicode character count.
 pub const DEFAULT_MAX_SUMMARY_CHARS: u64 = 128_000;
 
+/// Default minimum provider-reported input-token growth between repeated reminders (ADR 0034).
+pub const DEFAULT_REMINDER_INTERVAL_TOKENS: u64 = 50_000;
+
 /// A finite ratio strictly between 0 and 1, used for compaction thresholds.
 #[nutype(
     validate(finite, greater = 0.0, less = 1.0),
@@ -227,6 +230,9 @@ pub struct CompactionPolicy {
     pub safety_margin_tokens: u64,
     /// Maximum exact Unicode character count for a summary (default 128,000).
     pub max_summary_chars: NonZeroU64,
+    /// Minimum additional provider-reported input tokens before the same reminder tier is
+    /// delivered again (default 50,000; `0` re-delivers on every due request).
+    pub reminder_interval_tokens: u64,
 }
 
 impl Default for CompactionPolicy {
@@ -239,6 +245,7 @@ impl Default for CompactionPolicy {
                 Some(value) => value,
                 None => NonZeroU64::MIN,
             },
+            reminder_interval_tokens: DEFAULT_REMINDER_INTERVAL_TOKENS,
         }
     }
 }

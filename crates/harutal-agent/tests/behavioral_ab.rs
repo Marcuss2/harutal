@@ -1809,7 +1809,7 @@ return res"#,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a7_stateless_reminders_repeat_every_due_step_log_only() -> HarnessResult<()> {
+async fn a7_stateless_reminder_repeats_only_after_the_token_interval() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
     environment.server().push(
         "/v1/responses",
@@ -1850,8 +1850,8 @@ async fn a7_stateless_reminders_repeat_every_due_step_log_only() -> HarnessResul
     let reminders = reminder_records(&events);
     assert_eq!(
         reminders.len(),
-        2,
-        "stateless reminder logs on every due step that continues the turn"
+        1,
+        "stateless reminders repeat only after the configured token interval"
     );
     for reminder in &reminders {
         assert_eq!(reminder.tier, ReminderTier::Soft, "soft tier reminder");
@@ -1873,22 +1873,13 @@ async fn a7_stateless_reminders_repeat_every_due_step_log_only() -> HarnessResul
     }
     let block_chars = completed_block_chars(&events);
     assert_eq!(block_chars.len(), 3, "three completed blocks");
-    assert_eq!(reminders[0].compactable_count, 1, "first reminder sees b0");
+    assert_eq!(reminders[0].compactable_count, 1, "reminder sees b0");
     assert_eq!(
         reminders[0].compactable_chars, block_chars[0],
-        "first reminder compactable chars equal b0 chars"
-    );
-    assert_eq!(
-        reminders[1].compactable_count, 2,
-        "second reminder sees b0..b1"
-    );
-    assert_eq!(
-        reminders[1].compactable_chars,
-        block_chars[0] + block_chars[1],
-        "second reminder compactable chars equal b0 and b1 chars"
+        "reminder compactable chars equal b0 chars"
     );
     // The final-text step ends the turn: its discarded reminder tail is neither logged nor
-    // marked delivered, so only the two due steps that continue the turn emit reminder records.
+    // marked delivered, so only the one due step that continues the turn emits a reminder.
     assert!(
         compaction_starts(&events).is_empty(),
         "reminders trigger no compaction"
@@ -1909,8 +1900,8 @@ async fn a7_stateless_reminders_repeat_every_due_step_log_only() -> HarnessResul
     );
     assert_eq!(
         request_occurrences(&bodies[2], needle),
-        1,
-        "third request carries only the current reminder, not accumulated history"
+        0,
+        "third request omits the reminder because the tier did not rise and the input did not grow by the interval"
     );
     let second_input = bodies[1]["input"]
         .as_array()
@@ -1947,15 +1938,15 @@ async fn a7_stateless_reminders_repeat_every_due_step_log_only() -> HarnessResul
     assert_eq!(
         third_last["type"],
         json!("function_call_output"),
-        "third reminder is suffixed to the trailing tool result"
+        "third tool result stays at the tail"
     );
     let third_output = third_last["output"]
         .as_str()
         .ok_or_else(|| io::Error::other("third tool output string"))?;
     assert!(third_output.contains("[block b1]"), "b1 footer present");
     assert!(
-        third_output.contains(needle),
-        "third request reminder present"
+        !third_output.contains(needle),
+        "third request does not repeat the reminder"
     );
     harness.close().await?;
     Ok(())

@@ -59,6 +59,8 @@ const TIMELINE_WINDOW_INITIAL: usize = 40;
 const TIMELINE_WINDOW_CHUNK: usize = 40;
 /// Width of the turn minimap strip in logical pixels.
 const MINIMAP_WIDTH: f32 = 16.0;
+/// Height of the minimap's "latest message" bar in logical pixels.
+const MINIMAP_LATEST_HEIGHT: f32 = 3.0;
 const WARN_COLOR: Color32 = Color32::from_rgb(220, 170, 60);
 const ERROR_COLOR: Color32 = Color32::from_rgb(220, 80, 70);
 const OK_COLOR: Color32 = Color32::from_rgb(90, 180, 110);
@@ -82,8 +84,8 @@ struct TimelineState {
     following: bool,
     /// Explicit scroll offset to apply on this frame (after loading earlier rows).
     pending_offset: Option<f32>,
-    /// Full row index to jump to on this frame (turn minimap click).
-    scroll_to_row: Option<usize>,
+    /// Pending minimap jump applied on the next frame.
+    jump: Option<MinimapJump>,
     /// Measured content height from the previous frame.
     last_content_height: f32,
     /// Measured height of the "load earlier" row.
@@ -107,7 +109,7 @@ impl Default for TimelineState {
             viewport_height: 0.0,
             following: true,
             pending_offset: None,
-            scroll_to_row: None,
+            jump: None,
             last_content_height: 0.0,
             load_row_height: None,
             load_requested: false,
@@ -357,7 +359,7 @@ fn render_session_timeline(
             .min(total_rows);
     }
     state.prev_total_rows = total_rows;
-    if let Some(target) = state.scroll_to_row {
+    if let Some(MinimapJump::Row(target)) = state.jump {
         let needed = total_rows.saturating_sub(target);
         if needed > state.loaded {
             state.loaded = needed;
@@ -387,17 +389,25 @@ fn render_session_timeline(
         row_tops.push(total_all);
         total_all += heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing;
     }
-    if let Some(target) = state.scroll_to_row.take() {
-        let mut y = if window_start > 0 {
-            state.load_row_height.unwrap_or(DEFAULT_ROW_HEIGHT) + spacing
-        } else {
-            0.0
-        };
-        for index in window_start..target.min(total_rows) {
-            y += heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing;
+    // A minimap jump scrolls with a scroll target instead of an explicit offset so the scroll
+    // area clamps it against the real content size and drops the "stuck to bottom" state.
+    let mut jump_to_y: Option<f32> = None;
+    let mut jump_to_latest = false;
+    if let Some(jump) = state.jump.take() {
+        match jump {
+            MinimapJump::Row(target) => {
+                let mut y = if window_start > 0 {
+                    state.load_row_height.unwrap_or(DEFAULT_ROW_HEIGHT) + spacing
+                } else {
+                    0.0
+                };
+                for index in window_start..target.min(total_rows) {
+                    y += heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing;
+                }
+                jump_to_y = Some(y);
+            }
+            MinimapJump::Latest => jump_to_latest = true,
         }
-        state.pending_offset = Some((y - spacing).max(0.0));
-        state.following = false;
     }
 
     // While following the conversation, exactly one collapsible is auto-opened: the item that
@@ -431,7 +441,7 @@ fn render_session_timeline(
     .show_separator_line(false)
     .frame(egui::Frame::NONE)
     .show(ui, |ui| {
-        if let Some(row_index) = draw_turn_minimap(
+        if let Some(jump) = draw_turn_minimap(
             ui,
             session,
             &rows,
@@ -440,7 +450,7 @@ fn render_session_timeline(
             viewport_center_full,
             &state,
         ) {
-            state.scroll_to_row = Some(row_index);
+            state.jump = Some(jump);
         }
     });
     {
@@ -460,18 +470,21 @@ fn render_session_timeline(
             .max(0.0);
         let mut area = ScrollArea::vertical()
             .id_salt("harutal_timeline")
-            .auto_shrink([false, false]);
-        let mut pinned = false;
+            .auto_shrink([false, false])
+            // Sticking to the end is exactly "follow the conversation while scrolled to the
+            // bottom": the scroll area tracks the real content height and stops sticking as
+            // soon as the user scrolls away.
+            .stick_to_bottom(true);
         if let Some(offset) = state.pending_offset.take() {
             area = area.vertical_scroll_offset(offset);
-        } else if state.following {
-            // Keep the newest rows pinned to the bottom, including on the first frame.
+        } else if state.last_content_height <= 0.0 {
+            // First frame for this session: start at the newest rows instead of the top.
             let bottom = (total - ui.available_height()).max(0.0);
             area = area.vertical_scroll_offset(bottom);
-            pinned = true;
         }
         let output = area.show_viewport(ui, |ui, viewport| {
             ui.set_min_height(total);
+            let content_top = ui.cursor().top();
             let mut cursor = 0.0_f32;
             for position in &positions {
                 let estimated = match position {
@@ -521,19 +534,28 @@ fn render_session_timeline(
                 // are not wrongly skipped once the timeline is scrolled.
                 cursor = top + consumed;
             }
+            let left = ui.max_rect().left();
+            if let Some(y) = jump_to_y {
+                ui.scroll_to_rect_animation(
+                    Rect::from_min_size(egui::pos2(left, content_top + y), egui::vec2(1.0, 1.0)),
+                    Some(egui::Align::TOP),
+                    egui::style::ScrollAnimation::none(),
+                );
+            } else if jump_to_latest {
+                let bottom = ui.cursor().top();
+                ui.scroll_to_rect_animation(
+                    Rect::from_min_size(egui::pos2(left, bottom - 1.0), egui::vec2(1.0, 1.0)),
+                    Some(egui::Align::BOTTOM),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
         });
         let offset = output.state.clamped_offset().y;
         let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
-        let content_grew = output.content_size.y > state.last_content_height + 0.5;
         state.last_content_height = output.content_size.y;
         state.offset = offset;
         state.viewport_height = output.inner_rect.height();
-        let at_bottom = offset >= max_offset - 1.0;
-        state.following = at_bottom || (pinned && content_grew);
-        if pinned && !at_bottom && content_grew {
-            // The content grew this frame (for example an expanded section); catch up next frame.
-            state.pending_offset = Some(max_offset);
-        }
+        state.following = offset >= max_offset - 1.0;
     }
     if !rendered_heights.is_empty() {
         ui.ctx().data_mut(|data| {
@@ -577,6 +599,15 @@ fn turn_markers(
     turns
 }
 
+/// What a minimap click asks the timeline to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MinimapJump {
+    /// Scroll to the given full row index.
+    Row(usize),
+    /// Jump to the newest message and follow the conversation again.
+    Latest,
+}
+
 fn draw_turn_minimap(
     ui: &mut Ui,
     session: &SessionViewModel,
@@ -585,7 +616,7 @@ fn draw_turn_minimap(
     total_height: f32,
     viewport_center_full: f32,
     state: &TimelineState,
-) -> Option<usize> {
+) -> Option<MinimapJump> {
     let turns = turn_markers(session, rows, row_tops, total_height);
     if turns.is_empty() {
         return None;
@@ -599,19 +630,30 @@ fn draw_turn_minimap(
     let active = turns
         .iter()
         .rposition(|(_, fraction, _)| *fraction <= viewport_center_fraction);
-    let hovered = response.hover_pos().and_then(|pointer| {
-        turns
-            .iter()
-            .enumerate()
-            .min_by(|(_, (_, left, _)), (_, (_, right, _))| {
-                let left_distance = (marker_y(*left) - pointer.y).abs();
-                let right_distance = (marker_y(*right) - pointer.y).abs();
-                left_distance
-                    .partial_cmp(&right_distance)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(index, _)| index)
-    });
+    let latest_rect = Rect::from_min_max(
+        egui::pos2(rect.left(), rect.bottom() - MINIMAP_LATEST_HEIGHT - 4.0),
+        rect.max,
+    );
+    let over_latest = response
+        .hover_pos()
+        .is_some_and(|pointer| latest_rect.contains(pointer));
+    let hovered = if over_latest {
+        None
+    } else {
+        response.hover_pos().and_then(|pointer| {
+            turns
+                .iter()
+                .enumerate()
+                .min_by(|(_, (_, left, _)), (_, (_, right, _))| {
+                    let left_distance = (marker_y(*left) - pointer.y).abs();
+                    let right_distance = (marker_y(*right) - pointer.y).abs();
+                    left_distance
+                        .partial_cmp(&right_distance)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(index, _)| index)
+        })
+    };
     let painter = ui.painter_at(rect);
     let guide = ui.visuals().weak_text_color().gamma_multiply(0.25);
     let active_color = ui.visuals().strong_text_color();
@@ -656,17 +698,36 @@ fn draw_turn_minimap(
             color,
         );
     }
+    // The bottom bar is the "latest message" target: clicking it returns to the newest rows
+    // and resumes following the conversation.
+    let latest_color = if over_latest || state.following {
+        active_color
+    } else {
+        idle_color
+    };
+    painter.rect_filled(
+        Rect::from_center_size(
+            egui::pos2(center_x, rect.bottom() - MINIMAP_LATEST_HEIGHT * 0.5 - 2.0),
+            egui::vec2(width * 1.7, MINIMAP_LATEST_HEIGHT),
+        ),
+        MINIMAP_LATEST_HEIGHT * 0.5,
+        latest_color,
+    );
     let mut jumped = None;
-    if let Some(index) = hovered {
+    if over_latest {
+        response.clone().on_hover_text("Jump to the latest message");
+        if response.clicked() {
+            jumped = Some(MinimapJump::Latest);
+        }
+    } else if let Some(index) = hovered {
         let (_, _, preview) = &turns[index];
         response
             .clone()
             .on_hover_text(format!("Turn {} · {preview}", index + 1));
         if response.clicked() {
-            jumped = Some(turns[index].0);
+            jumped = Some(MinimapJump::Row(turns[index].0));
         }
     }
-    let _ = state;
     jumped
 }
 
@@ -866,14 +927,15 @@ fn render_timeline_item(
             ..
         } => render_request_failure(ui, *seq, *attempts, error),
         UiTimelineItem::Reminder {
+            seq,
             tier,
             input_tokens,
             effective_input_tokens,
             compactable,
             summaries,
-            ..
         } => render_reminder_audit(
             ui,
+            *seq,
             *tier,
             *input_tokens,
             *effective_input_tokens,
@@ -1159,6 +1221,57 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Tight group frame used for timeline blocks so each entry stays compact.
+fn card_frame(ui: &Ui) -> egui::Frame {
+    egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(6, 3))
+}
+
+/// Collapses whitespace and bounds a preview string to `max_chars` Unicode characters.
+fn single_line_preview(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let mut preview: String = collapsed.chars().take(max_chars).collect();
+    if collapsed.chars().count() > max_chars {
+        preview.push('…');
+    }
+    preview
+}
+
+/// Renders one compact single-line collapsible row (`label · preview`).
+fn compact_row<R>(
+    ui: &mut Ui,
+    id_salt: impl egui::AsIdSalt,
+    atoms: Vec<egui::Atom<'_>>,
+    open: Option<bool>,
+    add_body: impl FnOnce(&mut Ui) -> R,
+) -> egui::CollapsingResponse<R> {
+    egui::CollapsingHeader::new(egui::Atoms::from(atoms))
+        .default_open(false)
+        .open(open)
+        .id_salt(id_salt)
+        .wrap_mode(egui::TextWrapMode::Truncate)
+        .show(ui, add_body)
+}
+
+/// Builds the `label · detail` atom list for one compact row.
+fn row_atoms<'a>(label: &str, details: &[(&str, Color32)]) -> Vec<egui::Atom<'a>> {
+    let mut atoms: Vec<egui::Atom<'a>> = vec![RichText::new(label).small().strong().into()];
+    for (detail, color) in details {
+        if detail.is_empty() {
+            continue;
+        }
+        atoms.push(
+            RichText::new(format!(" · {detail}"))
+                .small()
+                .color(*color)
+                .into(),
+        );
+    }
+    atoms
+}
+
 fn render_assistant_message(
     ui: &mut Ui,
     content: &[AssistantPart],
@@ -1166,9 +1279,9 @@ fn render_assistant_message(
     seq: Seq,
     state: &mut TimelineState,
 ) {
-    ui.group(|ui| {
+    card_frame(ui).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Assistant").strong());
+            ui.label(RichText::new("Assistant").small().strong());
             if shadowed {
                 ui.label(RichText::new("shadowed by compaction").small().weak());
             }
@@ -1196,23 +1309,21 @@ fn render_reasoning(
     state: &mut TimelineState,
 ) {
     let open = auto_open_override(key, state);
-    egui::CollapsingHeader::new("Reasoning")
-        .default_open(false)
-        .open(open)
-        .id_salt(id_salt)
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).monospace())
-                    .selectable(true)
-                    .wrap(),
-            );
-        });
+    let preview = single_line_preview(text, 120);
+    let atoms = row_atoms("Think", &[(&preview, ui.visuals().weak_text_color())]);
+    compact_row(ui, id_salt, atoms, open, |ui| {
+        ui.add(
+            egui::Label::new(RichText::new(text).monospace().small())
+                .selectable(true)
+                .wrap(),
+        );
+    });
 }
 
 fn render_streaming_assistant(ui: &mut Ui, reasoning: &str, text: &str, state: &mut TimelineState) {
-    ui.group(|ui| {
+    card_frame(ui).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Assistant").strong());
+            ui.label(RichText::new("Assistant").small().strong());
             ui.label(RichText::new("streaming…").small().weak());
         });
         if !reasoning.is_empty() {
@@ -1253,67 +1364,57 @@ fn render_program_card(
     else {
         return;
     };
-    ui.group(|ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("run_code").strong().monospace());
-            let (status, color) = program_status(outcome.as_ref());
-            ui.label(RichText::new(status).small().strong().color(color));
-            if let Some(duration) = duration {
-                ui.label(
-                    RichText::new(format!("· {}", format_duration(*duration)))
-                        .small()
-                        .weak(),
-                );
+    let (status, color) = program_status(outcome.as_ref());
+    let weak = ui.visuals().weak_text_color();
+    let mut details: Vec<(String, Color32)> = vec![(status.to_owned(), color)];
+    if let Some(duration) = duration {
+        details.push((format_duration(*duration), weak));
+    }
+    if let Some(block_id) = block_id {
+        details.push((format!("block {block_id}"), weak));
+        details.push((
+            block_tool_counts(*block_id, nested, timeline, block_summaries),
+            weak,
+        ));
+    }
+    if *timeout > Duration::ZERO {
+        details.push((format!("timeout {}", format_duration(*timeout)), weak));
+    }
+    if let Some(footer) = truncated_footer(result.as_ref(), *block_id) {
+        details.push((footer, ui.visuals().strong_text_color()));
+    }
+    let detail_refs: Vec<(&str, Color32)> = details
+        .iter()
+        .map(|(text, color)| (text.as_str(), *color))
+        .collect();
+    let open = auto_open_override(
+        &AutoOpenKey::Program {
+            call_id: call_id.to_string(),
+        },
+        state,
+    );
+    compact_row(
+        ui,
+        ("program-details", call_id.to_string()),
+        row_atoms("run_code", &detail_refs),
+        open,
+        |ui| {
+            ui.label(RichText::new("Python").small().weak());
+            scroll_code(ui, "program-source", code, CODE_BLOCK_MAX_HEIGHT);
+            render_program_output(ui, output);
+            render_program_outcome(ui, outcome.as_ref(), output);
+            if let Some(result) = result {
+                render_program_result(ui, result, *block_id);
             }
-            if let Some(block_id) = block_id {
-                ui.label(RichText::new(format!("· block {block_id}")).small().weak());
-                ui.label(
-                    RichText::new(format!(
-                        "· {}",
-                        block_tool_counts(*block_id, nested, timeline, block_summaries)
-                    ))
-                    .small()
-                    .weak(),
-                );
-            }
-            if *timeout > Duration::ZERO {
-                ui.label(
-                    RichText::new(format!("· timeout {}", format_duration(*timeout)))
-                        .small()
-                        .weak(),
-                );
-            }
-            if let Some(footer) = truncated_footer(result.as_ref(), *block_id) {
-                ui.label(RichText::new(footer).monospace().strong());
-            }
-        });
-        let open = auto_open_override(
-            &AutoOpenKey::Program {
-                call_id: call_id.to_string(),
-            },
-            state,
-        );
-        egui::CollapsingHeader::new("Details")
-            .default_open(false)
-            .open(open)
-            .id_salt(("program-details", call_id.to_string()))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Python").small().weak());
-                scroll_code(ui, "program-source", code, CODE_BLOCK_MAX_HEIGHT);
-                render_program_output(ui, output);
-                render_program_outcome(ui, outcome.as_ref(), output);
-                if let Some(result) = result {
-                    render_program_result(ui, result, *block_id);
-                }
+        },
+    );
+    for &nested_index in nested {
+        if let Some(nested_item) = timeline.get(nested_index) {
+            ui.indent(("nested-tools", call_id.to_string()), |ui| {
+                render_host_tool(ui, nested_item);
             });
-        for &nested_index in nested {
-            if let Some(nested_item) = timeline.get(nested_index) {
-                ui.indent(("nested-tools", call_id.to_string()), |ui| {
-                    render_host_tool(ui, nested_item);
-                });
-            }
         }
-    });
+    }
 }
 
 fn program_status(outcome: Option<&ProgramOutcome>) -> (&'static str, Color32) {
@@ -1535,7 +1636,6 @@ fn render_host_tool(ui: &mut Ui, item: &UiTimelineItem) {
     else {
         return;
     };
-    let tool_name = call.tool_name();
     let (status, color) = match result {
         None => ("pending", WARN_COLOR),
         Some(result) => match result.outcome {
@@ -1543,41 +1643,81 @@ fn render_host_tool(ui: &mut Ui, item: &UiTimelineItem) {
             ToolOutcome::Err(_) => ("error", ERROR_COLOR),
         },
     };
-    ui.group(|ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("nested · {tool_name}"))
-                    .monospace()
-                    .strong(),
+    let weak = ui.visuals().weak_text_color();
+    let mut details: Vec<(String, Color32)> = vec![
+        (single_line_preview(&host_tool_preview(call), 80), weak),
+        (status.to_owned(), color),
+    ];
+    if let Some(result) = result {
+        details.push((format_duration(result.duration), weak));
+    }
+    let detail_refs: Vec<(&str, Color32)> = details
+        .iter()
+        .map(|(text, color)| (text.as_str(), *color))
+        .collect();
+    compact_row(
+        ui,
+        ("host-tool", seq.0, call_id.to_string()),
+        row_atoms(host_tool_label(call), &detail_refs),
+        None,
+        |ui| {
+            ui.label(RichText::new("Arguments").small().weak());
+            scroll_code(
+                ui,
+                "tool-arguments",
+                &tool_arguments_json(call),
+                CODE_BLOCK_MAX_HEIGHT,
             );
-            ui.label(RichText::new(status).small().color(color));
-            if let Some(result) = result {
-                ui.label(
-                    RichText::new(format!("· {}", format_duration(result.duration)))
-                        .small()
-                        .weak(),
-                );
-            }
-        });
-        egui::CollapsingHeader::new("Details")
-            .default_open(false)
-            .id_salt(("host-tool", seq.0, call_id.to_string()))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Arguments").small().weak());
-                scroll_code(
-                    ui,
-                    "tool-arguments",
-                    &tool_arguments_json(call),
-                    CODE_BLOCK_MAX_HEIGHT,
-                );
-                match result {
-                    None => {
-                        ui.label(RichText::new("Waiting for result…").weak());
-                    }
-                    Some(result) => render_tool_outcome(ui, call, &result.outcome),
+            match result {
+                None => {
+                    ui.label(RichText::new("Waiting for result…").weak());
                 }
-            });
-    });
+                Some(result) => render_tool_outcome(ui, call, &result.outcome),
+            }
+        },
+    );
+}
+
+/// Short human label for one host tool call, as shown in the compact timeline row.
+fn host_tool_label(call: &HostToolCall) -> &'static str {
+    match call {
+        HostToolCall::FsRead(_) => "Read file",
+        HostToolCall::FsList(_) => "List files",
+        HostToolCall::FsGlob(_) => "Find files",
+        HostToolCall::FsGrep(_) => "Find text",
+        HostToolCall::FsWrite(_) => "Write file",
+        HostToolCall::FsEdit(_) => "Edit file",
+        HostToolCall::ShellExec(_) => "Run command",
+        HostToolCall::ContextStats(_) => "Context stats",
+        HostToolCall::ContextCompact(_) => "Context compact",
+        HostToolCall::ContextRecall(_) => "Context recall",
+    }
+}
+
+/// One-line target preview for one host tool call.
+fn host_tool_preview(call: &HostToolCall) -> String {
+    match call {
+        HostToolCall::FsRead(args) => args.path.clone(),
+        HostToolCall::FsList(args) => args.path.clone().unwrap_or_else(|| ".".to_owned()),
+        HostToolCall::FsGlob(args) => args.pattern.clone(),
+        HostToolCall::FsGrep(args) => args.pattern.clone(),
+        HostToolCall::FsWrite(args) => args.path.clone(),
+        HostToolCall::FsEdit(args) => args.path.clone(),
+        HostToolCall::ShellExec(args) => args.command.clone(),
+        HostToolCall::ContextStats(args) => match &args.range {
+            Some(range) => format!("{}..{}", range.from, range.to),
+            None => "all".to_owned(),
+        },
+        HostToolCall::ContextCompact(args) => {
+            let ranges = args.ranges.as_ref().map_or(0, Vec::len);
+            match (ranges, &args.drop_images_before) {
+                (0, Some(_)) => "drop images".to_owned(),
+                (count, Some(_)) => format!("{count} range(s) + drop images"),
+                (count, None) => format!("{count} range(s)"),
+            }
+        }
+        HostToolCall::ContextRecall(args) => args.block_id.to_string(),
+    }
 }
 
 fn tool_arguments_json(call: &HostToolCall) -> String {
@@ -2090,25 +2230,67 @@ fn render_runtime_reset(ui: &mut Ui, reason: ResetReason, shadowed: bool) {
 
 fn render_reminder_audit(
     ui: &mut Ui,
+    seq: Seq,
     tier: ReminderTier,
     input_tokens: u64,
     effective_input_tokens: u64,
     compactable: &harutal_core::compaction::CompactableAggregate,
     summaries: &harutal_core::compaction::SummaryAggregate,
 ) {
-    let tier = match tier {
-        ReminderTier::Soft => "soft",
-        ReminderTier::Hard => "hard",
-        ReminderTier::Enforced => "enforced",
+    let (tier_text, color) = match tier {
+        ReminderTier::Soft => ("soft", INFO_COLOR),
+        ReminderTier::Hard => ("hard", WARN_COLOR),
+        ReminderTier::Enforced => ("enforced", ERROR_COLOR),
     };
-    ui.label(
-        RichText::new(format!(
-            "Compaction reminder audit · {tier} · input {input_tokens}/{effective_input_tokens} tokens · compactable {} block(s) / {} chars · summaries {} / {} chars",
-            compactable.count, compactable.chars, summaries.count, summaries.chars
-        ))
-        .small()
-        .weak(),
+    let percent = input_tokens
+        .saturating_mul(100)
+        .checked_div(effective_input_tokens.max(1))
+        .unwrap_or(0);
+    let weak = ui.visuals().weak_text_color();
+    let preview = format!(
+        "{input_tokens}/{effective_input_tokens} tokens ({percent}%) · {} blocks / {} chars · {} summaries",
+        compactable.count, compactable.chars, summaries.count
     );
+    card_frame(ui).show(ui, |ui| {
+        compact_row(
+            ui,
+            ("reminder", seq.0),
+            row_atoms("Context reminder", &[(tier_text, color), (&preview, weak)]),
+            None,
+            |ui| {
+                ui.label(
+                    RichText::new(format!("Tier: {tier_text}"))
+                        .small()
+                        .strong()
+                        .color(color),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Exact provider input {input_tokens} of {effective_input_tokens} effective input tokens ({percent}%)"
+                    ))
+                    .small(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Compactable blocks: {} ({} chars, {} tool results); live summaries: {} ({} chars)",
+                        compactable.count,
+                        compactable.chars,
+                        compactable.tool_results,
+                        summaries.count,
+                        summaries.chars
+                    ))
+                    .small(),
+                );
+                ui.label(
+                    RichText::new(
+                        "Log-only audit entry: the reminder text was appended to that request's tail and is never replayed at a historical position.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            },
+        );
+    });
 }
 
 fn render_approval_entry(
@@ -2893,8 +3075,12 @@ mod tests {
         assert!(text.contains("Final"), "{text}");
         assert!(text.contains("answer"), "{text}");
         assert!(text.contains("fn main()"), "{text}");
-        assert!(text.contains("Reasoning"), "{text}");
-        assert!(!text.contains("private chain of thought"), "{text}");
+        assert!(text.contains("Think"), "{text}");
+        assert_eq!(
+            text.matches("private chain of thought").count(),
+            1,
+            "the reasoning body stays collapsed; only the one-line preview shows: {text}"
+        );
     }
 
     #[test]
@@ -2913,9 +3099,9 @@ mod tests {
         assert!(first.contains("committed message"), "{first}");
         assert!(first.contains("partial one"), "{first}");
         assert!(first.contains("streaming…"), "{first}");
-        assert!(first.contains("Reasoning"), "{first}");
+        assert!(first.contains("Think"), "{first}");
         assert!(
-            first.contains("live thought"),
+            first.matches("live thought").count() >= 2,
             "the active streaming reasoning auto-opens while following: {first}"
         );
         app.active_session_mut().unwrap().streaming_text = "partial two".to_owned();
@@ -3090,38 +3276,26 @@ mod tests {
                 let _ = show_timeline(ui, &app, None, &events);
             });
         harness.run();
-        {
-            let mut details = harness.get_all_by_label("Details");
-            details.next().expect("program details header").click();
-        }
+        harness.get_by_label_contains("run_code").click();
         harness.run();
         let expanded = collect_shape_text(&harness.output().shapes);
         assert!(expanded.contains("print('hi')"), "{expanded}");
         assert!(expanded.contains("[stdout]"), "{expanded}");
         assert!(expanded.contains("Result"), "{expanded}");
         assert!(expanded.contains('7'), "{expanded}");
-        assert!(expanded.contains("nested · fs.edit"), "{expanded}");
-        assert!(expanded.contains("nested · shell.exec"), "{expanded}");
+        assert!(expanded.contains("Edit file"), "{expanded}");
+        assert!(expanded.contains("Run command"), "{expanded}");
         assert!(
             !expanded.contains("Arguments"),
             "nested tool details stay collapsed until opened: {expanded}"
         );
-        {
-            let mut details = harness.get_all_by_label("Details");
-            details.next().expect("program details header");
-            details.next().expect("fs.edit details header").click();
-        }
+        harness.get_by_label_contains("Edit file").click();
         harness.run();
         let nested = collect_shape_text(&harness.output().shapes);
         assert!(nested.contains("Arguments"), "{nested}");
         assert!(nested.contains("-old"), "{nested}");
         assert!(nested.contains("+new"), "{nested}");
-        {
-            let mut details = harness.get_all_by_label("Details");
-            details.next().expect("program details header");
-            details.next().expect("fs.edit details header");
-            details.next().expect("shell.exec details header").click();
-        }
+        harness.get_by_label_contains("Run command").click();
         harness.run();
         let shell = collect_shape_text(&harness.output().shapes);
         assert!(shell.contains("Command: echo hi"), "{shell}");
@@ -3384,7 +3558,8 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Runtime: worker crashed"), "{text}");
-        assert!(text.contains("Compaction reminder audit · soft"), "{text}");
+        assert!(text.contains("Context reminder"), "{text}");
+        assert!(text.contains("soft"), "{text}");
         assert!(text.contains("Runtime reset"), "{text}");
         assert!(text.contains("Approval"), "{text}");
         assert!(text.contains("shell.exec"), "{text}");
@@ -3547,7 +3722,9 @@ mod tests {
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         });
-        harness.run();
+        for _ in 0..20 {
+            harness.step();
+        }
         let jumped = collect_shape_text(&harness.output().shapes);
         let rendered: Vec<usize> = jumped
             .lines()
@@ -3557,6 +3734,54 @@ mod tests {
         assert!(
             rendered.iter().any(|index| *index <= 5),
             "clicking the top minimap marker jumps to an early turn: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn turn_minimap_bottom_bar_jumps_to_the_latest_message() {
+        let (events, app) = many_messages(60);
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(vec2(900.0, 400.0))
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                let _ = show_timeline(ui, &app, None, &events);
+            });
+        harness.run();
+        let click = |harness: &mut Harness<'_, ()>, point: egui::Pos2| {
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::PointerMoved(point));
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.step();
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            // The jump settles the scroll area over several frames.
+            for _ in 0..20 {
+                harness.step();
+            }
+        };
+        click(&mut harness, pos2(8.0, 45.0));
+        let early = collect_shape_text(&harness.output().shapes);
+        assert!(
+            !early.contains("message 59"),
+            "the early jump leaves the newest rows: {early}"
+        );
+        click(&mut harness, pos2(8.0, 394.0));
+        let latest = collect_shape_text(&harness.output().shapes);
+        assert!(
+            latest.contains("message 59"),
+            "the bottom minimap bar jumps to the latest message: {latest}"
         );
     }
 
@@ -3579,11 +3804,12 @@ mod tests {
         let app = app_with(session);
         let text = render_frames_with(&app, None, &events, vec2(900.0, 800.0), 20, |_| Vec::new());
         assert!(
-            text.contains("second thought"),
+            text.matches("second thought").count() >= 2,
             "the streaming reasoning auto-opens while following: {text}"
         );
-        assert!(
-            !text.contains("first thought"),
+        assert_eq!(
+            text.matches("first thought").count(),
+            1,
             "the previous reasoning closes when the next one starts: {text}"
         );
     }
@@ -3605,9 +3831,10 @@ mod tests {
         let session = SessionViewModel::from_events(session_id(), workspace(), &events);
         let app = app_with(session);
         let text = render_text(&app, None, &events);
-        assert!(text.contains("Reasoning"), "{text}");
-        assert!(
-            !text.contains("settled thought"),
+        assert!(text.contains("Think"), "{text}");
+        assert_eq!(
+            text.matches("settled thought").count(),
+            1,
             "committed reasoning stays collapsed on the first frame: {text}"
         );
     }

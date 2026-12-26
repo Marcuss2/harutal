@@ -2782,6 +2782,20 @@ impl SettingsState {
                     None,
                 )
             }
+            "reminder_interval_tokens" => {
+                let value = compaction.reminder_interval_tokens;
+                (
+                    RowControl::Integer {
+                        value,
+                        min: Some(0),
+                        max: None,
+                    },
+                    value.to_string(),
+                    true,
+                    None,
+                    None,
+                )
+            }
             _ => (
                 RowControl::ReadOnly,
                 String::new(),
@@ -3792,6 +3806,14 @@ fn apply_compaction_input(
                 value: integer_value(value)?,
             });
         }
+        "reminder_interval_tokens" => {
+            let value = input_u64(input)?;
+            config.compaction.reminder_interval_tokens = value;
+            edits.push(DocEdit::SetValue {
+                segments,
+                value: integer_value(value)?,
+            });
+        }
         _ => return Err(format!("unsupported compaction setting `{}`", spec.path)),
     }
     Ok(())
@@ -4183,6 +4205,9 @@ fn apply_reset(
                 }
                 "max_summary_chars" => {
                     config.compaction.max_summary_chars = defaults.max_summary_chars;
+                }
+                "reminder_interval_tokens" => {
+                    config.compaction.reminder_interval_tokens = defaults.reminder_interval_tokens;
                 }
                 _ => return Err(format!("unsupported compaction setting `{}`", spec.path)),
             }
@@ -5223,6 +5248,50 @@ credential = "credential:openai"
         let outcome = state2.set_field(&["agent", "model"], SettingInput::Text("other".to_owned()));
         assert!(matches!(outcome, CommitOutcome::Rejected(_)));
         assert_eq!(env2.config_text(), newer);
+    }
+
+    #[test]
+    fn reminder_interval_tokens_row_round_trips_through_config() {
+        let env = TestEnv::new(BASE_CONFIG);
+        let mut state = env.open();
+        let row = state
+            .static_rows(SettingsTab::Compaction)
+            .into_iter()
+            .find(|row| row.schema_path == "compaction.reminder_interval_tokens")
+            .expect("reminder_interval_tokens row");
+        assert!(row.editable);
+        assert_eq!(row.effective, "50000");
+        assert!(matches!(
+            row.control,
+            RowControl::Integer {
+                value: 50_000,
+                min: Some(0),
+                ..
+            }
+        ));
+        assert_eq!(
+            state.set_field(
+                &["compaction", "reminder_interval_tokens"],
+                SettingInput::Integer(0),
+            ),
+            CommitOutcome::Applied
+        );
+        assert!(
+            env.config_text().contains("reminder_interval_tokens = 0"),
+            "{}",
+            env.config_text()
+        );
+        assert_eq!(
+            state.reset_field(&["compaction", "reminder_interval_tokens"]),
+            CommitOutcome::Applied
+        );
+        assert!(!env.config_text().contains("reminder_interval_tokens"));
+        let row = state
+            .static_rows(SettingsTab::Compaction)
+            .into_iter()
+            .find(|row| row.schema_path == "compaction.reminder_interval_tokens")
+            .expect("reminder_interval_tokens row");
+        assert_eq!(row.effective, "50000");
     }
 
     #[test]

@@ -67,6 +67,7 @@ complete_ratio = 0.80               # triggers host complete summary
 retain_ratio = 0.20                 # recent tail kept verbatim by complete summary (of projected chars)
 safety_margin_tokens = 2048         # B in E = max(0, W - O - B)
 max_summary_chars = 128000          # exact Unicode character cap for summaries
+reminder_interval_tokens = 50000    # min new input tokens before the same reminder tier repeats (0 = every due request)
 
 [limits]
 program_timeout_ms = 300000

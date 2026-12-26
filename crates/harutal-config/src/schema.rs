@@ -12,7 +12,8 @@ use std::path::PathBuf;
 
 use harutal_core::compaction::{
     CONTEXT_WINDOW_BASELINE, CompactionPolicy, CompactionThresholds, CompactionWarning,
-    DEFAULT_MAX_SUMMARY_CHARS, DEFAULT_OUTPUT_LIMIT_TOKENS, DEFAULT_SAFETY_MARGIN_TOKENS, Ratio,
+    DEFAULT_MAX_SUMMARY_CHARS, DEFAULT_OUTPUT_LIMIT_TOKENS, DEFAULT_REMINDER_INTERVAL_TOKENS,
+    DEFAULT_SAFETY_MARGIN_TOKENS, Ratio,
 };
 use harutal_core::ids::{ApiProtocol, BaseUrl, ModelId, ProviderId, ReasoningLevel};
 use harutal_core::llm::{
@@ -325,6 +326,10 @@ fn default_max_summary_chars() -> NonZeroU64 {
     nonzero(DEFAULT_MAX_SUMMARY_CHARS)
 }
 
+fn default_reminder_interval_tokens() -> u64 {
+    DEFAULT_REMINDER_INTERVAL_TOKENS
+}
+
 fn default_program_timeout_ms() -> u64 {
     DEFAULT_PROGRAM_TIMEOUT_MS
 }
@@ -501,6 +506,10 @@ pub struct CompactionConfig {
     /// Exact Unicode character cap for summaries (default 128,000).
     #[serde(default = "default_max_summary_chars")]
     pub max_summary_chars: NonZeroU64,
+    /// Minimum additional provider-reported input tokens before the same reminder tier repeats
+    /// (default 50,000; `0` repeats on every due request).
+    #[serde(default = "default_reminder_interval_tokens")]
+    pub reminder_interval_tokens: u64,
 }
 
 impl Default for CompactionConfig {
@@ -514,6 +523,7 @@ impl Default for CompactionConfig {
             retain_ratio: default_retain_ratio(),
             safety_margin_tokens: default_safety_margin_tokens(),
             max_summary_chars: default_max_summary_chars(),
+            reminder_interval_tokens: default_reminder_interval_tokens(),
         }
     }
 }
@@ -546,6 +556,7 @@ impl CompactionConfig {
             thresholds: self.thresholds()?,
             safety_margin_tokens: self.safety_margin_tokens,
             max_summary_chars: self.max_summary_chars,
+            reminder_interval_tokens: self.reminder_interval_tokens,
         })
     }
 }
@@ -1600,6 +1611,22 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         user_editable: true,
     },
     SettingSpec {
+        path: "compaction.reminder_interval_tokens",
+        section: SettingSection::Compaction,
+        key: "reminder_interval_tokens",
+        label: "Reminder interval tokens",
+        value_type: SettingType::Integer,
+        default: SettingDefault::Integer(DEFAULT_REMINDER_INTERVAL_TOKENS),
+        help: "Minimum additional provider-reported input tokens before the same compaction reminder tier is sent again; 0 repeats on every due request.",
+        validation: SettingValidation {
+            min: Some(0),
+            max: None,
+            rules: &["must be a non-negative integer"],
+        },
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
         path: "limits.program_timeout_ms",
         section: SettingSection::Limits,
         key: "program_timeout_ms",
@@ -2097,6 +2124,7 @@ mod tests {
         assert_eq!(config.compaction.retain_ratio.get(), 0.20);
         assert_eq!(config.compaction.safety_margin_tokens, 2_048);
         assert_eq!(config.compaction.max_summary_chars.get(), 128_000);
+        assert_eq!(config.compaction.reminder_interval_tokens, 50_000);
         assert_eq!(config.limits.program_timeout_ms, 300_000);
         assert_eq!(config.limits.max_timeout_ms, 600_000);
         assert_eq!(config.limits.max_output_bytes, 67_108_864);
@@ -2540,6 +2568,7 @@ mod tests {
             "compaction.retain_ratio",
             "compaction.safety_margin_tokens",
             "compaction.max_summary_chars",
+            "compaction.reminder_interval_tokens",
             "limits.program_timeout_ms",
             "limits.max_timeout_ms",
             "limits.max_output_bytes",

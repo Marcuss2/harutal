@@ -39,6 +39,8 @@ pub struct ReminderState {
     delivered_tier: Option<ReminderTier>,
     delivered_chain: Option<ChainId>,
     new_chain_delivered: bool,
+    /// Provider-reported input tokens of the last delivered reminder (ADR 0034).
+    last_delivered_input_tokens: Option<u64>,
 }
 
 impl ReminderState {
@@ -227,7 +229,14 @@ fn reminder_decision(
         }
         CompactionTier::Soft | CompactionTier::Hard | CompactionTier::Enforced => {
             let reminder_tier = reminder_tier_for(tier);
-            let deliver = should_deliver(context.stateful, context.projected, reminder_tier, state);
+            let deliver = should_deliver(
+                context.stateful,
+                context.projected,
+                reminder_tier,
+                input_tokens,
+                context.policy.reminder_interval_tokens,
+                state,
+            );
             if reminder_tier == ReminderTier::Enforced && !state.enforcement_pending {
                 state.enforcement_pending = true;
                 state.consecutive_failures = 0;
@@ -273,10 +282,25 @@ fn should_deliver(
     stateful: bool,
     projected: &ProjectedHistory,
     tier: ReminderTier,
+    input_tokens: u64,
+    interval_tokens: u64,
     state: &mut ReminderState,
 ) -> bool {
     if !stateful {
-        return true;
+        // Stateless requests resend the whole history, so the reminder is repeated only when the
+        // tier rises or the context grew by the configured token interval (ADR 0034).
+        let repeat = match (state.delivered_tier, state.last_delivered_input_tokens) {
+            (Some(delivered), Some(last)) => {
+                reminder_rank(tier) > reminder_rank(delivered)
+                    || input_tokens >= last.saturating_add(interval_tokens)
+            }
+            _ => true,
+        };
+        if repeat {
+            state.delivered_tier = Some(tier);
+            state.last_delivered_input_tokens = Some(input_tokens);
+        }
+        return repeat;
     }
     let continuation = projected
         .chain_tip
@@ -509,9 +533,8 @@ mod tests {
             outcome,
         }
     }
-
     #[test]
-    fn stateless_reminder_is_logged_and_tailed_on_every_due_step() {
+    fn stateless_reminder_repeats_only_after_the_token_interval() {
         let fixture = LogFixture::new();
         fixture.append(&[
             SessionEvent::TurnStart { turn_id: turn_id() },
@@ -520,6 +543,7 @@ mod tests {
         ]);
         let projected = fixture.projection(Some(turn_id()));
         let policy = CompactionPolicy::default();
+        assert_eq!(policy.reminder_interval_tokens, 50_000);
         let mut state = ReminderState::new();
 
         let first = evaluate_after_step(
@@ -560,7 +584,7 @@ mod tests {
         assert_eq!(summaries.count, 0);
         assert_eq!(images.count, 0);
 
-        // Stateless mode delivers the currently due reminder on every request while due.
+        // Same input tokens: the reminder is not repeated on the next step.
         let second = evaluate_after_step(
             after_step(
                 &projected,
@@ -571,9 +595,88 @@ mod tests {
             ),
             &mut state,
         );
-        assert_eq!(reminder_tiers(&second.events), vec![ReminderTier::Soft]);
-        assert!(second.tail.is_some());
+        assert!(second.events.is_empty(), "{:?}", second.events);
+        assert!(second.tail.is_none());
         assert!(!state.is_enforcement_pending());
+
+        // Below the interval: still silent.
+        fixture.append(&[usage(SOFT + 49_999)]);
+        let projected = fixture.projection(Some(turn_id()));
+        let third = evaluate_after_step(
+            after_step(
+                &projected,
+                &policy,
+                false,
+                false,
+                StepCompactionOutcome::NoAttempt,
+            ),
+            &mut state,
+        );
+        assert!(third.events.is_empty(), "{:?}", third.events);
+        assert!(third.tail.is_none());
+
+        // At the interval: delivered again.
+        fixture.append(&[usage(SOFT + 50_000)]);
+        let projected = fixture.projection(Some(turn_id()));
+        let fourth = evaluate_after_step(
+            after_step(
+                &projected,
+                &policy,
+                false,
+                false,
+                StepCompactionOutcome::NoAttempt,
+            ),
+            &mut state,
+        );
+        assert_eq!(reminder_tiers(&fourth.events), vec![ReminderTier::Soft]);
+        assert!(fourth.tail.is_some());
+
+        // A tier rise repeats immediately, even inside the interval.
+        fixture.append(&[usage(HARD)]);
+        let projected = fixture.projection(Some(turn_id()));
+        let fifth = evaluate_after_step(
+            after_step(
+                &projected,
+                &policy,
+                false,
+                false,
+                StepCompactionOutcome::NoAttempt,
+            ),
+            &mut state,
+        );
+        assert_eq!(reminder_tiers(&fifth.events), vec![ReminderTier::Hard]);
+        assert!(fifth.tail.is_some());
+
+        // An interval of zero restores per-request repetition.
+        let mut eager = ReminderState::new();
+        let eager_policy = CompactionPolicy {
+            reminder_interval_tokens: 0,
+            ..policy
+        };
+        let projected = fixture.projection(Some(turn_id()));
+        let first = evaluate_after_step(
+            after_step(
+                &projected,
+                &eager_policy,
+                false,
+                false,
+                StepCompactionOutcome::NoAttempt,
+            ),
+            &mut eager,
+        );
+        let second = evaluate_after_step(
+            after_step(
+                &projected,
+                &eager_policy,
+                false,
+                false,
+                StepCompactionOutcome::NoAttempt,
+            ),
+            &mut eager,
+        );
+        assert_eq!(reminder_tiers(&first.events), vec![ReminderTier::Hard]);
+        assert_eq!(reminder_tiers(&second.events), vec![ReminderTier::Hard]);
+        assert!(second.tail.is_some());
     }
 
     #[test]
