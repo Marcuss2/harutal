@@ -432,7 +432,7 @@ pub struct SummaryStatsRow {
 }
 
 /// Per-block and per-summary detail for a requested `context.stats` range.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RangeStats {
     /// Inclusive start block id of the requested range.
     pub from: BlockId,
@@ -452,6 +452,47 @@ pub struct RangeStats {
     pub blocks: Vec<BlockStatsRow>,
     /// Live summary rows intersecting the range, in projected order.
     pub summaries: Vec<SummaryStatsRow>,
+}
+
+/// Wire shape that accepts pre-paging format-1 `RangeStats` records.
+///
+/// Older logs omitted `blocks_total`, `blocks_offset`, and `truncated`; those records
+/// returned every live block row in the range, so the missing fields mean "all rows,
+/// no offset, not truncated".
+#[derive(Deserialize)]
+struct RangeStatsWire {
+    from: BlockId,
+    to: BlockId,
+    chars: u64,
+    tool_results: u32,
+    #[serde(default)]
+    blocks_total: Option<u32>,
+    #[serde(default)]
+    blocks_offset: Option<u32>,
+    #[serde(default)]
+    truncated: Option<bool>,
+    blocks: Vec<BlockStatsRow>,
+    summaries: Vec<SummaryStatsRow>,
+}
+
+impl<'de> Deserialize<'de> for RangeStats {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = RangeStatsWire::deserialize(deserializer)?;
+        let blocks_total = wire
+            .blocks_total
+            .unwrap_or_else(|| u32::try_from(wire.blocks.len()).unwrap_or(u32::MAX));
+        Ok(Self {
+            from: wire.from,
+            to: wire.to,
+            chars: wire.chars,
+            tool_results: wire.tool_results,
+            blocks_total,
+            blocks_offset: wire.blocks_offset.unwrap_or(0),
+            truncated: wire.truncated.unwrap_or(false),
+            blocks: wire.blocks,
+            summaries: wire.summaries,
+        })
+    }
 }
 
 /// Serialization helper for the model-visible `compactable` shape with `from` and `to`.
@@ -885,6 +926,53 @@ mod tests {
 
         let round_trip: ContextStats = serde_json::from_value(value).unwrap();
         assert_eq!(round_trip, stats);
+    }
+
+    #[test]
+    fn range_stats_accepts_pre_paging_format_one_records() {
+        let legacy = serde_json::json!({
+            "from": "b0",
+            "to": "b1",
+            "chars": 123,
+            "tool_results": 2,
+            "blocks": [
+                {
+                    "id": "b0",
+                    "chars": 100,
+                    "tool_results": 1,
+                    "tools": { "fs.read": 1 },
+                    "preview": "fs.read"
+                },
+                {
+                    "id": "b1",
+                    "chars": 23,
+                    "tool_results": 1,
+                    "tools": {},
+                    "preview": "text"
+                }
+            ],
+            "summaries": []
+        });
+        let parsed: RangeStats = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.blocks_total, 2);
+        assert_eq!(parsed.blocks_offset, 0);
+        assert!(!parsed.truncated);
+        assert_eq!(parsed.blocks.len(), 2);
+        assert_eq!(parsed.blocks[0].id, BlockId(0));
+        assert_eq!(parsed.blocks[0].turn_id, None);
+
+        let paged = RangeStats {
+            blocks_total: 2,
+            blocks_offset: 1,
+            truncated: false,
+            ..parsed
+        };
+        let value = serde_json::to_value(&paged).unwrap();
+        assert_eq!(value["blocks_total"], 2);
+        assert_eq!(value["blocks_offset"], 1);
+        assert_eq!(value["truncated"], false);
+        let round_trip: RangeStats = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip, paged);
     }
 
     #[test]

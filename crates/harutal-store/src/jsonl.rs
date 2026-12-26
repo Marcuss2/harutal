@@ -619,8 +619,11 @@ mod tests {
     use std::time::Duration;
 
     use harutal_core::content::ProgramValue;
-    use harutal_core::events::{ProgramOutcome, SessionEvent, TurnEndReason};
+    use harutal_core::events::{
+        ProgramOutcome, SessionEvent, ToolOutcome, ToolResultPayload, TurnEndReason,
+    };
     use harutal_core::ids::{CallId, SessionId, Sha256Digest, TurnId};
+    use harutal_core::tools::HostToolOutput;
 
     use super::*;
     use crate::fs::SessionDir;
@@ -1079,6 +1082,30 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn format_one_context_stats_result_without_paging_fields_opens() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::new(temp.path());
+        dir.ensure_layout().unwrap();
+        let event = r#"{"kind":"event","seq":0,"ts":"2026-01-02T03:04:05.006Z","type":"tool/result","data":{"call_id":"0","duration_ms":14,"outcome":{"ok":{"host_tool":{"tool":"context.stats","result":{"last_input_tokens":null,"context_window":1000000,"output_limit_tokens":128000,"effective_input_tokens":869952,"reminder_ratio":0.4,"hard_push_ratio":0.5,"enforce_ratio":0.6,"complete_ratio":0.8,"images":{"count":0,"bytes":0},"compactable":{"from":null,"to":null,"count":0,"chars":0,"tool_results":0},"summaries":{"count":0,"chars":0},"range":{"from":"b0","to":"b1","chars":123,"tool_results":2,"blocks":[{"id":"b0","chars":100,"tool_results":1,"tools":{},"preview":"fs.read"}],"summaries":[]}}}}}}}"#;
+        let bytes = format!("{}{event}\n", header_line(&header()));
+        let log = raw_log(&dir, bytes.as_bytes());
+        let prefix = log.read_valid_prefix().unwrap();
+        assert_eq!(prefix.events.len(), 1);
+        let SessionEvent::ToolResult {
+            outcome:
+                ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::ContextStats(stats))),
+            ..
+        } = &prefix.events[0].event
+        else {
+            panic!("expected a context.stats host tool result");
+        };
+        let range = stats.range.as_ref().unwrap();
+        assert_eq!(range.blocks_total, 1);
+        assert_eq!(range.blocks_offset, 0);
+        assert!(!range.truncated);
     }
 
     #[test]

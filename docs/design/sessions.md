@@ -50,7 +50,7 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 
 ### Schema versioning
 
-`header.format` is a monotonically increasing integer for the event vocabulary. The app writes the current version. A breaking event change increments `format` and ships a deterministic, tested one-step converter that writes a new-format file atomically without editing the source log; unknown event types/fields are preserved. A session with a newer format than the app supports opens read-only. Exports/conversions are post-v1.
+`header.format` is a monotonically increasing integer for the event vocabulary. The app writes the current version. Additive fields that older logs deserialize with compatible defaults (for example the `RangeStats` paging fields absent from pre-paging `context.stats` results) do not increment `format`; they need a tested legacy-shape deserialization fixture. A breaking event change increments `format` and ships a deterministic, tested one-step converter that writes a new-format file atomically without editing the source log; unknown event types/fields are preserved. A session with a newer format than the app supports opens read-only. Exports/conversions are post-v1.
 
 ## Event types
 
