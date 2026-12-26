@@ -1237,6 +1237,31 @@ async fn drive<'a>(checkout: &mut Checkout, params: DriveParams<'a>) -> DriveEnd
                 if call_count > limits.max_tool_calls {
                     return terminal_end(TerminalCause::ToolCallLimit, limits, output.logs(), true);
                 }
+                if function_name == "__import__" {
+                    // Monty resolves `import x` itself, but `__import__("x")` arrives as a
+                    // function call. Raise a synchronous `ModuleNotFoundError` so a feature
+                    // probe (`try: __import__(name)`) does not see a host-tool coroutine and
+                    // report every module as present.
+                    let module =
+                        protocol::call_args_to_json(&args, limits.max_control_message_bytes)
+                            .ok()
+                            .and_then(|arguments| arguments.positional.first().cloned())
+                            .and_then(|value| value.as_str().map(str::to_owned))
+                            .unwrap_or_else(|| "<unknown>".to_owned());
+                    let exception = MontyException::new(
+                        ExcType::ModuleNotFoundError,
+                        Some(format!(
+                            "No module named '{module}'; use an `import` statement for the modules this runtime provides"
+                        )),
+                    );
+                    let resume = checkout.resume(ResumeValue::Error(exception), &mut on_print);
+                    match race_turn(resume, cancel, clock, output, memory).await {
+                        Ok(Ok(next_event)) => event = next_event,
+                        Ok(Err(error)) => return pool_error_end(&error, output.logs()),
+                        Err(cause) => return terminal_end(cause, limits, output.logs(), false),
+                    }
+                    continue;
+                }
                 let pending_call = build_pending_call(
                     &function_name,
                     &args,
@@ -1745,6 +1770,35 @@ mod tests {
             })]
         );
         assert_eq!(runtime.worker_pid(session_id), Some(pid));
+        runtime.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dunder_import_raises_module_not_found_without_reaching_the_host() {
+        let runtime = new_runtime(test_tools(), None).await;
+        let session_id = session(7);
+        let host = TestHost::new(session_id);
+        let program = "caught = ''\ntry:\n    __import__('enum')\nexcept ModuleNotFoundError as err:\n    caught = str(err)\ncaught";
+        let outcome = runtime
+            .run(
+                spec(session_id, program, 5_000, RunLimits::default()),
+                &host,
+                CancelToken::new(),
+            )
+            .await;
+        match outcome {
+            RunOutcome::Success {
+                value: Some(ProgramValue::Str(text)),
+                ..
+            } => {
+                assert!(text.contains("No module named 'enum'"), "{text}");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(
+            host.calls().is_empty(),
+            "__import__ must not reach the host tool dispatcher"
+        );
         runtime.close().await;
     }
 

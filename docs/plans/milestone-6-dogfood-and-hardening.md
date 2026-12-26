@@ -62,7 +62,8 @@ Confirm every v1 exit criterion ([ADR 0017](../adr/0017-v1-bootstrap-scope.md), 
   - Verified at `e609534`: `behavioral_ab`, `behavioral_cd`, `behavioral_e`, `behavioral_missing_ab`, `behavioral_missing_ce` suites all pass; M4 independent review closed with no blockers.
 - [x] All Wave 1 security, stress, fault-injection, and dependency checks pass.
   - Verified at `e609534`: `security_hardening`, `compaction_stress`, `fault_injection`, and `credential_hardening` pass; `cargo deny --all-features check` and `cargo machete` green; M6 independent review verdict PASS.
-- [ ] Real dogfooding run succeeded on Harutal itself (edit + `cargo test` + screenshot + compaction + Stop + restart replay).
+- [x] Real dogfooding run succeeded on Harutal itself (edit + `cargo test` + screenshot + compaction + Stop + restart replay).
+  - Verified live in session `01a2b21e-0849-74d4-8440-6345eb9cf774` (1,125 blocks, 16k events): Rust edits via `fs.edit`, `cargo test` via `shell.exec` with failure/fix iterations, 4 attached screenshots inspected by the model, 4 model-block compactions (soft → hard → enforced reminders, one audit-only `compaction/violation` followed by a committed compaction), 2 cancelled turns (Stop), and restart replay across `app_restart` resets. Findings and their fixes are tracked in [dogfood-findings.md](dogfood-findings.md).
 - [x] Full CI gate green (verified at `e609534` via `mise run check`, all 8 checks exit 0):
   ```bash
   cargo fmt --all --check
@@ -70,4 +71,4 @@ Confirm every v1 exit criterion ([ADR 0017](../adr/0017-v1-bootstrap-scope.md), 
   cargo test --workspace
   cargo deny --all-features check
   ```
-- [ ] Commit final hardening & dogfood fixes to `main` and push to `origin`.
+- [x] Commit final hardening & dogfood fixes to `main` and push to `origin` (all session fixes committed and pushed through ADR 0035).
