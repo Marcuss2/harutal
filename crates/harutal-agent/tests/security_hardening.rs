@@ -708,6 +708,52 @@ fn final_text_sse(response_id: &str, text: &str, input_tokens: u64) -> String {
     sse
 }
 
+fn split_text_sse(response_id: &str, chunks: &[&str], input_tokens: u64) -> String {
+    let mut sse = String::new();
+    for chunk in chunks {
+        sse.push_str(&sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_final",
+                "output_index": 0,
+                "delta": chunk,
+            }),
+        ));
+    }
+    let text: String = chunks.concat();
+    sse.push_str(&sse_frame(
+        "response.output_item.done",
+        &json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "msg_final",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text}],
+            },
+        }),
+    ));
+    sse.push_str(&sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "status": "completed",
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": 8,
+                    "total_tokens": input_tokens + 8,
+                },
+            },
+        }),
+    ));
+    sse
+}
+
 struct CanaryResolver {
     credential: String,
 }
@@ -2738,6 +2784,48 @@ async fn defect_message_events_persist_resolved_secret_unredacted() -> HarnessRe
         !format!("{ui:?}").contains(HARNESS_CANARY),
         "resolved secret leaked into UI events"
     );
+    assert!(
+        !raw.contains(HARNESS_CANARY),
+        "resolved secret leaked into events.jsonl: {raw}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_deltas_redact_a_secret_split_across_chunks() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    let split = HARNESS_CANARY.len() / 2;
+    let first = format!("echo {}", &HARNESS_CANARY[..split]);
+    let second = format!("{} tail", &HARNESS_CANARY[split..]);
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&split_text_sse(
+            "resp_split",
+            &[first.as_str(), second.as_str()],
+            10,
+        )),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    let ui = harness
+        .send_message("stream a split secret", Vec::new())
+        .await?;
+    let mut streamed = String::new();
+    for event in &ui {
+        if let UiEvent::StreamDelta { text, .. } = event {
+            streamed.push_str(text);
+        }
+    }
+    assert_eq!(
+        streamed, "echo [REDACTED] tail",
+        "streamed text is redacted across chunk boundaries"
+    );
+    assert!(
+        !format!("{ui:?}").contains(HARNESS_CANARY),
+        "resolved secret leaked into UI events"
+    );
+    let raw = std::fs::read_to_string(harness.environment().session_dir.events_path())?;
+    harness.close().await?;
     assert!(
         !raw.contains(HARNESS_CANARY),
         "resolved secret leaked into events.jsonl: {raw}"

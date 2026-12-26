@@ -468,6 +468,12 @@ impl BaseUrl {
                 reason: "base URL must include a host".to_owned(),
             });
         }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(CoreError::InvalidBaseUrl {
+                reason: "base URL must not include credentials; use a credential reference instead"
+                    .to_owned(),
+            });
+        }
         let path = url.path();
         if path.len() > 1 && path.ends_with('/') {
             let trimmed = path[..path.len() - 1].to_owned();
@@ -1006,6 +1012,9 @@ mod tests {
             "mailto:user@example.com",
             "https://",
             "ws://example.com/v1",
+            "https://user:pass@example.com/v1",
+            "https://user@example.com/v1",
+            "https://:pass@example.com/v1",
         ] {
             assert!(
                 BaseUrl::parse(invalid).is_err(),

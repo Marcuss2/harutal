@@ -142,6 +142,48 @@ impl SecretRedactor {
         *text = redacted;
     }
 
+    /// Returns the byte length of the longest suffix of `text` that is a proper prefix of a
+    /// configured pattern.
+    ///
+    /// Streaming callers hold back this suffix until the next chunk arrives so a secret split
+    /// across chunks is still redacted as one occurrence. The returned length always ends on a
+    /// UTF-8 character boundary.
+    #[must_use]
+    pub fn partial_match_suffix_len(&self, text: &str) -> usize {
+        if self.patterns.is_empty() || text.is_empty() {
+            return 0;
+        }
+        let Some(max_len) = self.patterns.iter().map(String::len).max() else {
+            return 0;
+        };
+        if max_len <= 1 {
+            return 0;
+        }
+        let mut start = text.len().saturating_sub(max_len - 1);
+        while start < text.len() && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        while start < text.len() {
+            let suffix = &text[start..];
+            let Some(&first) = suffix.as_bytes().first() else {
+                break;
+            };
+            let is_partial = self.buckets[usize::from(first)].iter().any(|&index| {
+                self.patterns.get(index).is_some_and(|pattern| {
+                    pattern.len() > suffix.len() && pattern.starts_with(suffix)
+                })
+            });
+            if is_partial {
+                return text.len() - start;
+            }
+            let Some(ch) = suffix.chars().next() else {
+                break;
+            };
+            start += ch.len_utf8();
+        }
+        0
+    }
+
     fn from_patterns(mut patterns: Vec<String>) -> Self {
         patterns.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         patterns.dedup();
@@ -443,5 +485,47 @@ mod tests {
         let debug = format!("{redactor:?}");
         assert!(!debug.contains("super-secret-canary"));
         assert!(debug.contains("pattern_count"));
+    }
+
+    #[test]
+    fn partial_match_suffix_len_holds_back_split_secret_prefixes() {
+        let redactor = SecretRedactor::new(["super-secret-canary"]).unwrap();
+        assert_eq!(redactor.partial_match_suffix_len("plain text"), 0);
+        assert_eq!(redactor.partial_match_suffix_len("ends with super-sec"), 9);
+        assert_eq!(
+            redactor.partial_match_suffix_len("ends with super-secret-canary"),
+            0
+        );
+        assert_eq!(redactor.partial_match_suffix_len("super-secret-canarx"), 0);
+        assert!(redactor.partial_match_suffix_len("prefix c3VwZXIt") > 0);
+
+        let unicode = SecretRedactor::new(["sëcret-🔑"]).unwrap();
+        assert_eq!(unicode.partial_match_suffix_len("x sëcret"), "sëcret".len());
+        assert_eq!(unicode.partial_match_suffix_len("x sëcret-🔑"), 0);
+    }
+
+    #[test]
+    fn chunked_redaction_matches_single_pass_redaction() {
+        let redactor = SecretRedactor::new(["super-secret-canary"]).unwrap();
+        let mut pending = String::new();
+        let mut emitted = String::new();
+        for chunk in [
+            "hello super-",
+            "secret-canary done",
+            " super-sec",
+            "ret-canary",
+        ] {
+            pending.push_str(chunk);
+            let held = redactor.partial_match_suffix_len(&pending);
+            let cut = pending.len() - held;
+            emitted.push_str(&redactor.redact(&pending[..cut]));
+            pending.drain(..cut);
+        }
+        emitted.push_str(&redactor.redact(&pending));
+        assert_eq!(emitted, "hello [REDACTED] done [REDACTED]");
+        assert_eq!(
+            emitted,
+            redactor.redact("hello super-secret-canary done super-secret-canary")
+        );
     }
 }

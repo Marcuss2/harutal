@@ -117,6 +117,54 @@ impl UiEmitter {
     pub(crate) fn emit(&self, event: UiEvent) {
         push_ui(&self.events, redact_ui_event(&self.redactor, event));
     }
+
+    /// Returns the shared redactor used for provisional UI events.
+    pub(crate) fn redactor(&self) -> &SharedRedactor {
+        &self.redactor
+    }
+}
+
+/// Buffers streamed deltas so a secret split across chunks is redacted before display.
+struct StreamRedactor<'a> {
+    shared: &'a SharedRedactor,
+    pending: String,
+}
+
+impl<'a> StreamRedactor<'a> {
+    fn new(shared: &'a SharedRedactor) -> Self {
+        Self {
+            shared,
+            pending: String::new(),
+        }
+    }
+
+    fn push(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        let guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = guard.partial_match_suffix_len(&self.pending);
+        let cut = self.pending.len() - held;
+        if cut == 0 {
+            return String::new();
+        }
+        let ready = self.pending[..cut].to_owned();
+        self.pending.drain(..cut);
+        guard.redact(&ready)
+    }
+
+    fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.redact(&pending)
+    }
 }
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -939,11 +987,26 @@ async fn stream_attempt(
             .stream_with_observer(request, blobs.as_ref(), ctx.cancel.clone(), Some(observer));
     let mut text = String::new();
     let mut reasoning_text = String::new();
+    let mut text_stream = StreamRedactor::new(emitter.redactor());
+    let mut reasoning_stream = StreamRedactor::new(emitter.redactor());
+    let flush = |stream: &mut StreamRedactor<'_>, channel: StreamChannel| {
+        let ready = stream.flush();
+        if !ready.is_empty() {
+            emitter.emit(UiEvent::StreamDelta {
+                turn_id: ctx.turn_id,
+                step_id,
+                channel,
+                text: ready,
+            });
+        }
+    };
     let mut tool_calls: Vec<(CallId, RunCodeArgs)> = Vec::new();
     let mut provider_items: Vec<ProviderItem> = Vec::new();
     let mut usage: Option<UsageStats> = None;
     loop {
         if ctx.cancel.is_cancelled() {
+            flush(&mut text_stream, StreamChannel::Text);
+            flush(&mut reasoning_stream, StreamChannel::Reasoning);
             return AttemptOutcome::Cancelled;
         }
         let next = {
@@ -956,9 +1019,13 @@ async fn stream_attempt(
             }
         };
         if ctx.cancel.is_cancelled() {
+            flush(&mut text_stream, StreamChannel::Text);
+            flush(&mut reasoning_stream, StreamChannel::Reasoning);
             return AttemptOutcome::Cancelled;
         }
         let Some(event) = next else {
+            flush(&mut text_stream, StreamChannel::Text);
+            flush(&mut reasoning_stream, StreamChannel::Reasoning);
             return AttemptOutcome::Failed(ProviderError::new(
                 ProviderErrorKind::StreamInterrupted,
                 "provider stream ended before a terminal event",
@@ -967,21 +1034,27 @@ async fn stream_attempt(
         match event {
             StreamEvent::TextDelta(delta) => {
                 text.push_str(&delta);
-                emitter.emit(UiEvent::StreamDelta {
-                    turn_id: ctx.turn_id,
-                    step_id,
-                    channel: StreamChannel::Text,
-                    text: delta,
-                });
+                let ready = text_stream.push(&delta);
+                if !ready.is_empty() {
+                    emitter.emit(UiEvent::StreamDelta {
+                        turn_id: ctx.turn_id,
+                        step_id,
+                        channel: StreamChannel::Text,
+                        text: ready,
+                    });
+                }
             }
             StreamEvent::ReasoningDelta(delta) => {
                 reasoning_text.push_str(&delta);
-                emitter.emit(UiEvent::StreamDelta {
-                    turn_id: ctx.turn_id,
-                    step_id,
-                    channel: StreamChannel::Reasoning,
-                    text: delta,
-                });
+                let ready = reasoning_stream.push(&delta);
+                if !ready.is_empty() {
+                    emitter.emit(UiEvent::StreamDelta {
+                        turn_id: ctx.turn_id,
+                        step_id,
+                        channel: StreamChannel::Reasoning,
+                        text: ready,
+                    });
+                }
             }
             StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallArgsDelta { .. } => {}
             StreamEvent::ToolCallDone { id, args } => tool_calls.push((id, args)),
@@ -991,6 +1064,8 @@ async fn stream_attempt(
                 finish_reason,
                 response_id,
             } => {
+                flush(&mut text_stream, StreamChannel::Text);
+                flush(&mut reasoning_stream, StreamChannel::Reasoning);
                 return AttemptOutcome::Completed(CompletedAttempt {
                     finish_reason,
                     response_id,
@@ -1001,8 +1076,16 @@ async fn stream_attempt(
                     usage,
                 });
             }
-            StreamEvent::Incomplete { reason } => return AttemptOutcome::Incomplete(reason),
-            StreamEvent::Failed(error) => return AttemptOutcome::Failed(error),
+            StreamEvent::Incomplete { reason } => {
+                flush(&mut text_stream, StreamChannel::Text);
+                flush(&mut reasoning_stream, StreamChannel::Reasoning);
+                return AttemptOutcome::Incomplete(reason);
+            }
+            StreamEvent::Failed(error) => {
+                flush(&mut text_stream, StreamChannel::Text);
+                flush(&mut reasoning_stream, StreamChannel::Reasoning);
+                return AttemptOutcome::Failed(error);
+            }
         }
     }
 }
