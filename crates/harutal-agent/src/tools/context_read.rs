@@ -11,7 +11,9 @@ use harutal_core::error::{CompactionError, ToolError};
 use harutal_core::events::{
     EventEnvelope, SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload,
 };
-use harutal_core::ids::{ApiProtocol, BaseUrl, ModelId, ProviderId, Seq, SessionId, Sha256Digest};
+use harutal_core::ids::{
+    ApiProtocol, BaseUrl, BlockRange, ModelId, ProviderId, Seq, SessionId, Sha256Digest,
+};
 use harutal_core::policy::ToolContext;
 use harutal_core::tools::{
     ContextRecallArgs, ContextRecallOutput, ContextStatsArgs, FieldSpec, ParamSpec,
@@ -127,6 +129,7 @@ impl ContextTools {
             chars_freed: None,
         };
         if let Some(range) = args.range {
+            validate_stats_range(&events, range)?;
             let (offset, limit) = resolve_stats_window(args)?;
             let mut chars = 0u64;
             let mut tool_results = 0u32;
@@ -239,6 +242,34 @@ impl ContextTools {
         })?;
         Ok(prefix.events)
     }
+}
+
+/// Validates that a `context.stats` range names completed blocks in ascending order.
+///
+/// # Errors
+///
+/// Returns [`ToolError::Compaction`] with [`CompactionError::UnknownBlock`] for an endpoint that
+/// was never completed, and [`CompactionError::InvalidRange`] when `from` is after `to`.
+fn validate_stats_range(events: &[EventEnvelope], range: BlockRange) -> Result<(), ToolError> {
+    if range.from > range.to {
+        return Err(ToolError::Compaction(CompactionError::InvalidRange {
+            reason: format!("range from {} is after to {}", range.from, range.to),
+        }));
+    }
+    for endpoint in [range.from, range.to] {
+        let known = events.iter().any(|envelope| {
+            matches!(
+                &envelope.event,
+                SessionEvent::BlockCompleted { block_id, .. } if *block_id == endpoint
+            )
+        });
+        if !known {
+            return Err(ToolError::Compaction(CompactionError::UnknownBlock {
+                block_id: endpoint.to_string(),
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// Validates `context.stats` range paging arguments and returns `(offset, limit)`.
@@ -763,7 +794,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: canonical_tool_name("context.recall"),
             display_name: "context.recall".to_owned(),
-            description: "Recall a completed block's original model-visible content.".to_owned(),
+            description: "Recall a completed block's original model-visible content. The reconstructed text re-encodes tool-call arguments as JSON, so `total_chars` can differ from the block's `chars` in `context.stats`.".to_owned(),
             params: vec![
                 param(
                     "block_id",
@@ -1148,6 +1179,36 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.last_input_tokens, None);
         assert_eq!(cleared.last_cached_input_tokens, None);
+    }
+
+    #[test]
+    fn stats_range_rejects_unknown_endpoints() {
+        let root = tempfile::tempdir().unwrap();
+        let session_id = session(14);
+        write_session(
+            root.path(),
+            session_id,
+            vec![
+                SessionEvent::TurnStart { turn_id: turn_id() },
+                assistant("hello"),
+                block_completed(0, 1, 1, 0, "hello"),
+            ],
+        );
+        let context = tools(&root, SecretRedactor::empty());
+        let unknown = context.stats(
+            &tool_context(session_id),
+            &ContextStatsArgs {
+                range: Some(BlockRange::new(BlockId::new(0), BlockId::new(9)).unwrap()),
+                ..ContextStatsArgs::default()
+            },
+        );
+        assert!(
+            matches!(
+                unknown,
+                Err(ToolError::Compaction(CompactionError::UnknownBlock { .. }))
+            ),
+            "{unknown:?}"
+        );
     }
 
     #[test]
