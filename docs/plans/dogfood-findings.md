@@ -42,6 +42,7 @@ freeing 243k at seq 7414), not the freed part.
 | P7 | `context.stats(range)` has no row limit: 723 blocks → one row per block in a single result | **Fixed** — `limit` default 40 (max 200) + `offset`, `blocks_total`, `truncated` |
 | P8 | `cached_input_tokens` is recorded in every `usage` event but never surfaced (stats, reminders, GUI) | **Fixed** — see P3 |
 | P9 | The hover block badge tells the user the block id but cannot copy it | **Fixed** — clicking the chip copies the id and its hint names `context.recall(block_id="b14")` |
+| P10 | A committed compaction card with two summaries painted egui's `First use of ScrollArea ID …` / `Second use of …` clash warning over the summary text: every summary and every prune action inside a card reused one scroll-area salt | **Fixed** — scroll-area salts carry the event seq (`("summary-text", seq)`, `("prune-replacement", seq)`) and each timeline row renders inside its own `push_id` scope |
 
 ## Prompt / rubric additions
 

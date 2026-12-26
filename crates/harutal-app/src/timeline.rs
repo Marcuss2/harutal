@@ -713,7 +713,14 @@ fn render_session_timeline(
                     continue;
                 }
                 let before = ui.cursor().top();
-                ui.scope(|ui| {
+                // Every row gets its own id scope: widgets that derive a persistent id from a
+                // constant salt (scroll areas, labels) would otherwise collide across rows,
+                // because `ui.scope` reuses one scope id for all siblings.
+                let row_salt = match position {
+                    Some(index) => ("timeline-row", *index as u64),
+                    None => ("timeline-row-load-earlier", 0),
+                };
+                ui.push_id(row_salt, |ui| {
                     ui.style_mut().interaction.selectable_labels = true;
                     match position {
                         Some(index) => {
@@ -2384,7 +2391,12 @@ fn render_prune(ui: &mut Ui, prune: &harutal_store::projection::UiCompactionPrun
                 .small(),
             );
             if !replacement_text.is_empty() {
-                scroll_code(ui, "prune-replacement", replacement_text, 120.0);
+                scroll_code(
+                    ui,
+                    ("prune-replacement", prune.seq.0),
+                    replacement_text,
+                    120.0,
+                );
             }
         }
         PruneAction::ImagesDropped { replacement } => {
@@ -2438,7 +2450,12 @@ fn render_compaction_summary(ui: &mut Ui, summary: &UiCompactionSummary) {
             .small()
             .weak(),
         );
-        scroll_code(ui, "summary-text", &summary.text, SUMMARY_TEXT_MAX_HEIGHT);
+        scroll_code(
+            ui,
+            ("summary-text", summary.seq.0),
+            &summary.text,
+            SUMMARY_TEXT_MAX_HEIGHT,
+        );
     });
 }
 
@@ -2988,7 +3005,7 @@ fn format_retry_delay(delay: Duration) -> String {
     }
 }
 
-fn scroll_code(ui: &mut Ui, id_salt: &str, text: &str, max_height: f32) {
+fn scroll_code(ui: &mut Ui, id_salt: impl egui::AsIdSalt, text: &str, max_height: f32) {
     ScrollArea::vertical()
         .id_salt(id_salt)
         .max_height(max_height)
@@ -4571,6 +4588,59 @@ mod tests {
             text.contains("Compaction · overflow · failed · seq 0–1"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn compaction_card_with_two_summaries_and_prunes_has_no_id_clash() {
+        let summary = |seq: u64, from: u64, to: u64, active: bool| UiCompactionSummary {
+            seq: Seq(seq),
+            block_range: BlockRange {
+                from: BlockId::new(from),
+                to: BlockId::new(to),
+            },
+            anchor_seq: Seq(0),
+            shadowed_seqs: Vec::new(),
+            text: format!("summary {seq} text"),
+            chars: 16,
+            chars_freed: Some(100),
+            model: None,
+            active,
+            tag: format!("[summary block {from}–{to}]"),
+        };
+        let prune = |seq: u64, block: u64| harutal_store::projection::UiCompactionPrune {
+            seq: Seq(seq),
+            target_seq: Seq(0),
+            action: PruneAction::ToolResultsDropped {
+                block_id: BlockId::new(block),
+                replacement_text: format!("[block {block} · tool result dropped]"),
+            },
+        };
+        let card = UiCompactionCard {
+            compaction_id: compaction_id(21),
+            trigger: CompactionTrigger::ManualComplete,
+            status: UiCompactionStatus::Committed,
+            start_seq: Seq(0),
+            end_seq: Some(Seq(3)),
+            prunes: vec![prune(1, 3), prune(2, 4)],
+            summaries: vec![summary(4, 0, 2, false), summary(5, 3, 4, true)],
+        };
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui(|ui| render_compaction_card(ui, &card));
+        harness.run();
+        harness
+            .get_by_label_contains("Compaction · manual complete")
+            .click();
+        harness.run();
+        let text = collect_shape_text(&harness.output().shapes);
+        assert!(text.contains("summary 4 text"), "{text}");
+        assert!(text.contains("summary 5 text"), "{text}");
+        assert!(text.contains("[block 3 · tool result dropped]"), "{text}");
+        assert!(text.contains("[block 4 · tool result dropped]"), "{text}");
+        for clash in ["First use of", "Second use of", "Double use of"] {
+            assert!(!text.contains(clash), "id clash ({clash}) in: {text}");
+        }
     }
 
     #[test]
