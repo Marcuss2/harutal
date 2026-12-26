@@ -395,8 +395,11 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseState {
-    /// `store: false` and full projected history on every request.
+    /// Start stateful, then fall back to stateless when the provider rejects chain
+    /// continuation (ADR 0026). Inert for Chat Completions, which is always stateless.
     #[default]
+    Autodetect,
+    /// `store: false` and full projected history on every request.
     Stateless,
     /// `store: true` plus `previous_response_id` chain continuation.
     Stateful,
@@ -407,9 +410,19 @@ impl ResponseState {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Autodetect => "autodetect",
             Self::Stateless => "stateless",
             Self::Stateful => "stateful",
         }
+    }
+
+    /// Returns whether this mode requires `api = "responses"`.
+    ///
+    /// `autodetect` is accepted for any protocol and is inert for Chat Completions, which is
+    /// always stateless.
+    #[must_use]
+    pub const fn is_responses_only(self) -> bool {
+        matches!(self, Self::Stateful)
     }
 }
 
@@ -635,7 +648,7 @@ pub struct ProviderConfig {
     /// Explicit wire protocol; defaults to `responses`.
     #[serde(default = "default_api_protocol")]
     pub api: ApiProtocol,
-    /// Responses state mode; defaults to `stateless` and is valid only with `api = "responses"`.
+    /// Responses state mode; defaults to `autodetect` and is valid only with `api = "responses"`.
     #[serde(default)]
     pub response_state: ResponseState,
     /// Typed `credential:<name>` or `env:<VAR>` reference resolved only in the host.
@@ -662,7 +675,12 @@ impl ProviderConfig {
         }
     }
 
-    /// Converts the provider's protocol and state settings into a core request protocol.
+    /// Converts the provider's protocol and state settings into the protocol for the first
+    /// request of a session.
+    ///
+    /// `autodetect` starts stateful; the agent downgrades it to stateless for the rest of the
+    /// session — and remembers the provider in the rebuildable response-state cache — when the
+    /// provider rejects chain continuation (ADR 0026).
     #[must_use]
     pub fn request_protocol(&self) -> RequestProtocol {
         match self.api {
@@ -670,9 +688,11 @@ impl ProviderConfig {
             ApiProtocol::Responses => RequestProtocol::Responses {
                 state: match self.response_state {
                     ResponseState::Stateless => ResponsesRequestState::Stateless,
-                    ResponseState::Stateful => ResponsesRequestState::Stateful {
-                        previous_response_id: None,
-                    },
+                    ResponseState::Autodetect | ResponseState::Stateful => {
+                        ResponsesRequestState::Stateful {
+                            previous_response_id: None,
+                        }
+                    }
                 },
             },
         }
@@ -1048,11 +1068,16 @@ impl ConfigV1 {
     pub fn warnings(&self) -> Vec<ConfigDiagnostic> {
         let mut warnings = Vec::new();
         for (provider_id, provider) in &self.providers {
-            if provider.response_state == ResponseState::Stateful {
-                warnings.push(ConfigDiagnostic::warning(
+            match provider.response_state {
+                ResponseState::Stateful => warnings.push(ConfigDiagnostic::warning(
                     provider_path(provider_id, "response_state"),
                     "stateful Responses stores provider-side response state; provider retention and privacy policies apply (stateless is available for ZDR-sensitive work)",
-                ));
+                )),
+                ResponseState::Autodetect => warnings.push(ConfigDiagnostic::warning(
+                    provider_path(provider_id, "response_state"),
+                    "autodetect starts stateful and falls back to stateless when the provider rejects chain continuation; provider retention and privacy policies apply while the chain is stateful",
+                )),
+                ResponseState::Stateless => {}
             }
             for (model_id, model) in &provider.models {
                 if let Some(window) = model.context_window
@@ -1295,7 +1320,7 @@ pub struct SettingSpec {
 
 const PERMISSION_MODE_VALUES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
 const API_PROTOCOL_VALUES: &[&str] = &["responses", "chat_completions"];
-const RESPONSE_STATE_VALUES: &[&str] = &["stateless", "stateful"];
+const RESPONSE_STATE_VALUES: &[&str] = &["autodetect", "stateless", "stateful"];
 const ORDERED_RATIOS: &[&str] = &[
     "ratios must satisfy 0 < reminder_ratio < hard_push_ratio < enforce_ratio < complete_ratio < 1",
 ];
@@ -1775,8 +1800,8 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         key: "response_state",
         label: "Response state",
         value_type: SettingType::Enum(RESPONSE_STATE_VALUES),
-        default: SettingDefault::Enum("stateless"),
-        help: "Responses state mode; stateful is recommended for media-heavy sessions and keeps provider-side state with retention implications.",
+        default: SettingDefault::Enum("autodetect"),
+        help: "Responses state mode; autodetect starts stateful and falls back to stateless when the provider rejects chain continuation, remembering the result per provider. Stateful keeps provider-side state with retention implications.",
         validation: SettingValidation {
             min: None,
             max: None,
@@ -2144,6 +2169,68 @@ mod tests {
             .unwrap()
             .response_state = ResponseState::Stateless;
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn autodetect_is_the_default_responses_state_and_starts_stateful() {
+        let config: ConfigV1 = toml::from_str(
+            "version = 1\n[providers.p]\nbase_url = \"https://example.com/v1\"\ncredential = \"credential:p\"\n",
+        )
+        .unwrap();
+        let provider = &config.providers[&provider_id("p")];
+        assert_eq!(provider.response_state, ResponseState::Autodetect);
+        assert_eq!(ResponseState::default(), ResponseState::Autodetect);
+        assert_eq!(ResponseState::Autodetect.as_str(), "autodetect");
+        assert_eq!(
+            provider.request_protocol(),
+            RequestProtocol::Responses {
+                state: ResponsesRequestState::Stateful {
+                    previous_response_id: None,
+                },
+            },
+            "autodetect starts stateful before any detection exists"
+        );
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn autodetect_is_inert_for_chat_completions_but_stateful_is_rejected() {
+        let mut config = ConfigV1::default();
+        config.providers.insert(
+            provider_id("openai"),
+            provider(ApiProtocol::ChatCompletions, ResponseState::Autodetect),
+        );
+        config.validate().unwrap();
+        assert_eq!(
+            config.providers[&provider_id("openai")].request_protocol(),
+            RequestProtocol::ChatCompletions
+        );
+        assert!(
+            !ResponseState::Autodetect.is_responses_only(),
+            "autodetect is accepted for any protocol"
+        );
+        assert!(ResponseState::Stateful.is_responses_only());
+        config
+            .providers
+            .get_mut(&provider_id("openai"))
+            .unwrap()
+            .response_state = ResponseState::Stateful;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn autodetect_responses_emits_a_retention_and_fallback_warning() {
+        let mut config = ConfigV1::default();
+        config.providers.insert(
+            provider_id("openai"),
+            provider(ApiProtocol::Responses, ResponseState::Autodetect),
+        );
+        let warnings = config.warnings();
+        let warning = warnings
+            .iter()
+            .find(|warning| warning.path == "providers.openai.response_state")
+            .expect("autodetect warning");
+        assert!(warning.message.contains("falls back to stateless"));
     }
 
     #[test]

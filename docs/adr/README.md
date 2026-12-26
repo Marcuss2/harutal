@@ -30,11 +30,12 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0023](0023-skill-name-collision-warning.md) | Skill-name collision warning in authoring UI | Accepted | Deferred |
 | [0024](0024-block-aware-selfcompact.md) | Block-aware SelfCompact: footers, rubric, recall, 1M ratios, v1 tiers | Accepted (amended by ADR 0027, ADR 0028) | Core |
 | [0025](0025-block-scoped-reasoning-and-reminders.md) | Block-scoped reasoning replay and ephemeral tail reminders | Accepted (amended by ADR 0027, ADR 0028) | Core |
-| [0026](0026-stateful-responses.md) | Stateful Responses mode, encouraged for media-heavy use | Accepted (amended by ADR 0027, ADR 0028) | Core (stateful opt-in; stateless default) |
+| [0026](0026-stateful-responses.md) | Stateful Responses mode, encouraged for media-heavy use | Accepted (amended by ADR 0027, ADR 0028, ADR 0031) | Core (stateful opt-in; autodetect default since ADR 0031) |
 | [0027](0027-compaction-stateful-shell-credentials-corrections.md) | Compaction enforcement, stateful Responses, shell, and credential corrections | Accepted (amended by ADR 0028) | Core |
 | [0028](0028-compaction-spans-summary-recompaction-and-recovery.md) | Compaction spans, summary re-compaction, recovery, wire mapping, and text tool edges | Accepted | Core |
 | [0029](0029-monty-tool-error-projection.md) | Monty builtin-exception tool error projection | Accepted | Core |
 | [0030](0030-monty-taskgroup-v1-scope.md) | Monty TaskGroup deferred from v1 concurrency surface | Accepted | Core subset (gather/create_task) |
+| [0031](0031-autodetect-responses-state.md) | Autodetect Responses state with a per-provider detection cache | Accepted | Core (default `response_state`) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

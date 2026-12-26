@@ -33,7 +33,7 @@ use harutal_core::llm::{
 };
 use harutal_core::policy::PermissionMode;
 use harutal_core::traits::CancelToken;
-use harutal_llm::ModelDiscovery;
+use harutal_llm::{ModelDiscovery, cached_resolved_response_state};
 use harutal_store::jsonl::JsonlLog;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
@@ -292,7 +292,7 @@ pub struct NewProviderDraft {
     pub base_url: String,
     /// `responses` or `chat_completions`.
     pub api: String,
-    /// `stateless` or `stateful` (Responses only).
+    /// `autodetect`, `stateless`, or `stateful` (Responses only).
     pub response_state: String,
     /// `credential:<name>` or `env:<VAR>`; empty defaults to `credential:<id>`.
     pub credential: String,
@@ -305,7 +305,7 @@ impl Default for NewProviderDraft {
             display_name: String::new(),
             base_url: String::new(),
             api: "responses".to_owned(),
-            response_state: "stateless".to_owned(),
+            response_state: "autodetect".to_owned(),
             credential: String::new(),
         }
     }
@@ -544,6 +544,8 @@ pub struct AboutInfo {
     pub cache_dir: PathBuf,
     /// Resolved model discovery cache file.
     pub models_cache_file: PathBuf,
+    /// Resolved Responses state detection cache file.
+    pub response_state_cache_file: PathBuf,
     /// Resolved sessions root.
     pub sessions_dir: PathBuf,
     /// Number of session directories containing an `events.jsonl`.
@@ -568,6 +570,7 @@ impl AboutInfo {
             logs_dir: xdg.logs_dir(),
             cache_dir: xdg.cache_dir(),
             models_cache_file: xdg.models_cache_file(),
+            response_state_cache_file: xdg.response_state_cache_file(),
             workspace_session_count: count_sessions(&sessions_dir),
             sessions_dir,
             app_version: APP_VERSION.to_owned(),
@@ -745,6 +748,8 @@ pub struct SettingsState {
     credential_previews: BTreeMap<ProviderId, Result<CredentialPreview, String>>,
     credential_save_status: BTreeMap<ProviderId, CredentialSaveStatus>,
     discovered: BTreeMap<ProviderId, Vec<DiscoveredModel>>,
+    detected_response_states: BTreeMap<ProviderId, String>,
+    detected_cache_modified: Option<std::time::SystemTime>,
     refresh: RefreshState,
     next_refresh_generation: u64,
     pending_refresh_job: Option<ModelRefreshJob>,
@@ -797,6 +802,8 @@ impl SettingsState {
             credential_previews: BTreeMap::new(),
             credential_save_status: BTreeMap::new(),
             discovered: BTreeMap::new(),
+            detected_response_states: BTreeMap::new(),
+            detected_cache_modified: Some(std::time::SystemTime::UNIX_EPOCH),
             refresh: RefreshState::Idle,
             next_refresh_generation: 0,
             pending_refresh_job: None,
@@ -838,6 +845,7 @@ impl SettingsState {
         }
         self.refresh_all_credential_previews();
         self.load_discovered_cache();
+        self.load_response_state_cache();
         self.refresh_selected();
     }
 
@@ -1332,6 +1340,41 @@ impl SettingsState {
         }
     }
 
+    /// Reloads detected `response_state = "autodetect"` results from the rebuildable cache.
+    ///
+    /// The read is skipped while the cache file is unchanged, so the settings panel can refresh
+    /// the note on every frame without re-parsing JSON.
+    pub fn refresh_detected_response_states(&mut self) {
+        let path = self.about.response_state_cache_file.clone();
+        let modified = fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        if modified == self.detected_cache_modified {
+            return;
+        }
+        self.detected_cache_modified = modified;
+        self.detected_response_states.clear();
+        if !path.is_file() {
+            return;
+        }
+        let providers: Vec<(ProviderId, BaseUrl, ApiProtocol)> = self
+            .config()
+            .providers
+            .iter()
+            .map(|(id, provider)| (id.clone(), provider.base_url.clone(), provider.api))
+            .collect();
+        for (id, base_url, api) in providers {
+            if let Some(resolved) = cached_resolved_response_state(&path, &id, &base_url, api) {
+                self.detected_response_states.insert(id, resolved);
+            }
+        }
+    }
+
+    fn load_response_state_cache(&mut self) {
+        self.detected_cache_modified = Some(std::time::SystemTime::UNIX_EPOCH);
+        self.refresh_detected_response_states();
+    }
+
     fn refresh_selected(&mut self) {
         let config = self.config().clone();
         let provider_ids: Vec<ProviderId> = config.providers.keys().cloned().collect();
@@ -1607,9 +1650,12 @@ impl SettingsState {
             return self.reject_at(&target, "api must be responses or chat_completions");
         };
         let Some(response_state) = parse_response_state(draft.response_state.trim()) else {
-            return self.reject_at(&target, "response_state must be stateless or stateful");
+            return self.reject_at(
+                &target,
+                "response_state must be autodetect, stateless or stateful",
+            );
         };
-        if response_state == ResponseState::Stateful && api != ApiProtocol::Responses {
+        if response_state.is_responses_only() && api != ApiProtocol::Responses {
             return self.reject_at(
                 &target,
                 "stateful is accepted only when api = \"responses\"; Chat Completions is always stateless",
@@ -2089,17 +2135,28 @@ impl SettingsState {
                         )
                     } else {
                         let selected = provider_config.response_state.as_str().to_owned();
-                        let warning = if provider_config.response_state == ResponseState::Stateful {
-                            Some(
+                        let detected = self.detected_response_states.get(&provider_id);
+                        let warning = match provider_config.response_state {
+                            ResponseState::Stateful => Some(
                                 "Stateful Responses stores provider-side state; provider retention and privacy policies apply. Recommended for media-heavy sessions; use stateless for ZDR-sensitive work."
                                     .to_owned(),
-                            )
-                        } else {
-                            None
+                            ),
+                            ResponseState::Autodetect => Some(match detected {
+                                Some(resolved) => format!(
+                                    "Autodetected: this provider rejected stateful chain continuation, so requests use {resolved} Responses. The detection is cached per provider; choose an explicit mode to override it."
+                                ),
+                                None => "Autodetect starts stateful and falls back to stateless when the provider rejects chain continuation; provider retention and privacy policies apply while the chain is stateful."
+                                    .to_owned(),
+                            }),
+                            ResponseState::Stateless => None,
                         };
                         (
                             RowControl::Enum {
-                                options: vec!["stateless".to_owned(), "stateful".to_owned()],
+                                options: vec![
+                                    "autodetect".to_owned(),
+                                    "stateless".to_owned(),
+                                    "stateful".to_owned(),
+                                ],
                                 selected: selected.clone(),
                             },
                             selected,
@@ -3009,7 +3066,7 @@ impl SettingsState {
                     egui::ComboBox::from_id_salt("settings_new_provider_state")
                         .selected_text(self.new_provider.response_state.clone())
                         .show_ui(ui, |ui| {
-                            for option in ["stateless", "stateful"] {
+                            for option in ["autodetect", "stateless", "stateful"] {
                                 if ui
                                     .selectable_label(
                                         self.new_provider.response_state == option,
@@ -3812,9 +3869,7 @@ fn apply_provider_input(
                 segments: segments.to_vec(),
                 value: Value::from(api.to_string()),
             });
-            if api == ApiProtocol::ChatCompletions
-                && provider.response_state == ResponseState::Stateful
-            {
+            if api == ApiProtocol::ChatCompletions && provider.response_state.is_responses_only() {
                 provider.response_state = ResponseState::Stateless;
                 edits.push(DocEdit::SetValue {
                     segments: vec![
@@ -3830,8 +3885,8 @@ fn apply_provider_input(
         "response_state" => {
             let raw = input_text(input)?;
             let state = parse_response_state(raw.trim())
-                .ok_or_else(|| "must be stateless or stateful".to_owned())?;
-            if state == ResponseState::Stateful && provider.api != ApiProtocol::Responses {
+                .ok_or_else(|| "must be autodetect, stateless, or stateful".to_owned())?;
+            if state.is_responses_only() && provider.api != ApiProtocol::Responses {
                 return Err(
                     "stateful is accepted only when api = \"responses\"; Chat Completions is always stateless"
                         .to_owned(),
@@ -4168,7 +4223,7 @@ fn apply_reset(
                     provider.api = ApiProtocol::Responses;
                     *refresh = ProviderRefresh::Origin(provider_id);
                 }
-                "response_state" => provider.response_state = ResponseState::Stateless,
+                "response_state" => provider.response_state = ResponseState::default(),
                 "timeout_ms" => provider.timeout_ms = schema::DEFAULT_PROVIDER_TIMEOUT_MS,
                 "max_retries" => provider.max_retries = schema::DEFAULT_MAX_RETRIES,
                 "base_url" | "credential" => {
@@ -4310,6 +4365,7 @@ fn parse_api(raw: &str) -> Option<ApiProtocol> {
 
 fn parse_response_state(raw: &str) -> Option<ResponseState> {
     match raw {
+        "autodetect" => Some(ResponseState::Autodetect),
         "stateless" => Some(ResponseState::Stateless),
         "stateful" => Some(ResponseState::Stateful),
         _ => None,
@@ -4348,7 +4404,7 @@ fn provider_table(provider: &ProviderConfig) -> Table {
     if provider.api != ApiProtocol::Responses {
         table.insert("api", Item::Value(Value::from(provider.api.to_string())));
     }
-    if provider.response_state != ResponseState::Stateless {
+    if provider.response_state != ResponseState::default() {
         table.insert(
             "response_state",
             Item::Value(Value::from(provider.response_state.as_str().to_owned())),
@@ -5201,7 +5257,26 @@ credential = "credential:openai"
             .find(|row| row.schema_path == "providers.<name>.response_state")
             .unwrap();
         assert!(row.enabled);
-        assert_eq!(row.effective, "stateless");
+        assert_eq!(
+            row.effective, "autodetect",
+            "autodetect is the default Responses state mode"
+        );
+        assert_eq!(row.provenance, Provenance::Default);
+        assert!(
+            row.warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("falls back to stateless")),
+            "autodetect explains the fallback before any detection exists"
+        );
+        assert!(matches!(
+            &row.control,
+            RowControl::Enum { options, .. }
+                if options == &vec![
+                    "autodetect".to_owned(),
+                    "stateless".to_owned(),
+                    "stateful".to_owned(),
+                ]
+        ));
         assert_eq!(
             state.set_field(
                 &["providers", "openai", "response_state"],
@@ -5234,6 +5309,78 @@ credential = "credential:openai"
             .unwrap();
         assert!(!row.enabled);
         assert_eq!(row.effective, "stateless");
+    }
+
+    #[test]
+    fn autodetect_note_refreshes_when_the_detection_cache_appears() {
+        let config = r#"version = 1
+
+[agent]
+provider = "openai"
+model = "gpt-5.2"
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+api = "responses"
+credential = "credential:openai"
+"#;
+        let env = TestEnv::new(config);
+        let mut state = env.open();
+        let note = |state: &SettingsState| {
+            state
+                .provider_rows("openai")
+                .into_iter()
+                .find(|row| row.schema_path == "providers.<name>.response_state")
+                .unwrap()
+                .warning
+                .unwrap_or_default()
+        };
+        assert!(note(&state).contains("falls back to stateless"));
+        let detected = r#"{"version":1,"providers":{"openai":{"base_url":"https://api.openai.com/v1","api":"responses","resolved_response_state":"stateless","detected_at_unix_secs":1}}}"#;
+        fs::create_dir_all(env.xdg.cache_dir()).unwrap();
+        fs::write(env.xdg.response_state_cache_file(), detected).unwrap();
+        state.refresh_detected_response_states();
+        assert!(
+            note(&state).contains("Autodetected"),
+            "a new detection is picked up without reopening settings"
+        );
+    }
+
+    #[test]
+    fn autodetect_note_reports_the_detected_stateless_fallback() {
+        let config = r#"version = 1
+
+[agent]
+provider = "openai"
+model = "gpt-5.2"
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+api = "responses"
+credential = "credential:openai"
+"#;
+        let env = TestEnv::new(config);
+        let detected = r#"{"version":1,"providers":{"openai":{"base_url":"https://api.openai.com/v1","api":"responses","resolved_response_state":"stateless","detected_at_unix_secs":1}}}"#;
+        fs::create_dir_all(env.xdg.cache_dir()).unwrap();
+        fs::write(env.xdg.response_state_cache_file(), detected).unwrap();
+        let state = env.open();
+        let row = state
+            .provider_rows("openai")
+            .into_iter()
+            .find(|row| row.schema_path == "providers.<name>.response_state")
+            .unwrap();
+        assert_eq!(row.effective, "autodetect");
+        let warning = row.warning.expect("autodetect note");
+        assert!(
+            warning.contains("Autodetected"),
+            "the setting explains what was autodetected: {warning}"
+        );
+        assert!(warning.contains("stateless"));
+        let about = state.about();
+        assert_eq!(
+            about.response_state_cache_file,
+            env.xdg.response_state_cache_file()
+        );
     }
 
     #[test]

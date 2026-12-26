@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use harutal_config::schema::ConfigV1;
+use harutal_config::schema::{ConfigV1, ProviderConfig, ResponseState};
 use harutal_core::compaction::CompactionPolicy;
 use harutal_core::content::{AssistantPart, OriginIdentity, ProgramValue, ProviderItem};
 use harutal_core::error::{DiagnosticWarning, SessionDiagnostic, ToolError};
@@ -16,8 +16,8 @@ use harutal_core::events::{
     SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload, TurnEndReason,
 };
 use harutal_core::ids::{
-    BlockId, CallId, ChainId, RequestId, ResponseId, Seq, SessionId, Sha256Digest, StepId,
-    ToolName, TurnId,
+    BlockId, CallId, ChainId, ProviderId, RequestId, ResponseId, Seq, SessionId, Sha256Digest,
+    StepId, ToolName, TurnId,
 };
 use harutal_core::llm::{
     FinishReason, GenerateRequest, HistoryItem, ProviderError, ProviderErrorKind, RequestProtocol,
@@ -25,7 +25,7 @@ use harutal_core::llm::{
 };
 use harutal_core::tools::{RunCodeArgs, RunFailureKind, RunOutcome, RunSpec};
 use harutal_core::traits::{AttemptObserver, BlobReader, CancelToken, CodeRuntime, LlmClient};
-use harutal_llm::ProviderResolver;
+use harutal_llm::{ProviderResolver, ResponseStateCache};
 use harutal_store::blobs::BlobStore;
 use harutal_store::jsonl::JsonlLog;
 use harutal_store::lock::SessionLock;
@@ -56,6 +56,7 @@ pub(crate) struct SessionRuntime {
     pub(crate) blobs: Arc<BlobStore>,
     pub(crate) warnings: Vec<DiagnosticWarning>,
     pub(crate) redactor: SharedRedactor,
+    pub(crate) state_cache: Arc<ResponseStateCache>,
 }
 
 /// Shared state one turn future owns while it runs steps.
@@ -214,6 +215,61 @@ fn next_request_id() -> RequestId {
 
 fn next_chain_id() -> ChainId {
     ChainId::from_u128(next_uuid_v7_bits())
+}
+
+/// Returns the request protocol for one provider.
+///
+/// `stateless` forces stateless Responses; it is set when `response_state = "autodetect"` has
+/// either already detected that the provider rejects chain continuation or has just detected it
+/// in this turn.
+fn resolve_base_protocol(provider: &ProviderConfig, stateless: bool) -> RequestProtocol {
+    if stateless {
+        return RequestProtocol::Responses {
+            state: ResponsesRequestState::Stateless,
+        };
+    }
+    provider.request_protocol()
+}
+
+/// Returns whether a request protocol keeps provider-side Responses state.
+fn is_stateful(protocol: &RequestProtocol) -> bool {
+    matches!(
+        protocol,
+        RequestProtocol::Responses {
+            state: ResponsesRequestState::Stateful { .. }
+        }
+    )
+}
+
+/// Persists one confirmed autodetect downgrade and records a durable runtime warning.
+///
+/// A failed cache write is non-fatal: the running session already uses stateless Responses and
+/// only the next session would pay one extra detection.
+fn record_response_state_detection(
+    emitter: &UiEmitter,
+    state_cache: &ResponseStateCache,
+    provider_id: &ProviderId,
+    provider: &ProviderConfig,
+) -> Result<(), AgentError> {
+    if let Err(error) =
+        state_cache.record_stateful_unsupported(provider_id, &provider.base_url, provider.api)
+    {
+        emitter.emit(UiEvent::Warning(format!(
+            "could not cache the detected Responses state for provider `{}`: {error}",
+            provider_id.as_ref()
+        )));
+    }
+    let message = format!(
+        "Response state autodetect: provider `{}` rejected stateful `previous_response_id` chain continuation; this session now uses stateless Responses and the detection is remembered for the provider.",
+        provider_id.as_ref()
+    );
+    emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+        DiagnosticWarning::RuntimeNotice {
+            message: message.clone(),
+        },
+    ))])?;
+    emitter.emit(UiEvent::Warning(message));
+    Ok(())
 }
 
 /// Per-step policy and capability snapshot shared by request and compaction decisions.
@@ -399,13 +455,14 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             }])?;
             return Ok(());
         }
-        let (pipeline, prompt, settings, blobs) = {
+        let (pipeline, prompt, settings, blobs, state_cache) = {
             let session = lock(&ctx.session);
             (
                 Arc::clone(&session.pipeline),
                 Arc::clone(&session.prompt),
                 session.settings.clone(),
                 Arc::clone(&session.blobs),
+                Arc::clone(&session.state_cache),
             )
         };
         let (system_prompt, prompt_sha256, origin) = {
@@ -448,19 +505,21 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
         let policy = settings.compaction.policy()?;
         let effective_input_tokens =
             policy.effective_input_budget(capabilities.context_window.value, output_limit);
-        let base_protocol = provider.request_protocol();
-        let stateful = matches!(
-            base_protocol,
-            RequestProtocol::Responses {
-                state: ResponsesRequestState::Stateful { .. }
-            }
-        );
+        let autodetect = provider.response_state == ResponseState::Autodetect;
+        let detected_stateless = autodetect
+            && state_cache.stateful_unsupported(
+                &settings.agent.provider,
+                &provider.base_url,
+                provider.api,
+            );
+        let mut base_protocol = resolve_base_protocol(provider, detected_stateless);
+        let detection_persisted = detected_stateless;
         let reasoning = settings.agent.reasoning.clone();
-        let step_config = StepConfig {
+        let mut step_config = StepConfig {
             origin: origin.clone(),
             policy,
             effective_input_tokens,
-            stateful,
+            stateful: is_stateful(&base_protocol),
             output_limit,
             max_output_tokens: capabilities.max_output_tokens.value,
             blobs: Arc::clone(&blobs),
@@ -529,6 +588,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 &projected.provider_item_drops,
             )?;
             let events = ctx.log.read_valid_prefix()?.events;
+            let stateful = is_stateful(&base_protocol);
             let (protocol, mut history) = build_request_history(
                 &events,
                 &projected,
@@ -719,6 +779,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                         }])?;
                         expiry_retried = true;
                         force_full_history = true;
+                        if autodetect && is_stateful(&base_protocol) {
+                            base_protocol = resolve_base_protocol(provider, true);
+                            step_config.stateful = false;
+                        }
                         continue;
                     }
                     return fail_provider_request(
@@ -726,6 +790,14 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                     );
                 }
                 AttemptOutcome::Completed(completed) => {
+                    if autodetect && !step_config.stateful && !detection_persisted {
+                        record_response_state_detection(
+                            &emitter,
+                            &state_cache,
+                            &settings.agent.provider,
+                            provider,
+                        )?;
+                    }
                     break (completed, protocol, projected, request_id, attempts);
                 }
             }

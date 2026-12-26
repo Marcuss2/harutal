@@ -885,6 +885,100 @@ async fn expired_previous_response_id_recovers_once_with_full_history() -> Harne
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autodetect_downgrades_to_stateless_and_remembers_the_provider() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        protocol: ApiProtocol::Responses,
+        response_state: ResponseState::Autodetect,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    let cache_file = environment.xdg.response_state_cache_file();
+    assert!(
+        !cache_file.exists(),
+        "no detection is recorded before the first expiry"
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_1", "First answer.", 1000)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            400,
+            json!({"error": {"message": "Previous response not found", "param": "previous_response_id", "code": "previous_response_not_found"}}),
+        ),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_2", "Recovered answer.", 1200)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_3", "Third answer.", 1300)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.send_message("two", Vec::new()).await?;
+    harness.send_message("three", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 3]);
+    let resets = chain_resets(&events);
+    assert_eq!(
+        resets.len(),
+        1,
+        "autodetect recovers the chain exactly once"
+    );
+    assert_eq!(resets[0].0, ChainResetReason::ExpiryRecovery);
+    assert_eq!(
+        stateful_previous_ids(&events),
+        vec![None, Some("resp_1".to_owned())],
+        "only the first continuation is attempted statefully"
+    );
+    assert!(
+        events.iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::RuntimeNotice { message }
+            )) if message.contains("Response state autodetect")
+        )),
+        "the downgrade is recorded as a durable runtime warning"
+    );
+    assert!(
+        cache_file.is_file(),
+        "the detected downgrade is cached for the provider"
+    );
+    let cached = std::fs::read_to_string(&cache_file)?;
+    assert!(cached.contains("\"mock\""), "cache names the provider");
+    assert!(
+        cached.contains("\"resolved_response_state\": \"stateless\""),
+        "cache records the resolved state"
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 4);
+    assert_eq!(bodies[1]["previous_response_id"], json!("resp_1"));
+    assert_eq!(bodies[1]["store"], json!(true));
+    assert!(
+        bodies[2].get("previous_response_id").is_none(),
+        "the recovery retry drops chain continuation"
+    );
+    assert_eq!(bodies[2]["store"], json!(false), "the retry is stateless");
+    assert_eq!(
+        bodies[2]["input"].as_array().map(Vec::len),
+        Some(3),
+        "the stateless retry replays the full history"
+    );
+    assert!(
+        bodies[3].get("previous_response_id").is_none(),
+        "the next turn stays stateless"
+    );
+    assert_eq!(bodies[3]["store"], json!(false));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_previous_response_id_retry_is_single_attempt() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(stateful_options()).await?;
     environment.server().push(

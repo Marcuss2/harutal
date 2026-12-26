@@ -240,7 +240,7 @@ pub fn show_top_bar(ui: &mut Ui, top_bar: &TopBarView) {
             ui.separator();
             ui.label(RichText::new("Responses: stateful").strong().color(INFO_COLOR))
                 .on_hover_text(
-                    "Provider-side response state is enabled; the provider retains response state per its retention policy.",
+                    "Provider-side response state is enabled; the provider retains response state per its retention policy. With response_state = autodetect this falls back to stateless after the provider rejects chain continuation.",
                 );
         }
         ui.separator();

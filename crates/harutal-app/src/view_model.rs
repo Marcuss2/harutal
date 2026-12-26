@@ -335,7 +335,11 @@ impl ConfigSummary {
     ) -> Result<Self, ConfigError> {
         let provider = config.providers.get(&config.agent.provider);
         let stateful_responses = provider.is_some_and(|entry| {
-            entry.api == ApiProtocol::Responses && entry.response_state == ResponseState::Stateful
+            entry.api == ApiProtocol::Responses
+                && matches!(
+                    entry.response_state,
+                    ResponseState::Stateful | ResponseState::Autodetect
+                )
         });
         Ok(Self {
             provider: Some(config.agent.provider.as_ref().to_owned()),
@@ -2634,6 +2638,18 @@ mod tests {
         let capabilities = stateless.resolve_agent_capabilities(None).unwrap();
         let summary = ConfigSummary::from_config(&stateless, &capabilities).unwrap();
         assert!(!summary.stateful_responses);
+
+        let mut autodetect = test_config(false);
+        autodetect
+            .providers
+            .get_mut(&ProviderId::try_new("deepseek".to_owned()).unwrap())
+            .unwrap()
+            .response_state = ResponseState::Autodetect;
+        let summary = ConfigSummary::from_config(&autodetect, &capabilities).unwrap();
+        assert!(
+            summary.stateful_responses,
+            "autodetect keeps the provider-side state indicator until a detection exists"
+        );
 
         app.open_workspace(workspace());
         let events = vec![

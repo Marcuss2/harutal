@@ -9,6 +9,7 @@ pub mod chat;
 pub mod client;
 pub mod discovery;
 pub mod error;
+pub mod response_state;
 pub mod responses;
 pub mod retry;
 pub mod sse;
@@ -16,6 +17,10 @@ pub mod wire_mapper;
 
 pub use client::{HttpLlmClient, ProviderResolver};
 pub use discovery::ModelDiscovery;
+pub use response_state::{
+    RESPONSE_STATE_CACHE_FILE, RESPONSE_STATE_CACHE_VERSION, ResponseStateCache,
+    cached_resolved_response_state,
+};
 pub use retry::{
     DeterministicJitter, Jitter, NoJitter, RetryPolicy, RetrySleeper, TokioRetrySleeper,
 };

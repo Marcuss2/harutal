@@ -17,7 +17,7 @@ use harutal_core::events::{
 use harutal_core::ids::{ApprovalId, Seq, SessionId};
 use harutal_core::policy::{ApprovalDecision, ApprovalPrompt};
 use harutal_core::traits::{BlobReader, CancelToken, CodeRuntime, LlmClient};
-use harutal_llm::ProviderResolver;
+use harutal_llm::{ProviderResolver, ResponseStateCache};
 use harutal_runtime::ResetSink;
 use harutal_store::StoreError;
 use harutal_store::blobs::{BlobLimits, BlobStore};
@@ -248,6 +248,7 @@ impl RuntimeDeps {
             blobs,
             warnings,
             redactor: Arc::clone(&self.redactor),
+            state_cache: Arc::new(ResponseStateCache::new(self.xdg.cache_dir())),
         })
     }
 }

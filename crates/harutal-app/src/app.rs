@@ -1379,6 +1379,7 @@ impl eframe::App for HarutalApp {
                     }
                 });
             } else if self.settings_open {
+                self.settings.refresh_detected_response_states();
                 ui.horizontal(|ui| {
                     ui.heading("Settings");
                     if ui.button("Close settings").clicked() {

@@ -266,7 +266,7 @@ impl ModelDiscovery {
     }
 }
 
-fn read_cached_providers(path: &Path) -> Option<Map<String, Value>> {
+pub(crate) fn read_cached_providers(path: &Path) -> Option<Map<String, Value>> {
     let raw = read_bounded_utf8(path, MAX_DISCOVERY_BODY_BYTES)?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     let Value::Object(mut object) = value else {
@@ -284,7 +284,7 @@ fn read_cached_providers(path: &Path) -> Option<Map<String, Value>> {
 /// The metadata length is checked before any allocation and the reader is additionally
 /// limited to `max_bytes + 1` bytes so a file that grows between the check and the read
 /// still cannot force a larger allocation.
-fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > u64::try_from(max_bytes).ok()? {
         return None;
@@ -303,7 +303,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn api_name(api: ApiProtocol) -> &'static str {
+pub(crate) fn api_name(api: ApiProtocol) -> &'static str {
     match api {
         ApiProtocol::ChatCompletions => "chat_completions",
         ApiProtocol::Responses => "responses",

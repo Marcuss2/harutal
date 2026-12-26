@@ -207,6 +207,12 @@ impl XdgRoots {
     pub fn models_cache_file(&self) -> PathBuf {
         self.cache_dir().join("models.json")
     }
+
+    /// Returns the rebuildable Responses state cache `$XDG_CACHE_HOME/harutal/response_state.json`.
+    #[must_use]
+    pub fn response_state_cache_file(&self) -> PathBuf {
+        self.cache_dir().join("response_state.json")
+    }
 }
 
 /// Returns whether a path is usable as an XDG root: non-empty and absolute.
@@ -282,6 +288,10 @@ mod tests {
         assert_eq!(
             roots.models_cache_file(),
             PathBuf::from("/cache/harutal/models.json")
+        );
+        assert_eq!(
+            roots.response_state_cache_file(),
+            PathBuf::from("/cache/harutal/response_state.json")
         );
     }
 
