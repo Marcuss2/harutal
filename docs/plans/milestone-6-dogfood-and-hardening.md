@@ -58,10 +58,12 @@ Run four independent specialist subagents across disjoint audit axes; each files
 ## Wave 3 — Final v1 Release Gate
 
 Confirm every v1 exit criterion ([ADR 0017](../adr/0017-v1-bootstrap-scope.md), [roadmap.md](../roadmap.md#L73)):
-- [ ] All behavioral test cases **A1–A9, B1–B5, C1–C6, D1–D5, E1–E5** pass with zero deferred cases.
-- [ ] All Wave 1 security, stress, fault-injection, and dependency checks pass.
+- [x] All behavioral test cases **A1–A9, B1–B5, C1–C6, D1–D5, E1–E5** pass with zero deferred cases.
+  - Verified at `e609534`: `behavioral_ab`, `behavioral_cd`, `behavioral_e`, `behavioral_missing_ab`, `behavioral_missing_ce` suites all pass; M4 independent review closed with no blockers.
+- [x] All Wave 1 security, stress, fault-injection, and dependency checks pass.
+  - Verified at `e609534`: `security_hardening`, `compaction_stress`, `fault_injection`, and `credential_hardening` pass; `cargo deny --all-features check` and `cargo machete` green; M6 independent review verdict PASS.
 - [ ] Real dogfooding run succeeded on Harutal itself (edit + `cargo test` + screenshot + compaction + Stop + restart replay).
-- [ ] Full CI gate green:
+- [x] Full CI gate green (verified at `e609534` via `mise run check`, all 8 checks exit 0):
   ```bash
   cargo fmt --all --check
   cargo clippy --workspace --all-targets -- -D warnings
