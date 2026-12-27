@@ -1916,8 +1916,13 @@ fn render_file_edits(
                     };
                     let toggle_resp = ui
                         .add(
-                            egui::Label::new(RichText::new(arrow).small().color(theme.fg_muted))
-                                .sense(Sense::click()),
+                            egui::Label::new(
+                                RichText::new(arrow)
+                                    .family(crate::os_theme::phosphor_family())
+                                    .small()
+                                    .color(theme.fg_muted),
+                            )
+                            .sense(Sense::click()),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let edited_resp = ui

@@ -65,6 +65,7 @@ Never concatenate distinct pieces of UI metadata with middle dots (`·`), vertic
 - **Unified diffs never wrap.** Render unified diffs in horizontal scroll areas with non-wrapping full-width background stripes so `+`/`-` gutters and code columns stay aligned.
 - **Unique IDs (`egui 0.38+`).** `egui::Id::new` is deprecated; always use `egui::Id::unique(...)` (remember it carries `#[track_caller]`) or explicit `.id_salt(...)` keyed by stable domain identity (`seq`, `call_id`, `compaction_id`) so sibling rows/cards never collide.
 - **Clean accessibility trees.** Give custom-painted interactive widgets (`ui.allocate_exact_size`) explicit `response.widget_info(|| egui::WidgetInfo::labeled(...))`. Conversely, do not emit passive `ui.label("Allow once")` / `ui.label("Deny")` hints beside identically named buttons — paint passive keycap hints directly so screen readers and `egui_kittest` queries stay unambiguous.
+- **Phosphor PUA icons must use `os_theme::phosphor_family()`.** Never render `egui_phosphor` Private Use Area codepoints inside `FontFamily::Proportional`: Linux Nerd Fonts and patched desktop UI fonts occupy the exact same PUA range (for example, turning `PAPER_PLANE_RIGHT` into a weather crescent). Always bind Phosphor glyphs to `os_theme::phosphor_family()` or paint critical icons (like `VectorIcon::Send`) as crisp vector shapes via `egui::Painter`.
 - **Use maintained ecosystem crates.** Prefer established crates (`egui_commonmark`, `egui_virtual_list`, `egui_extras`) over hand-rolled markdown renderers, virtual scrollers, or table layouts.
 
 ---

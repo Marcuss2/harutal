@@ -28,7 +28,7 @@ use harutal_store::blobs::{BlobLimits, DEFAULT_MAX_PIXELS, ImageMetadata, valida
 use crate::context_meter::{
     ContextMeterAction, ContextMeterModel, ContextMeterState, show_compact_context_meter,
 };
-use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme};
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, VectorIcon};
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 
 /// Maximum decoded allocation for an inline composer thumbnail preview.
@@ -1850,7 +1850,7 @@ fn render_composer_primary_button(
             } else {
                 theme.disabled_primary_button("Send")
             }
-            .with_icon(icon::PAPER_PLANE_RIGHT);
+            .with_vector_icon(VectorIcon::Send);
             let send_clicked = ui
                 .add_enabled(can_send, btn.min_size(egui::vec2(84.0, 26.0)))
                 .clicked();
@@ -1879,7 +1879,7 @@ fn render_composer_primary_button(
                 false,
                 theme
                     .disabled_primary_button("Send")
-                    .with_icon(icon::PAPER_PLANE_RIGHT)
+                    .with_vector_icon(VectorIcon::Send)
                     .min_size(egui::vec2(84.0, 26.0)),
             );
         }

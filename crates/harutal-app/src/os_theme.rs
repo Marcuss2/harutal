@@ -34,6 +34,26 @@ const BUNDLED_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/SourceCodePr
 const MAX_OS_FONT_BYTES: u64 = 16 * 1024 * 1024;
 /// Dedicated font family name for Harutal's bundled brand wordmark.
 pub const BRAND_FONT_FAMILY: &str = "harutal_brand";
+/// Dedicated font family name for Harutal's bundled Phosphor icon font.
+///
+/// Always bind Phosphor Private Use Area glyphs to this family rather than
+/// `FontFamily::Proportional`, because Nerd Fonts and patched Linux OS fonts share the
+/// same PUA codepoints and would otherwise replace Phosphor icons with unrelated glyphs.
+pub const PHOSPHOR_FONT_FAMILY: &str = "phosphor";
+
+/// Returns the dedicated [`FontFamily`] bound directly to Harutal's bundled Phosphor icon font.
+#[must_use]
+pub fn phosphor_family() -> FontFamily {
+    FontFamily::Name(Arc::from(PHOSPHOR_FONT_FAMILY))
+}
+
+/// Custom vector icons painted directly via [`egui::Painter`] so they stay razor-sharp at
+/// any DPI and can never collide with OS font glyphs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorIcon {
+    /// Custom geometric twin-wing send dart aligned to Harutal's sharp technical aesthetic.
+    Send,
+}
 
 /// Default logical corner radius (`2 px`) for Swiss Technical Instrument geometry.
 pub const CORNER_RADIUS_PX: u8 = 2;
@@ -1059,6 +1079,7 @@ pub struct ThemedButton {
     label: String,
     accessible_label: Option<String>,
     icon: Option<&'static str>,
+    vector_icon: Option<VectorIcon>,
     icon_placement: IconPlacement,
     tone: ButtonTone,
     min_size: Vec2,
@@ -1192,6 +1213,7 @@ impl ThemedButton {
             label,
             accessible_label: None,
             icon: None,
+            vector_icon: None,
             icon_placement: IconPlacement::Leading,
             tone,
             min_size: Vec2::ZERO,
@@ -1230,6 +1252,16 @@ impl ThemedButton {
     #[must_use]
     pub fn with_icon(mut self, icon: &'static str) -> Self {
         self.icon = Some(icon);
+        self.vector_icon = None;
+        self.icon_placement = IconPlacement::Leading;
+        self
+    }
+
+    /// Prepends a custom vector icon painted directly via `egui::Painter`.
+    #[must_use]
+    pub fn with_vector_icon(mut self, icon: VectorIcon) -> Self {
+        self.vector_icon = Some(icon);
+        self.icon = None;
         self.icon_placement = IconPlacement::Leading;
         self
     }
@@ -1238,6 +1270,7 @@ impl ThemedButton {
     #[must_use]
     pub fn with_trailing_icon(mut self, icon: &'static str) -> Self {
         self.icon = Some(icon);
+        self.vector_icon = None;
         self.icon_placement = IconPlacement::Trailing;
         self
     }
@@ -1247,6 +1280,7 @@ impl ThemedButton {
     #[must_use]
     pub fn icon_only(mut self, icon: &'static str) -> Self {
         self.icon = Some(icon);
+        self.vector_icon = None;
         self.icon_placement = IconPlacement::Only;
         self
     }
@@ -1263,6 +1297,74 @@ impl Widget for ThemedButton {
     fn ui(self, ui: &mut Ui) -> Response {
         let enabled = ui.is_enabled() && self.tone != ButtonTone::DisabledPrimary;
         let radius = CornerRadius::same(CORNER_RADIUS_PX);
+        if let Some(vicon) = self.vector_icon {
+            let font_id = TextStyle::Button.resolve(ui.style());
+            let icon_size = (font_id.size * 0.96).clamp(11.5, 18.0);
+            let icon_gap = 6.0_f32;
+            let pad = ui.spacing().button_padding;
+            let label_probe = ui.painter().layout_no_wrap(
+                self.label.clone(),
+                font_id.clone(),
+                if enabled {
+                    self.rest_fg
+                } else {
+                    self.disabled_fg
+                },
+            );
+            let content_w = icon_size + icon_gap + label_probe.size().x;
+            let content_h = icon_size.max(label_probe.size().y);
+            let desired = Vec2::new(
+                (content_w + pad.x * 2.0).max(self.min_size.x),
+                (content_h + pad.y * 2.0).max(self.min_size.y),
+            );
+            let sense = if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (rect, resp) = ui.allocate_exact_size(desired, sense);
+            let a11y_label = self.accessible_label.unwrap_or_else(|| self.label.clone());
+            resp.widget_info(move || {
+                egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y_label.clone())
+            });
+            if ui.is_rect_visible(rect) {
+                let (bg, stroke, fg) = if !enabled {
+                    (self.disabled_bg, self.disabled_stroke, self.disabled_fg)
+                } else if resp.is_pointer_button_down_on() {
+                    (self.active_bg, self.active_stroke, self.active_fg)
+                } else if resp.hovered() || resp.has_focus() {
+                    (self.hover_bg, self.hover_stroke, self.hover_fg)
+                } else {
+                    (self.rest_bg, self.rest_stroke, self.rest_fg)
+                };
+                let painter = ui.painter();
+                if bg != Color32::TRANSPARENT {
+                    painter.rect_filled(rect, radius, bg);
+                }
+                if stroke != Stroke::NONE {
+                    painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+                }
+                let galley = painter.layout_no_wrap(self.label, font_id, fg);
+                let total_w = icon_size + icon_gap + galley.size().x;
+                let start_x = rect.center().x - total_w * 0.5;
+                let icon_rect = Rect::from_min_size(
+                    Pos2::new(start_x, rect.center().y - icon_size * 0.5),
+                    Vec2::splat(icon_size),
+                );
+                paint_vector_icon(painter, icon_rect, vicon, fg);
+                let text_pos = Pos2::new(
+                    icon_rect.right() + icon_gap,
+                    rect.center().y - galley.size().y * 0.5,
+                );
+                painter.galley(text_pos, galley, fg);
+            }
+            return if enabled {
+                resp.on_hover_cursor(CursorIcon::PointingHand)
+            } else {
+                resp
+            };
+        }
+
         // Temporarily apply tone visuals directly on `ui` (without a nested `ui.scope`) so
         // `ui.horizontal_wrapped` can accurately measure and wrap buttons onto the next line.
         let saved_widgets = ui.visuals().widgets.clone();
@@ -1295,20 +1397,83 @@ impl Widget for ThemedButton {
             widgets.active.expansion = 0.0;
         }
 
-        let display_text = match (self.icon, self.icon_placement) {
-            (Some(icon), IconPlacement::Only) => icon.to_owned(),
-            (Some(icon), IconPlacement::Leading) => format!("{icon} {}", self.label),
-            (Some(icon), IconPlacement::Trailing) => format!("{} {icon}", self.label),
-            (None, _) => self.label.clone(),
+        let button_font = TextStyle::Button.resolve(ui.style());
+        let icon_font = FontId::new(button_font.size, phosphor_family());
+        let fg_override = if enabled {
+            Color32::PLACEHOLDER
+        } else {
+            self.disabled_fg
         };
-        let mut text = RichText::new(display_text);
-        if self.strong {
-            text = text.strong();
-        }
-        if !enabled {
-            text = text.color(self.disabled_fg);
-        }
-        let mut button = egui::Button::new(text)
+        let widget_text: egui::WidgetText = match (self.icon, self.icon_placement) {
+            (Some(icon), IconPlacement::Only) => {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    icon,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: icon_font,
+                        color: fg_override,
+                        ..Default::default()
+                    },
+                );
+                job.into()
+            }
+            (Some(icon), IconPlacement::Leading) => {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    icon,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: icon_font,
+                        color: fg_override,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    &self.label,
+                    5.0,
+                    egui::TextFormat {
+                        font_id: button_font,
+                        color: fg_override,
+                        ..Default::default()
+                    },
+                );
+                job.into()
+            }
+            (Some(icon), IconPlacement::Trailing) => {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &self.label,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: button_font,
+                        color: fg_override,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    icon,
+                    5.0,
+                    egui::TextFormat {
+                        font_id: icon_font,
+                        color: fg_override,
+                        ..Default::default()
+                    },
+                );
+                job.into()
+            }
+            (None, _) => {
+                let mut text = RichText::new(self.label.clone());
+                if self.strong {
+                    text = text.strong();
+                }
+                if !enabled {
+                    text = text.color(self.disabled_fg);
+                }
+                text.into()
+            }
+        };
+        let mut button = egui::Button::new(widget_text)
             .wrap_mode(egui::TextWrapMode::Extend)
             .corner_radius(radius);
         if self.min_size != Vec2::ZERO {
@@ -1326,6 +1491,44 @@ impl Widget for ThemedButton {
             resp.on_hover_cursor(CursorIcon::PointingHand)
         } else {
             resp
+        }
+    }
+}
+
+/// Paints a custom Harutal vector icon scaled to `rect`.
+pub fn paint_vector_icon(painter: &Painter, rect: Rect, icon: VectorIcon, color: Color32) {
+    let pt = |nx: f32, ny: f32| {
+        Pos2::new(
+            rect.left() + nx * rect.width(),
+            rect.top() + ny * rect.height(),
+        )
+    };
+    match icon {
+        VectorIcon::Send => {
+            // Crisp twin-wing geometric send dart with a central fuselage channel,
+            // mirroring Harutal's sharp pinched-H silhouette.
+            let upper_wing = vec![
+                pt(0.06, 0.10),
+                pt(0.96, 0.50),
+                pt(0.56, 0.47),
+                pt(0.24, 0.42),
+            ];
+            let lower_wing = vec![
+                pt(0.24, 0.58),
+                pt(0.56, 0.53),
+                pt(0.96, 0.50),
+                pt(0.06, 0.90),
+            ];
+            painter.add(egui::epaint::Shape::convex_polygon(
+                upper_wing,
+                color,
+                Stroke::NONE,
+            ));
+            painter.add(egui::epaint::Shape::convex_polygon(
+                lower_wing,
+                color,
+                Stroke::NONE,
+            ));
         }
     }
 }
@@ -1432,7 +1635,7 @@ pub fn install_fonts_for_theme(ctx: &Context, theme: &HarutalTheme) {
         ],
     );
     defs.families.insert(
-        FontFamily::Name(Arc::from("phosphor")),
+        phosphor_family(),
         vec![
             "harutal_phosphor".to_owned(),
             "harutal_sans_fallback".to_owned(),
