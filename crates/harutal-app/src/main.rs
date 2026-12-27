@@ -1,8 +1,9 @@
 //! Native Harutal desktop application entrypoint.
 
-use harutal_app::app::{HarutalApp, install_system_fonts};
+use harutal_app::app::HarutalApp;
 use harutal_app::os_theme::{
     DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, HarutalTheme, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    install_fonts_for_theme,
 };
 
 fn main() -> eframe::Result {
@@ -18,9 +19,9 @@ fn main() -> eframe::Result {
         "Harutal",
         options,
         Box::new(|cc| {
-            install_system_fonts(&cc.egui_ctx);
-            let prefer_dark = cc.egui_ctx.theme() != egui::Theme::Light;
-            let theme = HarutalTheme::detect_from_env(prefer_dark);
+            let prefer_light = cc.egui_ctx.theme() == egui::Theme::Light;
+            let theme = HarutalTheme::detect_from_env(prefer_light);
+            install_fonts_for_theme(&cc.egui_ctx, &theme);
             theme.apply_to_ctx(&cc.egui_ctx);
             Ok(Box::new(HarutalApp::new(cc)?))
         }),

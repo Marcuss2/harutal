@@ -45,11 +45,13 @@ use crate::context_meter::{
     FullCompactionState,
 };
 use crate::inspector::{
-    InspectorAction, InspectorState, InspectorTab, collect_session_file_changes, show_inspector,
+    InspectorAction, InspectorState, InspectorTab, collect_session_file_changes_for_workspace,
+    show_inspector,
 };
 use crate::os_theme::{
     BREAKPOINT_INSPECTOR_OVERLAY, BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, INSPECTOR_DEFAULT_WIDTH,
-    READING_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH, centered_column, paint_pinch_h_logo,
+    READING_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH, centered_column, install_fonts_for_theme,
+    paint_brand_wordmark, paint_pinch_h_logo,
 };
 use crate::paradox_tooltip::{ParadoxTooltipState, TooltipAction, TooltipData};
 use crate::session_bridge::SessionBridge;
@@ -72,13 +74,10 @@ const RELOAD_MIN_INTERVAL: Duration = Duration::from_millis(120);
 /// long session cannot spend the whole UI thread re-deriving its projection.
 const RELOAD_COST_FACTOR: u32 = 4;
 
-/// Installs the host system-font fallback used by native and headless contexts.
-///
-/// This deliberately avoids bundled font license additions while preserving CJK/IME text.
+/// Installs Harutal's bundled OFL-1.1 brand & fallback fonts plus host system-font fallback
+/// (`egui_system_font_provider`) for native and headless contexts.
 pub fn install_system_fonts(context: &egui::Context) {
-    context.add_font_provider(std::sync::Arc::new(
-        egui_system_font_provider::SystemFontProvider::new(),
-    ));
+    install_fonts_for_theme(context, &HarutalTheme::breeze_dark());
 }
 
 /// Failure to initialize the native application shell.
@@ -1027,8 +1026,9 @@ impl HarutalApp {
                     (self.open_logs)(&path);
                 }
                 SettingsAction::ReloadOsTheme => {
-                    let prefer_dark = ctx.theme() != egui::Theme::Light;
-                    self.theme = HarutalTheme::detect_from_env(prefer_dark);
+                    let prefer_light = ctx.theme() == egui::Theme::Light;
+                    self.theme = HarutalTheme::detect_from_env(prefer_light);
+                    install_fonts_for_theme(ctx, &self.theme);
                     self.theme.apply_to_ctx(ctx);
                 }
                 SettingsAction::ToggleTooltipLockMode => {
@@ -1362,7 +1362,7 @@ impl HarutalApp {
                 .find(|entry| entry.session_id == active_id)
             && let Some(preview) = item.preview.as_deref()
         {
-            let cleaned = sanitize_untrusted_text(preview, 72);
+            let cleaned = clean_session_title(preview);
             if !cleaned.is_empty() {
                 return cleaned;
             }
@@ -1431,7 +1431,9 @@ impl eframe::App for HarutalApp {
         let file_changes = self
             .view
             .active_session()
-            .map(collect_session_file_changes)
+            .map(|session| {
+                collect_session_file_changes_for_workspace(session, self.view.workspace.as_deref())
+            })
             .unwrap_or_default();
 
         // Approval keyboard intercept runs first when the approval card holds focus.
@@ -1567,18 +1569,20 @@ impl eframe::App for HarutalApp {
                     });
 
                 if self.view.workspace.is_none() && !self.settings_open {
-                    // Centered No-Workspace welcome view with 40×40 Pinch H logo.
+                    // Centered No-Workspace welcome view with 64×64 Pinch H logo and brand wordmark.
                     ui.vertical_centered(|ui| {
-                        ui.add_space(72.0);
+                        ui.add_space(64.0);
                         let (logo_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(40.0, 40.0), Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(64.0, 64.0), Sense::hover());
                         paint_pinch_h_logo(
                             ui.painter(),
                             logo_rect,
                             self.theme.fg,
                             self.theme.accent,
                         );
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
+                        paint_brand_wordmark(ui, 16.0, self.theme.fg_sec);
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new("Open a workspace")
                                 .size(18.0)
@@ -1594,7 +1598,7 @@ impl eframe::App for HarutalApp {
                         );
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
-                            let btn_row_w = 236.0_f32;
+                            let btn_row_w = 264.0_f32;
                             let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
                             ui.add_space(pad);
                             if ui
@@ -1603,7 +1607,10 @@ impl eframe::App for HarutalApp {
                             {
                                 open_workspace_clicked = true;
                             }
-                            if ui.button("Open Settings").clicked() {
+                            if ui
+                                .add(self.theme.secondary_button("Open Settings"))
+                                .clicked()
+                            {
                                 open_settings_clicked = true;
                             }
                         });
@@ -2063,6 +2070,21 @@ fn permission_mode_label(mode: PermissionMode) -> &'static str {
         PermissionMode::WorkspaceWrite => "workspace-write",
         PermissionMode::DangerFullAccess => "danger-full-access",
     }
+}
+
+fn clean_session_title(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for word in raw.split_whitespace() {
+        if word.chars().all(|ch| ch == '#') {
+            continue;
+        }
+        let cleaned: String = word.chars().filter(|&ch| ch != '`').collect();
+        let trimmed = cleaned.trim_matches('*');
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    sanitize_untrusted_text(&parts.join(" "), 72)
 }
 
 fn bottom_model_summary(view: &AppViewModel) -> String {

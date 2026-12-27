@@ -2907,20 +2907,30 @@ impl SettingsState {
         let theme = HarutalTheme::from_ctx(ui.ctx());
         let mut actions = Vec::new();
         let current_tab = self.tab;
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         centered_column(ui, SETTINGS_MAX_WIDTH, 12.0, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for tab in SettingsTab::ALL {
-                    if theme
-                        .tab_button(ui, tab.title(), current_tab == tab)
-                        .clicked()
-                    {
-                        actions.push(UiAction::SelectTab(tab));
+            let strip_top = ui.cursor().top();
+            let strip_x = ui.available_rect_before_wrap().x_range();
+            ui.painter().hline(
+                strip_x,
+                strip_top + 34.0 - 0.5,
+                egui::Stroke::new(1.0, theme.hairline),
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 34.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for tab in SettingsTab::ALL {
+                        if theme
+                            .tab_button(ui, tab.title(), current_tab == tab)
+                            .clicked()
+                        {
+                            actions.push(UiAction::SelectTab(tab));
+                        }
                     }
-                }
-            });
-            paint_settings_hairline(ui, theme.hairline);
+                },
+            );
             if self.read_only {
                 ui.colored_label(
                     theme.danger,
@@ -3012,7 +3022,7 @@ impl SettingsState {
                         }
                     }
                 });
-            if ui.button("Add provider").clicked() {
+            if ui.add(theme.secondary_button("Add provider")).clicked() {
                 actions.push(UiAction::ToggleAddProvider);
             }
             if let Some(provider) = &selected_provider
@@ -3061,14 +3071,14 @@ impl SettingsState {
                     }
                 });
             ui.add(egui::TextEdit::singleline(&mut self.new_model).hint_text("model id"));
-            if ui.button("Add model").clicked() {
+            if ui.add(theme.secondary_button("Add model")).clicked() {
                 actions.push(UiAction::AddModel {
                     provider: provider.to_string(),
                 });
             }
             let running = matches!(self.refresh, RefreshState::Running { .. });
             if ui
-                .add_enabled(!running, egui::Button::new("Refresh models"))
+                .add_enabled(!running, theme.secondary_button("Refresh models"))
                 .clicked()
             {
                 actions.push(UiAction::RefreshModels {
@@ -3178,7 +3188,7 @@ impl SettingsState {
                     if ui.add(theme.primary_button("Create provider")).clicked() {
                         actions.push(UiAction::AddProvider);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(theme.secondary_button("Cancel")).clicked() {
                         actions.push(UiAction::ToggleAddProvider);
                     }
                 });
@@ -3303,7 +3313,7 @@ impl SettingsState {
             .color(theme.fg_sec),
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Reload OS theme").clicked() {
+            if ui.add(theme.secondary_button("Reload OS theme")).clicked() {
                 actions.push(UiAction::ReloadOsTheme);
             }
             let mode_label = match tooltip_mode {
@@ -3312,7 +3322,7 @@ impl SettingsState {
                 }
                 TooltipLockMode::ManualOnly => "Tooltip lock: Manual only (middle/right-click)",
             };
-            if ui.button(mode_label).clicked() {
+            if ui.add(theme.secondary_button(mode_label)).clicked() {
                 actions.push(UiAction::ToggleTooltipLockMode);
             }
         });
@@ -3390,7 +3400,7 @@ impl SettingsState {
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Open logs").clicked() {
+            if ui.add(theme.secondary_button("Open logs")).clicked() {
                 actions.push(UiAction::OpenLogs);
             }
             ui.label(
@@ -3739,8 +3749,8 @@ impl SettingsState {
                     .drafts
                     .entry(path.clone())
                     .or_insert_with(|| initial.to_owned());
-                let field_w = (ui.available_width() - if row.can_reset { 190.0 } else { 78.0 })
-                    .clamp(140.0, 290.0);
+                let field_w = (ui.available_width() - if row.can_reset { 224.0 } else { 84.0 })
+                    .clamp(128.0, 260.0);
                 let response = if multiline {
                     ui.add_enabled(
                         row.editable,
@@ -3762,7 +3772,7 @@ impl SettingsState {
                     commit = true;
                 }
             }
-            if row.editable && ui.button("Apply").clicked() {
+            if row.editable && ui.add(theme.secondary_button("Apply")).clicked() {
                 commit = true;
             }
             if row.can_reset
@@ -3903,7 +3913,7 @@ impl SettingsState {
                 if ui.add(confirm_btn).clicked() {
                     actions.push(UiAction::ConfirmPending);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.add(theme.secondary_button("Cancel")).clicked() {
                     actions.push(UiAction::CancelPending);
                 }
             });

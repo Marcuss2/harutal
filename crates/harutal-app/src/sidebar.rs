@@ -17,7 +17,9 @@ use harutal_core::events::ReminderTier;
 use harutal_core::ids::SessionId;
 use harutal_core::policy::PermissionMode;
 
-use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT, paint_pinch_h_logo};
+use crate::os_theme::{
+    CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT, paint_brand_wordmark, paint_pinch_h_logo,
+};
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 use crate::view_model::{AppViewModel, PreviewRole, SessionListItem, SessionUiStatus, TopBarView};
 
@@ -151,29 +153,31 @@ pub fn show_sidebar_with_options(
     let theme = HarutalTheme::from_ctx(ui.ctx());
     let mut actions = Vec::new();
 
-    // 42 px Brand header: Pinch H logo + "Harutal" (+ close button in overlay drawer mode).
-    egui::Frame::new()
+    // 44 px Brand header: enlarged 28×28 symmetrical Pinch H logo + bundled bold "HARUTAL" wordmark.
+    let header_x = ui.max_rect().x_range();
+    let header_resp = egui::Frame::new()
         .fill(theme.win_alt)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), TOP_BAR_HEIGHT - 16.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 10.0;
                     ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-                    ui.spacing_mut().interact_size.y = 24.0;
+                    ui.spacing_mut().interact_size.y = 26.0;
                     let (logo_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
                     paint_pinch_h_logo(ui.painter(), logo_rect, theme.fg, theme.accent);
-                    ui.label(RichText::new("Harutal").size(14.0).strong().color(theme.fg));
+                    paint_brand_wordmark(ui, 15.0, theme.fg);
                     if show_close_button {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
                                     theme
                                         .quiet_button("×", false)
-                                        .min_size(egui::vec2(24.0, 24.0)),
+                                        .min_size(egui::vec2(26.0, 26.0)),
                                 )
                                 .on_hover_text("Close sidebar")
                                 .clicked()
@@ -185,10 +189,12 @@ pub fn show_sidebar_with_options(
                 },
             );
         });
-    paint_hairline(ui, theme.hairline);
-
-    // Reserve exact space at the bottom for the compact single-row workspace + Settings footer.
-    let footer_height = if app.workspace.is_some() { 64.0 } else { 84.0 };
+    let header_rect = header_resp.response.rect;
+    ui.painter().hline(
+        header_x,
+        header_rect.bottom() - 0.5,
+        Stroke::new(1.0, theme.hairline),
+    );
 
     egui::Frame::new()
         .inner_margin(Margin::symmetric(10, 10))
@@ -197,15 +203,9 @@ pub fn show_sidebar_with_options(
             let new_btn = ui
                 .add_enabled(
                     can_create,
-                    egui::Button::new(RichText::new("+ New session").color(if can_create {
-                        theme.fg
-                    } else {
-                        theme.fg_muted
-                    }))
-                    .fill(theme.btn_bg)
-                    .stroke(Stroke::new(1.0, theme.border))
-                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                    .min_size(egui::vec2(ui.available_width(), 30.0)),
+                    theme
+                        .secondary_button("+ New session")
+                        .min_size(egui::vec2(ui.available_width(), 30.0)),
                 )
                 .on_disabled_hover_text("Open a workspace before creating a session");
             if new_btn.clicked() {
@@ -213,11 +213,143 @@ pub fn show_sidebar_with_options(
             }
         });
 
-    // Triage session list.
-    let list_height = (ui.available_height() - footer_height).max(60.0);
+    // Bottom-pinned workspace switcher + Settings footer mounted via `Panel::bottom` so it
+    // auto-sizes cleanly at any OS font size and never clips off the bottom edge.
+    let footer_id = if show_close_button {
+        "harutal_sidebar_footer_drawer"
+    } else {
+        "harutal_sidebar_footer"
+    };
+    let footer_min_h = if app.workspace.is_some() {
+        (theme.body_px() + theme.meta_px() + 34.0).max(60.0)
+    } else {
+        (theme.meta_px() + 60.0).max(72.0)
+    };
+    egui::Panel::bottom(footer_id)
+        .min_size(footer_min_h)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(theme.win_alt)
+                .inner_margin(Margin::ZERO),
+        )
+        .show(ui, |ui| {
+            paint_hairline(ui, theme.hairline);
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    if let Some(path) = &app.workspace {
+                        let display = workspace_display_name(path);
+                        let path_str = path.display().to_string();
+                        let total_w = ui.available_width();
+                        let settings_w = 70.0_f32;
+                        let ws_w = (total_w - settings_w - 8.0).max(80.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let ws_id = ui.scope_id().with("sidebar_workspace_switch");
+                            let mut prepared = egui::Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                                .inner_margin(Margin::symmetric(6, 4))
+                                .begin(ui);
+                            {
+                                let content_ui = &mut prepared.content_ui;
+                                content_ui.set_width((ws_w - 12.0).max(60.0));
+                                content_ui.set_max_width((ws_w - 12.0).max(60.0));
+                                content_ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&display).strong().color(theme.fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&path_str)
+                                                .monospace()
+                                                .small()
+                                                .color(theme.fg_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            }
+                            let ws_rect = prepared.allocate_space(ui).rect;
+                            let ws_resp = ui
+                                .interact(ws_rect, ws_id, Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if ws_resp.hovered() {
+                                prepared.frame.fill = theme.btn_hover;
+                                prepared.frame.stroke = Stroke::new(1.0, theme.border_strong);
+                            }
+                            prepared.paint(ui);
+                            if let Some(tips) = tooltips {
+                                tips.register_trigger(&ws_resp, TipId::Workspace);
+                            } else {
+                                ws_resp
+                                    .clone()
+                                    .on_hover_text("Click to switch workspace folder");
+                            }
+                            if ws_resp.clicked() {
+                                actions.push(SidebarAction::OpenWorkspace);
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let settings_btn = ui
+                                        .add(
+                                            theme
+                                                .quiet_button("Settings", settings_open)
+                                                .min_size(egui::vec2(settings_w, 26.0)),
+                                        )
+                                        .on_hover_text("Open schema-generated settings (Ctrl+,)");
+                                    if settings_btn.clicked() {
+                                        actions.push(SidebarAction::ToggleSettings);
+                                    }
+                                },
+                            );
+                        });
+                    } else {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(
+                            RichText::new("No workspace open")
+                                .small()
+                                .color(theme.fg_muted),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let open_w = (ui.available_width() - 76.0).max(96.0);
+                            if ui
+                                .add(
+                                    theme
+                                        .secondary_button("Open workspace…")
+                                        .min_size(egui::vec2(open_w, 26.0)),
+                                )
+                                .on_hover_text("Choose the single workspace folder for v1")
+                                .clicked()
+                            {
+                                actions.push(SidebarAction::OpenWorkspace);
+                            }
+                            let settings_btn = ui
+                                .add(
+                                    theme
+                                        .quiet_button("Settings", settings_open)
+                                        .min_size(egui::vec2(70.0, 26.0)),
+                                )
+                                .on_hover_text("Open schema-generated settings (Ctrl+,)");
+                            if settings_btn.clicked() {
+                                actions.push(SidebarAction::ToggleSettings);
+                            }
+                        });
+                    }
+                });
+        });
+
+    // Triage session list filling all remaining middle height above the auto-sized bottom footer.
     ScrollArea::vertical()
-        .id_salt("harutal_session_list")
-        .max_height(list_height)
+        .id_salt(("harutal_session_list", show_close_button))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Frame::new()
@@ -280,110 +412,6 @@ pub fn show_sidebar_with_options(
                         }
                     }
                 });
-        });
-
-    // Bottom-pinned workspace switcher + Settings button (single clean row when workspace open).
-    paint_hairline(ui, theme.hairline);
-    egui::Frame::new()
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            if let Some(path) = &app.workspace {
-                let display = workspace_display_name(path);
-                let path_str = path.display().to_string();
-                let total_w = ui.available_width();
-                let settings_w = 68.0_f32;
-                let ws_w = (total_w - settings_w - 8.0).max(80.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let ws_id = ui.scope_id().with("sidebar_workspace_switch");
-                    let mut prepared = egui::Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                        .inner_margin(Margin::symmetric(6, 4))
-                        .begin(ui);
-                    {
-                        let content_ui = &mut prepared.content_ui;
-                        content_ui.set_width((ws_w - 12.0).max(60.0));
-                        content_ui.set_max_width((ws_w - 12.0).max(60.0));
-                        content_ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.add(
-                                egui::Label::new(RichText::new(&display).strong().color(theme.fg))
-                                    .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&path_str)
-                                        .monospace()
-                                        .small()
-                                        .color(theme.fg_muted),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    }
-                    let ws_rect = prepared.allocate_space(ui).rect;
-                    let ws_resp = ui.interact(ws_rect, ws_id, Sense::click());
-                    if ws_resp.hovered() {
-                        prepared.frame.fill = theme.view_alt;
-                        prepared.frame.stroke = Stroke::new(1.0, theme.border);
-                    }
-                    prepared.paint(ui);
-                    if let Some(tips) = tooltips {
-                        tips.register_trigger(&ws_resp, TipId::Workspace);
-                    } else {
-                        ws_resp
-                            .clone()
-                            .on_hover_text("Click to switch workspace folder");
-                    }
-                    if ws_resp.clicked() {
-                        actions.push(SidebarAction::OpenWorkspace);
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let settings_btn = ui
-                            .add(
-                                theme
-                                    .quiet_button("Settings", settings_open)
-                                    .min_size(egui::vec2(settings_w, 26.0)),
-                            )
-                            .on_hover_text("Open schema-generated settings (Ctrl+,)");
-                        if settings_btn.clicked() {
-                            actions.push(SidebarAction::ToggleSettings);
-                        }
-                    });
-                });
-            } else {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                ui.label(
-                    RichText::new("No workspace open")
-                        .small()
-                        .color(theme.fg_muted),
-                );
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let open_w = (ui.available_width() - 74.0).max(96.0);
-                    if ui
-                        .add(
-                            egui::Button::new("Open workspace…").min_size(egui::vec2(open_w, 26.0)),
-                        )
-                        .on_hover_text("Choose the single workspace folder for v1")
-                        .clicked()
-                    {
-                        actions.push(SidebarAction::OpenWorkspace);
-                    }
-                    let settings_btn = ui
-                        .add(
-                            theme
-                                .quiet_button("Settings", settings_open)
-                                .min_size(egui::vec2(68.0, 26.0)),
-                        )
-                        .on_hover_text("Open schema-generated settings (Ctrl+,)");
-                    if settings_btn.clicked() {
-                        actions.push(SidebarAction::ToggleSettings);
-                    }
-                });
-            }
         });
 
     actions
@@ -512,10 +540,12 @@ fn render_session_row(
         });
     }
     let row_rect = prepared.allocate_space(ui).rect;
-    let click_resp = ui.interact(row_rect, row_id, Sense::click());
+    let click_resp = ui
+        .interact(row_rect, row_id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if click_resp.hovered() && !selected {
-        prepared.frame.fill = theme.view_alt;
-        prepared.frame.stroke = Stroke::new(1.0, theme.border);
+        prepared.frame.fill = theme.btn_hover;
+        prepared.frame.stroke = Stroke::new(1.0, theme.border_strong);
     }
     prepared.paint(ui);
     if click_resp.clicked() {
@@ -539,10 +569,12 @@ pub fn show_session_top_bar(
     let mut actions = Vec::new();
     let dot_color = status_color_for_theme(&top_bar.status, &theme);
 
-    egui::Frame::new()
+    let bar_x = ui.max_rect().x_range();
+    let bar_resp = egui::Frame::new()
         .fill(theme.win_bg)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), TOP_BAR_HEIGHT - 16.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -645,15 +677,9 @@ pub fn show_session_top_bar(
 
                         if !top_bar.provider_model_configured {
                             let cfg_btn = ui.add(
-                                egui::Button::new(
-                                    RichText::new("Configure provider")
-                                        .small()
-                                        .color(theme.warn),
-                                )
-                                .fill(theme.warn_soft)
-                                .stroke(Stroke::new(1.0, theme.warn_border))
-                                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                                .min_size(egui::vec2(0.0, 24.0)),
+                                theme
+                                    .warn_outline_button("Configure provider")
+                                    .min_size(egui::vec2(0.0, 24.0)),
                             );
                             if cfg_btn.clicked() {
                                 actions.push(TopBarAction::OpenSettings);
@@ -683,7 +709,12 @@ pub fn show_session_top_bar(
                 },
             );
         });
-    paint_hairline(ui, theme.hairline);
+    let bar_rect = bar_resp.response.rect;
+    ui.painter().hline(
+        bar_x,
+        bar_rect.bottom() - 0.5,
+        Stroke::new(1.0, theme.hairline),
+    );
     actions
 }
 
@@ -696,10 +727,12 @@ pub fn show_utility_top_bar(
 ) -> Vec<TopBarAction> {
     let theme = HarutalTheme::from_ctx(ui.ctx());
     let mut actions = Vec::new();
-    egui::Frame::new()
+    let bar_x = ui.max_rect().x_range();
+    let bar_resp = egui::Frame::new()
         .fill(theme.win_bg)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), TOP_BAR_HEIGHT - 16.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -737,7 +770,12 @@ pub fn show_utility_top_bar(
                 },
             );
         });
-    paint_hairline(ui, theme.hairline);
+    let bar_rect = bar_resp.response.rect;
+    ui.painter().hline(
+        bar_x,
+        bar_rect.bottom() - 0.5,
+        Stroke::new(1.0, theme.hairline),
+    );
     actions
 }
 

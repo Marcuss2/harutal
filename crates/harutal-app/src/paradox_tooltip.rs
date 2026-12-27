@@ -506,7 +506,9 @@ impl ParadoxTooltipState {
                                     ui.add_space(2.0);
                                     ui.horizontal_wrapped(|ui| {
                                         if let Some((tab, label)) = &content.settings_jump
-                                            && ui.button(label.as_str()).clicked()
+                                            && ui
+                                                .add(theme.secondary_button(label.as_str()))
+                                                .clicked()
                                         {
                                             action = Some(TooltipAction::OpenSettings(*tab));
                                         }

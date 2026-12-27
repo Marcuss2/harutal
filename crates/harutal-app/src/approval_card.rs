@@ -454,10 +454,8 @@ pub fn show_approval_card_with_tooltips(
                 if allow_once.clicked() {
                     clicked = Some(ApprovalButton::AllowOnce.decision());
                 }
-                let allow_session = ui.add(
-                    egui::Button::new(ApprovalButton::AllowForSession.label())
-                        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX)),
-                );
+                let allow_session =
+                    ui.add(theme.secondary_button(ApprovalButton::AllowForSession.label()));
                 if let Some(tips) = tooltips {
                     tips.register_trigger(&allow_session, TipId::ExactGrant);
                 }

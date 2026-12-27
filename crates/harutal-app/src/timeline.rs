@@ -3315,7 +3315,7 @@ fn render_load_error(ui: &mut Ui, error: &SessionLoadError, actions: &mut Vec<Ti
                         {
                             actions.push(TimelineAction::RepairTruncatedLog);
                         }
-                        if ui.button("Open logs").clicked() {
+                        if ui.add(theme.secondary_button("Open logs")).clicked() {
                             actions.push(TimelineAction::OpenLogs);
                         }
                     });

@@ -113,6 +113,16 @@ pub struct SessionFileChange {
 /// Collects every file created or edited in `session`'s committed timeline projection.
 #[must_use]
 pub fn collect_session_file_changes(session: &SessionViewModel) -> Vec<SessionFileChange> {
+    collect_session_file_changes_for_workspace(session, None)
+}
+
+/// Collects every file created or edited in `session`, normalizing workspace-relative paths
+/// and disambiguating duplicate basenames cleanly.
+#[must_use]
+pub fn collect_session_file_changes_for_workspace(
+    session: &SessionViewModel,
+    workspace: Option<&std::path::Path>,
+) -> Vec<SessionFileChange> {
     let mut by_path: BTreeMap<String, SessionFileChange> = BTreeMap::new();
     for item in session.timeline() {
         let UiTimelineItem::HostTool {
@@ -124,7 +134,7 @@ pub fn collect_session_file_changes(session: &SessionViewModel) -> Vec<SessionFi
         else {
             continue;
         };
-        let (path, diff) = match call {
+        let (raw_path, diff) = match call {
             HostToolCall::FsEdit(args) => {
                 let diff = result.as_ref().and_then(|res| match &res.outcome {
                     ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(out))) => {
@@ -145,6 +155,7 @@ pub fn collect_session_file_changes(session: &SessionViewModel) -> Vec<SessionFi
             }
             _ => continue,
         };
+        let path = normalize_change_path(&raw_path, workspace);
         let diff_text = diff.unwrap_or_default();
         let (added, removed) = count_diff_lines(&diff_text);
         let basename = std::path::Path::new(&path)
@@ -171,7 +182,39 @@ pub fn collect_session_file_changes(session: &SessionViewModel) -> Vec<SessionFi
                 block_id: *block_id,
             });
     }
-    by_path.into_values().collect()
+    let mut changes: Vec<SessionFileChange> = by_path.into_values().collect();
+    // Disambiguate duplicate basenames (`actor.rs` in two crates -> `src/actor.rs` or `crate/.../actor.rs`).
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for change in &changes {
+        *counts.entry(change.basename.clone()).or_default() += 1;
+    }
+    for change in &mut changes {
+        if counts.get(&change.basename).copied().unwrap_or(0) > 1 {
+            let parts: Vec<&str> = change.path.split('/').collect();
+            if parts.len() >= 2 {
+                let parent = parts[parts.len() - 2];
+                let grand = parts.get(parts.len().wrapping_sub(3)).copied();
+                change.basename = match grand {
+                    Some(g) if parent == "src" || parent == "tests" => {
+                        format!("{g}/{parent}/{}", change.basename)
+                    }
+                    _ => format!("{parent}/{}", change.basename),
+                };
+            }
+        }
+    }
+    changes
+}
+
+fn normalize_change_path(raw: &str, workspace: Option<&std::path::Path>) -> String {
+    let raw_trimmed = raw.trim();
+    let trimmed = raw_trimmed.strip_prefix("./").unwrap_or(raw_trimmed);
+    if let Some(ws) = workspace
+        && let Ok(rel) = std::path::Path::new(trimmed).strip_prefix(ws)
+    {
+        return rel.to_string_lossy().into_owned();
+    }
+    trimmed.to_owned()
 }
 
 /// Renders the complete right Inspector drawer (`Changes` | `Context` | `Log`).
@@ -186,17 +229,34 @@ pub fn show_inspector(
 ) -> Option<InspectorAction> {
     let mut action = None;
 
-    // Top 42 px underline tab bar.
+    // Top 44 px full-height underline tab bar (hairline sits flush at y = 44 px, matching Sidebar & Top bar;
+    // painted first so active tab's 2.5 px accent underline sits cleanly on top of the seam).
+    let header_top = ui.cursor().top();
+    let header_x = ui.max_rect().x_range();
+    ui.painter().hline(
+        header_x,
+        header_top + TOP_BAR_HEIGHT - 0.5,
+        Stroke::new(1.0, theme.hairline),
+    );
     egui::Frame::new()
         .fill(theme.win_alt)
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(8, 0))
         .show(ui, |ui| {
+            // Repaint hairline inside frame rect after frame fill, before tabs paint their underlines.
+            let bar_rect = Rect::from_min_size(
+                egui::pos2(header_x.min, header_top),
+                egui::vec2(header_x.span(), TOP_BAR_HEIGHT),
+            );
+            ui.painter().hline(
+                bar_rect.x_range(),
+                bar_rect.bottom() - 0.5,
+                Stroke::new(1.0, theme.hairline),
+            );
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), TOP_BAR_HEIGHT - 16.0),
+                egui::vec2(ui.available_width(), TOP_BAR_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
-                    ui.spacing_mut().interact_size.y = 24.0;
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     for (tab, label) in [
                         (InspectorTab::Changes, "Changes"),
                         (InspectorTab::Context, "Context"),
@@ -207,11 +267,12 @@ pub fn show_inspector(
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
                         if ui
                             .add(
                                 theme
                                     .quiet_button("×", false)
-                                    .min_size(egui::vec2(24.0, 24.0)),
+                                    .min_size(egui::vec2(26.0, 26.0)),
                             )
                             .on_hover_text("Close inspector")
                             .clicked()
@@ -222,7 +283,6 @@ pub fn show_inspector(
                 },
             );
         });
-    paint_divider(ui, theme.hairline);
 
     ScrollArea::vertical()
         .id_salt(("harutal_inspector_body", session.session_id))
@@ -300,65 +360,75 @@ fn render_changes_tab(
         state.selected_file = changes.first().map(|c| c.path.clone());
     }
 
-    ui.spacing_mut().item_spacing.y = 3.0;
-    for file in changes {
-        let selected = state.selected_file.as_deref() == Some(file.path.as_str());
-        let fill = if selected {
-            theme.view_bg
-        } else {
-            Color32::TRANSPARENT
-        };
-        let stroke = if selected {
-            Stroke::new(1.0, theme.border)
-        } else {
-            Stroke::NONE
-        };
-        let row_id = ui.scope_id().with(("insp-file", &file.path));
-        let mut prepared = egui::Frame::new()
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-            .inner_margin(Margin::symmetric(8, 6))
-            .begin(ui);
-        {
-            let content_ui = &mut prepared.content_ui;
-            content_ui.set_width(content_ui.available_width());
-            content_ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&file.basename)
-                            .monospace()
-                            .color(if selected { theme.fg } else { theme.fg_sec }),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("-{}", file.removed))
-                            .monospace()
-                            .small()
-                            .color(theme.danger),
-                    );
-                    ui.label(
-                        RichText::new(format!("+{}", file.added))
-                            .monospace()
-                            .small()
-                            .color(theme.pos),
-                    );
-                });
-            });
-        }
-        let row_rect = prepared.allocate_space(ui).rect;
-        let click = ui.interact(row_rect, row_id, Sense::click());
-        if click.hovered() && !selected {
-            prepared.frame.fill = theme.view_alt;
-            prepared.frame.stroke = Stroke::new(1.0, theme.border);
-        }
-        prepared.paint(ui);
-        if click.clicked() {
-            state.selected_file = Some(file.path.clone());
-        }
-    }
+    // Cap file list height so the selected unified diff is ALWAYS immediately visible below,
+    // even when a long session edits 50–100+ files.
+    ScrollArea::vertical()
+        .id_salt("harutal_inspector_changes_list")
+        .max_height(216.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            for file in changes {
+                let selected = state.selected_file.as_deref() == Some(file.path.as_str());
+                let fill = if selected {
+                    theme.view_bg
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let stroke = if selected {
+                    Stroke::new(1.0, theme.border)
+                } else {
+                    Stroke::NONE
+                };
+                let row_id = ui.scope_id().with(("insp-file", &file.path));
+                let mut prepared = egui::Frame::new()
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .begin(ui);
+                {
+                    let content_ui = &mut prepared.content_ui;
+                    content_ui.set_width(content_ui.available_width());
+                    content_ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&file.basename)
+                                    .monospace()
+                                    .color(if selected { theme.fg } else { theme.fg_sec }),
+                            )
+                            .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("-{}", file.removed))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.danger),
+                            );
+                            ui.label(
+                                RichText::new(format!("+{}", file.added))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.pos),
+                            );
+                        });
+                    });
+                }
+                let row_rect = prepared.allocate_space(ui).rect;
+                let click = ui
+                    .interact(row_rect, row_id, Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if click.hovered() && !selected {
+                    prepared.frame.fill = theme.btn_hover;
+                    prepared.frame.stroke = Stroke::new(1.0, theme.border_strong);
+                }
+                prepared.paint(ui);
+                if click.clicked() {
+                    state.selected_file = Some(file.path.clone());
+                }
+            }
+        });
 
     if let Some(current) = state
         .selected_file
@@ -547,7 +617,8 @@ fn render_context_tab(
                     if ui
                         .add_enabled(
                             model.idle,
-                            egui::Button::new(label)
+                            theme
+                                .secondary_button(label)
                                 .min_size(egui::vec2(ui.available_width(), 28.0)),
                         )
                         .clicked()

@@ -4,14 +4,14 @@
 //! exact effective input budget `E` from [`ContextStats`]; it never invents a token estimate.
 //! Warnings and thresholds come from the core-owned [`CompactionPolicy`].
 
-use egui::{CornerRadius, RichText, Sense, Ui};
+use egui::{RichText, Sense, Ui};
 use harutal_agent::protocol::AgentError;
 use harutal_core::compaction::{CompactionPolicy, CompactionWarning, ContextStats};
 use harutal_core::error::{CompactionError, ToolError};
 use harutal_core::events::{CompactionStatus, ReminderTier};
 
 use crate::inspector::paint_threshold_bar;
-use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme};
+use crate::os_theme::HarutalTheme;
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 
 /// Em-dash placeholder shown when exact provider usage is unavailable.
@@ -305,7 +305,7 @@ pub fn show_context_meter(
 ) -> Option<ContextMeterAction> {
     let theme = HarutalTheme::from_ctx(ui.ctx());
     let bar_text = meter_bar_text(model);
-    let meter_response = ui.button(RichText::new(bar_text));
+    let meter_response = ui.add(theme.secondary_button(bar_text));
     if meter_response.clicked() {
         state.popover_open = !state.popover_open;
     }
@@ -494,11 +494,7 @@ fn show_context_popover(
                     }
                     let enabled = model.idle;
                     if ui
-                        .add_enabled(
-                            enabled,
-                            egui::Button::new("Full compaction")
-                                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX)),
-                        )
+                        .add_enabled(enabled, theme.secondary_button("Full compaction"))
                         .clicked()
                     {
                         action = Some(ContextMeterAction::RequestFullCompaction);

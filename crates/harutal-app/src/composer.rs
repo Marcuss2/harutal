@@ -1588,10 +1588,14 @@ pub fn show_with_footer(
                     ui.set_min_width(footer_w);
                     ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
                     let gate_enabled = matches!(gate, ImageAttachGate::Enabled);
-                    let narrow_footer = footer_w < 620.0;
+                    let wide_perm = footer.as_ref().is_some_and(|controls| {
+                        controls.permission_mode == PermissionMode::DangerFullAccess
+                    });
+                    // Switch cleanly to 2 rows whenever left controls (especially `danger-full-access`
+                    // + `100% cached`) would crowd the right-aligned Send/Stop button.
+                    let two_row_footer = footer_w < 700.0 || (wide_perm && footer_w < 820.0);
 
-                    if narrow_footer {
-                        // Portrait / narrow 2-row footer: instrument controls above, model + primary action below.
+                    if two_row_footer {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
@@ -1609,7 +1613,7 @@ pub fn show_with_footer(
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            let btn_reserve = 86.0_f32;
+                            let btn_reserve = 88.0_f32;
                             if let Some(controls) = footer.as_mut()
                                 && !controls.model_label.is_empty()
                             {
@@ -1649,23 +1653,60 @@ pub fn show_with_footer(
                             });
                         });
                     } else {
-                        // Wide single-row footer: left controls, right-aligned [model label] + [Send/Stop] with zero overlap.
+                        // Wide single-row footer: left controls bounded strictly inside `left_w`
+                        // so they can never collide with the dedicated right Send/Stop slot.
+                        let btn_slot_w = 84.0_f32;
+                        let left_w = (footer_w - btn_slot_w - 8.0).max(120.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            render_composer_attach_and_controls(
-                                ui,
-                                &theme,
-                                state,
-                                env,
-                                services,
-                                gate,
-                                gate_enabled,
-                                footer.as_mut(),
-                                &mut output,
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_w, 26.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_max_width(left_w);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    render_composer_attach_and_controls(
+                                        ui,
+                                        &theme,
+                                        state,
+                                        env,
+                                        services,
+                                        gate,
+                                        gate_enabled,
+                                        footer.as_mut(),
+                                        &mut output,
+                                    );
+                                    if let Some(controls) = footer.as_mut()
+                                        && !controls.model_label.is_empty()
+                                        && ui.available_width() > 56.0
+                                    {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let model_resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(controls.model_label)
+                                                            .monospace()
+                                                            .small()
+                                                            .color(theme.fg_muted),
+                                                    )
+                                                    .sense(Sense::hover())
+                                                    .truncate(),
+                                                );
+                                                if let Some(tips) = controls.tooltips.as_deref_mut()
+                                                {
+                                                    tips.register_trigger(
+                                                        &model_resp,
+                                                        TipId::ResponseState,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    }
+                                },
                             );
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
                                 render_composer_primary_button(
                                     ui,
                                     &theme,
@@ -1674,24 +1715,6 @@ pub fn show_with_footer(
                                     env,
                                     &mut output,
                                 );
-                                if let Some(controls) = footer.as_mut()
-                                    && !controls.model_label.is_empty()
-                                    && ui.available_width() > 64.0
-                                {
-                                    let model_resp = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(controls.model_label)
-                                                .monospace()
-                                                .small()
-                                                .color(theme.fg_muted),
-                                        )
-                                        .sense(Sense::hover())
-                                        .truncate(),
-                                    );
-                                    if let Some(tips) = controls.tooltips.as_deref_mut() {
-                                        tips.register_trigger(&model_resp, TipId::ResponseState);
-                                    }
-                                }
                             });
                         });
                     }

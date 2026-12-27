@@ -12,9 +12,25 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
 
 use egui::epaint::{CornerRadius, Shadow, Shape};
-use egui::{Color32, Context, FontFamily, FontId, Margin, Painter, Pos2, Rect, Stroke, TextStyle};
+use egui::{
+    Color32, Context, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Margin, Painter,
+    Pos2, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2, Widget,
+};
+
+/// Bundled SIL OFL-1.1 sans-serif fallback font (`Noto Sans Regular`).
+const BUNDLED_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
+/// Bundled SIL OFL-1.1 bold brand wordmark font (`Noto Sans Bold`).
+const BUNDLED_BRAND_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
+/// Bundled SIL OFL-1.1 monospace fallback font (`Source Code Pro Regular`).
+const BUNDLED_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/SourceCodePro-Regular.otf");
+/// Maximum font file size read when loading an OS-configured font from disk (16 MiB).
+const MAX_OS_FONT_BYTES: u64 = 16 * 1024 * 1024;
+/// Dedicated font family name for Harutal's bundled brand wordmark.
+pub const BRAND_FONT_FAMILY: &str = "harutal_brand";
 
 /// Default logical corner radius (`2 px`) for Swiss Technical Instrument geometry.
 pub const CORNER_RADIUS_PX: u8 = 2;
@@ -35,7 +51,7 @@ pub const READING_MAX_WIDTH: f32 = 800.0;
 /// Maximum centered column width for hairline-divided Settings rows.
 pub const SETTINGS_MAX_WIDTH: f32 = 820.0;
 /// Slim top header bar height in logical pixels.
-pub const TOP_BAR_HEIGHT: f32 = 42.0;
+pub const TOP_BAR_HEIGHT: f32 = 44.0;
 /// Window width below which the right Inspector auto-collapses and opens as an overlay drawer.
 pub const BREAKPOINT_INSPECTOR_OVERLAY: f32 = 1320.0;
 /// Window width below which the left Sidebar collapses behind a top-bar drawer button.
@@ -70,6 +86,10 @@ pub struct HarutalTheme {
     pub ui_font_label: String,
     /// Human-readable monospace font summary (`family + pt`).
     pub mono_font_label: String,
+    /// Resolved OS UI font family name (when read from `kdeglobals` / `qt6ct`).
+    pub ui_font_family: Option<String>,
+    /// Resolved OS monospace font family name (when read from `kdeglobals` / `qt6ct`).
+    pub mono_font_family: Option<String>,
     /// Resolved UI font size in points.
     pub ui_pt: f32,
     /// Resolved monospace font size in points.
@@ -97,13 +117,17 @@ pub struct HarutalTheme {
     /// Muted metadata ink (`Colors:Window.ForegroundInactive`, contrast-guarded >= 4.5:1).
     pub fg_muted: Color32,
 
-    /// Primary accent fill (`Colors:Selection.BackgroundNormal`).
+    /// Primary accent fill (`Colors:Selection.BackgroundNormal`, contrast-guarded).
     pub accent: Color32,
+    /// Hover lift for filled primary accent buttons.
+    pub accent_hover: Color32,
+    /// Active/pressed tone for filled primary accent buttons.
+    pub accent_active: Color32,
     /// Foreground ink painted on top of `accent` (`Colors:Selection.ForegroundNormal`).
     pub accent_fg: Color32,
     /// Soft translucent accent tint.
     pub accent_soft: Color32,
-    /// Link ink (`Colors:Window.ForegroundLink`).
+    /// Link ink (`Colors:Window.ForegroundLink`, contrast-guarded >= 4.5:1).
     pub link: Color32,
 
     /// Positive signal ink (`Colors:Window.ForegroundPositive` — additions, cache hit, ok).
@@ -118,6 +142,10 @@ pub struct HarutalTheme {
     pub warn_border: Color32,
     /// Danger signal ink (`Colors:Window.ForegroundNegative` — Stop breaker, errors, deletions).
     pub danger: Color32,
+    /// Hover lift for filled danger buttons.
+    pub danger_hover: Color32,
+    /// Active/pressed tone for filled danger buttons.
+    pub danger_active: Color32,
     /// Soft danger tint.
     pub danger_soft: Color32,
     /// Subtle danger border for outline danger buttons (`Deny`).
@@ -165,8 +193,10 @@ impl HarutalTheme {
                 tip_fg: Color32::from_rgb(0xef, 0xf0, 0xf1),
             },
             "Breeze Dark (fallback)".to_owned(),
-            "system-ui 10 pt".to_owned(),
-            "monospace 9.5 pt".to_owned(),
+            "Noto Sans 10 pt (fallback)".to_owned(),
+            "Source Code Pro 9.5 pt (fallback)".to_owned(),
+            None,
+            None,
             FALLBACK_UI_PT,
             FALLBACK_MONO_PT,
         );
@@ -196,8 +226,10 @@ impl HarutalTheme {
                 tip_fg: Color32::from_rgb(0x20, 0x23, 0x26),
             },
             "Breeze Light (fallback)".to_owned(),
-            "system-ui 10 pt".to_owned(),
-            "monospace 9.5 pt".to_owned(),
+            "Noto Sans 10 pt (fallback)".to_owned(),
+            "Source Code Pro 9.5 pt (fallback)".to_owned(),
+            None,
+            None,
             FALLBACK_UI_PT,
             FALLBACK_MONO_PT,
         );
@@ -277,12 +309,30 @@ impl HarutalTheme {
         let scheme_name = ini_str(&ini, "General", "ColorScheme")
             .map(|name| format!("{name} (kdeglobals)"))
             .unwrap_or_else(|| "kdeglobals".to_owned());
-        let (ui_font_label, ui_pt) = ini_str(&ini, "General", "font")
+        let (ui_font_family, ui_font_label, ui_pt) = ini_str(&ini, "General", "font")
             .and_then(parse_qt_font)
-            .unwrap_or_else(|| ("system-ui 10 pt".to_owned(), FALLBACK_UI_PT));
-        let (mono_font_label, mono_pt) = ini_str(&ini, "General", "fixed")
+            .map_or_else(
+                || {
+                    (
+                        None,
+                        "Noto Sans 10 pt (fallback)".to_owned(),
+                        FALLBACK_UI_PT,
+                    )
+                },
+                |(fam, label, pt)| (Some(fam), label, pt),
+            );
+        let (mono_font_family, mono_font_label, mono_pt) = ini_str(&ini, "General", "fixed")
             .and_then(parse_qt_font)
-            .unwrap_or_else(|| ("monospace 9.5 pt".to_owned(), FALLBACK_MONO_PT));
+            .map_or_else(
+                || {
+                    (
+                        None,
+                        "Source Code Pro 9.5 pt (fallback)".to_owned(),
+                        FALLBACK_MONO_PT,
+                    )
+                },
+                |(fam, label, pt)| (Some(fam), label, pt),
+            );
 
         Some(Self::from_core_roles(
             CoreRoles {
@@ -305,6 +355,8 @@ impl HarutalTheme {
             scheme_name,
             ui_font_label,
             mono_font_label,
+            ui_font_family,
+            mono_font_family,
             ui_pt,
             mono_pt,
         ))
@@ -314,12 +366,30 @@ impl HarutalTheme {
     #[must_use]
     pub fn parse_qtct_conf(content: &str, config_dir: &Path, source_tag: &str) -> Option<Self> {
         let ini = parse_ini(content);
-        let (ui_font_label, ui_pt) = ini_str(&ini, "Fonts", "general")
+        let (ui_font_family, ui_font_label, ui_pt) = ini_str(&ini, "Fonts", "general")
             .and_then(parse_qt_font)
-            .unwrap_or_else(|| ("system-ui 10 pt".to_owned(), FALLBACK_UI_PT));
-        let (mono_font_label, mono_pt) = ini_str(&ini, "Fonts", "fixed")
+            .map_or_else(
+                || {
+                    (
+                        None,
+                        "Noto Sans 10 pt (fallback)".to_owned(),
+                        FALLBACK_UI_PT,
+                    )
+                },
+                |(fam, label, pt)| (Some(fam), label, pt),
+            );
+        let (mono_font_family, mono_font_label, mono_pt) = ini_str(&ini, "Fonts", "fixed")
             .and_then(parse_qt_font)
-            .unwrap_or_else(|| ("monospace 9.5 pt".to_owned(), FALLBACK_MONO_PT));
+            .map_or_else(
+                || {
+                    (
+                        None,
+                        "Source Code Pro 9.5 pt (fallback)".to_owned(),
+                        FALLBACK_MONO_PT,
+                    )
+                },
+                |(fam, label, pt)| (Some(fam), label, pt),
+            );
         let scheme_raw = ini_str(&ini, "Appearance", "color_scheme_path")?;
         let scheme_path = expand_qt_path(scheme_raw, config_dir);
         let scheme_content = fs::read_to_string(&scheme_path).ok()?;
@@ -383,70 +453,174 @@ impl HarutalTheme {
             name,
             ui_font_label,
             mono_font_label,
+            ui_font_family,
+            mono_font_family,
             ui_pt,
             mono_pt,
         ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Normalizes parsed Qt/KDE color roles and font metadata into one contrast-guarded HarutalTheme."
+    )]
     fn from_core_roles(
         roles: CoreRoles,
         source_label: String,
         ui_font_label: String,
         mono_font_label: String,
+        ui_font_family: Option<String>,
+        mono_font_family: Option<String>,
         ui_pt: f32,
         mono_pt: f32,
     ) -> Self {
-        let is_dark = relative_luminance(roles.win_bg) < 0.25;
-        let fg = ensure_contrast(roles.fg, roles.win_bg, MIN_TEXT_CONTRAST, is_dark);
-        let fg_sec = mix_color(fg, roles.win_bg, 0.22);
-        let fg_muted = ensure_contrast(roles.fg_muted, roles.win_bg, MIN_TEXT_CONTRAST, is_dark);
-        let accent_fg = ensure_contrast(
-            roles.accent_fg,
-            roles.accent,
-            MIN_TEXT_CONTRAST,
-            relative_luminance(roles.accent) < 0.25,
-        );
-        let code_bg = recess_color(roles.view_bg, is_dark, 0.08);
-        let btn_hover = elevate_color(roles.btn_bg, is_dark, 0.06);
-        let hairline = mix_color(roles.win_bg, fg, 0.09);
-        let border = mix_color(roles.win_bg, fg, 0.16);
-        let border_strong = mix_color(roles.win_bg, fg, 0.26);
+        let win_bg = roles.win_bg;
+        let is_dark = relative_luminance(win_bg) < 0.25;
+        let win_lum = relative_luminance(win_bg);
+
+        // Normalize surface ladder so quirky KDE/Qt schemes never invert sidebar/composer/footer
+        // contrast or produce glaring light-grey composer bars on dark themes.
+        let win_alt = if is_dark {
+            if relative_luminance(roles.win_alt) < win_lum {
+                roles.win_alt
+            } else {
+                recess_color(win_bg, true, 0.16)
+            }
+        } else if relative_luminance(roles.win_alt) < win_lum {
+            roles.win_alt
+        } else {
+            recess_color(win_bg, false, 0.04)
+        };
+        let view_bg = {
+            let delta = (relative_luminance(roles.view_bg) - win_lum).abs();
+            if delta > 0.08 {
+                elevate_color(win_bg, is_dark, 0.05)
+            } else {
+                roles.view_bg
+            }
+        };
+        let view_lum = relative_luminance(view_bg);
+        let view_alt = {
+            let delta = (relative_luminance(roles.view_alt) - view_lum).abs();
+            if delta > 0.035 || delta < 0.002 {
+                if is_dark {
+                    mix_color(view_bg, Color32::WHITE, 0.04)
+                } else {
+                    mix_color(view_bg, Color32::BLACK, 0.04)
+                }
+            } else {
+                roles.view_alt
+            }
+        };
+        let btn_bg = {
+            let delta = (relative_luminance(roles.btn_bg) - win_lum).abs();
+            if delta > 0.10 {
+                elevate_color(view_bg, is_dark, 0.04)
+            } else {
+                roles.btn_bg
+            }
+        };
+        let btn_hover = if is_dark {
+            mix_color(btn_bg, Color32::WHITE, 0.13)
+        } else {
+            mix_color(btn_bg, Color32::BLACK, 0.08)
+        };
+        let code_bg = {
+            let darker_surface = if win_lum <= view_lum { win_bg } else { view_bg };
+            if is_dark {
+                mix_color(darker_surface, Color32::BLACK, 0.26)
+            } else {
+                mix_color(win_bg, Color32::from_rgb(0xd8, 0xde, 0xe4), 0.45)
+            }
+        };
+
+        let fg = ensure_contrast(roles.fg, win_bg, MIN_TEXT_CONTRAST, is_dark);
+        let fg_sec = mix_color(fg, win_bg, 0.20);
+        let fg_muted = ensure_contrast(roles.fg_muted, win_bg, MIN_TEXT_CONTRAST, is_dark);
+
+        // Contrast-guard every semantic accent & status ink against dark and light surfaces so
+        // tab underlines, `Stateful`, `Danger: Full Access`, and diff numbers stay legible even
+        // under dark-accent KDE schemes.
+        let accent = ensure_contrast_both(roles.accent, win_bg, win_alt, 4.2, is_dark);
+        let accent_is_dark = relative_luminance(accent) < 0.28;
+        let accent_fg = ensure_contrast(roles.accent_fg, accent, MIN_TEXT_CONTRAST, accent_is_dark);
+        let accent_hover = if is_dark {
+            mix_color(accent, Color32::WHITE, 0.16)
+        } else {
+            mix_color(accent, Color32::BLACK, 0.14)
+        };
+        let accent_active = if is_dark {
+            mix_color(accent, Color32::BLACK, 0.16)
+        } else {
+            mix_color(accent, Color32::BLACK, 0.24)
+        };
+        let link =
+            ensure_contrast_both(roles.link, win_bg, roles.tip_bg, MIN_TEXT_CONTRAST, is_dark);
+        let pos = ensure_contrast_both(roles.pos, win_bg, code_bg, MIN_TEXT_CONTRAST, is_dark);
+        let warn = ensure_contrast_both(roles.warn, win_bg, view_bg, MIN_TEXT_CONTRAST, is_dark);
+        let danger =
+            ensure_contrast_both(roles.danger, win_bg, code_bg, MIN_TEXT_CONTRAST, is_dark);
+        let danger_hover = if is_dark {
+            mix_color(danger, Color32::WHITE, 0.16)
+        } else {
+            mix_color(danger, Color32::BLACK, 0.14)
+        };
+        let danger_active = if is_dark {
+            mix_color(danger, Color32::BLACK, 0.16)
+        } else {
+            mix_color(danger, Color32::BLACK, 0.24)
+        };
+
+        let hairline = mix_color(win_bg, fg, 0.10);
+        let border = mix_color(win_bg, fg, 0.18);
+        let border_strong = mix_color(win_bg, fg, 0.30);
+        let tip_bg = if (relative_luminance(roles.tip_bg) - win_lum).abs() > 0.15 {
+            elevate_color(view_bg, is_dark, 0.04)
+        } else {
+            roles.tip_bg
+        };
 
         Self {
             is_dark,
             source_label,
             ui_font_label,
             mono_font_label,
+            ui_font_family,
+            mono_font_family,
             ui_pt: ui_pt.clamp(8.5, 16.0),
             mono_pt: mono_pt.clamp(8.0, 15.0),
-            win_bg: roles.win_bg,
-            win_alt: roles.win_alt,
-            view_bg: roles.view_bg,
-            view_alt: roles.view_alt,
+            win_bg,
+            win_alt,
+            view_bg,
+            view_alt,
             code_bg,
-            btn_bg: roles.btn_bg,
+            btn_bg,
             btn_hover,
             fg,
             fg_sec,
             fg_muted,
-            accent: roles.accent,
+            accent,
+            accent_hover,
+            accent_active,
             accent_fg,
-            accent_soft: alpha_tint(roles.accent, if is_dark { 33 } else { 26 }),
-            link: roles.link,
-            pos: roles.pos,
-            pos_soft: alpha_tint(roles.pos, if is_dark { 28 } else { 23 }),
-            warn: roles.warn,
-            warn_soft: alpha_tint(roles.warn, if is_dark { 33 } else { 26 }),
-            warn_border: alpha_tint(roles.warn, if is_dark { 108 } else { 97 }),
-            danger: roles.danger,
-            danger_soft: alpha_tint(roles.danger, if is_dark { 36 } else { 26 }),
-            danger_border: alpha_tint(roles.danger, if is_dark { 140 } else { 128 }),
-            tip_bg: roles.tip_bg,
+            accent_soft: alpha_tint(accent, if is_dark { 40 } else { 28 }),
+            link,
+            pos,
+            pos_soft: alpha_tint(pos, if is_dark { 34 } else { 24 }),
+            warn,
+            warn_soft: alpha_tint(warn, if is_dark { 38 } else { 26 }),
+            warn_border: alpha_tint(warn, if is_dark { 132 } else { 112 }),
+            danger,
+            danger_hover,
+            danger_active,
+            danger_soft: alpha_tint(danger, if is_dark { 42 } else { 28 }),
+            danger_border: alpha_tint(danger, if is_dark { 150 } else { 136 }),
+            tip_bg,
             tip_fg: ensure_contrast(
                 roles.tip_fg,
-                roles.tip_bg,
+                tip_bg,
                 MIN_TEXT_CONTRAST,
-                relative_luminance(roles.tip_bg) < 0.25,
+                relative_luminance(tip_bg) < 0.25,
             ),
             hairline,
             border,
@@ -580,24 +754,22 @@ impl HarutalTheme {
             .unwrap_or_else(Self::breeze_dark)
     }
 
-    /// Standard filled primary action button (accent fill, `accent_fg` text).
-    pub fn primary_button(&self, label: impl Into<String>) -> egui::Button<'static> {
-        egui::Button::new(
-            egui::RichText::new(label.into())
-                .color(self.accent_fg)
-                .strong(),
-        )
-        .fill(self.accent)
-        .stroke(Stroke::new(1.0, self.accent))
-        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+    /// Standard filled primary action button with distinct rest, hover, and pressed states.
+    #[must_use]
+    pub fn primary_button(&self, label: impl Into<String>) -> ThemedButton {
+        ThemedButton::new(label.into(), ButtonTone::Primary, self)
     }
 
     /// Legible neutral disabled primary action button (avoids washed-out dark text on blue).
-    pub fn disabled_primary_button(&self, label: impl Into<String>) -> egui::Button<'static> {
-        egui::Button::new(egui::RichText::new(label.into()).color(self.fg_muted))
-            .fill(self.btn_bg)
-            .stroke(Stroke::new(1.0, self.border))
-            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+    #[must_use]
+    pub fn disabled_primary_button(&self, label: impl Into<String>) -> ThemedButton {
+        ThemedButton::new(label.into(), ButtonTone::DisabledPrimary, self)
+    }
+
+    /// Secondary neutral action button (`+ New session`, `Allow for session`, etc.) with crisp hover highlight.
+    #[must_use]
+    pub fn secondary_button(&self, label: impl Into<String>) -> ThemedButton {
+        ThemedButton::new(label.into(), ButtonTone::Secondary, self)
     }
 
     /// Opaque pre-blended background tint for added unified-diff rows.
@@ -656,62 +828,99 @@ impl HarutalTheme {
         response
     }
 
-    /// Solid danger breaker button (`■ Stop`).
-    pub fn danger_button(&self, label: impl Into<String>) -> egui::Button<'static> {
-        egui::Button::new(
-            egui::RichText::new(label.into())
-                .color(Color32::WHITE)
-                .strong(),
+    /// Solid danger breaker button (`Stop`) with distinct hover and press feedback.
+    #[must_use]
+    pub fn danger_button(&self, label: impl Into<String>) -> ThemedButton {
+        ThemedButton::new(label.into(), ButtonTone::Danger, self)
+    }
+
+    /// Subtle danger outline button (`Deny` — distinct from solid `Stop`) with tinted hover fill.
+    #[must_use]
+    pub fn danger_outline_button(&self, label: impl Into<String>) -> ThemedButton {
+        ThemedButton::new(label.into(), ButtonTone::DangerOutline, self)
+    }
+
+    /// Subtle warning outline button (`Configure provider`) with tinted hover and press states.
+    #[must_use]
+    pub fn warn_outline_button(&self, label: impl Into<String>) -> ThemedButton {
+        ThemedButton::new(label.into(), ButtonTone::WarnOutline, self)
+    }
+
+    /// Quiet borderless button that cleanly reveals hover surface + border and active state.
+    #[must_use]
+    pub fn quiet_button(&self, label: impl Into<String>, active: bool) -> ThemedButton {
+        ThemedButton::new(
+            label.into(),
+            if active {
+                ButtonTone::QuietActive
+            } else {
+                ButtonTone::Quiet
+            },
+            self,
         )
-        .fill(self.danger)
-        .stroke(Stroke::new(1.0, self.danger))
-        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
     }
 
-    /// Subtle danger outline button (`Deny` — distinct from solid `■ Stop`).
-    pub fn danger_outline_button(&self, label: impl Into<String>) -> egui::Button<'static> {
-        egui::Button::new(egui::RichText::new(label.into()).color(self.danger))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0, self.danger_border))
-            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-    }
+    /// Renders a full-height interactive underline tab button (`Changes | Context | Log` and Settings).
+    ///
+    /// Zero font-weight shift on selection; hover reveals a crisp tonal surface and active tabs
+    /// paint a contrast-guaranteed `2.5 px` accent underline flush at the bottom of the tab strip.
+    pub fn tab_button(&self, ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+        let tab_h = ui.available_height().clamp(32.0, TOP_BAR_HEIGHT);
+        let font = FontId::new((self.body_px() - 0.3).max(12.0), FontFamily::Proportional);
+        let probe_galley = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), self.fg);
+        let size = Vec2::new((probe_galley.size().x + 20.0).max(52.0), tab_h);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        response
+            .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
 
-    /// Quiet borderless button (reveals surface on hover).
-    pub fn quiet_button(&self, label: impl Into<String>, active: bool) -> egui::Button<'static> {
-        let fill = if active {
-            self.view_bg
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let bg = if pressed {
+            self.accent_soft
+        } else if hovered {
+            self.btn_hover
+        } else if active {
+            alpha_tint(self.accent, if self.is_dark { 18 } else { 14 })
         } else {
             Color32::TRANSPARENT
         };
-        let stroke = if active {
-            Stroke::new(1.0, self.border)
+        let text_color = if active || hovered || pressed {
+            self.fg
         } else {
-            Stroke::NONE
+            self.fg_muted
         };
-        let color = if active { self.fg } else { self.fg_sec };
-        egui::Button::new(egui::RichText::new(label.into()).color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-    }
 
-    /// Renders a uniform underline tab button (zero font-weight shift on selection).
-    pub fn tab_button(&self, ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-        let color = if active { self.fg } else { self.fg_muted };
-        let response = ui.add(
-            egui::Button::new(egui::RichText::new(label).color(color))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::ZERO),
+        let painter = ui.painter();
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::ZERO, bg);
+        }
+        let galley = painter.layout_no_wrap(label.to_owned(), font, text_color);
+        let text_pos = Pos2::new(
+            rect.left() + (rect.width() - galley.size().x) * 0.5,
+            rect.top() + (rect.height() - galley.size().y) * 0.5,
         );
+        painter.galley(text_pos, galley, text_color);
+
         if active {
-            let rect = response.rect;
-            ui.painter().line_segment(
-                [
-                    Pos2::new(rect.left() + 4.0, rect.bottom() - 1.0),
-                    Pos2::new(rect.right() - 4.0, rect.bottom() - 1.0),
-                ],
-                Stroke::new(2.0, self.accent),
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.left() + 2.0, rect.bottom() - 2.5),
+                    Pos2::new(rect.right() - 2.0, rect.bottom()),
+                ),
+                0.0,
+                self.accent,
+            );
+        } else if hovered {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.left() + 6.0, rect.bottom() - 1.5),
+                    Pos2::new(rect.right() - 6.0, rect.bottom()),
+                ),
+                0.0,
+                self.border_strong,
             );
         }
         response
@@ -719,47 +928,393 @@ impl HarutalTheme {
 
     /// Renders a compact semantic status badge (exception-only).
     pub fn badge(&self, ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) {
-        egui::Frame::new()
-            .fill(bg)
-            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-            .inner_margin(Margin::symmetric(7, 2))
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new(label).small().strong().color(fg));
-            });
+        let _ = self.paint_pill(ui, label, fg, bg, Color32::TRANSPARENT);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonTone {
+    Primary,
+    DisabledPrimary,
+    Secondary,
+    Danger,
+    DangerOutline,
+    WarnOutline,
+    Quiet,
+    QuietActive,
+}
+
+/// Interactive themed button preserving distinct rest, hover, pressed, active, and disabled visuals.
+///
+/// Unlike `egui::Button::fill(...)` (which overrides hover/active colors to one static fill),
+/// `ThemedButton` scopes `Visuals::widgets.{inactive,hovered,active}` around a native `egui::Button`
+/// so hover highlights, press feedback, keyboard focus rings, and AccessKit metadata all work.
+#[derive(Debug, Clone)]
+pub struct ThemedButton {
+    label: String,
+    tone: ButtonTone,
+    min_size: Vec2,
+    strong: bool,
+    rest_bg: Color32,
+    rest_stroke: Stroke,
+    rest_fg: Color32,
+    hover_bg: Color32,
+    hover_stroke: Stroke,
+    hover_fg: Color32,
+    active_bg: Color32,
+    active_stroke: Stroke,
+    active_fg: Color32,
+    disabled_bg: Color32,
+    disabled_stroke: Stroke,
+    disabled_fg: Color32,
+}
+
+impl ThemedButton {
+    fn new(label: String, tone: ButtonTone, theme: &HarutalTheme) -> Self {
+        let (
+            strong,
+            rest_bg,
+            rest_stroke,
+            rest_fg,
+            hover_bg,
+            hover_stroke,
+            hover_fg,
+            active_bg,
+            active_stroke,
+            active_fg,
+        ) = match tone {
+            ButtonTone::Primary => (
+                true,
+                theme.accent,
+                Stroke::new(1.0, theme.accent),
+                theme.accent_fg,
+                theme.accent_hover,
+                Stroke::new(1.0, theme.accent_hover),
+                theme.accent_fg,
+                theme.accent_active,
+                Stroke::new(1.0, theme.accent_active),
+                theme.accent_fg,
+            ),
+            ButtonTone::DisabledPrimary => (
+                false,
+                theme.btn_bg,
+                Stroke::new(1.0, theme.border),
+                theme.fg_muted,
+                theme.btn_bg,
+                Stroke::new(1.0, theme.border),
+                theme.fg_muted,
+                theme.btn_bg,
+                Stroke::new(1.0, theme.border),
+                theme.fg_muted,
+            ),
+            ButtonTone::Secondary => (
+                false,
+                theme.btn_bg,
+                Stroke::new(1.0, theme.border),
+                theme.fg,
+                theme.btn_hover,
+                Stroke::new(1.0, theme.border_strong),
+                theme.fg,
+                theme.accent_soft,
+                Stroke::new(1.0, theme.accent),
+                theme.fg,
+            ),
+            ButtonTone::Danger => (
+                true,
+                theme.danger,
+                Stroke::new(1.0, theme.danger),
+                Color32::WHITE,
+                theme.danger_hover,
+                Stroke::new(1.0, theme.danger_hover),
+                Color32::WHITE,
+                theme.danger_active,
+                Stroke::new(1.0, theme.danger_active),
+                Color32::WHITE,
+            ),
+            ButtonTone::DangerOutline => (
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(1.0, theme.danger_border),
+                theme.danger,
+                theme.danger_soft,
+                Stroke::new(1.0, theme.danger),
+                theme.danger,
+                alpha_tint(theme.danger, if theme.is_dark { 72 } else { 52 }),
+                Stroke::new(1.0, theme.danger),
+                theme.danger,
+            ),
+            ButtonTone::WarnOutline => (
+                false,
+                theme.warn_soft,
+                Stroke::new(1.0, theme.warn_border),
+                theme.warn,
+                alpha_tint(theme.warn, if theme.is_dark { 64 } else { 44 }),
+                Stroke::new(1.0, theme.warn),
+                theme.warn,
+                alpha_tint(theme.warn, if theme.is_dark { 84 } else { 62 }),
+                Stroke::new(1.0, theme.warn),
+                theme.warn,
+            ),
+            ButtonTone::Quiet => (
+                false,
+                Color32::TRANSPARENT,
+                Stroke::NONE,
+                theme.fg_sec,
+                theme.btn_hover,
+                Stroke::new(1.0, theme.border_strong),
+                theme.fg,
+                theme.accent_soft,
+                Stroke::new(1.0, theme.accent),
+                theme.fg,
+            ),
+            ButtonTone::QuietActive => (
+                false,
+                theme.view_bg,
+                Stroke::new(1.0, theme.border),
+                theme.fg,
+                theme.btn_hover,
+                Stroke::new(1.0, theme.border_strong),
+                theme.fg,
+                theme.accent_soft,
+                Stroke::new(1.0, theme.accent),
+                theme.fg,
+            ),
+        };
+        Self {
+            label,
+            tone,
+            min_size: Vec2::ZERO,
+            strong,
+            rest_bg,
+            rest_stroke,
+            rest_fg,
+            hover_bg,
+            hover_stroke,
+            hover_fg,
+            active_bg,
+            active_stroke,
+            active_fg,
+            disabled_bg: if matches!(tone, ButtonTone::Quiet | ButtonTone::DangerOutline) {
+                Color32::TRANSPARENT
+            } else {
+                theme.btn_bg
+            },
+            disabled_stroke: if matches!(tone, ButtonTone::Quiet) {
+                Stroke::NONE
+            } else {
+                Stroke::new(1.0, theme.hairline)
+            },
+            disabled_fg: theme.fg_muted,
+        }
+    }
+
+    /// Sets the minimum button size in logical pixels.
+    #[must_use]
+    pub fn min_size(mut self, min_size: Vec2) -> Self {
+        self.min_size = min_size;
+        self
+    }
+}
+
+impl Widget for ThemedButton {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let enabled = ui.is_enabled() && self.tone != ButtonTone::DisabledPrimary;
+        let radius = CornerRadius::same(CORNER_RADIUS_PX);
+        // Temporarily apply tone visuals directly on `ui` (without a nested `ui.scope`) so
+        // `ui.horizontal_wrapped` can accurately measure and wrap buttons onto the next line.
+        let saved_widgets = ui.visuals().widgets.clone();
+        {
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.noninteractive.bg_fill = self.disabled_bg;
+            widgets.noninteractive.weak_bg_fill = self.disabled_bg;
+            widgets.noninteractive.bg_stroke = self.disabled_stroke;
+            widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.disabled_fg);
+            widgets.noninteractive.corner_radius = radius;
+
+            widgets.inactive.bg_fill = self.rest_bg;
+            widgets.inactive.weak_bg_fill = self.rest_bg;
+            widgets.inactive.bg_stroke = self.rest_stroke;
+            widgets.inactive.fg_stroke = Stroke::new(1.0, self.rest_fg);
+            widgets.inactive.corner_radius = radius;
+
+            widgets.hovered.bg_fill = self.hover_bg;
+            widgets.hovered.weak_bg_fill = self.hover_bg;
+            widgets.hovered.bg_stroke = self.hover_stroke;
+            widgets.hovered.fg_stroke = Stroke::new(1.0, self.hover_fg);
+            widgets.hovered.corner_radius = radius;
+            widgets.hovered.expansion = 0.0;
+
+            widgets.active.bg_fill = self.active_bg;
+            widgets.active.weak_bg_fill = self.active_bg;
+            widgets.active.bg_stroke = self.active_stroke;
+            widgets.active.fg_stroke = Stroke::new(1.0, self.active_fg);
+            widgets.active.corner_radius = radius;
+            widgets.active.expansion = 0.0;
+        }
+
+        let mut text = RichText::new(self.label);
+        if self.strong {
+            text = text.strong();
+        }
+        if !enabled {
+            text = text.color(self.disabled_fg);
+        }
+        let mut button = egui::Button::new(text)
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .corner_radius(radius);
+        if self.min_size != Vec2::ZERO {
+            button = button.min_size(self.min_size);
+        }
+        let resp = ui.add(button);
+        ui.visuals_mut().widgets = saved_widgets;
+        if enabled {
+            resp.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            resp
+        }
+    }
+}
+
+/// Paints Harutal's brand wordmark (`HARUTAL`) using the bundled bold brand font with subtle tracking.
+pub fn paint_brand_wordmark(ui: &mut Ui, size_px: f32, color: Color32) -> Response {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "HARUTAL",
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::new(size_px, FontFamily::Name(Arc::from(BRAND_FONT_FAMILY))),
+            color,
+            extra_letter_spacing: 1.5,
+            ..Default::default()
+        },
+    );
+    let resp = ui.add(egui::Label::new(job).selectable(false));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Harutal"));
+    resp
+}
+
+/// Installs OS/Qt fonts (when resolved) with Harutal's bundled OFL-1.1 brand & fallback fonts,
+/// plus `egui_system_font_provider` for CJK, emoji, and extended Unicode scripts.
+pub fn install_fonts_for_theme(ctx: &Context, theme: &HarutalTheme) {
+    let mut defs = FontDefinitions::default();
+    defs.font_data.insert(
+        "harutal_sans_fallback".to_owned(),
+        Arc::new(FontData::from_static(BUNDLED_SANS_REGULAR)),
+    );
+    defs.font_data.insert(
+        "harutal_brand_bold".to_owned(),
+        Arc::new(FontData::from_static(BUNDLED_BRAND_BOLD)),
+    );
+    defs.font_data.insert(
+        "harutal_mono_fallback".to_owned(),
+        Arc::new(FontData::from_static(BUNDLED_MONO_REGULAR)),
+    );
+
+    let mut prop_chain = Vec::new();
+    if let Some(family) = theme.ui_font_family.as_deref()
+        && let Some(bytes) = resolve_os_font_bytes(family)
+    {
+        defs.font_data.insert(
+            "harutal_os_ui".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        prop_chain.push("harutal_os_ui".to_owned());
+    }
+    prop_chain.push("harutal_sans_fallback".to_owned());
+    defs.families.insert(FontFamily::Proportional, prop_chain);
+
+    let mut mono_chain = Vec::new();
+    if let Some(family) = theme.mono_font_family.as_deref()
+        && let Some(bytes) = resolve_os_font_bytes(family)
+    {
+        defs.font_data.insert(
+            "harutal_os_mono".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        mono_chain.push("harutal_os_mono".to_owned());
+    }
+    mono_chain.push("harutal_mono_fallback".to_owned());
+    defs.families.insert(FontFamily::Monospace, mono_chain);
+
+    defs.families.insert(
+        FontFamily::Name(Arc::from(BRAND_FONT_FAMILY)),
+        vec![
+            "harutal_brand_bold".to_owned(),
+            "harutal_sans_fallback".to_owned(),
+        ],
+    );
+
+    ctx.set_fonts(defs);
+    ctx.add_font_provider(Arc::new(
+        egui_system_font_provider::SystemFontProvider::new(),
+    ));
+}
+
+fn resolve_os_font_bytes(family: &str) -> Option<Vec<u8>> {
+    let trimmed = family.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system-ui")
+        || trimmed.eq_ignore_ascii_case("monospace")
+    {
+        return None;
+    }
+    let output = Command::new("fc-match")
+        .args(["-f", "%{file}\n", &format!("{trimmed}:style=Regular")])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path_str = String::from_utf8(output.stdout).ok()?;
+    let path = Path::new(path_str.trim());
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("ttf" | "otf")) {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_OS_FONT_BYTES {
+        return None;
+    }
+    fs::read(path).ok()
 }
 
 /// Paints Harutal's canonical **Pinch H** brand logo (`docs/design/branding/harutal-logo.svg`).
 ///
 /// Both outer rails use `fg` (`Window.ForegroundNormal`) and the center core bar uses `accent`
-/// (`Selection.BackgroundNormal`).
+/// (`Selection.BackgroundNormal`). Both chamfer polygons wind clockwise in screen coordinates
+/// (+Y down) so `egui`'s convex tessellator renders both rails identically and symmetrically.
 pub fn paint_pinch_h_logo(painter: &Painter, rect: Rect, fg: Color32, accent: Color32) {
-    let sx = rect.width() / 64.0;
-    let sy = rect.height() / 64.0;
-    let pt = |x: f32, y: f32| Pos2::new(rect.left() + x * sx, rect.top() + y * sy);
+    let side = rect.width().min(rect.height());
+    let origin = Pos2::new(rect.center().x - side * 0.5, rect.center().y - side * 0.5);
+    let scale = side / 64.0;
+    let pt = |x: f32, y: f32| Pos2::new(origin.x + x * scale, origin.y + y * scale);
 
     // Left pinched rail: M8 8 H16 V16 L24 24 V40 L16 48 V56 H8 Z
-    // Split into 3 convex pieces (top shaft + middle waist + bottom shaft) so egui convex_polygon renders crisply.
+    // Overlap the inner seam by 0.5 units into the vertical shaft to avoid AA hairlines.
     painter.rect_filled(Rect::from_min_max(pt(8.0, 8.0), pt(16.0, 56.0)), 0.0, fg);
     painter.add(Shape::convex_polygon(
         vec![
-            pt(16.0, 16.0),
+            pt(15.5, 15.5),
             pt(24.0, 24.0),
             pt(24.0, 40.0),
-            pt(16.0, 48.0),
+            pt(15.5, 48.5),
         ],
         fg,
         Stroke::NONE,
     ));
 
     // Right pinched rail: M56 8 H48 V16 L40 24 V40 L48 48 V56 H56 Z
+    // Strictly clockwise winding in screen coordinates (+Y down) mirroring the left rail.
     painter.rect_filled(Rect::from_min_max(pt(48.0, 8.0), pt(56.0, 56.0)), 0.0, fg);
     painter.add(Shape::convex_polygon(
         vec![
-            pt(48.0, 16.0),
-            pt(40.0, 24.0),
+            pt(48.5, 15.5),
+            pt(48.5, 48.5),
             pt(40.0, 40.0),
-            pt(48.0, 48.0),
+            pt(40.0, 24.0),
         ],
         fg,
         Stroke::NONE,
@@ -876,7 +1431,7 @@ fn parse_hex_argb(token: &str) -> Option<Color32> {
     }
 }
 
-fn parse_qt_font(raw: &str) -> Option<(String, f32)> {
+fn parse_qt_font(raw: &str) -> Option<(String, String, f32)> {
     let clean = raw.trim().trim_matches('"');
     let mut parts = clean.split(',');
     let family = parts.next()?.trim();
@@ -884,10 +1439,8 @@ fn parse_qt_font(raw: &str) -> Option<(String, f32)> {
     if family.is_empty() || !size.is_finite() || size <= 0.0 {
         return None;
     }
-    Some((
-        format!("{family} {size:.1} pt").replace(".0 pt", " pt"),
-        size,
-    ))
+    let label = format!("{family} {size:.1} pt").replace(".0 pt", " pt");
+    Some((family.to_owned(), label, size))
 }
 
 fn expand_qt_path(raw: &str, config_dir: &Path) -> PathBuf {
@@ -1003,6 +1556,34 @@ fn ensure_contrast(fg: Color32, bg: Color32, min_ratio: f64, is_dark_bg: bool) -
     while step <= 1.0 {
         let candidate = mix_color(fg, target, step);
         if contrast_ratio(candidate, bg) >= min_ratio {
+            return candidate;
+        }
+        step += 0.05;
+    }
+    target
+}
+
+fn ensure_contrast_both(
+    fg: Color32,
+    bg_a: Color32,
+    bg_b: Color32,
+    min_ratio: f64,
+    is_dark_bg: bool,
+) -> Color32 {
+    if contrast_ratio(fg, bg_a) >= min_ratio && contrast_ratio(fg, bg_b) >= min_ratio {
+        return fg;
+    }
+    let target = if is_dark_bg {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    let mut step = 0.05_f32;
+    while step <= 1.0 {
+        let candidate = mix_color(fg, target, step);
+        if contrast_ratio(candidate, bg_a) >= min_ratio
+            && contrast_ratio(candidate, bg_b) >= min_ratio
+        {
             return candidate;
         }
         step += 0.05;

@@ -32,7 +32,7 @@ use image::RgbaImage;
 
 use super::*;
 use crate::inspector::InspectorTab;
-use crate::os_theme::HarutalTheme;
+use crate::os_theme::{HarutalTheme, contrast_ratio};
 use crate::paradox_tooltip::TipId;
 use crate::settings::SettingsTab;
 use crate::view_model::{PreviewRole, SessionListItem, SessionUiStatus};
@@ -74,6 +74,104 @@ fn assert_pixel_near(img: &RgbaImage, x: u32, y: u32, expected: Color32, tol: u3
         actual.r(),
         actual.g(),
         actual.b(),
+    );
+}
+
+fn assert_logo_horizontally_symmetric(
+    img: &RgbaImage,
+    x0: u32,
+    y0: u32,
+    size: u32,
+    bg: Color32,
+    accent: Color32,
+    label: &str,
+) {
+    let mut painted_left = 0u32;
+    let mut painted_right = 0u32;
+    let mut accent_pixels = 0u32;
+    let mut asymmetric_pixels = 0u32;
+    for dy in 0..size {
+        for dx in 0..size {
+            let px = pixel_at(img, x0 + dx, y0 + dy);
+            if color_distance(px, bg) > 28 {
+                if dx < size / 2 {
+                    painted_left += 1;
+                } else {
+                    painted_right += 1;
+                }
+            }
+            if color_distance(px, accent) < 42 {
+                accent_pixels += 1;
+            }
+            if dx < size / 2 {
+                let mirror = pixel_at(img, x0 + (size - 1 - dx), y0 + dy);
+                if color_distance(px, mirror) > 36 {
+                    asymmetric_pixels += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        painted_left >= size * 2 && painted_right >= size * 2,
+        "{label}: both Pinch H rails must render (left={painted_left}, right={painted_right})"
+    );
+    assert!(
+        accent_pixels >= size / 3,
+        "{label}: center Pinch H bridge must render in accent color (found {accent_pixels} pixels)"
+    );
+    let max_asym = (size * size / 2) / 16;
+    assert!(
+        asymmetric_pixels <= max_asym,
+        "{label}: Pinch H logo must be horizontally symmetric (asymmetric={asymmetric_pixels} > {max_asym})"
+    );
+}
+
+fn assert_hover_changes_widget_pixels(
+    harness: &mut Harness<'_, HarutalApp>,
+    label: &str,
+    snapshot_name: Option<&str>,
+) {
+    // Park pointer in neutral corner for clean rest render.
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(Pos2::new(4.0, 4.0)));
+    harness.step();
+    harness.step();
+    let rest_img = harness.render().expect("wgpu rest render");
+
+    let node = harness
+        .query(By::new().role(egui::accesskit::Role::Button).label(label))
+        .unwrap_or_else(|| panic!("expected interactive button '{label}'"));
+    let rect = node.rect();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(rect.center()));
+    harness.step();
+    harness.step();
+    let hover_img = harness.render().expect("wgpu hover render");
+    if let Some(name) = snapshot_name {
+        save_if_requested(name, &hover_img);
+    }
+
+    let x_min = (rect.left().floor().max(0.0) as u32).min(rest_img.width().saturating_sub(1));
+    let x_max = (rect.right().ceil().max(0.0) as u32).min(rest_img.width().saturating_sub(1));
+    let y_min = (rect.top().floor().max(0.0) as u32).min(rest_img.height().saturating_sub(1));
+    let y_max = (rect.bottom().ceil().max(0.0) as u32).min(rest_img.height().saturating_sub(1));
+    let mut changed = 0u32;
+    let mut total = 0u32;
+    for y in y_min..=y_max {
+        for x in x_min..=x_max {
+            total += 1;
+            if color_distance(pixel_at(&rest_img, x, y), pixel_at(&hover_img, x, y)) > 16 {
+                changed += 1;
+            }
+        }
+    }
+    assert!(
+        total > 0 && changed * 5 >= total,
+        "hovering '{label}' ({rect:?}) must visibly highlight at least 20% of widget pixels (changed {changed}/{total})"
     );
 }
 
@@ -532,6 +630,16 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         );
     }
     save_if_requested("01-active-dark-1440", &img_dark);
+    // Verify the enlarged 28x28 Pinch H logo in the sidebar header renders both chamfered rails symmetrically.
+    assert_logo_horizontally_symmetric(
+        &img_dark,
+        12,
+        8,
+        28,
+        dark.win_alt,
+        dark.accent,
+        "sidebar 28x28 Pinch H logo",
+    );
 
     // 2. Active session — Breeze Light, 1440x900, Inspector Context tab (AGENTS.md + blocks).
     apply_theme(&mut harness, light.clone());
@@ -576,12 +684,33 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
             &img_hover,
             sx,
             sy,
-            dark.view_alt,
+            dark.btn_hover,
             12,
-            "hovered sidebar session row paints view_alt highlight fill",
+            "hovered sidebar session row paints btn_hover highlight fill",
         );
     }
     save_if_requested("03-hover-sidebar-1440", &img_hover);
+
+    // 3b. Verify crisp hover highlights across ALL button & tab families (top-right Inspector tabs,
+    // top bar toggle, sidebar secondary button, composer secondary + active primary Send button).
+    {
+        let app = harness.state_mut();
+        if let Some(composer) = app.composers.get_mut(&session_id) {
+            composer.set_draft("Ready to send");
+        }
+    }
+    harness.step();
+    assert_hover_changes_widget_pixels(&mut harness, "Context", Some("13-hover-inspector-tab-1440"));
+    assert_hover_changes_widget_pixels(&mut harness, "Changes 1", None);
+    assert_hover_changes_widget_pixels(&mut harness, "+ New session", None);
+    assert_hover_changes_widget_pixels(&mut harness, "Attach images", None);
+    assert_hover_changes_widget_pixels(&mut harness, "Send", None);
+    {
+        let app = harness.state_mut();
+        if let Some(composer) = app.composers.get_mut(&session_id) {
+            composer.set_draft("");
+        }
+    }
     // Clear pointer off hoverable widgets so egui truncation tooltips do not bleed into later captures.
     harness
         .input_mut()
@@ -736,6 +865,8 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     let img_approval = harness.render().expect("wgpu render approval 1280");
     save_if_requested("05-approval-gate-1280", &img_approval);
+    assert_hover_changes_widget_pixels(&mut harness, "Allow for session", None);
+    assert_hover_changes_widget_pixels(&mut harness, "Deny", None);
 
     // Return to rich idle session & stage a PNG in composer to verify conditional privacy strip.
     {
@@ -779,6 +910,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     let img_settings_comp = harness.render().expect("wgpu render settings compaction");
     save_if_requested("07-settings-compaction-1280", &img_settings_comp);
+    assert_hover_changes_widget_pixels(&mut harness, "Permissions", None);
 
     harness.state_mut().settings.select_tab(SettingsTab::DataAbout);
     harness.step();
@@ -811,6 +943,13 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         "portrait 480px Send button clipped outside viewport: {:?}",
         portrait_send.rect()
     );
+    if let Some(ctx_btn) = harness.query_by_label_contains("Context 30.4%") {
+        assert!(
+            ctx_btn.rect().height() <= 32.0,
+            "portrait 480px Context meter button must stay single-line without vertical text wrapping: {:?}",
+            ctx_btn.rect()
+        );
+    }
     let img_portrait = harness.render().expect("wgpu render portrait 480");
     assert_eq!(img_portrait.dimensions(), (480, 800), "exact 480px portrait size");
     save_if_requested("09-portrait-480", &img_portrait);
@@ -849,5 +988,298 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     let img_recovery = harness.render().expect("wgpu render recovery card");
     save_if_requested("12-recovery-card-1280", &img_recovery);
 
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn visual_parity_kde_dark_accent_many_files_and_danger_footer() {
+    // Reproduces the exact real-world Linux/KDE issues reported in dogfooding:
+    // 1. Dark-accent kdeglobals with dark blue accent, dark red negative, and loud grey BackgroundAlternate.
+    // 2. 45 modified files (including duplicate basenames) -> bounded scroll keeps unified diff visible.
+    // 3. DangerFullAccess + 100% cached + model label + Send -> zero overlap.
+    // 4. Raw Markdown heading/backticks in session title -> stripped cleanly in top bar.
+    let harsh_kde = concat!(
+        "[General]\n",
+        "font=Noto Sans,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1\n",
+        "fixed=Source Code Pro,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1\n",
+        "[Colors:Window]\n",
+        "BackgroundNormal=30,30,30\n",
+        "BackgroundAlternate=35,35,35\n",
+        "ForegroundNormal=220,220,220\n",
+        "ForegroundInactive=130,130,130\n",
+        "[Colors:View]\n",
+        "BackgroundNormal=24,24,24\n",
+        "BackgroundAlternate=78,78,78\n",
+        "ForegroundNormal=225,225,225\n",
+        "ForegroundLink=40,88,150\n",
+        "ForegroundPositive=34,110,58\n",
+        "ForegroundNeutral=160,104,26\n",
+        "ForegroundNegative=138,44,44\n",
+        "[Colors:Button]\n",
+        "BackgroundNormal=46,46,46\n",
+        "ForegroundNormal=220,220,220\n",
+        "[Colors:Selection]\n",
+        "BackgroundNormal=34,76,120\n",
+        "ForegroundNormal=255,255,255\n",
+        "[Colors:Tooltip]\n",
+        "BackgroundNormal=36,36,36\n",
+        "ForegroundNormal=225,225,225\n",
+    );
+    let theme = HarutalTheme::parse_kdeglobals(harsh_kde).expect("parse harsh dark kdeglobals");
+    assert!(
+        contrast_ratio(theme.accent, theme.win_bg) >= 4.2
+            && contrast_ratio(theme.accent, theme.win_alt) >= 4.2,
+        "dark kdeglobals accent must be lifted for crisp contrast on dark surfaces"
+    );
+    assert!(
+        contrast_ratio(theme.danger, theme.win_bg) >= 4.5,
+        "dark kdeglobals danger ink must meet AA contrast on win_bg"
+    );
+    assert!(
+        contrast_ratio(theme.pos, theme.win_bg) >= 4.5,
+        "dark kdeglobals positive ink must meet AA contrast on win_bg"
+    );
+    assert!(
+        theme.view_alt.r() <= 45,
+        "loud grey BackgroundAlternate=78 must be normalized close to view_bg, got {:?}",
+        theme.view_alt
+    );
+
+    let env = TestEnv::new();
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    log.create(&SessionHeader::new(
+        session_id,
+        jiff::Timestamp::now(),
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+
+    let ts = jiff::Timestamp::now();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 90, 0));
+    let mut events = Vec::new();
+    let push_ev = |events: &mut Vec<EventEnvelope>, event: SessionEvent| -> Seq {
+        let s = Seq(events.len() as u64);
+        events.push(EventEnvelope::new(s, ts, event));
+        s
+    };
+    push_ev(&mut events, SessionEvent::TurnStart { turn_id });
+    push_ev(
+        &mut events,
+        SessionEvent::UserMessage {
+            turn_id,
+            content: vec![UserContentPart::Text {
+                text: "Verify large changeset diff visibility and danger footer layout.".to_owned(),
+            }],
+        },
+    );
+
+    // Emit 45 distinct edited files, including duplicate basenames `crates/a/src/actor.rs` and `crates/b/src/actor.rs`.
+    let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 91, 0));
+    let outer = CallId::try_new("call_many_edits".to_owned()).unwrap();
+    let first_seq = push_ev(
+        &mut events,
+        SessionEvent::ToolCall {
+            turn_id,
+            step_id,
+            call_id: outer.clone(),
+            payload: ToolCallPayload::RunCode(RunCodeArgs {
+                code: "await batch_edit()".to_owned(),
+                timeout: None,
+            }),
+        },
+    );
+    push_ev(
+        &mut events,
+        SessionEvent::ProgramStart {
+            call_id: outer.clone(),
+            code: "await batch_edit()".to_owned(),
+            timeout: Duration::from_secs(300),
+        },
+    );
+    for idx in 0..45usize {
+        let rel = match idx {
+            0 => "crates/harutal-agent/src/actor.rs".to_owned(),
+            1 => "crates/harutal-runtime/src/actor.rs".to_owned(),
+            _ => format!("crates/harutal-app/src/module_{idx:02}.rs"),
+        };
+        let full_path = env.workspace.join(&rel).display().to_string();
+        let inner = CallId::try_new(format!("call_edit_{idx}")).unwrap();
+        push_ev(
+            &mut events,
+            SessionEvent::ToolCall {
+                turn_id,
+                step_id,
+                call_id: inner.clone(),
+                payload: ToolCallPayload::HostTool {
+                    parent_call_id: outer.clone(),
+                    call: HostToolCall::FsEdit(FsEditArgs {
+                        path: full_path,
+                        old_string: Some("old".to_owned()),
+                        new_string: Some("new".to_owned()),
+                        replace_all: Some(false),
+                        edits: None,
+                        expected_sha256: None,
+                    }),
+                },
+            },
+        );
+        let diff = format!(
+            "--- a/{rel}\n+++ b/{rel}\n@@ -1,3 +1,4 @@\n fn sample_{idx}() {{\n-    old();\n+    new_fixed_line_{idx}();\n+    verify_diff_visible();\n }}\n"
+        );
+        push_ev(
+            &mut events,
+            SessionEvent::ToolResult {
+                call_id: inner,
+                outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(
+                    FsEditOutput {
+                        replacements: 1,
+                        diff,
+                        first_changed_line: Some(2),
+                        sha256: Sha256Digest::from_bytes(rel.as_bytes()),
+                    },
+                ))),
+                duration: Duration::from_millis(3),
+            },
+        );
+    }
+    push_ev(
+        &mut events,
+        SessionEvent::ProgramEnd {
+            call_id: outer.clone(),
+            outcome: ProgramOutcome::Ok { value: None },
+            duration: Duration::from_millis(120),
+        },
+    );
+    let last_seq = push_ev(
+        &mut events,
+        SessionEvent::ToolResult {
+            call_id: outer,
+            outcome: ToolOutcome::Ok(ToolResultPayload::RunCode {
+                text: "[block 0]".to_owned(),
+            }),
+            duration: Duration::from_millis(120),
+        },
+    );
+    let mut tools = BTreeMap::new();
+    tools.insert(ToolName::try_new("fs.edit").unwrap(), 45);
+    push_ev(
+        &mut events,
+        SessionEvent::BlockCompleted {
+            block_id: BlockId::new(0),
+            first_seq,
+            last_seq,
+            chars: 18_400,
+            tool_results: 45,
+            tools,
+            preview: "Edited 45 files".to_owned(),
+        },
+    );
+    push_ev(
+        &mut events,
+        SessionEvent::AssistantMessage {
+            turn_id,
+            step_id,
+            content: vec![AssistantPart::Text {
+                text: "Fixed and pushed (`49a91fe`, 1,021 tests green). ## What was wrong `CompleteCompactionDriver::run` returned Noop.".to_owned(),
+            }],
+            provider_items: Vec::new(),
+            finish_reason: None,
+        },
+    );
+    push_ev(
+        &mut events,
+        SessionEvent::Usage {
+            request_id: RequestId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 92, 0)),
+            attempt: NonZeroU32::new(1).unwrap(),
+            input_tokens: 276_000,
+            output_tokens: 800,
+            cached_input_tokens: Some(276_000),
+            reasoning_tokens: None,
+        },
+    );
+    push_ev(
+        &mut events,
+        SessionEvent::TurnEnd {
+            turn_id,
+            reason: TurnEndReason::Complete,
+        },
+    );
+    log.append_batch(&events).unwrap();
+
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    apply_theme(&mut harness, theme.clone());
+    {
+        let app = harness.state_mut();
+        let now = jiff::Timestamp::now();
+        app.view.set_sessions(vec![SessionListItem {
+            session_id,
+            workspace: env.workspace.clone(),
+            created_at: now,
+            updated_at: now,
+            preview: Some(
+                "Fixed and pushed (`49a91fe`, 1,021 tests green). ## What was wrong `CompleteCompact"
+                    .to_owned(),
+            ),
+            preview_role: Some(PreviewRole::Assistant),
+            running: false,
+        }]);
+        app.select_session(session_id);
+        app.view.top_bar.permission_mode = PermissionMode::DangerFullAccess;
+        app.view.top_bar.stateful_responses = true;
+        app.inspector.tab = InspectorTab::Changes;
+        if let Some(composer) = app.composers.get_mut(&session_id) {
+            composer.set_draft("Follow up check");
+        }
+    }
+    harness.step();
+    harness.step();
+    harness.step();
+
+    // Top bar title must strip Markdown syntax (`##` and backticks).
+    let title = harness.state().active_session_title();
+    assert!(
+        !title.contains("##") && !title.contains('`'),
+        "top-bar session title should strip Markdown markers: {title}"
+    );
+    // Unified diff MUST still be visible inside the 900px viewport even with 45 modified files!
+    let diff_line = harness
+        .query_by_label_contains("+    verify_diff_visible();")
+        .expect("unified diff must stay visible below bounded 45-file Changes list");
+    assert!(
+        diff_line.rect().bottom() < 890.0,
+        "unified diff pushed below viewport despite bounded file list: {:?}",
+        diff_line.rect()
+    );
+    // Duplicate basenames `actor.rs` must be disambiguated with parent directory names.
+    assert!(
+        harness
+            .query_by_label("harutal-agent/src/actor.rs")
+            .is_some()
+            && harness
+                .query_by_label("harutal-runtime/src/actor.rs")
+                .is_some(),
+        "duplicate basenames in Changes list must be disambiguated"
+    );
+    // Composer `100% cached` and `Send` must NEVER overlap under DangerFullAccess!
+    let send_btn = harness.query_by_label("Send").expect("composer Send button");
+    if let Some(cached_lbl) = harness.query_by_label_contains("100% cached") {
+        assert!(
+            cached_lbl.rect().right() <= send_btn.rect().left()
+                || cached_lbl.rect().bottom() <= send_btn.rect().top(),
+            "100% cached {:?} overlaps Send button {:?}",
+            cached_lbl.rect(),
+            send_btn.rect()
+        );
+    }
+
+    let img_kde = harness
+        .render()
+        .expect("wgpu render harsh kdeglobals 45-file scenario");
+    save_if_requested("14-kde-dark-accent-45files-1440", &img_kde);
     harness.state_mut().shutdown();
 }

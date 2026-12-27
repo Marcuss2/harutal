@@ -34,11 +34,11 @@ panel_order = [
 default_width_px = 236
 min_width_px = 200
 max_width_px = 340
-logo_size_px = 20
-header_height_px = 42
+logo_size_px = 28
+header_height_px = 44
 
 [layout.top_bar]
-height_px = 42
+height_px = 44
 horizontal_padding_px = 18
 item_gap_px = 10
 # Exception-only chrome: never show chips for normal defaults (e.g. autodetect stateless).
@@ -101,11 +101,14 @@ compact_row_pad_x_px = 10
 compact_row_pad_y_px = 5
 
 [typography]
-# Never bundle font files. Resolve family + base size from OS/Qt settings:
-# 1. $XDG_CONFIG_HOME/kdeglobals -> [General] font, fixed
+# Resolve family + base size from OS/Qt settings first, with bundled SIL OFL-1.1 brand & fallback fonts:
+# 1. $XDG_CONFIG_HOME/kdeglobals -> [General] font, fixed (resolved via fontconfig)
 # 2. $XDG_CONFIG_HOME/qt6ct/qt6ct.conf -> [Fonts] general, fixed
-# 3. XDG Desktop Portal / fontconfig -> sans-serif, monospace
-# 4. egui_system_font_provider fallback
+# 3. Bundled OFL-1.1 fallback: NotoSans-Regular (UI), SourceCodePro-Regular (mono), NotoSans-Bold (HARUTAL wordmark)
+# 4. egui_system_font_provider for CJK, emoji, and extended Unicode scripts
+brand_font = "NotoSans-Bold.ttf"
+fallback_ui_font = "NotoSans-Regular.ttf"
+fallback_mono_font = "SourceCodePro-Regular.otf"
 fallback_ui_pt = 10.0
 fallback_mono_pt = 9.5
 pt_to_logical_px = 1.3333 # 96 DPI logical baseline; eframe applies display DPI scaling
