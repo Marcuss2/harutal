@@ -909,6 +909,45 @@ fn deserialize_compactable<'de, D: Deserializer<'de>>(
     })
 }
 
+/// Token-weighted provider prompt-cache usage accumulated over recorded `usage` events.
+///
+/// Only requests whose provider reported `cached_input_tokens` contribute to both the numerator
+/// and the denominator; requests without cache telemetry are excluded rather than counted as
+/// misses. `cached_input_tokens` is clamped to `input_tokens` per request because
+/// OpenAI-compatible providers report prompt tokens as a total that includes cached tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CacheUsage {
+    /// Sum of provider-reported input (prompt) tokens over measured requests.
+    pub input_tokens: u64,
+    /// Sum of provider-reported cached input tokens over measured requests.
+    pub cached_input_tokens: u64,
+    /// Number of measured `usage` records included.
+    pub requests: u64,
+}
+
+impl CacheUsage {
+    /// Adds one provider usage record when cache telemetry was reported.
+    ///
+    /// Records without `cached_input_tokens` are ignored so a provider that never reports cache
+    /// hits cannot drag the rate down as a miss.
+    pub fn record(&mut self, input_tokens: u64, cached_input_tokens: Option<u64>) {
+        let Some(cached) = cached_input_tokens else {
+            return;
+        };
+        self.requests = self.requests.saturating_add(1);
+        self.input_tokens = self.input_tokens.saturating_add(input_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(cached.min(input_tokens));
+    }
+
+    /// Returns whether at least one measured request contributed prompt tokens.
+    #[must_use]
+    pub const fn has_rate(&self) -> bool {
+        self.requests > 0 && self.input_tokens > 0
+    }
+}
+
 /// Exact context statistics returned by `context.stats` and `context.compact`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextStats {
@@ -919,6 +958,12 @@ pub struct ContextStats {
     pub protected_user_seq: Option<Seq>,
     /// Exact provider-reported cached input tokens of that same usage, cleared the same way.
     pub last_cached_input_tokens: Option<u64>,
+    /// Token-weighted prompt-cache usage over the whole session (never reset).
+    #[serde(default)]
+    pub session_cache: CacheUsage,
+    /// Token-weighted prompt-cache usage since the latest committed compaction.
+    #[serde(default)]
+    pub since_compaction_cache: CacheUsage,
     /// Model context window `W`.
     pub context_window: NonZeroU64,
     /// Requested output reserve `O`.
@@ -1314,6 +1359,16 @@ mod tests {
         let stats = ContextStats {
             last_input_tokens: Some(412_800),
             last_cached_input_tokens: Some(400_000),
+            session_cache: CacheUsage {
+                input_tokens: 1_200_000,
+                cached_input_tokens: 1_100_000,
+                requests: 3,
+            },
+            since_compaction_cache: CacheUsage {
+                input_tokens: 412_800,
+                cached_input_tokens: 400_000,
+                requests: 1,
+            },
             protected_user_seq: Some(Seq(5)),
             context_window: w,
             output_limit_tokens: o,
@@ -1348,6 +1403,11 @@ mod tests {
         assert_eq!(value["compactable"]["tool_results"], 140);
         assert_eq!(value["effective_input_tokens"], 869_952);
         assert_eq!(value["last_input_tokens"], 412_800);
+        assert_eq!(value["session_cache"]["input_tokens"], 1_200_000);
+        assert_eq!(value["session_cache"]["cached_input_tokens"], 1_100_000);
+        assert_eq!(value["session_cache"]["requests"], 3);
+        assert_eq!(value["since_compaction_cache"]["input_tokens"], 412_800);
+        assert_eq!(value["since_compaction_cache"]["requests"], 1);
         assert_eq!(value["images"]["count"], 3);
         assert_eq!(value["images"]["bytes"], 1_830_412);
         assert!(value.get("range").is_none());
@@ -1418,6 +1478,8 @@ mod tests {
         let stats = ContextStats {
             last_input_tokens: None,
             last_cached_input_tokens: None,
+            session_cache: CacheUsage::default(),
+            since_compaction_cache: CacheUsage::default(),
             protected_user_seq: None,
             context_window: nonzero(1_000_000),
             output_limit_tokens: nonzero(128_000),

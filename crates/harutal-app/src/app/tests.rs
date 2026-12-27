@@ -1,0 +1,1681 @@
+//! Unit tests for `app`.
+
+use std::io::{Cursor, Write as _};
+use std::time::Instant;
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::{By, Queryable as _};
+use harutal_config::credentials::{
+    CredentialName, CredentialRef, EnvSource, EnvVarName, KeychainBackend, KeychainError,
+    SaveDestination,
+};
+use harutal_config::schema::{ModelConfig, ProviderConfig, ResponseState};
+use harutal_core::content::{AssistantPart, UserContentPart};
+use harutal_core::events::{
+    CompactionStatus, EventEnvelope, SessionEvent, SessionHeader, TurnEndReason,
+};
+use harutal_core::ids::{ApiProtocol, BaseUrl};
+use harutal_core::ids::{Seq, TurnId};
+use harutal_llm::test_support::{MockOpenAiServer, MockResponse};
+use harutal_store::projection::UiTimelineItem;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::*;
+use crate::composer::LocalImageCandidate;
+use crate::view_model::NoticeLevel;
+
+struct NoKeychain;
+
+impl KeychainBackend for NoKeychain {
+    fn get(&self, _name: &CredentialName) -> Result<SecretString, KeychainError> {
+        Err(KeychainError::Unavailable)
+    }
+
+    fn set(&self, _name: &CredentialName, _secret: &SecretString) -> Result<(), KeychainError> {
+        Err(KeychainError::Unavailable)
+    }
+
+    fn delete(&self, _name: &CredentialName) -> Result<(), KeychainError> {
+        Err(KeychainError::Unavailable)
+    }
+}
+
+struct NoEnv;
+
+impl EnvSource for NoEnv {
+    fn get(&self, _variable: &EnvVarName) -> Option<SecretString> {
+        None
+    }
+}
+
+struct TestEnv {
+    _temp: TempDir,
+    xdg: XdgRoots,
+    workspace: PathBuf,
+    runtime: tokio::runtime::Runtime,
+    server: MockOpenAiServer,
+    config: ConfigV1,
+    opened_logs: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = canonicalize_or(temp.path().join("workspace"));
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(
+            workspace.join("src/lib.rs"),
+            "pub fn answer() -> i32 {\n    41\n}\n",
+        )
+        .unwrap();
+        let xdg = XdgRoots::for_home(temp.path()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(MockOpenAiServer::start(true)).unwrap();
+        let provider_id = ProviderId::try_new("mock".to_owned()).unwrap();
+        let model_id = ModelId::try_new("mock-model".to_owned()).unwrap();
+        let model = ModelConfig {
+            image_input: Some(true),
+            reasoning_replay: Some(false),
+            ..ModelConfig::default()
+        };
+        let provider = ProviderConfig {
+            display_name: "Offline Mock".to_owned(),
+            base_url: BaseUrl::parse(&server.base_url()).unwrap(),
+            api: ApiProtocol::Responses,
+            response_state: ResponseState::Stateless,
+            credential: CredentialRef::parse("credential:offline").unwrap(),
+            timeout_ms: 5_000,
+            max_retries: 0,
+            prompt_cache_key: false,
+            models: BTreeMap::from([(model_id.clone(), model)]),
+        };
+        let mut config = ConfigV1::default();
+        config.agent.provider = provider_id.clone();
+        config.agent.model = model_id;
+        config.providers.insert(provider_id, provider);
+        config.validate().unwrap();
+        ConfigStore::from_roots(&xdg).save(&config).unwrap();
+        let credentials = CredentialStore::with_env(
+            xdg.credentials_file(),
+            Box::new(NoKeychain),
+            Box::new(NoEnv),
+        );
+        let name = CredentialName::parse("offline").unwrap();
+        let outcome = credentials
+            .save(&name, &SecretString::from("offline-test-secret"))
+            .unwrap();
+        assert_eq!(outcome.destination, SaveDestination::FallbackFile);
+        Self {
+            _temp: temp,
+            xdg,
+            workspace,
+            runtime,
+            server,
+            config,
+            opened_logs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn harness(&self, open_workspace: bool) -> Harness<'static, HarutalApp> {
+        let xdg = self.xdg.clone();
+        let config = self.config.clone();
+        let workspace = self.workspace.clone();
+        let runtime = self.runtime.handle().clone();
+        let opened_logs = Arc::clone(&self.opened_logs);
+        let worker_binary = resolve_worker_binary().unwrap();
+        Harness::builder()
+            .with_size(egui::Vec2::new(1280.0, 900.0))
+            .with_context_setup(install_system_fonts)
+            .allow_missing_glyphs()
+            .build_eframe(move |cc| {
+                let settings = SettingsState::open(
+                    ConfigStore::from_roots(&xdg),
+                    CredentialStore::with_env(
+                        xdg.credentials_file(),
+                        Box::new(NoKeychain),
+                        Box::new(NoEnv),
+                    ),
+                    &xdg,
+                );
+                let resolver = Arc::new(AppProviderResolver::new(
+                    config.clone(),
+                    CredentialStore::with_env(
+                        xdg.credentials_file(),
+                        Box::new(NoKeychain),
+                        Box::new(NoEnv),
+                    ),
+                    xdg.cache_dir(),
+                ));
+                let resolver_trait: Arc<dyn ProviderResolver> =
+                    Arc::<AppProviderResolver>::clone(&resolver);
+                let llm = Arc::new(HttpLlmClient::new(resolver_trait, xdg.cache_dir()));
+                let logs = Arc::clone(&opened_logs);
+                let open_logs: OpenLogsHandler = Box::new(move |path: &Path| {
+                    logs.lock().unwrap().push(path.to_path_buf());
+                });
+                HarutalApp::from_parts(AppParts {
+                    ctx: cc.egui_ctx.clone(),
+                    xdg: xdg.clone(),
+                    workspace: open_workspace.then(|| workspace.clone()),
+                    runtime: runtime.clone(),
+                    owned_runtime: None,
+                    worker_binary: worker_binary.clone(),
+                    settings,
+                    resolver,
+                    llm,
+                    open_logs,
+                    portal_theme_rx: None,
+                })
+            })
+    }
+
+    fn log_events(&self, session_id: SessionId) -> Vec<EventEnvelope> {
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        JsonlLog::for_session(&dir)
+            .read_valid_prefix()
+            .unwrap()
+            .events
+    }
+}
+
+fn sse_frame(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+fn completed_frame(response_id: &str, input_tokens: u64) -> String {
+    sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": response_id,
+                "status": "completed",
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": 20,
+                    "total_tokens": input_tokens + 20,
+                },
+            },
+        }),
+    )
+}
+
+fn tool_call_sse(
+    response_id: &str,
+    call_id: &str,
+    item_id: &str,
+    code: &str,
+    input_tokens: u64,
+) -> String {
+    let arguments = serde_json::to_string(&json!({"code": code})).unwrap();
+    let mut sse = String::new();
+    sse.push_str(&sse_frame(
+        "response.output_item.done",
+        &json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": item_id,
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "run_code",
+                "arguments": arguments,
+            },
+        }),
+    ));
+    sse.push_str(&completed_frame(response_id, input_tokens));
+    sse
+}
+
+fn final_text_sse(response_id: &str, text: &str, input_tokens: u64) -> String {
+    let mut sse = String::new();
+    sse.push_str(&sse_frame(
+        "response.output_text.delta",
+        &json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_final",
+            "output_index": 0,
+            "delta": text,
+        }),
+    ));
+    sse.push_str(&sse_frame(
+        "response.output_item.done",
+        &json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "id": "msg_final",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text}],
+            },
+        }),
+    ));
+    sse.push_str(&completed_frame(response_id, input_tokens));
+    sse
+}
+
+fn slow_stream_sse(response_id: &str, input_tokens: u64) -> String {
+    let mut sse = String::new();
+    for part in ["Partial ", "stream ", "tail"] {
+        sse.push_str(&sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_slow",
+                "output_index": 0,
+                "delta": part,
+            }),
+        ));
+    }
+    sse.push_str(&completed_frame(response_id, input_tokens));
+    sse
+}
+
+fn sample_png() -> Vec<u8> {
+    let buffer = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+    let mut cursor = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(buffer)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .unwrap();
+    cursor.into_inner()
+}
+
+fn click_button(harness: &mut Harness<'_, HarutalApp>, label: &str) {
+    harness
+        .get(By::new().role(egui::accesskit::Role::Button).label(label))
+        .click_accesskit();
+    harness.step();
+}
+
+fn click_button_contains(harness: &mut Harness<'_, HarutalApp>, label: &str) {
+    harness
+        .get(
+            By::new()
+                .role(egui::accesskit::Role::Button)
+                .label_contains(label),
+        )
+        .click_accesskit();
+    harness.step();
+}
+
+fn pump_until(
+    harness: &mut Harness<'_, HarutalApp>,
+    timeout: Duration,
+    mut condition: impl FnMut(&HarutalApp) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        harness.step();
+        if condition(harness.state()) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the application state"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn scroll_timeline_to_top(harness: &mut Harness<'_, HarutalApp>) {
+    for _ in 0..40 {
+        let pointer = egui::pos2(640.0, 450.0);
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(pointer));
+        harness.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+    }
+}
+
+fn has_label_contains(harness: &Harness<'_, HarutalApp>, needle: &str) -> bool {
+    harness.query_all_by_label_contains(needle).next().is_some()
+}
+
+fn timeline_has_text(view: &SessionViewModel, needle: &str) -> bool {
+    view.timeline().iter().any(|item| match item {
+        UiTimelineItem::AssistantMessage { content, .. } => content.iter().any(|part| match part {
+            AssistantPart::Text { text } => text.contains(needle),
+            AssistantPart::Reasoning { .. } => false,
+        }),
+        _ => false,
+    })
+}
+
+fn write_truncated_session_log(env: &TestEnv, tail: &[u8]) -> (SessionId, PathBuf, Vec<u8>) {
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    log.create(&SessionHeader::new(
+        session_id,
+        jiff::Timestamp::now(),
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+    log.append_batch(&[EventEnvelope::new(
+        Seq(0),
+        jiff::Timestamp::now(),
+        SessionEvent::TurnStart { turn_id },
+    )])
+    .unwrap();
+    let valid_prefix = fs::read(log.path()).unwrap();
+    let mut damaged = valid_prefix.clone();
+    damaged.extend_from_slice(tail);
+    fs::write(log.path(), &damaged).unwrap();
+    (session_id, log.path().to_path_buf(), valid_prefix)
+}
+
+#[test]
+fn headless_full_loop_open_attach_stream_approve_compact_stop_and_replay() {
+    let env = TestEnv::new();
+    let workspace = env.workspace.clone();
+    let source_path = workspace.join("src/lib.rs");
+    let program = concat!(
+        "edit = await tools.fs.edit(path=\"src/lib.rs\", old_string=\"41\", new_string=\"42\")\n",
+        "proc = await tools.shell.exec(command=\"cat src/lib.rs\")\n",
+        "return {\"replacements\": edit[\"replacements\"], \"stdout\": proc[\"stdout\"]}"
+    );
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_step_1",
+            "call_run_1",
+            "fc_1",
+            program,
+            120,
+        )),
+    );
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_step_2", "Done.", 200)),
+    );
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_summary", "SUMMARY_MARKER", 300)),
+    );
+    let mut slow = MockResponse::sse(&slow_stream_sse("resp_slow", 400));
+    slow.chunk_delay = Duration::from_millis(300);
+    env.server.push("/v1/responses", slow);
+
+    let mut harness = env.harness(false);
+    harness.step();
+    harness.state_mut().open_workspace(workspace.clone());
+    harness.step();
+    let session_id = harness.state().view.active_session_id.unwrap();
+    assert_eq!(harness.state().view.sessions.len(), 1);
+    assert_eq!(
+        harness.state().view.active_session().unwrap().status,
+        SessionUiStatus::Idle
+    );
+    assert!(
+        env.server.captured_requests().is_empty(),
+        "startup must not perform network calls"
+    );
+
+    let composer_env = harness.state().composer_environment(session_id);
+    let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+    composer
+        .attach_candidates(
+            vec![LocalImageCandidate::from_encoded(
+                Some("shot.png".to_owned()),
+                sample_png(),
+            )],
+            &composer_env,
+        )
+        .unwrap();
+    composer.set_draft("Edit the file and inspect it");
+    harness.step();
+    assert_eq!(
+        harness.state().composers[&session_id].attachments().len(),
+        1
+    );
+    click_button(&mut harness, "Send");
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.active_approval_data().is_some()
+    });
+    harness.step();
+    let approval = harness.state().active_approval_data().unwrap();
+    assert_eq!(approval.prompt.tool.as_ref(), "shell.exec");
+    assert!(harness.query_by_label("Approval required").is_some());
+    assert!(has_label_contains(&harness, "cat src/lib.rs"));
+    assert!(harness.query_by_label("Allow once").is_some());
+    click_button(&mut harness, "Allow once");
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        let Some(view) = app.view.active_session() else {
+            return false;
+        };
+        view.status == SessionUiStatus::Idle && timeline_has_text(view, "Done.")
+    });
+    assert_eq!(
+        fs::read_to_string(&source_path).unwrap(),
+        "pub fn answer() -> i32 {\n    42\n}\n"
+    );
+    assert!(
+        harness.state().observed_stream_deltas > 0,
+        "stream deltas must reach the app"
+    );
+    assert!(harness.state().observed_stream_text.contains("Done."));
+
+    let events = env.log_events(session_id);
+    let image_ref = events
+        .iter()
+        .find_map(|envelope| match &envelope.event {
+            SessionEvent::UserMessage { content, .. } => {
+                content.iter().find_map(|part| match part {
+                    UserContentPart::Image(image) => Some(image.clone()),
+                    UserContentPart::Text { .. } => None,
+                })
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(image_ref.name.as_deref(), Some("shot.png"));
+    let blob_path =
+        SessionDir::for_session(&env.xdg.sessions_dir(), &session_id).blob_path(&image_ref.sha256);
+    assert!(blob_path.is_file());
+    scroll_timeline_to_top(&mut harness);
+    assert!(
+        has_label_contains(&harness, "shot.png"),
+        "timeline shows the image caption"
+    );
+
+    // Clicking the borderless composer context meter toggles the Inspector Context tab directly.
+    click_button_contains(&mut harness, "Context ");
+    harness.step();
+    assert_eq!(
+        harness.state().inspector_pref,
+        Some(true),
+        "clicking composer context meter should open Inspector on Context tab"
+    );
+    assert_eq!(harness.state().inspector.tab, InspectorTab::Context);
+    harness.step();
+    click_button(&mut harness, "Run full compaction");
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.full_compaction.get(&session_id).is_some_and(|track| {
+            matches!(
+                track.state,
+                FullCompactionState::Finished(FullCompactionOutcome::Completed)
+            )
+        })
+    });
+    let events = env.log_events(session_id);
+    assert!(events.iter().any(|envelope| matches!(
+        &envelope.event,
+        SessionEvent::CompactionEnd {
+            status: CompactionStatus::Ok,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|envelope| matches!(
+        &envelope.event,
+        SessionEvent::CompactionSummary { text, .. } if text == "SUMMARY_MARKER"
+    )));
+    let view = harness.state().view.active_session().unwrap();
+    assert!(view.timeline().iter().any(|item| matches!(
+        item,
+        UiTimelineItem::Compaction(card)
+            if card.summaries.iter().any(|summary| summary.text == "SUMMARY_MARKER")
+    )));
+
+    let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+    composer.set_draft("Stream slowly");
+    harness.step();
+    click_button(&mut harness, "Send");
+    pump_until(&mut harness, Duration::from_secs(10), |_| {
+        env.server.captured_requests().len() >= 4
+    });
+    std::thread::sleep(Duration::from_millis(350));
+    harness.step();
+    assert!(
+        harness.query_by_label("Stop").is_some(),
+        "composer shows Stop while a turn is active"
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.view
+            .active_session()
+            .is_some_and(|view| view.status == SessionUiStatus::Idle)
+    });
+    let events = env.log_events(session_id);
+    assert!(events.iter().any(|envelope| matches!(
+        &envelope.event,
+        SessionEvent::TurnEnd {
+            reason: TurnEndReason::Cancelled,
+            ..
+        }
+    )));
+    assert!(!events.iter().any(|envelope| matches!(
+        &envelope.event,
+        SessionEvent::AssistantMessage { content, .. }
+            if serde_json::to_string(content)
+                .is_ok_and(|text| text.contains("Partial"))
+    )));
+
+    let requests_before_reopen = env.server.captured_requests().len();
+    harness.state_mut().shutdown();
+    drop(harness);
+    let mut reopened = env.harness(true);
+    reopened.step();
+    reopened.step();
+    assert_eq!(
+        env.server.captured_requests().len(),
+        requests_before_reopen,
+        "reopen must not perform network calls"
+    );
+    let app = reopened.state();
+    assert_eq!(app.view.active_session_id, Some(session_id));
+    assert!(app.view.session_load_error.is_none());
+    let view = app.view.active_session().unwrap();
+    assert!(timeline_has_text(view, "Done."));
+    assert!(view.timeline().iter().any(|item| matches!(
+        item,
+        UiTimelineItem::Compaction(card)
+            if card.summaries.iter().any(|summary| summary.text == "SUMMARY_MARKER")
+    )));
+    assert_eq!(view.raw_events().len(), events.len());
+    assert_eq!(view.status, SessionUiStatus::Idle);
+    scroll_timeline_to_top(&mut reopened);
+    assert!(has_label_contains(&reopened, "shot.png"));
+    reopened.state_mut().shutdown();
+}
+
+#[test]
+fn idle_settings_change_applies_to_next_turn_first_request() {
+    let env = TestEnv::new();
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_idle_one", "first reply", 100)),
+    );
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_idle_two", "second reply", 120)),
+    );
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let session_id = harness.state().view.active_session_id.unwrap();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().dispatch_send(
+        SendRequest {
+            text: "first message".to_owned(),
+            images: Vec::new(),
+        },
+        &ctx,
+    );
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.view
+            .session(session_id)
+            .is_some_and(|view| !view.is_active())
+            && env.server.captured_requests().len() == 1
+    });
+    let outcome = harness
+        .state_mut()
+        .settings
+        .set_text_field(&["agent", "system_prompt"], "APP_IDLE_SETTINGS_MARKER");
+    assert_eq!(outcome, CommitOutcome::Applied);
+    harness.step();
+    harness.step();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().dispatch_send(
+        SendRequest {
+            text: "second message".to_owned(),
+            images: Vec::new(),
+        },
+        &ctx,
+    );
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.view
+            .session(session_id)
+            .is_some_and(|view| !view.is_active())
+            && env.server.captured_requests().len() == 2
+    });
+    let requests = env.server.captured_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        !String::from_utf8_lossy(&requests[0].body).contains("APP_IDLE_SETTINGS_MARKER"),
+        "first request must use the original system prompt"
+    );
+    assert!(
+        String::from_utf8_lossy(&requests[1].body).contains("APP_IDLE_SETTINGS_MARKER"),
+        "second request must use the idle settings change"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn keyboard_shortcuts_settings_open_logs_and_model_refresh_stop() {
+    let env = TestEnv::new();
+    env.server.push(
+        "/v1/models",
+        MockResponse::json(
+            200,
+            json!({"data": [{"id": "mock-model"}, {"id": "extra-model"}]}),
+        ),
+    );
+    let mut delayed = MockResponse::json(200, json!({"data": []}));
+    delayed.chunk_delay = Duration::from_millis(600);
+    env.server.push("/v1/models", delayed);
+
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    assert!(env.server.captured_requests().is_empty());
+    assert_eq!(harness.state().view.sessions.len(), 1);
+    let first_session = harness.state().view.active_session_id.unwrap();
+
+    assert!(
+        harness.query_by_label("Harutal").is_some(),
+        "docked sidebar shows Harutal brand at desktop width"
+    );
+    harness.set_pixels_per_point(2.0);
+    harness.step();
+    assert_eq!(harness.output().pixels_per_point, 2.0);
+    // At 2x scale on a 1280px framebuffer (640 logical px < 880 px), sidebar collapses behind ☰.
+    click_button(&mut harness, "☰");
+    harness.step();
+    assert!(
+        harness.query_by_label("Harutal").is_some(),
+        "overlay sidebar drawer shows Harutal brand at narrow HiDPI width"
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    for _ in 0..4 {
+        harness.step();
+    }
+    let repaint_delay = harness
+        .output()
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::ZERO, |output| output.repaint_delay);
+    assert!(
+        repaint_delay >= Duration::from_millis(100),
+        "idle frames must not request continuous repaint, got {repaint_delay:?}"
+    );
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::N);
+    harness.step();
+    assert_eq!(harness.state().view.sessions.len(), 2);
+    let second_session = harness.state().view.active_session_id.unwrap();
+    assert_ne!(first_session, second_session);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::K);
+    harness.step();
+    harness.step();
+    harness.event(egui::Event::Text("hello".to_owned()));
+    harness.step();
+    assert_eq!(harness.state().composers[&second_session].draft(), "hello");
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Comma);
+    harness.step();
+    assert!(harness.state().settings_open);
+    assert!(has_label_contains(&harness, "Settings"));
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Comma);
+    harness.step();
+    assert!(!harness.state().settings_open);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Comma);
+    harness.step();
+    click_button(&mut harness, "Data & About");
+    harness.step();
+    click_button(&mut harness, "Open logs");
+    harness.step();
+    assert!(
+        env.opened_logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| *path == env.xdg.logs_dir())
+    );
+
+    click_button(&mut harness, "Provider & model");
+    harness.step();
+    click_button(&mut harness, "Refresh models");
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        matches!(
+            app.settings.model_refresh_status(),
+            ModelRefreshStatus::Succeeded { count: 2, .. }
+        )
+    });
+    assert!(
+        env.server
+            .captured_requests()
+            .iter()
+            .any(|request| { request.path == "/v1/models" })
+    );
+    harness.step();
+    harness.step();
+    assert!(
+        harness.state().settings.model_picker_open(),
+        "Refresh models opens the searchable model picker"
+    );
+    assert!(harness.query_by_label("Add models").is_some());
+    assert!(harness.query_by_label("Search").is_some());
+    // mock-model is already configured; extra-model is selectable.
+    assert!(harness.query_by_label("Added").is_some());
+    harness.get_by_label("extra-model").click_accesskit();
+    harness.step();
+    harness.step();
+    click_button(&mut harness, "Add selected (1)");
+    harness.step();
+    assert!(!harness.state().settings.model_picker_open());
+    let saved = ConfigStore::from_roots(&env.xdg).load().unwrap();
+    let provider = &saved.config().providers[&ProviderId::try_new("mock".to_owned()).unwrap()];
+    assert!(
+        provider
+            .models
+            .contains_key(&ModelId::try_new("extra-model".to_owned()).unwrap()),
+        "picked model is added to config.toml"
+    );
+
+    click_button(&mut harness, "Refresh models");
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        matches!(
+            app.settings.model_refresh_status(),
+            ModelRefreshStatus::Running { .. }
+        )
+    });
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    assert!(matches!(
+        harness.state().settings.model_refresh_status(),
+        ModelRefreshStatus::Cancelled { .. }
+    ));
+    assert!(
+        !harness.state().settings.model_picker_open(),
+        "Escape closes the picker and cancels the running refresh"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn reload_applies_only_appended_events_and_falls_back_on_a_rewritten_log() {
+    let env = TestEnv::new();
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    log.create(&SessionHeader::new(
+        session_id,
+        jiff::Timestamp::now(),
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+    let message = |seq: u64, text: &str| {
+        EventEnvelope::new(
+            Seq(seq),
+            jiff::Timestamp::now(),
+            SessionEvent::UserMessage {
+                turn_id,
+                content: vec![UserContentPart::Text {
+                    text: text.to_owned(),
+                }],
+            },
+        )
+    };
+    log.append_batch(&[message(0, "FIRST_MARKER")]).unwrap();
+
+    let has_user_text = |view: &SessionViewModel, needle: &str| {
+        view.timeline().iter().any(|item| match item {
+            UiTimelineItem::UserMessage { content, .. } => content.iter().any(|part| match part {
+                UserContentPart::Text { text } => text.contains(needle),
+                UserContentPart::Image(_) => false,
+            }),
+            _ => false,
+        })
+    };
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let view = harness.state().view.active_session().unwrap();
+    assert!(has_user_text(view, "FIRST_MARKER"));
+    let cursor = harness
+        .state()
+        .session_cursors
+        .get(&session_id)
+        .copied()
+        .expect("opening a session records a log cursor");
+    assert_eq!(
+        cursor.valid_bytes(),
+        fs::metadata(log.path()).unwrap().len()
+    );
+    assert_eq!(cursor.next_seq(), Seq(1));
+
+    log.append_batch(&[message(1, "SECOND_MARKER")]).unwrap();
+    harness.state_mut().reload_session(session_id);
+    let view = harness.state().view.active_session().unwrap();
+    assert!(has_user_text(view, "SECOND_MARKER"));
+    assert!(has_user_text(view, "FIRST_MARKER"));
+    let advanced = harness
+        .state()
+        .session_cursors
+        .get(&session_id)
+        .copied()
+        .unwrap();
+    assert_eq!(advanced.next_seq(), Seq(2));
+    assert_eq!(
+        advanced.valid_bytes(),
+        fs::metadata(log.path()).unwrap().len()
+    );
+
+    // A log that no longer matches the cursor falls back to a full read instead of failing.
+    let valid = fs::read(log.path()).unwrap();
+    let mut damaged = valid.clone();
+    damaged.extend_from_slice(b"{\"partial\":12");
+    fs::write(log.path(), &damaged).unwrap();
+    harness.state_mut().reload_session(session_id);
+    assert!(harness.state().view.session_load_error.is_some());
+    assert!(
+        !harness.state().session_cursors.contains_key(&session_id),
+        "an unreadable tail drops the cursor"
+    );
+    fs::write(log.path(), &valid).unwrap();
+    harness.state_mut().reload_session(session_id);
+    assert!(harness.state().view.session_load_error.is_none());
+    let view = harness.state().view.active_session().unwrap();
+    assert!(has_user_text(view, "SECOND_MARKER"));
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn damaged_session_shows_load_error_and_opens_logs() {
+    let env = TestEnv::new();
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    log.create(&SessionHeader::new(
+        session_id,
+        jiff::Timestamp::now(),
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+    let original = fs::read(log.path()).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(log.path())
+        .unwrap();
+    file.write_all(b"{not-json\n").unwrap();
+    drop(file);
+    let damaged = fs::read(log.path()).unwrap();
+
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().view.active_session_id, Some(session_id));
+    assert!(harness.state().view.session_load_error.is_some());
+    assert!(
+        harness
+            .query_by_label("Session could not be loaded")
+            .is_some()
+    );
+    click_button(&mut harness, "Open logs");
+    harness.step();
+    assert!(
+        env.opened_logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| *path == env.xdg.logs_dir())
+    );
+    assert_eq!(fs::read(log.path()).unwrap(), damaged);
+    assert_ne!(original, damaged);
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn repairable_truncated_log_repair_preserves_tail_and_reloads_session() {
+    let env = TestEnv::new();
+    let tail: &[u8] = b"{\"partial\":12";
+    let (session_id, path, valid_prefix) = write_truncated_session_log(&env, tail);
+    let artifact = path.with_file_name("events.jsonl.truncated");
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().view.active_session_id, Some(session_id));
+    let load_error = harness.state().view.session_load_error.as_ref().unwrap();
+    assert!(load_error.repairable);
+    assert!(harness.query_by_label("Repair truncated log").is_some());
+    click_button(&mut harness, "Repair truncated log");
+    harness.step();
+    assert_eq!(fs::read(&path).unwrap(), valid_prefix);
+    assert_eq!(fs::read(&artifact).unwrap(), tail);
+    assert!(harness.state().view.session_load_error.is_none());
+    assert!(harness.state().view.session(session_id).is_some());
+    assert!(
+        harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .any(|item| item.session_id == session_id)
+    );
+    let success = harness
+        .state()
+        .view
+        .notices
+        .iter()
+        .find(|notice| notice.level == NoticeLevel::Success)
+        .unwrap();
+    assert!(
+        success.message.contains("events.jsonl.truncated"),
+        "{}",
+        success.message
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn repair_failure_keeps_log_and_existing_artifact_untouched() {
+    let env = TestEnv::new();
+    let tail: &[u8] = b"{torn trailing line\n";
+    let (session_id, path, _valid_prefix) = write_truncated_session_log(&env, tail);
+    let artifact = path.with_file_name("events.jsonl.truncated");
+    let existing: &[u8] = b"older preserved bytes";
+    fs::write(&artifact, existing).unwrap();
+    let damaged = fs::read(&path).unwrap();
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().view.active_session_id, Some(session_id));
+    assert!(
+        harness
+            .state()
+            .view
+            .session_load_error
+            .as_ref()
+            .is_some_and(|error| error.repairable)
+    );
+    click_button(&mut harness, "Repair truncated log");
+    harness.step();
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+    assert_eq!(fs::read(&artifact).unwrap(), existing);
+    assert!(
+        harness
+            .state()
+            .view
+            .session_load_error
+            .as_ref()
+            .is_some_and(|error| error.repairable)
+    );
+    assert!(harness.state().view.session(session_id).is_none());
+    assert!(harness.state().view.notices.iter().any(|notice| {
+        notice.level == NoticeLevel::Error && notice.message.contains("Could not repair")
+    }));
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn repair_refuses_while_another_writer_holds_the_session_lock() {
+    let env = TestEnv::new();
+    let tail: &[u8] = b"{torn trailing line\n";
+    let (session_id, path, _valid_prefix) = write_truncated_session_log(&env, tail);
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    let _held = SessionLock::acquire_writer(&dir).unwrap();
+    let damaged = fs::read(&path).unwrap();
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().view.active_session_id, Some(session_id));
+    assert!(
+        harness
+            .state()
+            .view
+            .session_load_error
+            .as_ref()
+            .is_some_and(|error| error.repairable)
+    );
+    click_button(&mut harness, "Repair truncated log");
+    harness.step();
+    assert_eq!(fs::read(&path).unwrap(), damaged);
+    assert!(
+        harness
+            .state()
+            .view
+            .session_load_error
+            .as_ref()
+            .is_some_and(|error| error.repairable)
+    );
+    assert!(harness.state().view.notices.iter().any(|notice| {
+        notice.level == NoticeLevel::Error && notice.message.contains("Could not lock the session")
+    }));
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn mid_log_corruption_is_not_repairable_and_offers_no_repair_button() {
+    let env = TestEnv::new();
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    log.create(&SessionHeader::new(
+        session_id,
+        jiff::Timestamp::now(),
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+    log.append_batch(&[
+        EventEnvelope::new(
+            Seq(0),
+            jiff::Timestamp::now(),
+            SessionEvent::TurnStart { turn_id },
+        ),
+        EventEnvelope::new(
+            Seq(1),
+            jiff::Timestamp::now(),
+            SessionEvent::TurnEnd {
+                turn_id,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+    ])
+    .unwrap();
+    let valid = String::from_utf8(fs::read(log.path()).unwrap()).unwrap();
+    let lines: Vec<&str> = valid.lines().collect();
+    assert_eq!(lines.len(), 3);
+    let corrupted = format!("{}\n{}\n{{not json}}\n{}\n", lines[0], lines[1], lines[2]);
+    fs::write(log.path(), corrupted.as_bytes()).unwrap();
+    let damaged = fs::read(log.path()).unwrap();
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().view.active_session_id, Some(session_id));
+    let load_error = harness.state().view.session_load_error.as_ref().unwrap();
+    assert!(!load_error.repairable);
+    assert!(harness.query_by_label("Repair truncated log").is_none());
+    assert!(harness.query_by_label("Open logs").is_some());
+    assert_eq!(fs::read(log.path()).unwrap(), damaged);
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn approval_card_keyboard_enter_allows_and_escape_denies() {
+    let env = TestEnv::new();
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_a1",
+            "call_a1",
+            "fc_a1",
+            "proc = await tools.shell.exec(command=\"echo allowed\")\nreturn proc[\"stdout\"]",
+            100,
+        )),
+    );
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_a2", "Allowed done.", 110)),
+    );
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_b1",
+            "call_b1",
+            "fc_b1",
+            "proc = await tools.shell.exec(command=\"echo denied\")\nreturn proc[\"stdout\"]",
+            120,
+        )),
+    );
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_b2", "Denied done.", 130)),
+    );
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let session_id = harness.state().view.active_session_id.unwrap();
+
+    let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+    composer.set_draft("Run the allowed shell command");
+    harness.step();
+    click_button(&mut harness, "Send");
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.active_approval_data().is_some()
+    });
+    harness.step();
+    assert!(harness.state().approval_state.has_focus(&harness.ctx));
+    harness.key_press(egui::Key::Enter);
+    harness.step();
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        let Some(view) = app.view.active_session() else {
+            return false;
+        };
+        view.status == SessionUiStatus::Idle && timeline_has_text(view, "Allowed done.")
+    });
+    let events = env.log_events(session_id);
+    assert!(events.iter().any(|envelope| matches!(
+        &envelope.event,
+        SessionEvent::ApprovalDecided {
+            decision: ApprovalDecision::Once,
+            ..
+        }
+    )));
+
+    let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+    composer.set_draft("Run the denied shell command");
+    harness.step();
+    click_button(&mut harness, "Send");
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.active_approval_data().is_some()
+    });
+    harness.step();
+    assert!(harness.state().approval_state.has_focus(&harness.ctx));
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        let Some(view) = app.view.active_session() else {
+            return false;
+        };
+        view.status == SessionUiStatus::Idle && timeline_has_text(view, "Denied done.")
+    });
+    let events = env.log_events(session_id);
+    assert!(events.iter().any(|envelope| matches!(
+        &envelope.event,
+        SessionEvent::ApprovalDecided {
+            decision: ApprovalDecision::Deny,
+            ..
+        }
+    )));
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn idle_full_compaction_reports_typed_noop_once() {
+    let env = TestEnv::new();
+    let workspace = env.workspace.clone();
+    let mut harness = env.harness(false);
+    harness.step();
+    harness.state_mut().open_workspace(workspace);
+    harness.step();
+    let session_id = harness.state().view.active_session_id.unwrap();
+    let context = harness.state().ctx.clone();
+    harness.state_mut().request_full_compaction(&context);
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.full_compaction.get(&session_id).is_some_and(|track| {
+            matches!(
+                track.state,
+                FullCompactionState::Finished(FullCompactionOutcome::Noop { .. })
+            )
+        })
+    });
+    let notices = &harness.state().view.active_session().unwrap().notices;
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|notice| notice.message.contains("compaction has no effect"))
+            .count(),
+        1,
+        "no-op is reported once without a duplicate generic error"
+    );
+}
+
+#[test]
+fn sessions_run_concurrently_and_stop_only_settles_the_active_session() {
+    let env = TestEnv::new();
+    let mut slow_first = MockResponse::sse(&slow_stream_sse("resp_first", 400));
+    slow_first.chunk_delay = Duration::from_millis(700);
+    env.server.push("/v1/responses", slow_first);
+    let mut slow_second = MockResponse::sse(&slow_stream_sse("resp_second", 400));
+    slow_second.chunk_delay = Duration::from_millis(700);
+    env.server.push("/v1/responses", slow_second);
+    let mut harness = env.harness(true);
+    harness.step();
+    let first = harness.state().view.active_session_id.unwrap();
+    let composer = harness.state_mut().composers.get_mut(&first).unwrap();
+    composer.set_draft("start background work");
+    harness.step();
+    click_button(&mut harness, "Send");
+    pump_until(&mut harness, Duration::from_secs(5), |app| {
+        app.view.session(first).is_some_and(|view| view.is_active())
+    });
+
+    harness.state_mut().new_session();
+    harness.step();
+    harness.step();
+    let second = harness.state().view.active_session_id.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        harness.state().composer_environment(second).work,
+        WorkState::Idle,
+        "an idle session keeps its Send composer while another session runs"
+    );
+    assert!(
+        harness.query_by_label("Stop").is_none(),
+        "the idle session shows Send, not Stop, while another session runs"
+    );
+    assert!(
+        harness.query_by_label("Send").is_some(),
+        "the idle session offers Send while another session runs"
+    );
+
+    // The second session runs concurrently with the first one.
+    let composer = harness.state_mut().composers.get_mut(&second).unwrap();
+    composer.set_draft("second session work");
+    harness.step();
+    click_button(&mut harness, "Send");
+    pump_until(&mut harness, Duration::from_secs(5), |app| {
+        app.view
+            .session(second)
+            .is_some_and(|view| view.is_active())
+    });
+    assert!(
+        harness
+            .state()
+            .view
+            .session(first)
+            .is_some_and(|view| view.is_active()),
+        "both sessions run at the same time"
+    );
+
+    // Stop in the second session settles only that session.
+    let context = harness.state().ctx.clone();
+    harness.state_mut().request_stop(&context);
+    pump_until(&mut harness, Duration::from_secs(5), |app| {
+        app.view
+            .session(second)
+            .is_some_and(|view| view.status == SessionUiStatus::Idle)
+    });
+    assert!(
+        harness
+            .state()
+            .view
+            .session(first)
+            .is_some_and(|view| view.is_active()),
+        "stopping the second session leaves the first session running"
+    );
+
+    // Switching back and stopping the first session settles it too.
+    harness.state_mut().select_session(first);
+    harness.step();
+    harness.state_mut().request_stop(&context);
+    pump_until(&mut harness, Duration::from_secs(5), |app| {
+        app.view
+            .session(first)
+            .is_some_and(|view| view.status == SessionUiStatus::Idle)
+    });
+}
+
+#[test]
+fn blueprint_layout_geometry_keeps_composer_inside_central_pane_and_docks_inspector() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+
+    let brand_rect = harness.get_by_label("Harutal").rect();
+    let settings_rect = harness.get_by_label("Settings").rect();
+    let attach_rect = harness.get_by_label("Attach images").rect();
+    let send_rect = harness.get_by_label("Send").rect();
+    let inspector_log_rect = harness.get_by_label("Log").rect();
+
+    assert!(
+        brand_rect.top() < 42.0 && settings_rect.bottom() > 820.0,
+        "sidebar spans full window height: brand={brand_rect:?}, settings={settings_rect:?}"
+    );
+    assert!(
+        attach_rect.left() > settings_rect.right(),
+        "composer must stay inside CentralPanel to the right of sidebar: attach={attach_rect:?}, sidebar_settings={settings_rect:?}"
+    );
+    assert!(
+        send_rect.right() < inspector_log_rect.left(),
+        "composer must stay to the left of docked Inspector: send={send_rect:?}, inspector_log={inspector_log_rect:?}"
+    );
+
+    // Inspector Context tab owns AGENTS.md instructions readout (not the top bar).
+    click_button(&mut harness, "Context");
+    harness.step();
+    assert!(
+        harness.query_by_label("Instructions").is_some(),
+        "Inspector Context tab shows Instructions row"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn blueprint_responsive_breakpoints_work_down_to_480px_portrait_floor() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+
+    // 1280x800: sidebar docked, Inspector auto-collapsed (< 1320px).
+    harness.set_size(egui::Vec2::new(1280.0, 800.0));
+    harness.step();
+    harness.step();
+    assert!(
+        harness.query_by_label("Harutal").is_some(),
+        "sidebar stays docked at 1280px"
+    );
+    assert!(
+        harness.query_by_label("Log").is_none(),
+        "Inspector auto-collapses below 1320px"
+    );
+    click_button(&mut harness, "Inspector");
+    harness.step();
+    assert!(
+        harness.query_by_label("Log").is_some(),
+        "clicking Inspector opens overlay drawer at 1280px"
+    );
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    assert!(
+        harness.query_by_label("Log").is_none(),
+        "Escape closes overlay Inspector drawer"
+    );
+
+    // 768x900 and 480x800 (portrait side-monitor minimum floor): sidebar collapses behind ☰.
+    for width in [768.0_f32, 480.0_f32] {
+        harness.set_size(egui::Vec2::new(width, 800.0));
+        harness.step();
+        harness.step();
+        assert!(
+            harness.query_by_label("Harutal").is_none(),
+            "sidebar collapses behind drawer toggle at {width}px"
+        );
+        assert!(
+            harness.query_by_label("Send").is_some(),
+            "composer remains usable at {width}px"
+        );
+        click_button(&mut harness, "☰");
+        harness.step();
+        assert!(
+            harness.query_by_label("Harutal").is_some(),
+            "drawer toggle reveals sidebar at {width}px"
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.step();
+    }
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn blueprint_inspector_hides_on_no_workspace_and_settings_views() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(false);
+    harness.set_size(egui::Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+
+    assert!(
+        harness.query_by_label("Open a workspace").is_some(),
+        "no-workspace view renders clean centered heading"
+    );
+    assert!(
+        harness.query_by_label("Log").is_none(),
+        "Inspector must be hidden on no-workspace view"
+    );
+
+    // Open Settings: Inspector stays hidden and Desktop appearance section is visible.
+    harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::Comma);
+    harness.step();
+    assert!(
+        harness.query_by_label("Log").is_none(),
+        "Inspector must be hidden on Settings view"
+    );
+    click_button(&mut harness, "Data & About");
+    harness.step();
+    assert!(
+        harness
+            .query_by_label("Desktop appearance (OS / Qt)")
+            .is_some(),
+        "Data & About exposes native OS/Qt theme section"
+    );
+    assert!(
+        harness.query_by_label("Reload OS theme").is_some(),
+        "Data & About exposes Reload OS theme action"
+    );
+    harness.state_mut().shutdown();
+}
+
+fn write_turn_session(env: &TestEnv, seconds: i64) -> SessionId {
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    let ts = jiff::Timestamp::from_second(1_800_000_000 + seconds).unwrap();
+    log.create(&SessionHeader::new(
+        session_id,
+        ts,
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(
+        uuid::NoContext,
+        (seconds + 1).max(1) as u64,
+        0,
+    ));
+    log.append_batch(&[EventEnvelope::new(
+        Seq(0),
+        ts,
+        SessionEvent::TurnStart { turn_id },
+    )])
+    .unwrap();
+    session_id
+}
+
+#[test]
+fn deleting_sessions_removes_directories_and_moves_selection() {
+    let env = TestEnv::new();
+    let older = write_turn_session(&env, 10);
+    let newer = write_turn_session(&env, 20);
+    let mut harness = env.harness(true);
+    harness.run();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(newer);
+    harness.step();
+    assert_eq!(harness.state().view.sessions.len(), 2);
+
+    let newer_dir = SessionDir::for_session(&env.xdg.sessions_dir(), &newer);
+    assert!(newer_dir.root().is_dir());
+    harness
+        .state_mut()
+        .handle_sidebar_action(&SidebarAction::DeleteSession(newer));
+    assert!(!newer_dir.root().exists());
+    assert!(
+        harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .all(|item| item.session_id != newer)
+    );
+    assert_eq!(harness.state().view.active_session_id, Some(older));
+
+    let older_dir = SessionDir::for_session(&env.xdg.sessions_dir(), &older);
+    harness
+        .state_mut()
+        .handle_sidebar_action(&SidebarAction::DeleteSession(older));
+    assert!(!older_dir.root().exists());
+    assert!(
+        harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .all(|item| item.session_id != older)
+    );
+    assert_eq!(
+        harness.state().view.sessions.len(),
+        1,
+        "deleting the last session leaves a fresh empty session"
+    );
+    assert!(harness.state().view.active_session_id.is_some());
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn deleting_a_locked_session_keeps_it_and_reports_an_error() {
+    let env = TestEnv::new();
+    let id = write_turn_session(&env, 5);
+    let mut harness = env.harness(true);
+    harness.run();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(id);
+    harness.step();
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &id);
+    let _held = SessionLock::acquire_writer(&dir).unwrap();
+    harness
+        .state_mut()
+        .handle_sidebar_action(&SidebarAction::DeleteSession(id));
+    assert!(dir.root().is_dir());
+    assert!(
+        harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .any(|item| item.session_id == id)
+    );
+    let session = harness
+        .state()
+        .view
+        .session(id)
+        .expect("session stays loaded");
+    assert!(
+        session
+            .notices
+            .iter()
+            .any(|notice| notice.message.contains("Could not delete the session")),
+        "{:?}",
+        session.notices
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn renaming_a_session_appends_event_updates_title_and_survives_refresh() {
+    let env = TestEnv::new();
+    let id = write_turn_session(&env, 7);
+    let mut harness = env.harness(true);
+    harness.run();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(id);
+    harness.step();
+    harness
+        .state_mut()
+        .handle_sidebar_action(&SidebarAction::RenameSession(
+            id,
+            "Release checklist".to_owned(),
+        ));
+    let item = harness
+        .state()
+        .view
+        .sessions
+        .iter()
+        .find(|item| item.session_id == id)
+        .expect("renamed session stays listed");
+    assert_eq!(item.title.as_deref(), Some("Release checklist"));
+    assert!(
+        env.log_events(id).iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::SessionRenamed { title } if title == "Release checklist"
+        )),
+        "rename is appended to the session log"
+    );
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &id);
+    let summary = read_session_summary(&JsonlLog::for_session(&dir)).unwrap();
+    assert_eq!(summary.title.as_deref(), Some("Release checklist"));
+
+    harness
+        .state_mut()
+        .handle_sidebar_action(&SidebarAction::RenameSession(id, String::new()));
+    let item = harness
+        .state()
+        .view
+        .sessions
+        .iter()
+        .find(|item| item.session_id == id)
+        .expect("session stays listed after clearing title");
+    assert_eq!(item.title, None);
+    let summary = read_session_summary(&JsonlLog::for_session(&dir)).unwrap();
+    assert_eq!(summary.title, None);
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn renaming_an_in_memory_session_persists_header_and_rename_event() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+    harness.run();
+    let id = harness
+        .state()
+        .view
+        .active_session_id
+        .expect("fresh workspace opens an in-memory session");
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &id);
+    assert!(!dir.root().exists());
+    harness
+        .state_mut()
+        .handle_sidebar_action(&SidebarAction::RenameSession(id, "Fresh name".to_owned()));
+    assert!(dir.events_path().is_file());
+    assert!(env.log_events(id).iter().any(|envelope| matches!(
+        &envelope.event,
+        SessionEvent::SessionRenamed { title } if title == "Fresh name"
+    )));
+    let summary = read_session_summary(&JsonlLog::for_session(&dir)).unwrap();
+    assert_eq!(summary.title.as_deref(), Some("Fresh name"));
+    let item = harness
+        .state()
+        .view
+        .sessions
+        .iter()
+        .find(|item| item.session_id == id)
+        .expect("renamed in-memory session becomes a listed session");
+    assert_eq!(item.title.as_deref(), Some("Fresh name"));
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn renaming_an_open_bridge_session_appends_through_the_actor() {
+    let env = TestEnv::new();
+    let id = write_turn_session(&env, 8);
+    let mut harness = env.harness(true);
+    harness.run();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(id);
+    harness.state_mut().ensure_bridge(id).unwrap();
+    harness
+        .state_mut()
+        .handle_sidebar_action(&SidebarAction::RenameSession(id, "Actor title".to_owned()));
+    pump_until(&mut harness, Duration::from_secs(5), |app| {
+        app.view
+            .sessions
+            .iter()
+            .find(|item| item.session_id == id)
+            .and_then(|item| item.title.as_deref())
+            == Some("Actor title")
+    });
+    assert!(env.log_events(id).iter().any(|envelope| matches!(
+        &envelope.event,
+        SessionEvent::SessionRenamed { title } if title == "Actor title"
+    )));
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &id);
+    assert_eq!(dir.read_title().unwrap().as_deref(), Some("Actor title"));
+    harness.state_mut().shutdown();
+}
+
+mod visual_parity {
+    include!("../visual_parity_tests.rs");
+}

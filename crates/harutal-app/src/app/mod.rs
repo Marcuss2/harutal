@@ -1,0 +1,1711 @@
+//! Native eframe application shell and panel coordination.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use egui::{Color32, Key, Margin, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke};
+use egui_phosphor::regular as icon;
+use harutal_agent::protocol::{SessionCommand, SessionStatus, UiEvent};
+use harutal_agent::tools::pipeline::{EventSink, ProgramClockPause};
+use harutal_agent::{
+    MontyRuntime, MontyRuntimeConfig, SessionActor, SessionActorConfig, SessionEventSink,
+    SessionResetSink,
+};
+use harutal_config::credentials::CredentialStore;
+use harutal_config::schema::{ConfigError, ConfigV1};
+use harutal_config::store::ConfigStore;
+use harutal_config::xdg::XdgRoots;
+use harutal_core::SecretString;
+use harutal_core::content::ImageRef;
+use harutal_core::events::{EventEnvelope, SessionEvent, SessionHeader};
+use harutal_core::ids::{ModelId, ProviderId, SessionId};
+use harutal_core::llm::{
+    DiscoveredModel, ModelCapabilities, ModelDiscoveryRequest, ProviderError, ProviderErrorKind,
+};
+use harutal_core::policy::{ApprovalDecision, PermissionMode};
+use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
+use harutal_llm::{HttpLlmClient, ModelDiscovery, ProviderResolver};
+use harutal_store::fs::SessionDir;
+use harutal_store::jsonl::{JsonlLog, JsonlWriter, LogCursor};
+use harutal_store::lock::SessionLock;
+use harutal_store::projection::read_session_summary;
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+use crate::approval_card::{
+    ApprovalCardAction, ApprovalCardData, ApprovalCardState, show_approval_card_with_tooltips,
+};
+use crate::composer::{
+    ComposerEnvironment, ComposerFooterControls, ComposerImageLimits, ComposerOutput,
+    ComposerServices, ComposerState, SendRequest, WorkState, show_with_footer as show_composer,
+};
+use crate::context_meter::{
+    ContextMeterAction, ContextMeterModel, ContextMeterState, FullCompactionOutcome,
+    FullCompactionState,
+};
+use crate::inspector::{
+    InspectorAction, InspectorState, InspectorTab, collect_session_file_changes_for_workspace,
+    show_inspector,
+};
+use crate::os_theme::{
+    BREAKPOINT_INSPECTOR_OVERLAY, BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, INSPECTOR_DEFAULT_WIDTH,
+    PortalAppearance, READING_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH, centered_column,
+    install_fonts_for_theme, paint_brand_wordmark, paint_pinch_h_logo, spawn_portal_theme_watcher,
+};
+use crate::paradox_tooltip::{ParadoxTooltipState, TooltipAction, TooltipData};
+use crate::session_bridge::SessionBridge;
+use crate::settings::{
+    CommitOutcome, ModelRefreshJob, ModelRefreshStatus, SettingsAction, SettingsState, SettingsTab,
+};
+use crate::sidebar::{
+    MAX_SESSION_TITLE_CHARS, SessionTopBarOptions, SidebarAction, TopBarAction,
+    pick_workspace_folder, sanitize_untrusted_text, show_session_top_bar,
+    show_sidebar_with_options, show_utility_top_bar, workspace_display_name,
+};
+use crate::timeline::{TimelineAction, TimelineOptions, show_timeline_with_options};
+use crate::view_model::{
+    AppViewModel, Notice, SessionListItem, SessionLoadError, SessionUiStatus, SessionViewModel,
+};
+
+/// Shortest wait between two durable session reloads triggered by appended events.
+const RELOAD_MIN_INTERVAL: Duration = Duration::from_millis(120);
+/// A reload must be followed by this many times its own cost before the next one starts, so a
+/// long session cannot spend the whole UI thread re-deriving its projection.
+const RELOAD_COST_FACTOR: u32 = 4;
+
+/// Installs Harutal's bundled OFL-1.1 brand & fallback fonts plus host system-font fallback
+/// (`egui_system_font_provider`) for native and headless contexts.
+pub fn install_system_fonts(context: &egui::Context) {
+    install_fonts_for_theme(context, &HarutalTheme::breeze_dark());
+}
+
+/// Failure to initialize the native application shell.
+#[derive(Debug, Error)]
+pub enum AppInitError {
+    /// XDG paths could not be resolved from the environment.
+    #[error("failed to resolve XDG paths: {0}")]
+    Xdg(#[from] ConfigError),
+    /// The current directory or worker path could not be read.
+    #[error("filesystem access failed: {0}")]
+    Io(#[source] std::io::Error),
+    /// The Tokio runtime could not be started.
+    #[error("failed to start the Tokio runtime: {0}")]
+    Runtime(#[source] std::io::Error),
+    /// The Harutal-owned Monty worker binary was not found.
+    #[error("Monty worker binary not found near {0}; build harutal-monty-worker")]
+    WorkerMissing(PathBuf),
+}
+
+type OpenLogsHandler = Box<dyn FnMut(&Path)>;
+type ModelRefreshResult = (u64, Result<Vec<DiscoveredModel>, ProviderError>);
+
+/// Resolves per-provider credentials and capabilities from live configuration.
+struct AppProviderResolver {
+    config: std::sync::RwLock<ConfigV1>,
+    credentials: CredentialStore,
+    discovery: ModelDiscovery,
+}
+
+impl AppProviderResolver {
+    fn new(config: ConfigV1, credentials: CredentialStore, cache_dir: PathBuf) -> Self {
+        Self {
+            config: std::sync::RwLock::new(config),
+            credentials,
+            discovery: ModelDiscovery::new(cache_dir),
+        }
+    }
+
+    fn set_config(&self, config: ConfigV1) {
+        let mut guard = self
+            .config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = config;
+    }
+
+    fn config_snapshot(&self) -> ConfigV1 {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn discovered_for(
+        &self,
+        config: &ConfigV1,
+        provider_id: &ProviderId,
+        model_id: &ModelId,
+    ) -> Option<DiscoveredModel> {
+        let provider = config.providers.get(provider_id)?;
+        let request = ModelDiscoveryRequest {
+            provider: provider_id.clone(),
+            base_url: provider.base_url.clone(),
+            api: provider.api,
+        };
+        let models = self.discovery.cached(&request)?;
+        models.into_iter().find(|entry| entry.id == *model_id)
+    }
+
+    fn capabilities_for(
+        &self,
+        config: &ConfigV1,
+        provider_id: &ProviderId,
+        model_id: &ModelId,
+    ) -> ModelCapabilities {
+        let discovered = self.discovered_for(config, provider_id, model_id);
+        config
+            .resolve_model_capabilities(provider_id, model_id, discovered.as_ref())
+            .unwrap_or_else(|_| ModelCapabilities::conservative_fallback())
+    }
+
+    fn agent_capabilities(&self, config: &ConfigV1) -> ModelCapabilities {
+        let discovered = self.discovered_for(config, &config.agent.provider, &config.agent.model);
+        match config.resolve_agent_capabilities(discovered.as_ref()) {
+            Ok(capabilities) => capabilities,
+            Err(_) => self.capabilities_for(config, &config.agent.provider, &config.agent.model),
+        }
+    }
+}
+
+impl ProviderResolver for AppProviderResolver {
+    fn credential(&self, provider: &ProviderId) -> Result<SecretString, ProviderError> {
+        let config = self.config_snapshot();
+        let Some(provider_config) = config.providers.get(provider) else {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Auth,
+                format!("provider `{}` is not configured", provider.as_ref()),
+            ));
+        };
+        self.credentials
+            .resolve_with_source(&provider_config.credential)
+            .map(|resolved| resolved.into_secret())
+            .map_err(|error| {
+                ProviderError::new(
+                    ProviderErrorKind::Auth,
+                    format!("credential unavailable: {error}"),
+                )
+            })
+    }
+
+    fn capabilities(&self, provider: &ProviderId, model: &ModelId) -> ModelCapabilities {
+        let config = self.config_snapshot();
+        self.capabilities_for(&config, provider, model)
+    }
+
+    fn max_retries(&self, provider: &ProviderId) -> u32 {
+        let config = self.config_snapshot();
+        config
+            .providers
+            .get(provider)
+            .map_or(0, |entry| entry.max_retries)
+    }
+
+    fn timeout(&self, provider: &ProviderId) -> Duration {
+        let config = self.config_snapshot();
+        let millis = config
+            .providers
+            .get(provider)
+            .map_or(600_000, |entry| entry.timeout_ms);
+        if millis == 0 {
+            Duration::from_secs(600)
+        } else {
+            Duration::from_millis(millis)
+        }
+    }
+}
+
+struct AppParts {
+    ctx: egui::Context,
+    xdg: XdgRoots,
+    workspace: Option<PathBuf>,
+    runtime: tokio::runtime::Handle,
+    owned_runtime: Option<tokio::runtime::Runtime>,
+    worker_binary: PathBuf,
+    settings: SettingsState,
+    resolver: Arc<AppProviderResolver>,
+    llm: Arc<HttpLlmClient>,
+    open_logs: OpenLogsHandler,
+    portal_theme_rx: Option<mpsc::UnboundedReceiver<PortalAppearance>>,
+}
+
+struct FullCompactionTracking {
+    state: FullCompactionState,
+    drive_sent: bool,
+}
+
+struct CachedFileChanges {
+    session_id: SessionId,
+    durable_revision: u64,
+    timeline_len: usize,
+    workspace: Option<PathBuf>,
+    changes: Arc<Vec<crate::inspector::SessionFileChange>>,
+}
+
+/// Native `eframe` application shell owning one open workspace and its session panels.
+pub struct HarutalApp {
+    ctx: egui::Context,
+    xdg: XdgRoots,
+    theme: HarutalTheme,
+    view: AppViewModel,
+    settings: SettingsState,
+    settings_open: bool,
+    inspector: InspectorState,
+    inspector_pref: Option<bool>,
+    cached_file_changes: Option<CachedFileChanges>,
+    sidebar_drawer_open: bool,
+    lightbox_image: Option<ImageRef>,
+    tooltips: ParadoxTooltipState,
+    composer_services: ComposerServices,
+    composers: BTreeMap<SessionId, ComposerState>,
+    approval_state: ApprovalCardState,
+    context_meter_state: ContextMeterState,
+    runtime: tokio::runtime::Handle,
+    owned_runtime: Option<tokio::runtime::Runtime>,
+    worker_binary: PathBuf,
+    resolver: Arc<AppProviderResolver>,
+    llm: Arc<HttpLlmClient>,
+    open_logs: OpenLogsHandler,
+    bridges: BTreeMap<SessionId, SessionBridge>,
+    session_runtimes: BTreeMap<SessionId, Arc<MontyRuntime>>,
+    in_memory_sessions: BTreeMap<SessionId, SessionListItem>,
+    full_compaction: BTreeMap<SessionId, FullCompactionTracking>,
+    /// Where the GUI stopped reading each session log, so a reload reads only appended events.
+    session_cursors: BTreeMap<SessionId, LogCursor>,
+    /// Sessions whose appended events still need a durable reload, and whether the reload is
+    /// forced past the reload interval (the session just went idle or ended a turn).
+    pending_reloads: BTreeMap<SessionId, bool>,
+    last_reload_at: Option<Instant>,
+    last_reload_cost: Duration,
+    model_refresh_rx: Option<mpsc::UnboundedReceiver<ModelRefreshResult>>,
+    portal_theme_rx: Option<mpsc::UnboundedReceiver<PortalAppearance>>,
+    closed: bool,
+    #[cfg(test)]
+    observed_stream_deltas: usize,
+    #[cfg(test)]
+    observed_stream_text: String,
+}
+
+impl HarutalApp {
+    /// Creates the native application from the current environment and working directory.
+    ///
+    /// Startup reads configuration and session logs only; it never performs network requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppInitError`] when XDG paths, the workspace directory, the Tokio runtime, or
+    /// the Monty worker binary cannot be resolved.
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, AppInitError> {
+        let xdg = XdgRoots::from_env()?;
+        let cwd = std::env::current_dir().map_err(AppInitError::Io)?;
+        let workspace = canonicalize_or(cwd);
+        let worker_binary = resolve_worker_binary()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(AppInitError::Runtime)?;
+        let handle = runtime.handle().clone();
+        let settings = SettingsState::open(
+            ConfigStore::from_roots(&xdg),
+            CredentialStore::with_os_keychain(xdg.credentials_file()),
+            &xdg,
+        );
+        let config = settings.config().clone();
+        let resolver = Arc::new(AppProviderResolver::new(
+            config,
+            CredentialStore::with_os_keychain(xdg.credentials_file()),
+            xdg.cache_dir(),
+        ));
+        let resolver_trait: Arc<dyn ProviderResolver> =
+            Arc::<AppProviderResolver>::clone(&resolver);
+        let llm = Arc::new(HttpLlmClient::new(resolver_trait, xdg.cache_dir()));
+        let open_logs: OpenLogsHandler = Box::new(|path: &Path| open_logs_with_system(path));
+        let portal_theme_rx = Some(spawn_portal_theme_watcher(&handle, cc.egui_ctx.clone()));
+        Ok(Self::from_parts(AppParts {
+            ctx: cc.egui_ctx.clone(),
+            xdg,
+            workspace: Some(workspace),
+            runtime: handle,
+            owned_runtime: Some(runtime),
+            worker_binary,
+            settings,
+            resolver,
+            llm,
+            open_logs,
+            portal_theme_rx,
+        }))
+    }
+
+    fn from_parts(parts: AppParts) -> Self {
+        let AppParts {
+            ctx,
+            xdg,
+            workspace,
+            runtime,
+            owned_runtime,
+            worker_binary,
+            settings,
+            resolver,
+            llm,
+            open_logs,
+            portal_theme_rx,
+        } = parts;
+        let config = settings.config().clone();
+        resolver.set_config(config.clone());
+        let mut view = AppViewModel::new();
+        let capabilities = resolver.agent_capabilities(&config);
+        if let Err(error) = view.apply_config(&config, &capabilities) {
+            view.push_notice(Notice::error(format!("Configuration error: {error}")));
+        }
+        let prefer_light = ctx.theme() == egui::Theme::Light;
+        let theme = HarutalTheme::detect_from_env(prefer_light);
+        theme.apply_to_ctx(&ctx);
+        let mut app = Self {
+            ctx,
+            xdg,
+            theme,
+            view,
+            settings,
+            settings_open: false,
+            inspector: InspectorState::default(),
+            inspector_pref: None,
+            cached_file_changes: None,
+            sidebar_drawer_open: false,
+            lightbox_image: None,
+            tooltips: ParadoxTooltipState::default(),
+            composer_services: ComposerServices::native(&runtime),
+            composers: BTreeMap::new(),
+            approval_state: ApprovalCardState::default(),
+            context_meter_state: ContextMeterState::default(),
+            runtime,
+            owned_runtime,
+            worker_binary,
+            resolver,
+            llm,
+            open_logs,
+            bridges: BTreeMap::new(),
+            session_runtimes: BTreeMap::new(),
+            in_memory_sessions: BTreeMap::new(),
+            full_compaction: BTreeMap::new(),
+            session_cursors: BTreeMap::new(),
+            pending_reloads: BTreeMap::new(),
+            last_reload_at: None,
+            last_reload_cost: Duration::ZERO,
+            model_refresh_rx: None,
+            portal_theme_rx,
+            closed: false,
+            #[cfg(test)]
+            observed_stream_deltas: 0,
+            #[cfg(test)]
+            observed_stream_text: String::new(),
+        };
+        if let Some(workspace) = workspace {
+            app.open_workspace(workspace);
+        }
+        app
+    }
+
+    /// Closes every session actor and runtime and shuts down an owned Tokio runtime.
+    pub fn shutdown(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.close_all_sessions();
+        self.closed = true;
+        if let Some(runtime) = self.owned_runtime.take() {
+            drop(runtime);
+        }
+    }
+
+    fn open_workspace(&mut self, path: PathBuf) {
+        let canonical = canonicalize_or(path);
+        self.settings.set_workspace(Some(&canonical));
+        self.close_all_sessions();
+        self.composers.clear();
+        self.in_memory_sessions.clear();
+        self.full_compaction.clear();
+        self.view.open_workspace(canonical);
+        self.refresh_session_list();
+        let first = self.view.sessions.first().map(|item| item.session_id);
+        if let Some(session_id) = first {
+            self.select_session(session_id);
+        } else {
+            self.new_session();
+        }
+    }
+
+    fn open_workspace_from_picker(&mut self) {
+        if let Some(path) = pick_workspace_folder(&self.runtime) {
+            self.open_workspace(path);
+        }
+    }
+
+    fn refresh_session_list(&mut self) {
+        let Some(workspace) = self.view.workspace.clone() else {
+            self.view.set_sessions(Vec::new());
+            return;
+        };
+        let sessions_root = self.xdg.sessions_dir();
+        let mut items: Vec<SessionListItem> = Vec::new();
+        let mut seen: BTreeSet<SessionId> = BTreeSet::new();
+        match fs::read_dir(&sessions_root) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    let Ok(session_id) = name.parse::<SessionId>() else {
+                        continue;
+                    };
+                    let events_path = path.join("events.jsonl");
+                    if !events_path.is_file() {
+                        continue;
+                    }
+                    let log = JsonlLog::new(events_path);
+                    if let Ok(summary) = read_session_summary(&log)
+                        && canonicalize_or(summary.workspace.clone()) == workspace
+                    {
+                        seen.insert(session_id);
+                        items.push(SessionListItem::from(&summary));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                self.view.push_notice(Notice::error(format!(
+                    "Could not read sessions directory: {error}"
+                )));
+            }
+        }
+        self.in_memory_sessions.retain(|id, _| !seen.contains(id));
+        for (id, item) in &self.in_memory_sessions {
+            if !seen.contains(id) && item.workspace == workspace {
+                items.push(item.clone());
+            }
+        }
+        self.view.set_sessions(items);
+    }
+
+    fn new_session(&mut self) {
+        let Some(workspace) = self.view.workspace.clone() else {
+            return;
+        };
+        let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let now = jiff::Timestamp::now();
+        let item = SessionListItem {
+            session_id,
+            workspace: workspace.clone(),
+            created_at: now,
+            updated_at: now,
+            preview: None,
+            preview_role: None,
+            title: None,
+            running: false,
+        };
+        self.in_memory_sessions.insert(session_id, item.clone());
+        self.view.upsert_session_list_item(item);
+        self.view
+            .upsert_session(SessionViewModel::from_events(session_id, workspace, &[]));
+        self.view.select_session(session_id);
+        self.view.set_session_load_error(None);
+        if let Some(composer) = self.composers.get_mut(&session_id) {
+            composer.set_draft(String::new());
+            composer.request_focus();
+        } else {
+            let mut composer = ComposerState::new();
+            composer.request_focus();
+            self.composers.insert(session_id, composer);
+        }
+        self.view.set_session_draft(session_id, String::new());
+    }
+
+    fn select_session(&mut self, session_id: SessionId) {
+        if let Some(active) = self.view.active_session_id
+            && let Some(composer) = self.composers.get(&active)
+        {
+            let draft = composer.draft().to_owned();
+            self.view.set_session_draft(active, draft);
+        }
+        self.view.select_session(session_id);
+        self.view.set_session_load_error(None);
+        if self.view.session(session_id).is_none() {
+            self.load_session_from_log(session_id);
+        }
+        let draft = self.view.active_draft().to_owned();
+        let should_focus = self
+            .view
+            .session(session_id)
+            .is_some_and(|view| view.is_empty());
+        let composer = self.composers.entry(session_id).or_default();
+        composer.set_draft(draft);
+        if should_focus {
+            composer.request_focus();
+        }
+    }
+
+    fn load_session_from_log(&mut self, session_id: SessionId) {
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        let log = JsonlLog::for_session(&dir);
+        match log.read_context_prefix() {
+            Ok(context) => {
+                let prefix = context.prefix;
+                if let Some(error) = context.sealed_history_error {
+                    self.view.push_notice(Notice::warning(format!(
+                        "Sealed session history is unavailable; continuing from the active segment's checkpoint. {error}"
+                    )));
+                }
+                self.session_cursors
+                    .insert(session_id, LogCursor::after_prefix(&prefix));
+                let workspace = self
+                    .view
+                    .workspace
+                    .clone()
+                    .unwrap_or(prefix.header.workspace);
+                self.view
+                    .apply_session_events(session_id, workspace, &prefix.events);
+                self.view.set_session_load_error(None);
+            }
+            Err(error) => {
+                let filename = format!("{session_id}/events.jsonl");
+                self.view.set_session_load_error(Some(SessionLoadError::new(
+                    Some(session_id),
+                    filename,
+                    error.to_string(),
+                    error.is_repairable(),
+                )));
+            }
+        }
+    }
+
+    /// Applies events appended to a session log since the last read.
+    ///
+    /// The GUI reloads durable state on every batch of appended events, so re-reading and
+    /// re-parsing the whole `events.jsonl` each time is quadratic in the session length. The
+    /// cursor makes that read proportional to what was appended; anything the cursor cannot
+    /// describe (a repaired, rewritten, or damaged log) falls back to a context read, which uses
+    /// the full chain when intact and the active checkpoint when sealed history is unavailable.
+    fn reload_session(&mut self, session_id: SessionId) {
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        let log = JsonlLog::for_session(&dir);
+        if let Some(mut cursor) = self.session_cursors.get(&session_id).copied()
+            && let Ok(suffix) = log.read_suffix(cursor)
+            && suffix.trailing.is_none()
+        {
+            if !suffix.events.is_empty() {
+                cursor.advance(&suffix);
+                self.session_cursors.insert(session_id, cursor);
+                self.view
+                    .apply_appended_session_events(session_id, &suffix.events);
+                self.view.set_session_load_error(None);
+            }
+            return;
+        }
+        match log.read_context_prefix() {
+            Ok(context) => {
+                let prefix = context.prefix;
+                if let Some(error) = context.sealed_history_error {
+                    self.view.push_notice(Notice::warning(format!(
+                        "Sealed session history is unavailable; continuing from the active segment's checkpoint. {error}"
+                    )));
+                }
+                self.session_cursors
+                    .insert(session_id, LogCursor::after_prefix(&prefix));
+                let workspace = self
+                    .view
+                    .workspace
+                    .clone()
+                    .unwrap_or(prefix.header.workspace);
+                self.view
+                    .apply_session_events(session_id, workspace, &prefix.events);
+                self.view.set_session_load_error(None);
+            }
+            Err(error) => {
+                self.session_cursors.remove(&session_id);
+                let filename = format!("{session_id}/events.jsonl");
+                self.view.set_session_load_error(Some(SessionLoadError::new(
+                    Some(session_id),
+                    filename,
+                    error.to_string(),
+                    error.is_repairable(),
+                )));
+            }
+        }
+    }
+
+    /// Explicitly repairs a repairable truncated session log for the active session.
+    ///
+    /// Repair is refused unless the active session's load error is marked repairable. Any open
+    /// actor/bridge for the session is closed first so no writer or lock can race the repair.
+    /// The store preserves the exact unreadable trailing bytes in `events.jsonl.truncated` and
+    /// truncates only the trailing bytes; an existing artifact is never overwritten.
+    fn repair_active_session_log(&mut self, session_id: SessionId) {
+        if self.view.active_session_id != Some(session_id) {
+            return;
+        }
+        let Some(error) = self.view.session_load_error.as_ref() else {
+            return;
+        };
+        if error.session_id != Some(session_id) || !error.repairable {
+            return;
+        }
+        if self.bridges.contains_key(&session_id) || self.session_runtimes.contains_key(&session_id)
+        {
+            self.close_session(session_id);
+        }
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        let log = JsonlLog::for_session(&dir);
+        let _writer_lock = match SessionLock::acquire_writer(&dir) {
+            Ok(lock) => lock,
+            Err(error) => {
+                self.view.push_notice(Notice::error(format!(
+                    "Could not lock the session for repair: {error}"
+                )));
+                return;
+            }
+        };
+        match log.repair_truncated_tail() {
+            Ok(report) => {
+                let message = match report.preserved_artifact.as_deref() {
+                    Some(artifact) => format!(
+                        "Repaired truncated log: preserved {} bytes in {} and truncated events.jsonl to {} bytes ({} valid events).",
+                        report.preserved_bytes,
+                        artifact.display(),
+                        report.valid_bytes,
+                        report.valid_events,
+                    ),
+                    None => format!(
+                        "Log was already intact ({} valid events); no bytes were removed.",
+                        report.valid_events,
+                    ),
+                };
+                self.push_session_notice(session_id, Notice::success(message));
+                self.reload_session(session_id);
+                self.refresh_session_list();
+            }
+            Err(error) => {
+                self.view.push_notice(Notice::error(format!(
+                    "Could not repair the truncated log: {error}"
+                )));
+            }
+        }
+    }
+
+    fn ensure_bridge(&mut self, session_id: SessionId) -> Result<(), String> {
+        if self.bridges.contains_key(&session_id) {
+            return Ok(());
+        }
+        let Some(workspace) = self.view.workspace.clone() else {
+            return Err("no workspace is open".to_owned());
+        };
+        let config = self.settings.config().clone();
+        config.validate().map_err(|error| error.to_string())?;
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        dir.ensure_layout().map_err(|error| error.to_string())?;
+        let log = JsonlLog::for_session(&dir);
+        let sink = Arc::new(SessionEventSink::new(log));
+        let sink_trait: Arc<dyn EventSink> = Arc::clone(&sink) as Arc<dyn EventSink>;
+        let reset_sink = Arc::new(SessionResetSink::new(session_id, Arc::clone(&sink_trait)));
+        let mut tools = harutal_agent::tools::fs::descriptors();
+        tools.push(harutal_agent::tools::shell::shell_descriptor());
+        tools.extend(harutal_agent::tools::context_read::descriptors());
+        let worker_binary = self.worker_binary.clone();
+        let runtime_handle = self.runtime.clone();
+        let reset_sink_for_runtime = Arc::clone(&reset_sink);
+        let runtime = runtime_handle
+            .block_on(async move {
+                MontyRuntime::new(
+                    MontyRuntimeConfig::new(worker_binary)
+                        .with_tools(tools)
+                        .with_reset_sink(reset_sink_for_runtime),
+                )
+                .await
+            })
+            .map_err(|error| error.to_string())?;
+        let runtime = Arc::new(runtime);
+        let cancel = Arc::new(Mutex::new(CancelToken::new()));
+        let resolver: Arc<dyn ProviderResolver> = Arc::<AppProviderResolver>::clone(&self.resolver);
+        let llm: Arc<dyn LlmClient> = Arc::<HttpLlmClient>::clone(&self.llm);
+        let runtime_trait: Arc<dyn CodeRuntime> = Arc::<MontyRuntime>::clone(&runtime);
+        let clock: Arc<dyn ProgramClockPause> = Arc::<MontyRuntime>::clone(&runtime);
+        let actor_config = SessionActorConfig {
+            session_id,
+            workspace,
+            xdg: self.xdg.clone(),
+            config,
+            worker_binary: self.worker_binary.clone(),
+            resolver,
+            llm,
+            runtime: runtime_trait,
+            clock,
+            sink: sink_trait,
+            cancel: Arc::clone(&cancel),
+            reset_sink,
+        };
+        let actor = SessionActor::new(actor_config).map_err(|error| error.to_string())?;
+        let bridge = SessionBridge::spawn(actor, &self.runtime, self.ctx.clone(), cancel);
+        self.session_runtimes.insert(session_id, runtime);
+        self.bridges.insert(session_id, bridge);
+        Ok(())
+    }
+
+    /// Deletes one session from disk and the UI after the user holds its delete control.
+    ///
+    /// Any open actor/runtime is closed first so its writer lock is released; deletion then
+    /// takes the writer lock itself so a concurrent writer cannot append while the directory is
+    /// removed. On failure the session stays listed and a notice explains why.
+    fn delete_session(&mut self, session_id: SessionId) {
+        self.close_session(session_id);
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        if dir.root().exists() {
+            let _writer_lock = match SessionLock::acquire_writer(&dir) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    self.push_session_notice(
+                        session_id,
+                        Notice::error(format!("Could not delete the session: {error}")),
+                    );
+                    return;
+                }
+            };
+            if let Err(error) = dir.remove_all() {
+                self.push_session_notice(
+                    session_id,
+                    Notice::error(format!("Could not delete the session: {error}")),
+                );
+                return;
+            }
+        }
+        self.composers.remove(&session_id);
+        self.in_memory_sessions.remove(&session_id);
+        self.full_compaction.remove(&session_id);
+        if self
+            .cached_file_changes
+            .as_ref()
+            .is_some_and(|cached| cached.session_id == session_id)
+        {
+            self.cached_file_changes = None;
+        }
+        let was_active = self.view.active_session_id == Some(session_id);
+        self.view.remove_session(session_id);
+        if was_active {
+            if let Some(next) = self.view.sessions.first().map(|item| item.session_id) {
+                self.select_session(next);
+            } else {
+                self.new_session();
+            }
+        }
+    }
+
+    /// Renames one session by appending a `session/renamed` event.
+    ///
+    /// An empty title clears the custom name. An open actor serializes the append under its
+    /// writer lock; otherwise the GUI takes the writer lock and appends directly, creating the
+    /// log first for an in-memory session that has never been sent a message.
+    fn rename_session(&mut self, session_id: SessionId, raw_title: &str) {
+        let title = sanitize_untrusted_text(raw_title, MAX_SESSION_TITLE_CHARS);
+        let title_option = if title.is_empty() {
+            None
+        } else {
+            Some(title.clone())
+        };
+        let current = self
+            .view
+            .sessions
+            .iter()
+            .find(|item| item.session_id == session_id)
+            .and_then(|item| item.title.clone());
+        if current == title_option {
+            return;
+        }
+        if self.bridges.contains_key(&session_id) {
+            let failed = self.bridges.get(&session_id).is_none_or(|bridge| {
+                bridge
+                    .send(SessionCommand::RenameSession {
+                        title: title.clone(),
+                    })
+                    .is_err()
+            });
+            if failed {
+                self.push_session_notice(
+                    session_id,
+                    Notice::error("The session actor stopped before the title could be saved."),
+                );
+            } else {
+                self.view.set_session_title(session_id, title_option);
+            }
+            return;
+        }
+        match self.append_session_rename_direct(session_id, &title) {
+            Ok(()) => {
+                self.view.set_session_title(session_id, title_option);
+                self.refresh_session_list();
+            }
+            Err(error) => {
+                self.push_session_notice(
+                    session_id,
+                    Notice::error(format!("Could not rename the session: {error}")),
+                );
+            }
+        }
+    }
+
+    fn append_session_rename_direct(
+        &self,
+        session_id: SessionId,
+        title: &str,
+    ) -> Result<(), String> {
+        let Some(workspace) = self.view.workspace.clone() else {
+            return Err("no workspace is open".to_owned());
+        };
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        dir.ensure_layout().map_err(|error| error.to_string())?;
+        let _writer_lock = SessionLock::acquire_writer(&dir).map_err(|error| error.to_string())?;
+        let log = JsonlLog::for_session(&dir);
+        if !log.path().exists() {
+            log.create(&SessionHeader::new(
+                session_id,
+                jiff::Timestamp::now(),
+                workspace,
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .map_err(|error| error.to_string())?;
+        }
+        let mut writer = JsonlWriter::open(log).map_err(|error| error.to_string())?;
+        let envelope = EventEnvelope::new(
+            writer.next_seq(),
+            jiff::Timestamp::now(),
+            SessionEvent::SessionRenamed {
+                title: title.to_owned(),
+            },
+        );
+        writer
+            .append_batch(&[envelope])
+            .map_err(|error| error.to_string())?;
+        dir.write_title(title).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn close_session(&mut self, session_id: SessionId) {
+        self.full_compaction.remove(&session_id);
+        self.session_cursors.remove(&session_id);
+        self.pending_reloads.remove(&session_id);
+        if let Some(bridge) = self.bridges.remove(&session_id) {
+            let _ignored = self.runtime.block_on(bridge.close());
+        }
+        if let Some(runtime) = self.session_runtimes.remove(&session_id) {
+            self.runtime.block_on(runtime.close());
+        }
+    }
+
+    fn close_all_sessions(&mut self) {
+        let bridge_ids: Vec<SessionId> = self.bridges.keys().copied().collect();
+        for session_id in bridge_ids {
+            self.close_session(session_id);
+        }
+        let runtime_ids: Vec<SessionId> = self.session_runtimes.keys().copied().collect();
+        for session_id in runtime_ids {
+            if let Some(runtime) = self.session_runtimes.remove(&session_id) {
+                self.runtime.block_on(runtime.close());
+            }
+        }
+    }
+
+    fn push_session_notice(&mut self, session_id: SessionId, notice: Notice) {
+        if let Some(view) = self.view.session_mut(session_id) {
+            view.push_notice(notice);
+        } else {
+            self.view.push_notice(notice);
+        }
+    }
+
+    fn dispatch_send(&mut self, request: SendRequest, ctx: &egui::Context) {
+        let Some(session_id) = self.view.active_session_id else {
+            self.view
+                .push_notice(Notice::error("Select a session before sending a message."));
+            return;
+        };
+        if self.view.session_load_error.is_some() {
+            return;
+        }
+        if let Err(error) = self.ensure_bridge(session_id) {
+            self.push_session_notice(session_id, Notice::error(error));
+            return;
+        }
+        self.reload_session(session_id);
+        self.refresh_session_list();
+        self.view.apply_ui_event(
+            session_id,
+            &UiEvent::StatusChanged(SessionStatus::RunningTurn),
+        );
+        self.view.set_session_running(session_id, true);
+        let command = SessionCommand::SendMessage {
+            text: request.text,
+            images: request.images,
+        };
+        let failed = self
+            .bridges
+            .get(&session_id)
+            .is_none_or(|bridge| bridge.send(command).is_err());
+        if failed {
+            self.view
+                .apply_ui_event(session_id, &UiEvent::StatusChanged(SessionStatus::Idle));
+            self.view.set_session_running(session_id, false);
+            self.push_session_notice(
+                session_id,
+                Notice::error("The session actor stopped before the message could be sent."),
+            );
+        }
+        ctx.request_repaint();
+    }
+
+    fn decide_approval(&mut self, action: ApprovalCardAction, ctx: &egui::Context) {
+        let Some(session_id) = self.view.active_session_id else {
+            return;
+        };
+        if let Some(view) = self.view.session_mut(session_id) {
+            view.pending_approvals
+                .retain(|pending| pending.approval_id != Some(action.approval_id));
+        }
+        self.view.apply_ui_event(
+            session_id,
+            &UiEvent::StatusChanged(SessionStatus::RunningTurn),
+        );
+        let command = SessionCommand::DecideApproval {
+            approval_id: action.approval_id,
+            decision: action.decision,
+        };
+        let failed = self
+            .bridges
+            .get(&session_id)
+            .is_none_or(|bridge| bridge.send(command).is_err());
+        if failed {
+            self.push_session_notice(
+                session_id,
+                Notice::error("No active session actor could receive the approval decision."),
+            );
+        }
+        ctx.request_repaint();
+    }
+
+    /// Stops the work owned by the active session (and any running model discovery).
+    ///
+    /// Sessions run concurrently and each has its own Stop, so stopping one session never
+    /// cancels another session's turn.
+    fn request_stop(&mut self, ctx: &egui::Context) {
+        let mut stopped_any = false;
+        if matches!(
+            self.settings.model_refresh_status(),
+            ModelRefreshStatus::Running { .. }
+        ) {
+            stopped_any |= self.settings.cancel_model_refresh();
+        }
+        if let Some(session_id) = self.view.active_session_id {
+            let active = self
+                .view
+                .session(session_id)
+                .is_some_and(|view| view.is_active())
+                || self
+                    .full_compaction
+                    .get(&session_id)
+                    .is_some_and(|track| track.state.is_in_progress());
+            if active && let Some(bridge) = self.bridges.get(&session_id) {
+                let _ignored = bridge.stop();
+                stopped_any = true;
+            }
+        }
+        if stopped_any {
+            ctx.request_repaint();
+        }
+    }
+
+    fn request_full_compaction(&mut self, ctx: &egui::Context) {
+        let Some(session_id) = self.view.active_session_id else {
+            return;
+        };
+        if self
+            .view
+            .session(session_id)
+            .is_none_or(|view| view.status != SessionUiStatus::Idle)
+        {
+            return;
+        }
+        if let Err(error) = self.ensure_bridge(session_id) {
+            self.push_session_notice(session_id, Notice::error(error));
+            return;
+        }
+        self.reload_session(session_id);
+        self.full_compaction.insert(
+            session_id,
+            FullCompactionTracking {
+                state: FullCompactionState::InProgress,
+                drive_sent: false,
+            },
+        );
+        self.view.apply_ui_event(
+            session_id,
+            &UiEvent::StatusChanged(SessionStatus::Compacting),
+        );
+        let failed = self
+            .bridges
+            .get(&session_id)
+            .is_none_or(|bridge| bridge.send(SessionCommand::FullCompaction).is_err());
+        if failed {
+            self.full_compaction.insert(
+                session_id,
+                FullCompactionTracking {
+                    state: FullCompactionState::Finished(FullCompactionOutcome::Error {
+                        message: "the session actor stopped before compaction could start"
+                            .to_owned(),
+                    }),
+                    drive_sent: false,
+                },
+            );
+            self.view
+                .apply_ui_event(session_id, &UiEvent::StatusChanged(SessionStatus::Idle));
+        }
+        ctx.request_repaint();
+    }
+
+    fn active_approval_data(&self) -> Option<ApprovalCardData> {
+        let pending = self.view.active_session()?.pending_approval()?;
+        let approval_id = pending.approval_id?;
+        let grant_key = pending.grant_key.clone()?;
+        Some(ApprovalCardData {
+            approval_id,
+            prompt: pending.prompt(),
+            grant_key,
+        })
+    }
+
+    fn composer_environment(&self, session_id: SessionId) -> ComposerEnvironment {
+        let config = self.settings.config();
+        let summary = self.view.config_summary();
+        let status_to_work = |status: &SessionUiStatus| match status {
+            SessionUiStatus::Idle => None,
+            SessionUiStatus::Streaming => Some(WorkState::Streaming),
+            SessionUiStatus::Running => Some(WorkState::ProgramRunning),
+            SessionUiStatus::AwaitingApproval => Some(WorkState::AwaitingApproval),
+            SessionUiStatus::Compacting => Some(WorkState::Compacting),
+            SessionUiStatus::Retrying { .. } => Some(WorkState::RetryWait),
+        };
+        let mut work = if matches!(
+            self.settings.model_refresh_status(),
+            ModelRefreshStatus::Running { .. }
+        ) {
+            WorkState::ModelDiscovery
+        } else {
+            WorkState::Idle
+        };
+        if work == WorkState::Idle
+            && let Some(active) = self.view.session(session_id)
+            && let Some(active_work) = status_to_work(&active.status)
+        {
+            work = active_work;
+        }
+        if work == WorkState::Idle
+            && self
+                .full_compaction
+                .get(&session_id)
+                .is_some_and(|track| track.state.is_in_progress())
+        {
+            work = WorkState::Compacting;
+        }
+        ComposerEnvironment {
+            provider_model_configured: summary.provider_model_configured,
+            image_input: summary.image_input,
+            limits: ComposerImageLimits::from(&config.limits),
+            work,
+        }
+    }
+
+    fn context_meter_model_for(&self, session_id: SessionId) -> Option<ContextMeterModel> {
+        let session = self.view.session(session_id)?;
+        let budget = self.view.config_summary().context_budget();
+        let stats = session.context_stats(&budget);
+        let tier = session.projection.context.active_reminder_tier;
+        let idle = session.status == SessionUiStatus::Idle;
+        let full_compaction = self
+            .full_compaction
+            .get(&session_id)
+            .map_or(FullCompactionState::Idle, |track| track.state.clone());
+        Some(ContextMeterModel::new(
+            stats,
+            budget.policy,
+            tier,
+            idle,
+            full_compaction,
+        ))
+    }
+
+    fn mid_session_active(&self) -> bool {
+        if !self.bridges.is_empty() {
+            return true;
+        }
+        self.view
+            .active_session()
+            .is_some_and(|view| !view.is_empty() || view.is_active())
+    }
+
+    fn change_permission_mode(&mut self, mode: PermissionMode) {
+        if mode == self.view.top_bar.permission_mode {
+            return;
+        }
+        let raw = permission_mode_label(mode);
+        let outcome = self.settings.set_text_field(&["permissions", "mode"], raw);
+        self.handle_permission_outcome(outcome);
+    }
+
+    fn handle_permission_outcome(&mut self, outcome: CommitOutcome) {
+        match outcome {
+            CommitOutcome::Applied => {
+                let ctx = self.ctx.clone();
+                self.process_settings_effects(&ctx);
+            }
+            CommitOutcome::Pending(_) => {
+                self.settings_open = true;
+                self.settings.select_tab(SettingsTab::Permissions);
+            }
+            CommitOutcome::Rejected(message) => {
+                self.view.push_notice(Notice::error(format!(
+                    "Permission change rejected: {message}"
+                )));
+            }
+            CommitOutcome::Unchanged => {}
+        }
+    }
+
+    fn process_settings_effects(&mut self, ctx: &egui::Context) {
+        let actions = self.settings.take_actions();
+        for action in actions {
+            match action {
+                SettingsAction::OpenLogs(path) => {
+                    (self.open_logs)(&path);
+                }
+                SettingsAction::ReloadOsTheme => {
+                    let prefer_light = ctx.theme() == egui::Theme::Light;
+                    self.theme = HarutalTheme::detect_from_env(prefer_light);
+                    install_fonts_for_theme(ctx, &self.theme);
+                    self.theme.apply_to_ctx(ctx);
+                }
+                SettingsAction::ToggleTooltipLockMode => {
+                    self.tooltips.mode = self.tooltips.mode.toggled();
+                }
+            }
+        }
+        let configs = self.settings.take_applied_configs();
+        for config in configs {
+            self.apply_config_snapshot(&config);
+            let mut closed = Vec::new();
+            for (session_id, bridge) in &self.bridges {
+                if bridge
+                    .send(SessionCommand::UpdateSettings(Box::new(config.clone())))
+                    .is_err()
+                {
+                    closed.push(*session_id);
+                }
+            }
+            for session_id in closed {
+                self.close_session(session_id);
+            }
+        }
+        if let Some(job) = self.settings.take_model_refresh_job() {
+            self.start_model_refresh(&job, ctx);
+        }
+    }
+
+    fn apply_config_snapshot(&mut self, config: &ConfigV1) {
+        self.resolver.set_config(config.clone());
+        let capabilities = self.resolver.agent_capabilities(config);
+        if let Err(error) = self.view.apply_config(config, &capabilities) {
+            self.view
+                .push_notice(Notice::error(format!("Configuration error: {error}")));
+        }
+    }
+
+    fn refresh_config_summary(&mut self) {
+        let config = self.settings.config().clone();
+        self.apply_config_snapshot(&config);
+    }
+
+    fn start_model_refresh(&mut self, job: &ModelRefreshJob, ctx: &egui::Context) {
+        let generation = job.generation();
+        let request = job.request().clone();
+        let credential = job.credential().clone();
+        let cancel = job.cancel();
+        let discovery = ModelDiscovery::new(self.xdg.cache_dir());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let repaint_ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let result = discovery.fetch(&request, &credential, cancel).await;
+            let _ignored = sender.send((generation, result));
+            repaint_ctx.request_repaint();
+        });
+        self.model_refresh_rx = Some(receiver);
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        self.drain_bridges(ctx);
+        self.poll_model_refresh();
+        self.poll_portal_theme(ctx);
+        self.process_settings_effects(ctx);
+        self.settings.set_mid_session(self.mid_session_active());
+    }
+
+    fn poll_portal_theme(&mut self, ctx: &egui::Context) {
+        let mut latest = None;
+        let mut disconnected = false;
+        if let Some(receiver) = self.portal_theme_rx.as_mut() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(appearance) => latest = Some(appearance),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.portal_theme_rx = None;
+        }
+        if let Some(appearance) = latest {
+            let prefer_light = ctx.theme() == egui::Theme::Light;
+            let next_theme =
+                HarutalTheme::detect_from_env_with_portal(prefer_light, Some(appearance));
+            if next_theme != self.theme {
+                self.theme = next_theme;
+                self.theme.apply_to_ctx(ctx);
+            }
+        }
+    }
+
+    fn poll_model_refresh(&mut self) {
+        let mut finished = Vec::new();
+        let mut disconnected = false;
+        if let Some(receiver) = self.model_refresh_rx.as_mut() {
+            loop {
+                match receiver.try_recv() {
+                    Ok((generation, result)) => finished.push((generation, result)),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.model_refresh_rx = None;
+        }
+        for (generation, result) in finished {
+            if self.settings.finish_model_refresh(generation, result) {
+                self.refresh_config_summary();
+            }
+        }
+    }
+
+    fn drain_bridges(&mut self, ctx: &egui::Context) {
+        let mut batch: Vec<(SessionId, UiEvent)> = Vec::new();
+        let mut disconnected: Vec<SessionId> = Vec::new();
+        for (session_id, bridge) in &mut self.bridges {
+            loop {
+                match bridge.try_recv() {
+                    Ok(event) => batch.push((*session_id, event)),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected.push(*session_id);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut durable: BTreeMap<SessionId, bool> = BTreeMap::new();
+        let mut refresh_list = false;
+        let mut follow_up: Vec<(SessionId, SessionCommand)> = Vec::new();
+        for (session_id, event) in batch {
+            self.handle_ui_event(
+                session_id,
+                &event,
+                &mut durable,
+                &mut refresh_list,
+                &mut follow_up,
+            );
+        }
+        for (session_id, force) in durable {
+            self.pending_reloads
+                .entry(session_id)
+                .and_modify(|pending| *pending |= force)
+                .or_insert(force);
+        }
+        self.flush_pending_reloads(ctx);
+        for (session_id, command) in follow_up {
+            if matches!(command, SessionCommand::FullCompaction)
+                && self
+                    .full_compaction
+                    .get(&session_id)
+                    .is_none_or(|track| !track.state.is_in_progress())
+            {
+                continue;
+            }
+            let failed = self
+                .bridges
+                .get(&session_id)
+                .is_none_or(|bridge| bridge.send(command).is_err());
+            if failed {
+                if let Some(track) = self.full_compaction.get_mut(&session_id) {
+                    track.state = FullCompactionState::Finished(FullCompactionOutcome::Error {
+                        message: "the session actor stopped before compaction could continue"
+                            .to_owned(),
+                    });
+                    track.drive_sent = false;
+                }
+                self.push_session_notice(
+                    session_id,
+                    Notice::error("The session actor stopped before compaction could continue."),
+                );
+            }
+        }
+        for session_id in disconnected {
+            self.close_session(session_id);
+        }
+        if refresh_list {
+            self.refresh_session_list();
+        }
+    }
+
+    /// Reloads durable session state for the sessions that received appended events.
+    ///
+    /// Reloading re-derives the whole UI projection from the log, which is linear in the session
+    /// length, so reloads are coalesced: a burst of appended events triggers one reload, and the
+    /// next reload waits until the previous one's cost has been amortized. A session that just
+    /// ended a turn or went idle bypasses the wait so its final state is shown immediately.
+    fn flush_pending_reloads(&mut self, ctx: &egui::Context) {
+        if self.pending_reloads.is_empty() {
+            return;
+        }
+        let forced = self.pending_reloads.values().any(|force| *force);
+        if !forced && let Some(last) = self.last_reload_at {
+            let interval =
+                RELOAD_MIN_INTERVAL.max(self.last_reload_cost.saturating_mul(RELOAD_COST_FACTOR));
+            let elapsed = last.elapsed();
+            if let Some(wait) = interval.checked_sub(elapsed) {
+                ctx.request_repaint_after(wait);
+                return;
+            }
+        }
+        let started = Instant::now();
+        for (session_id, _) in std::mem::take(&mut self.pending_reloads) {
+            self.reload_session(session_id);
+        }
+        self.last_reload_cost = started.elapsed();
+        self.last_reload_at = Some(Instant::now());
+    }
+
+    fn handle_ui_event(
+        &mut self,
+        session_id: SessionId,
+        event: &UiEvent,
+        durable: &mut BTreeMap<SessionId, bool>,
+        refresh_list: &mut bool,
+        follow_up: &mut Vec<(SessionId, SessionCommand)>,
+    ) {
+        self.view.apply_ui_event(session_id, event);
+        match event {
+            UiEvent::StreamDelta { text, .. } => {
+                #[cfg(test)]
+                {
+                    self.observed_stream_deltas += 1;
+                    self.observed_stream_text.push_str(text);
+                }
+                #[cfg(not(test))]
+                {
+                    let _ignored = text;
+                }
+            }
+            UiEvent::EventAppended(session_event) => {
+                if matches!(session_event, SessionEvent::SessionRenamed { .. }) {
+                    *refresh_list = true;
+                }
+                let ends_turn = matches!(session_event, SessionEvent::TurnEnd { .. });
+                durable
+                    .entry(session_id)
+                    .and_modify(|force| *force |= ends_turn)
+                    .or_insert(ends_turn);
+                if ends_turn {
+                    *refresh_list = true;
+                }
+            }
+            UiEvent::StatusChanged(status) => match status {
+                SessionStatus::Compacting => {
+                    if let Some(track) = self.full_compaction.get_mut(&session_id)
+                        && track.state.is_in_progress()
+                        && !track.drive_sent
+                    {
+                        track.drive_sent = true;
+                        follow_up.push((session_id, SessionCommand::FullCompaction));
+                    }
+                }
+                SessionStatus::Idle | SessionStatus::Closed => {
+                    self.view.set_session_running(session_id, false);
+                    // An idle session shows its final durable state immediately.
+                    durable.insert(session_id, true);
+                }
+                SessionStatus::RunningTurn | SessionStatus::AwaitingApproval => {}
+            },
+            UiEvent::CompactionProgress { status } => {
+                self.full_compaction.insert(
+                    session_id,
+                    FullCompactionTracking {
+                        state: FullCompactionState::Finished(FullCompactionOutcome::from_status(
+                            status,
+                        )),
+                        drive_sent: false,
+                    },
+                );
+            }
+            UiEvent::Error(message) => {
+                self.view
+                    .apply_ui_event(session_id, &UiEvent::StatusChanged(SessionStatus::Idle));
+                self.view.set_session_running(session_id, false);
+                if let Some(track) = self.full_compaction.get_mut(&session_id)
+                    && track.state.is_in_progress()
+                {
+                    track.state = FullCompactionState::Finished(FullCompactionOutcome::Error {
+                        message: message.clone(),
+                    });
+                    track.drive_sent = false;
+                }
+            }
+            UiEvent::CommandError { kind, message } => {
+                self.view
+                    .apply_ui_event(session_id, &UiEvent::StatusChanged(SessionStatus::Idle));
+                self.view.set_session_running(session_id, false);
+                if let Some(track) = self.full_compaction.get_mut(&session_id)
+                    && track.state.is_in_progress()
+                {
+                    track.state = FullCompactionState::Finished(match kind {
+                        harutal_agent::protocol::CommandErrorKind::NoopCompaction => {
+                            FullCompactionOutcome::Noop {
+                                reason: message.clone(),
+                            }
+                        }
+                        harutal_agent::protocol::CommandErrorKind::Cancelled => {
+                            FullCompactionOutcome::Cancelled
+                        }
+                        harutal_agent::protocol::CommandErrorKind::Other => {
+                            FullCompactionOutcome::Error {
+                                message: message.clone(),
+                            }
+                        }
+                    });
+                    track.drive_sent = false;
+                }
+            }
+            UiEvent::ApprovalRequired(_) | UiEvent::Warning(_) => {}
+        }
+    }
+
+    fn handle_sidebar_action(&mut self, action: &SidebarAction) {
+        match action {
+            SidebarAction::OpenWorkspace => {
+                self.sidebar_drawer_open = false;
+                self.open_workspace_from_picker();
+            }
+            SidebarAction::NewSession => {
+                self.sidebar_drawer_open = false;
+                self.settings_open = false;
+                self.new_session();
+            }
+            SidebarAction::SelectSession(session_id) => {
+                self.sidebar_drawer_open = false;
+                self.settings_open = false;
+                self.select_session(*session_id);
+            }
+            SidebarAction::RenameSession(session_id, title) => {
+                self.rename_session(*session_id, title);
+            }
+            SidebarAction::DeleteSession(session_id) => {
+                self.delete_session(*session_id);
+            }
+            SidebarAction::ToggleSettings => {
+                self.sidebar_drawer_open = false;
+                self.settings_open = !self.settings_open;
+            }
+            SidebarAction::CloseDrawer => {
+                self.sidebar_drawer_open = false;
+            }
+        }
+    }
+
+    fn cached_active_file_changes(&mut self) -> Arc<Vec<crate::inspector::SessionFileChange>> {
+        let Some(session) = self.view.active_session() else {
+            self.cached_file_changes = None;
+            return Arc::new(Vec::new());
+        };
+        let session_id = session.session_id;
+        let durable_revision = session.durable_revision();
+        let timeline_len = session.timeline().len();
+        if let Some(cached) = &self.cached_file_changes
+            && cached.session_id == session_id
+            && cached.durable_revision == durable_revision
+            && cached.timeline_len == timeline_len
+            && cached.workspace == self.view.workspace
+        {
+            return Arc::clone(&cached.changes);
+        }
+        let changes = Arc::new(collect_session_file_changes_for_workspace(
+            session,
+            self.view.workspace.as_deref(),
+        ));
+        self.cached_file_changes = Some(CachedFileChanges {
+            session_id,
+            durable_revision,
+            timeline_len,
+            workspace: self.view.workspace.clone(),
+            changes: Arc::clone(&changes),
+        });
+        changes
+    }
+
+    fn toggle_inspector(&mut self, viewport_width: f32) {
+        let currently_open = self
+            .inspector_pref
+            .unwrap_or(viewport_width >= BREAKPOINT_INSPECTOR_OVERLAY);
+        self.inspector_pref = Some(!currently_open);
+    }
+
+    fn active_session_title(&self) -> String {
+        if let Some(active_id) = self.view.active_session_id
+            && let Some(item) = self
+                .view
+                .sessions
+                .iter()
+                .find(|entry| entry.session_id == active_id)
+        {
+            if let Some(title) = item.title.as_deref() {
+                let cleaned = sanitize_untrusted_text(title, 72);
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+            if let Some(preview) = item.preview.as_deref() {
+                let cleaned = clean_session_title(preview);
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+        }
+        self.view
+            .workspace
+            .as_deref()
+            .map(workspace_display_name)
+            .unwrap_or_else(|| "Harutal".to_owned())
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, viewport_width: f32) {
+        let new_session = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::N));
+        let focus_composer = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::K));
+        let toggle_settings =
+            ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma));
+        let toggle_inspector =
+            ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I));
+        if new_session {
+            self.settings_open = false;
+            self.new_session();
+        }
+        if focus_composer {
+            self.settings_open = false;
+            if let Some(session_id) = self.view.active_session_id
+                && let Some(composer) = self.composers.get_mut(&session_id)
+            {
+                composer.request_focus();
+            }
+        }
+        if toggle_settings {
+            self.settings_open = !self.settings_open;
+        }
+        if toggle_inspector {
+            self.toggle_inspector(viewport_width);
+        }
+    }
+}
+
+impl Drop for HarutalApp {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn canonicalize_or(path: PathBuf) -> PathBuf {
+    fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn permission_mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::ReadOnly => "read-only",
+        PermissionMode::WorkspaceWrite => "workspace-write",
+        PermissionMode::DangerFullAccess => "danger-full-access",
+    }
+}
+
+fn clean_session_title(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for word in raw.split_whitespace() {
+        if word.chars().all(|ch| ch == '#') {
+            continue;
+        }
+        let cleaned: String = word.chars().filter(|&ch| ch != '`').collect();
+        let trimmed = cleaned.trim_matches('*');
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    sanitize_untrusted_text(&parts.join(" "), 72)
+}
+
+fn resolve_worker_binary() -> Result<PathBuf, AppInitError> {
+    if let Some(path) = std::env::var_os("HARUTAL_MONTY_WORKER_BIN") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let executable = std::env::current_exe().map_err(AppInitError::Io)?;
+    if let Some(parent) = executable.parent() {
+        let candidate = parent.join("harutal-monty-worker");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let mut directory = executable.parent();
+    while let Some(path) = directory {
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("debug" | "release")
+        ) {
+            let candidate = path.join("harutal-monty-worker");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        directory = path.parent();
+    }
+    Err(AppInitError::WorkerMissing(executable))
+}
+
+fn open_logs_with_system(path: &Path) {
+    let _ignored = open::that_detached(path);
+}
+
+mod render;
+
+#[cfg(test)]
+mod tests;

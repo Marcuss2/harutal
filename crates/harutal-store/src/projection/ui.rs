@@ -1,0 +1,1038 @@
+//! UI projection and session summary derivation.
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// UI projection
+// ---------------------------------------------------------------------------
+
+/// One recorded program output chunk for a UI program card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiProgramOutput {
+    /// Event sequence number of the chunk.
+    pub seq: Seq,
+    /// The standard stream that produced the chunk.
+    pub stream: OutputStream,
+    /// The coalesced chunk text.
+    pub text: String,
+}
+
+/// One recorded outer or nested tool result for the UI timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiToolResult {
+    /// Event sequence number of the result.
+    pub seq: Seq,
+    /// The typed success or failure outcome.
+    pub outcome: ToolOutcome,
+    /// How long the call took.
+    pub duration: Duration,
+}
+
+/// One approval decision attached to a UI approval card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiApprovalDecision {
+    /// The decision reached.
+    pub decision: ApprovalDecision,
+    /// Who made the decision.
+    pub decided_by: ApprovalActor,
+}
+
+/// A pending approval card shown in the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiApprovalCard {
+    /// The host-generated approval identifier.
+    pub approval_id: ApprovalId,
+    /// The nested host tool call identifier awaiting approval.
+    pub call_id: CallId,
+    /// The typed host tool invocation awaiting approval.
+    pub call: HostToolCall,
+    /// The exact session grant key this approval would create.
+    pub grant_key: SessionGrantKey,
+    /// An optional human-readable reason for the approval request.
+    pub reason: Option<String>,
+    /// Event sequence number of the approval request.
+    pub requested_seq: Seq,
+}
+
+/// One compaction prune action recorded in a UI compaction card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiCompactionPrune {
+    /// Event sequence number of the prune event.
+    pub seq: Seq,
+    /// The targeted event sequence number.
+    pub target_seq: Seq,
+    /// The replacement action.
+    pub action: PruneAction,
+}
+
+/// One compaction summary recorded in a UI compaction card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiCompactionSummary {
+    /// Event sequence number of the summary event.
+    pub seq: Seq,
+    /// Original block range folded into the summary.
+    pub block_range: BlockRange,
+    /// Event sequence at which the summary is projected.
+    pub anchor_seq: Seq,
+    /// The closure of shadowed event sequence numbers.
+    pub shadowed_seqs: Vec<Seq>,
+    /// The summary text.
+    pub text: String,
+    /// Exact Unicode character count of the summary text.
+    pub chars: u64,
+    /// Exact characters freed when recorded.
+    pub chars_freed: Option<u64>,
+    /// The model that wrote the summary, when model-written.
+    pub model: Option<ModelId>,
+    /// Whether this summary is live in the model projection.
+    pub active: bool,
+    /// The immutable bare summary tag.
+    pub tag: String,
+}
+
+/// The transaction status shown on a UI compaction marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiCompactionStatus {
+    /// The transaction committed (`status: "ok"`).
+    Committed,
+    /// The transaction failed with a recorded error.
+    Failed {
+        /// The failure message.
+        error: String,
+    },
+    /// Stop cancelled the transaction before it committed.
+    Cancelled,
+    /// The transaction has no `compaction/end` (interrupted; recovery closes it as failed).
+    Unclosed,
+}
+
+/// A compaction marker card shown in the UI timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiCompactionCard {
+    /// The host-generated compaction identifier.
+    pub compaction_id: CompactionId,
+    /// What started the transaction.
+    pub trigger: CompactionTrigger,
+    /// The transaction status.
+    pub status: UiCompactionStatus,
+    /// Event sequence of the compaction start.
+    pub start_seq: Seq,
+    /// Event sequence of the compaction end, when present.
+    pub end_seq: Option<Seq>,
+    /// Prune actions recorded in this transaction.
+    pub prunes: Vec<UiCompactionPrune>,
+    /// Summaries recorded in this transaction.
+    pub summaries: Vec<UiCompactionSummary>,
+}
+
+/// One conversation/activity timeline item in the UI projection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiTimelineItem {
+    /// A user message.
+    UserMessage {
+        /// Event sequence number.
+        seq: Seq,
+        /// The turn that owns the message.
+        turn_id: TurnId,
+        /// Ordered text and image parts (original content, including shadowed images).
+        content: Vec<UserContentPart>,
+        /// Whether a committed summary shadows the message from the model projection.
+        shadowed: bool,
+        /// Whether this is the protected current user message.
+        protected: bool,
+    },
+    /// A completed assistant message.
+    AssistantMessage {
+        /// Event sequence number.
+        seq: Seq,
+        /// The turn that owns the message.
+        turn_id: TurnId,
+        /// The step that produced the message.
+        step_id: StepId,
+        /// Ordered text and reasoning parts.
+        content: Vec<AssistantPart>,
+        /// The containing block id, when the step is completed.
+        block_id: Option<BlockId>,
+        /// Whether a committed summary shadows the containing block.
+        shadowed: bool,
+        /// The provider finish reason when reported.
+        finish_reason: Option<FinishReason>,
+    },
+    /// A `run_code` program card.
+    Program {
+        /// The outer call identifier.
+        call_id: CallId,
+        /// The containing block id, when completed.
+        block_id: Option<BlockId>,
+        /// The Python source code.
+        code: String,
+        /// The effective timeout.
+        timeout: Duration,
+        /// Coalesced stdout/stderr chunks in order.
+        output: Vec<UiProgramOutput>,
+        /// The program outcome, when it ended.
+        outcome: Option<ProgramOutcome>,
+        /// How long the program ran, when it ended.
+        duration: Option<Duration>,
+        /// The model-visible outer `tool/result`, when committed.
+        result: Option<UiToolResult>,
+    },
+    /// A nested host tool card.
+    HostTool {
+        /// Event sequence number of the tool call.
+        seq: Seq,
+        /// The nested call identifier.
+        call_id: CallId,
+        /// The outer `run_code` call that owns this nested call.
+        parent_call_id: CallId,
+        /// The typed host tool invocation.
+        call: HostToolCall,
+        /// The nested result, when committed.
+        result: Option<UiToolResult>,
+        /// The containing block id, when completed.
+        block_id: Option<BlockId>,
+    },
+    /// An approval request and its decision, when recorded.
+    Approval {
+        /// Event sequence number of the approval request.
+        seq: Seq,
+        /// The host-generated approval identifier.
+        approval_id: ApprovalId,
+        /// The nested host tool call identifier awaiting approval.
+        call_id: CallId,
+        /// The typed host tool invocation.
+        call: HostToolCall,
+        /// The exact session grant key this approval would create.
+        grant_key: SessionGrantKey,
+        /// An optional human-readable reason.
+        reason: Option<String>,
+        /// The decision, when decided.
+        decision: Option<UiApprovalDecision>,
+    },
+    /// A compaction marker (including failed and unclosed transactions).
+    Compaction(UiCompactionCard),
+    /// A host runtime reset notice.
+    RuntimeReset {
+        /// Event sequence number.
+        seq: Seq,
+        /// Why program state was lost.
+        reason: ResetReason,
+        /// Whether a committed summary shadows the reset.
+        shadowed: bool,
+    },
+    /// An inline retry entry.
+    Retry {
+        /// Event sequence number.
+        seq: Seq,
+        /// The request identifier.
+        request_id: RequestId,
+        /// The attempt that failed.
+        attempt: NonZeroU32,
+        /// The configured maximum attempts.
+        max_attempts: NonZeroU32,
+        /// The backoff delay before the next attempt.
+        delay: Duration,
+        /// The sanitized provider error summary.
+        error: ProviderErrorSummary,
+    },
+    /// An inline final request failure entry.
+    RequestFailure {
+        /// Event sequence number.
+        seq: Seq,
+        /// The request identifier.
+        request_id: RequestId,
+        /// The turn that owns the request.
+        turn_id: TurnId,
+        /// The step that owns the request.
+        step_id: StepId,
+        /// The number of attempts made.
+        attempts: NonZeroU32,
+        /// The sanitized provider error summary.
+        error: ProviderErrorSummary,
+    },
+    /// A log-only compaction reminder audit entry.
+    Reminder {
+        /// Event sequence number.
+        seq: Seq,
+        /// The reminder tier that was due.
+        tier: ReminderTier,
+        /// Exact provider-reported input tokens that triggered the reminder.
+        input_tokens: u64,
+        /// The effective input budget used to evaluate thresholds.
+        effective_input_tokens: u64,
+        /// Aggregate compactable blocks recorded at reminder time.
+        compactable: CompactableAggregate,
+        /// Aggregate live summaries recorded at reminder time.
+        summaries: SummaryAggregate,
+    },
+    /// A typed diagnostic entry.
+    Diagnostic {
+        /// Event sequence number.
+        seq: Seq,
+        /// The typed diagnostic record.
+        diagnostic: SessionDiagnostic,
+    },
+}
+
+/// Context-meter values shown in the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiContextMeter {
+    /// Exact provider-reported input tokens, or `None` before usage or after compaction.
+    pub last_input_tokens: Option<u64>,
+    /// Exact provider-reported cached input tokens of that same usage.
+    pub last_cached_input_tokens: Option<u64>,
+    /// Token-weighted prompt-cache usage over every recorded `usage` event.
+    pub session_cache: CacheUsage,
+    /// Token-weighted prompt-cache usage since the latest committed compaction.
+    pub since_compaction_cache: CacheUsage,
+    /// The protected current user message sequence number, when one is protected.
+    pub protected_user_seq: Option<Seq>,
+    /// Aggregate live compactable blocks.
+    pub compactable: CompactableAggregate,
+    /// Aggregate live summaries.
+    pub summaries: SummaryAggregate,
+    /// Projected user-message images.
+    pub images: ImageAggregate,
+    /// The active tail reminder tier, if any.
+    pub active_reminder_tier: Option<ReminderTier>,
+    /// The latest recorded stateful Responses chain link.
+    pub chain_tip: Option<ChainTip>,
+    /// Why the chain must be reset before the next request.
+    pub chain_reset_needed: Option<ChainResetReason>,
+}
+
+/// The high-level UI activity state derived from the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiStatus {
+    /// No open turn, compaction, or retry.
+    Idle,
+    /// A turn is open.
+    TurnActive {
+        /// The open turn identifier.
+        turn_id: TurnId,
+    },
+    /// A compaction transaction is open.
+    Compacting {
+        /// The open compaction identifier.
+        compaction_id: CompactionId,
+    },
+    /// The last request event is a scheduled retry.
+    Retrying {
+        /// The request identifier.
+        request_id: RequestId,
+        /// The attempt that failed.
+        attempt: NonZeroU32,
+        /// The configured maximum attempts.
+        max_attempts: NonZeroU32,
+        /// The backoff delay before the next attempt.
+        delay: Duration,
+    },
+}
+
+/// Complete UI projection rebuilt from a session log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiProjection {
+    /// The newest rendered system prompt.
+    pub system_prompt: Option<String>,
+    /// The newest `AGENTS.md` instructions snapshot.
+    pub instructions: Option<InstructionsData>,
+    /// Timeline items in event order (including shadowed and failed/unclosed events).
+    pub timeline: Vec<UiTimelineItem>,
+    /// Approval cards that are still pending a decision.
+    pub pending_approvals: Vec<UiApprovalCard>,
+    /// Context-meter values.
+    pub context: UiContextMeter,
+    /// High-level activity state.
+    pub status: UiStatus,
+    /// The currently open turn, if any.
+    pub active_turn: Option<TurnId>,
+    /// Compaction transactions without a closing `compaction/end`.
+    pub open_compactions: Vec<CompactionId>,
+    /// Failed and unclosed compaction transactions visible in the UI.
+    pub failed_compactions: Vec<CompactionId>,
+    /// The protected current user message sequence number, if any.
+    pub protected_user_seq: Option<Seq>,
+}
+
+pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
+    let committed = CommittedTxSet::from_events(events);
+    let compaction = ActiveCompactionMap::apply_chronological(events, &committed);
+    let blocks = collect_blocks(events);
+    let seq_to_block = build_seq_to_block(&blocks);
+    let block_aux = build_block_aux(events, &blocks, &compaction);
+    let open_turn = derive_open_turn(events);
+    let protected = protected_user_seq(events, open_turn);
+    let active_summary_events: BTreeSet<Seq> = compaction
+        .active_summaries
+        .values()
+        .map(|summary| summary.event_seq)
+        .collect();
+    let history = project(events, None, open_turn, None);
+
+    let mut system_prompt = None;
+    let mut instructions = None;
+    let mut timeline: Vec<UiTimelineItem> = Vec::new();
+    let mut pending_approvals: Vec<UiApprovalCard> = Vec::new();
+    let mut call_index: HashMap<CallId, usize> = HashMap::new();
+    let mut approval_index: HashMap<ApprovalId, usize> = HashMap::new();
+    let mut compaction_index: HashMap<CompactionId, usize> = HashMap::new();
+    let mut open_compactions: Vec<CompactionId> = Vec::new();
+    let mut retry_status: Option<UiStatus> = None;
+
+    for env in events {
+        let seq = env.seq;
+        match &env.event {
+            SessionEvent::SystemMessage { text, .. } => system_prompt = Some(text.clone()),
+            SessionEvent::InstructionsSnapshot {
+                sha256,
+                files,
+                text,
+                ..
+            } => {
+                instructions = Some(InstructionsData {
+                    sha256: *sha256,
+                    files: files.clone(),
+                    text: text.clone(),
+                });
+            }
+            SessionEvent::UserMessage { turn_id, content } => {
+                timeline.push(UiTimelineItem::UserMessage {
+                    seq,
+                    turn_id: *turn_id,
+                    content: content.clone(),
+                    shadowed: compaction.shadowed_seqs.contains(&seq),
+                    protected: protected == Some(seq),
+                });
+            }
+            SessionEvent::AssistantMessage {
+                turn_id,
+                step_id,
+                content,
+                finish_reason,
+                ..
+            } => {
+                let block_id = seq_to_block.get(&seq).copied();
+                let shadowed = compaction.shadowed_seqs.contains(&seq)
+                    || block_id
+                        .is_some_and(|id| block_aux.get(&id).is_some_and(|aux| aux.shadowed));
+                timeline.push(UiTimelineItem::AssistantMessage {
+                    seq,
+                    turn_id: *turn_id,
+                    step_id: *step_id,
+                    content: content.clone(),
+                    block_id,
+                    shadowed,
+                    finish_reason: *finish_reason,
+                });
+            }
+            SessionEvent::ToolCall {
+                call_id, payload, ..
+            } => {
+                let block_id = seq_to_block.get(&seq).copied();
+                match payload {
+                    ToolCallPayload::RunCode(args) => {
+                        let index = timeline.len();
+                        timeline.push(UiTimelineItem::Program {
+                            call_id: call_id.clone(),
+                            block_id,
+                            code: args.code.clone(),
+                            timeout: args.timeout.unwrap_or_default(),
+                            output: Vec::new(),
+                            outcome: None,
+                            duration: None,
+                            result: None,
+                        });
+                        call_index.insert(call_id.clone(), index);
+                    }
+                    ToolCallPayload::HostTool {
+                        parent_call_id,
+                        call,
+                    } => {
+                        let index = timeline.len();
+                        timeline.push(UiTimelineItem::HostTool {
+                            seq,
+                            call_id: call_id.clone(),
+                            parent_call_id: parent_call_id.clone(),
+                            call: call.clone(),
+                            result: None,
+                            block_id,
+                        });
+                        call_index.insert(call_id.clone(), index);
+                    }
+                }
+            }
+            SessionEvent::ProgramStart {
+                call_id,
+                code,
+                timeout,
+            } => {
+                if let Some(&index) = call_index.get(call_id)
+                    && let UiTimelineItem::Program {
+                        code: program_code,
+                        timeout: program_timeout,
+                        ..
+                    } = &mut timeline[index]
+                {
+                    *program_code = code.clone();
+                    *program_timeout = *timeout;
+                }
+            }
+            SessionEvent::ProgramOutput {
+                call_id,
+                stream,
+                text,
+            } => {
+                if let Some(&index) = call_index.get(call_id)
+                    && let UiTimelineItem::Program { output, .. } = &mut timeline[index]
+                {
+                    output.push(UiProgramOutput {
+                        seq,
+                        stream: *stream,
+                        text: text.clone(),
+                    });
+                }
+            }
+            SessionEvent::ProgramEnd {
+                call_id,
+                outcome,
+                duration,
+            } => {
+                if let Some(&index) = call_index.get(call_id)
+                    && let UiTimelineItem::Program {
+                        outcome: program_outcome,
+                        duration: program_duration,
+                        ..
+                    } = &mut timeline[index]
+                {
+                    *program_outcome = Some(outcome.clone());
+                    *program_duration = Some(*duration);
+                }
+            }
+            SessionEvent::ToolResult {
+                call_id,
+                outcome,
+                duration,
+            } => {
+                if let Some(&index) = call_index.get(call_id) {
+                    let result = UiToolResult {
+                        seq,
+                        outcome: outcome.clone(),
+                        duration: *duration,
+                    };
+                    match &mut timeline[index] {
+                        UiTimelineItem::Program { result: slot, .. }
+                        | UiTimelineItem::HostTool { result: slot, .. } => {
+                            *slot = Some(result);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            SessionEvent::ApprovalRequested {
+                approval_id,
+                call_id,
+                call,
+                grant_key,
+                reason,
+            } => {
+                let index = timeline.len();
+                timeline.push(UiTimelineItem::Approval {
+                    seq,
+                    approval_id: *approval_id,
+                    call_id: call_id.clone(),
+                    call: call.clone(),
+                    grant_key: grant_key.clone(),
+                    reason: reason.clone(),
+                    decision: None,
+                });
+                approval_index.insert(*approval_id, index);
+                pending_approvals.push(UiApprovalCard {
+                    approval_id: *approval_id,
+                    call_id: call_id.clone(),
+                    call: call.clone(),
+                    grant_key: grant_key.clone(),
+                    reason: reason.clone(),
+                    requested_seq: seq,
+                });
+            }
+            SessionEvent::ApprovalDecided {
+                approval_id,
+                decision,
+                decided_by,
+            } => {
+                if let Some(&index) = approval_index.get(approval_id)
+                    && let UiTimelineItem::Approval { decision: slot, .. } = &mut timeline[index]
+                {
+                    *slot = Some(UiApprovalDecision {
+                        decision: *decision,
+                        decided_by: *decided_by,
+                    });
+                }
+                pending_approvals.retain(|card| card.approval_id != *approval_id);
+            }
+            SessionEvent::CompactionStart {
+                compaction_id,
+                trigger,
+            } => {
+                let index = timeline.len();
+                timeline.push(UiTimelineItem::Compaction(UiCompactionCard {
+                    compaction_id: *compaction_id,
+                    trigger: *trigger,
+                    status: UiCompactionStatus::Unclosed,
+                    start_seq: seq,
+                    end_seq: None,
+                    prunes: Vec::new(),
+                    summaries: Vec::new(),
+                }));
+                compaction_index.insert(*compaction_id, index);
+                open_compactions.push(*compaction_id);
+            }
+            SessionEvent::CompactionPrune {
+                compaction_id,
+                target_seq,
+                action,
+            } => {
+                if let Some(&index) = compaction_index.get(compaction_id)
+                    && let UiTimelineItem::Compaction(card) = &mut timeline[index]
+                {
+                    card.prunes.push(UiCompactionPrune {
+                        seq,
+                        target_seq: *target_seq,
+                        action: action.clone(),
+                    });
+                }
+            }
+            SessionEvent::CompactionSummary {
+                compaction_id,
+                block_range,
+                anchor_seq,
+                shadowed_seqs,
+                text,
+                chars,
+                chars_freed,
+                model,
+            } => {
+                if let Some(&index) = compaction_index.get(compaction_id)
+                    && let UiTimelineItem::Compaction(card) = &mut timeline[index]
+                {
+                    card.summaries.push(UiCompactionSummary {
+                        seq,
+                        block_range: *block_range,
+                        anchor_seq: *anchor_seq,
+                        shadowed_seqs: shadowed_seqs.clone(),
+                        text: text.clone(),
+                        chars: *chars,
+                        chars_freed: *chars_freed,
+                        model: model.clone(),
+                        active: active_summary_events.contains(&seq),
+                        tag: summary_tag(*block_range),
+                    });
+                }
+            }
+            SessionEvent::CompactionEnd {
+                compaction_id,
+                status,
+            } => {
+                if let Some(&index) = compaction_index.get(compaction_id)
+                    && let UiTimelineItem::Compaction(card) = &mut timeline[index]
+                {
+                    card.status = match status {
+                        CompactionStatus::Ok => UiCompactionStatus::Committed,
+                        CompactionStatus::Failed { error } => UiCompactionStatus::Failed {
+                            error: error.clone(),
+                        },
+                        CompactionStatus::Cancelled => UiCompactionStatus::Cancelled,
+                    };
+                    card.end_seq = Some(seq);
+                }
+                open_compactions.retain(|id| id != compaction_id);
+            }
+            SessionEvent::CompactionReminder {
+                tier,
+                input_tokens,
+                effective_input_tokens,
+                compactable,
+                summaries,
+                ..
+            } => {
+                timeline.push(UiTimelineItem::Reminder {
+                    seq,
+                    tier: *tier,
+                    input_tokens: *input_tokens,
+                    effective_input_tokens: *effective_input_tokens,
+                    compactable: *compactable,
+                    summaries: *summaries,
+                });
+            }
+            SessionEvent::RuntimeReset { reason } => {
+                timeline.push(UiTimelineItem::RuntimeReset {
+                    seq,
+                    reason: *reason,
+                    shadowed: compaction.shadowed_seqs.contains(&seq),
+                });
+            }
+            SessionEvent::RequestRetry {
+                request_id,
+                attempt,
+                max_attempts,
+                delay,
+                error,
+            } => {
+                timeline.push(UiTimelineItem::Retry {
+                    seq,
+                    request_id: *request_id,
+                    attempt: *attempt,
+                    max_attempts: *max_attempts,
+                    delay: *delay,
+                    error: error.clone(),
+                });
+                retry_status = Some(UiStatus::Retrying {
+                    request_id: *request_id,
+                    attempt: *attempt,
+                    max_attempts: *max_attempts,
+                    delay: *delay,
+                });
+            }
+            SessionEvent::RequestAttempt { .. }
+            | SessionEvent::RequestFailed { .. }
+            | SessionEvent::Usage { .. }
+            | SessionEvent::RequestHeader { .. }
+            | SessionEvent::ResponseChain { .. } => {
+                retry_status = None;
+                if let SessionEvent::RequestFailed {
+                    request_id,
+                    turn_id,
+                    step_id,
+                    attempts,
+                    error,
+                    ..
+                } = &env.event
+                {
+                    timeline.push(UiTimelineItem::RequestFailure {
+                        seq,
+                        request_id: *request_id,
+                        turn_id: *turn_id,
+                        step_id: *step_id,
+                        attempts: *attempts,
+                        error: error.clone(),
+                    });
+                }
+            }
+            SessionEvent::Diagnostic(diagnostic) => {
+                timeline.push(UiTimelineItem::Diagnostic {
+                    seq,
+                    diagnostic: diagnostic.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let mut failed_compactions: Vec<CompactionId> = Vec::new();
+    for item in &timeline {
+        if let UiTimelineItem::Compaction(card) = item {
+            match card.status {
+                UiCompactionStatus::Failed { .. } | UiCompactionStatus::Unclosed => {
+                    failed_compactions.push(card.compaction_id);
+                }
+                UiCompactionStatus::Committed | UiCompactionStatus::Cancelled => {}
+            }
+        }
+    }
+
+    let status = if let Some(compaction_id) = open_compactions.last() {
+        UiStatus::Compacting {
+            compaction_id: *compaction_id,
+        }
+    } else if let Some(retrying) = retry_status {
+        retrying
+    } else if let Some(turn_id) = open_turn {
+        UiStatus::TurnActive { turn_id }
+    } else {
+        UiStatus::Idle
+    };
+
+    let context = UiContextMeter {
+        last_input_tokens: history.last_input_tokens,
+        last_cached_input_tokens: history.last_cached_input_tokens,
+        session_cache: history.session_cache,
+        since_compaction_cache: history.since_compaction_cache,
+        protected_user_seq: history.protected_user_seq,
+        compactable: history.compactable_aggregate(),
+        summaries: history.summary_aggregate(),
+        images: history.images,
+        active_reminder_tier: history.active_reminder_tier,
+        chain_tip: history.chain_tip.clone(),
+        chain_reset_needed: history.chain_reset_needed,
+    };
+
+    UiProjection {
+        system_prompt,
+        instructions,
+        timeline,
+        pending_approvals,
+        context,
+        status,
+        active_turn: open_turn,
+        open_compactions,
+        failed_compactions,
+        protected_user_seq: protected,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar session summary (line-1 header + tail scan)
+// ---------------------------------------------------------------------------
+
+/// Which participant produced the last visible message preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryMessageRole {
+    /// A user message.
+    User,
+    /// An assistant message.
+    Assistant,
+}
+
+/// Bounded preview of the last user or assistant message in a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummaryMessage {
+    /// Event sequence number of the message.
+    pub seq: Seq,
+    /// Timestamp of the message event.
+    pub ts: jiff::Timestamp,
+    /// Which participant produced the message.
+    pub role: SummaryMessageRole,
+    /// One-line, bounded preview text.
+    pub preview: String,
+}
+
+/// Sidebar metadata derived from the line-1 header and a tail scan of the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    /// The host-generated session identifier from the header.
+    pub session_id: harutal_core::ids::SessionId,
+    /// The session workspace root from the header.
+    pub workspace: PathBuf,
+    /// The session creation timestamp from the header.
+    pub created_at: jiff::Timestamp,
+    /// The app version that created the session.
+    pub app_version: String,
+    /// Timestamp of the last valid event, or the creation timestamp when there are no events.
+    pub updated_at: jiff::Timestamp,
+    /// Sequence number of the last valid event, if any.
+    pub last_seq: Option<Seq>,
+    /// The last user or assistant message, if any.
+    pub last_message: Option<SessionSummaryMessage>,
+    /// The latest user-supplied session title, when one is set.
+    pub title: Option<String>,
+    /// Whether the log has an open turn without `turn/end`.
+    pub running: bool,
+}
+
+/// Reads sidebar metadata for a session from line 1 and a tail scan of the log.
+///
+/// The scan never writes the log. Trailing malformed bytes are tolerated (they are crash
+/// artifacts); if the tail does not contain the last message or turn state, the reader falls
+/// back to a full scan of the valid prefix.
+///
+/// # Errors
+///
+/// Returns a store error when the log cannot be opened or line 1 is not a valid header.
+pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError> {
+    let header = log.read_header()?;
+    let (tail_events, tail_truncated) = read_tail_events(log.path(), header.checksum().is_some())?;
+    let mut updated_at = header.created_at;
+    let mut last_seq: Option<Seq> = None;
+    let mut last_message: Option<SessionSummaryMessage> = None;
+    let mut turn_state: Option<bool> = None;
+    let title_cache =
+        SessionDir::new(log.path().parent().unwrap_or_else(|| Path::new("."))).read_title()?;
+    let has_title_cache = title_cache.is_some();
+    let mut title = title_cache.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+    for env in &tail_events {
+        updated_at = env.ts;
+        last_seq = Some(env.seq);
+        match &env.event {
+            SessionEvent::UserMessage { content, .. } => {
+                last_message = Some(SessionSummaryMessage {
+                    seq: env.seq,
+                    ts: env.ts,
+                    role: SummaryMessageRole::User,
+                    preview: user_preview(content),
+                });
+            }
+            SessionEvent::AssistantMessage { content, .. } => {
+                last_message = Some(SessionSummaryMessage {
+                    seq: env.seq,
+                    ts: env.ts,
+                    role: SummaryMessageRole::Assistant,
+                    preview: assistant_preview(content),
+                });
+            }
+            SessionEvent::TurnStart { .. } => turn_state = Some(true),
+            SessionEvent::TurnEnd { .. } => turn_state = Some(false),
+            SessionEvent::SessionRenamed { title: event_title } if !has_title_cache => {
+                let trimmed = event_title.trim();
+                title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+            _ => {}
+        }
+    }
+    if tail_truncated
+        && (turn_state.is_none() || last_message.is_none())
+        && let Ok(prefix) = log.scan()
+    {
+        for env in &prefix.events {
+            match &env.event {
+                SessionEvent::UserMessage { content, .. } => {
+                    last_message = Some(SessionSummaryMessage {
+                        seq: env.seq,
+                        ts: env.ts,
+                        role: SummaryMessageRole::User,
+                        preview: user_preview(content),
+                    });
+                }
+                SessionEvent::AssistantMessage { content, .. } => {
+                    last_message = Some(SessionSummaryMessage {
+                        seq: env.seq,
+                        ts: env.ts,
+                        role: SummaryMessageRole::Assistant,
+                        preview: assistant_preview(content),
+                    });
+                }
+                SessionEvent::TurnStart { .. } => {
+                    turn_state = Some(true);
+                }
+                SessionEvent::TurnEnd { .. } => {
+                    turn_state = Some(false);
+                }
+                SessionEvent::SessionRenamed { title: event_title } if !has_title_cache => {
+                    let trimmed = event_title.trim();
+                    title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(last) = prefix.events.last() {
+            updated_at = last.ts;
+            last_seq = Some(last.seq);
+        }
+    }
+    Ok(SessionSummary {
+        session_id: header.session_id,
+        workspace: header.workspace,
+        created_at: header.created_at,
+        app_version: header.app_version,
+        updated_at,
+        last_seq,
+        last_message,
+        title,
+        running: turn_state.unwrap_or(false),
+    })
+}
+
+pub(super) fn read_tail_events(
+    path: &Path,
+    require_checksum: bool,
+) -> Result<(Vec<EventEnvelope>, bool), StoreError> {
+    let mut file = File::open(path).map_err(|source| StoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let length = file
+        .metadata()
+        .map_err(|source| StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    let tail_len = length.min(SIDEBAR_TAIL_SCAN_BYTES);
+    let start = length - tail_len;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|source| StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut bytes = vec![0u8; usize::try_from(tail_len).unwrap_or(0)];
+    file.read_exact(&mut bytes)
+        .map_err(|source| StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut events = Vec::new();
+    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    // A tail that starts mid-file begins with a partial line; drop it.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    // The final piece is either empty (file ends with newline) or an unterminated trailing
+    // fragment; both are ignored as event lines.
+    if lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(env) = crate::jsonl::parse_event_line(line, require_checksum) {
+            events.push(env);
+        }
+    }
+    Ok((events, start > 0))
+}
+
+pub(super) fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn bound_preview(text: &str) -> String {
+    let collapsed = collapse_whitespace(text);
+    if collapsed.chars().count() <= SIDEBAR_PREVIEW_CHARS {
+        return collapsed;
+    }
+    let mut out: String = collapsed.chars().take(SIDEBAR_PREVIEW_CHARS).collect();
+    out.push('…');
+    out
+}
+
+pub(super) fn user_preview(content: &[UserContentPart]) -> String {
+    let mut text = String::new();
+    let mut images = 0usize;
+    for part in content {
+        match part {
+            UserContentPart::Text { text: part_text } => {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(part_text);
+            }
+            UserContentPart::Image(_) => images += 1,
+        }
+    }
+    if text.trim().is_empty() && images > 0 {
+        return format!("[{images} image(s)]");
+    }
+    if images > 0 {
+        text.push_str(&format!(" [{images} image(s)]"));
+    }
+    bound_preview(&text)
+}
+
+pub(super) fn assistant_preview(content: &[AssistantPart]) -> String {
+    let mut text = String::new();
+    for part in content {
+        if let AssistantPart::Text { text: part_text } = part {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(part_text);
+        }
+    }
+    if text.trim().is_empty() {
+        return "[reasoning]".to_owned();
+    }
+    bound_preview(&text)
+}

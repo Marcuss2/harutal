@@ -2280,7 +2280,9 @@ fn rust_sources_under(dir: &Path) -> Vec<(PathBuf, String)> {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+                && path.file_name().and_then(|name| name.to_str()) != Some("tests.rs")
+            {
                 let source = std::fs::read_to_string(&path).unwrap();
                 sources.push((path, source));
             }

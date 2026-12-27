@@ -1,0 +1,1247 @@
+//! Unit tests for `composer`.
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+
+use super::*;
+
+fn encoded_png(width: u32, height: u32) -> Vec<u8> {
+    let buffer = image::RgbaImage::from_pixel(width, height, image::Rgba([255, 0, 0, 255]));
+    let mut cursor = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(buffer)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .unwrap();
+    cursor.into_inner()
+}
+
+fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    bytes.extend_from_slice(&[0, 0, 0, 0]);
+    bytes.extend_from_slice(b"IDAT-PAYLOAD");
+    bytes
+}
+
+fn jpeg_header(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.push(0x03);
+    bytes.extend_from_slice(&[0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+    bytes.extend_from_slice(&[0xFF, 0xD9]);
+    bytes
+}
+
+fn webp_header(width: u16, height: u16) -> Vec<u8> {
+    let mut data = vec![0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A];
+    data.extend_from_slice(&width.to_le_bytes());
+    data.extend_from_slice(&height.to_le_bytes());
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RIFF");
+    let riff_size = 4 + 8 + u32::try_from(data.len()).unwrap();
+    bytes.extend_from_slice(&riff_size.to_le_bytes());
+    bytes.extend_from_slice(b"WEBP");
+    bytes.extend_from_slice(b"VP8 ");
+    bytes.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(&data);
+    bytes
+}
+
+fn default_limits() -> ComposerImageLimits {
+    ComposerImageLimits::from(&LimitsConfig::default())
+}
+
+fn env() -> ComposerEnvironment {
+    ComposerEnvironment {
+        provider_model_configured: true,
+        image_input: true,
+        limits: default_limits(),
+        work: WorkState::Idle,
+    }
+}
+
+fn env_with(limits: ComposerImageLimits) -> ComposerEnvironment {
+    ComposerEnvironment { limits, ..env() }
+}
+
+fn temp_file(bytes: &[u8], name: &str) -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    (temp, path)
+}
+
+fn candidate(bytes: Vec<u8>, name: &str) -> LocalImageCandidate {
+    LocalImageCandidate::from_encoded(Some(name.to_owned()), bytes)
+}
+
+struct FakePicker {
+    paths: Vec<PathBuf>,
+    calls: Rc<Cell<usize>>,
+}
+
+impl ImagePicker for FakePicker {
+    fn pick_images(&mut self) -> Vec<PathBuf> {
+        self.calls.set(self.calls.get() + 1);
+        std::mem::take(&mut self.paths)
+    }
+}
+
+#[derive(Debug)]
+struct FakeDroppedFile {
+    path: PathBuf,
+    bytes_called: Arc<AtomicBool>,
+}
+
+impl egui::DroppedFile for FakeDroppedFile {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        self.bytes_called.store(true, Ordering::SeqCst);
+        Err("dropped file bytes() must not be called".to_owned())
+    }
+}
+
+fn test_services() -> ComposerServices {
+    ComposerServices::new(Box::new(FakePicker {
+        paths: Vec::new(),
+        calls: Rc::new(Cell::new(0)),
+    }))
+}
+
+fn harness(app: TestApp) -> Harness<'static, TestApp> {
+    let harness = Harness::builder().allow_missing_glyphs().build_ui_state(
+        |ui, state: &mut TestApp| {
+            let output = show(ui, &mut state.composer, &state.env, &mut state.services);
+            state.outputs.push(output);
+        },
+        app,
+    );
+    crate::app::install_system_fonts(&harness.ctx);
+    harness
+}
+
+fn last_send(state: &TestApp) -> Option<SendRequest> {
+    state
+        .outputs
+        .iter()
+        .rev()
+        .find_map(|output| output.send.clone())
+}
+
+fn last_stop(state: &TestApp) -> bool {
+    state.outputs.iter().any(|output| output.stop)
+}
+
+fn last_open_settings(state: &TestApp) -> bool {
+    state.outputs.iter().any(|output| output.open_settings)
+}
+
+struct TestApp {
+    composer: ComposerState,
+    env: ComposerEnvironment,
+    services: ComposerServices,
+    outputs: Vec<ComposerOutput>,
+}
+
+impl TestApp {
+    fn new(composer: ComposerState, env: ComposerEnvironment) -> Self {
+        Self {
+            composer,
+            env,
+            services: test_services(),
+            outputs: Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn limits_map_from_config_with_fixed_pixel_cap() {
+    let config = LimitsConfig {
+        max_image_bytes: 123,
+        max_images_per_message: 2,
+        max_message_image_bytes: 456,
+        ..LimitsConfig::default()
+    };
+    let limits = ComposerImageLimits::from(&config);
+    assert_eq!(limits.max_image_bytes, 123);
+    assert_eq!(limits.max_images_per_message, 2);
+    assert_eq!(limits.max_message_image_bytes, 456);
+    assert_eq!(limits.max_pixels, DEFAULT_MAX_PIXELS);
+    assert_eq!(limits.max_images(), 2);
+    let blob_limits = limits.blob_limits();
+    assert_eq!(blob_limits.max_image_bytes, 123);
+    assert_eq!(blob_limits.max_pixels, DEFAULT_MAX_PIXELS);
+}
+
+#[test]
+fn byte_size_labels_are_human_readable() {
+    assert_eq!(format_byte_size(0), "0 B");
+    assert_eq!(format_byte_size(512), "512 B");
+    assert_eq!(format_byte_size(1024), "1.0 KiB");
+    assert_eq!(format_byte_size(1536), "1.5 KiB");
+    assert_eq!(format_byte_size(1_048_576), "1.0 MiB");
+    assert_eq!(format_byte_size(10_485_760), "10.0 MiB");
+    assert_eq!(format_byte_size(1_073_741_824), "1.0 GiB");
+}
+
+#[test]
+fn preview_caption_sanitizes_and_formats_metadata() {
+    let bytes = png_header(640, 480);
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer
+        .attach_candidates(vec![candidate(bytes, "shot\n\tname.png")], &env)
+        .unwrap();
+    let image = &composer.attachments()[0];
+    assert_eq!(image.display_name(), "shot  name.png");
+    assert_eq!(image.dimensions_label(), "640×480");
+    assert_eq!(image.format_label(), "PNG");
+    assert!(image.size_label().ends_with(" B"), "small fixture is bytes");
+    assert_eq!(
+        image.preview_caption(),
+        format!("shot  name.png ({}, 640×480, PNG)", image.size_label())
+    );
+    assert_eq!(image.byte_len().get(), image.bytes().len() as u64);
+    assert_eq!(image.width().get(), 640);
+    assert_eq!(image.height().get(), 480);
+    assert_eq!(image.media_type(), ImageMediaType::Png);
+}
+
+#[test]
+fn long_untrusted_names_are_truncated() {
+    let long = format!("{}.png", "a".repeat(200));
+    let mut composer = ComposerState::new();
+    composer
+        .attach_candidates(vec![candidate(encoded_png(2, 1), &long)], &env())
+        .unwrap();
+    let name = composer.attachments()[0].display_name();
+    assert_eq!(name.chars().count(), MAX_DISPLAY_NAME_CHARS + 1);
+    assert!(name.ends_with('…'), "truncated name ends with ellipsis");
+}
+
+#[test]
+fn accepts_png_jpeg_and_webp_by_magic_bytes_not_extension() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer
+        .attach_candidates(
+            vec![
+                candidate(png_header(2, 1), "a.txt"),
+                candidate(jpeg_header(3, 2), "b.bin"),
+                candidate(webp_header(4, 5), "c.svg"),
+            ],
+            &env,
+        )
+        .unwrap();
+    assert_eq!(composer.attachments().len(), 3);
+    assert_eq!(composer.attachments()[0].media_type(), ImageMediaType::Png);
+    assert_eq!(composer.attachments()[1].media_type(), ImageMediaType::Jpeg);
+    assert_eq!(composer.attachments()[2].media_type(), ImageMediaType::Webp);
+    assert_eq!(composer.attachments()[2].format_label(), "WebP");
+    assert!(composer.inline_error().is_none(), "no inline error");
+}
+
+#[test]
+fn rejects_svg_gif_and_corrupt_images_inline_without_attaching() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer.set_draft("keep me");
+    for bad in [
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".to_vec(),
+        b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec(),
+    ] {
+        let error = composer
+            .attach_candidates(vec![candidate(bad, "bad")], &env)
+            .unwrap_err();
+        assert_eq!(error, ComposerError::Image(ImageError::UnsupportedFormat));
+        assert_eq!(composer.inline_error(), Some(&error));
+        assert!(
+            composer.attachments().is_empty(),
+            "rejected image not attached"
+        );
+        assert_eq!(composer.draft(), "keep me");
+    }
+    let error = composer
+        .attach_candidates(
+            vec![candidate(b"\x89PNG\r\n\x1a\n".to_vec(), "bad.png")],
+            &env,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ComposerError::Image(ImageError::Invalid { .. })
+    ));
+    assert!(error.is_inline(), "invalid image is inline");
+    assert_eq!(error.code(), "IMAGE_INVALID");
+    assert!(
+        composer.attachments().is_empty(),
+        "invalid image not attached"
+    );
+}
+
+#[test]
+fn enforces_per_image_byte_limit() {
+    let bytes = encoded_png(2, 1);
+    let limits = ComposerImageLimits {
+        max_image_bytes: u64::try_from(bytes.len() - 1).unwrap(),
+        ..default_limits()
+    };
+    let env = env_with(limits);
+    let mut composer = ComposerState::new();
+    let error = composer
+        .attach_candidates(vec![candidate(bytes, "big.png")], &env)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ComposerError::Image(ImageError::TooLarge {
+            bytes: error_bytes(&error),
+            max_bytes: limits.max_image_bytes,
+        })
+    );
+    assert_eq!(error.code(), "IMAGE_TOO_LARGE");
+    assert!(
+        composer.attachments().is_empty(),
+        "oversized image not attached"
+    );
+    assert_eq!(composer.inline_error(), Some(&error));
+}
+
+fn error_bytes(error: &ComposerError) -> u64 {
+    match error {
+        ComposerError::Image(ImageError::TooLarge { bytes, .. }) => *bytes,
+        other => panic!("expected TooLarge, got {other}"),
+    }
+}
+
+#[test]
+fn enforces_max_images_per_message() {
+    let limits = ComposerImageLimits {
+        max_images_per_message: 1,
+        ..default_limits()
+    };
+    let env = env_with(limits);
+    let mut composer = ComposerState::new();
+    composer
+        .attach_candidates(vec![candidate(encoded_png(2, 1), "one.png")], &env)
+        .unwrap();
+    let error = composer
+        .attach_candidates(vec![candidate(encoded_png(2, 1), "two.png")], &env)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ComposerError::Image(ImageError::TooMany {
+            count: 2,
+            max_count: 1,
+        })
+    );
+    assert_eq!(error.code(), "IMAGE_TOO_MANY");
+    assert_eq!(composer.attachments().len(), 1);
+    assert_eq!(composer.inline_error(), Some(&error));
+}
+
+#[test]
+fn enforces_max_message_image_bytes() {
+    let one = encoded_png(2, 1);
+    let two = encoded_png(3, 1);
+    let one_len = u64::try_from(one.len()).unwrap();
+    let two_len = u64::try_from(two.len()).unwrap();
+    let limits = ComposerImageLimits {
+        max_message_image_bytes: one_len.max(two_len),
+        ..default_limits()
+    };
+    let env = env_with(limits);
+    let mut composer = ComposerState::new();
+    composer
+        .attach_candidates(vec![candidate(one, "one.png")], &env)
+        .unwrap();
+    let error = composer
+        .attach_candidates(vec![candidate(two, "two.png")], &env)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ComposerError::Image(ImageError::MessageTooLarge {
+            bytes: one_len + two_len,
+            max_bytes: limits.max_message_image_bytes,
+        })
+    );
+    assert_eq!(error.code(), "IMAGE_MESSAGE_TOO_LARGE");
+    assert_eq!(composer.attachments().len(), 1);
+}
+
+#[test]
+fn batch_attach_keeps_valid_and_reports_first_error() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    let error = composer
+        .attach_candidates(
+            vec![
+                candidate(encoded_png(2, 1), "good.png"),
+                candidate(b"GIF89a".to_vec(), "bad.gif"),
+                candidate(encoded_png(3, 1), "good2.png"),
+            ],
+            &env,
+        )
+        .unwrap_err();
+    assert_eq!(error, ComposerError::Image(ImageError::UnsupportedFormat));
+    assert_eq!(composer.attachments().len(), 2);
+    assert_eq!(composer.inline_error(), Some(&error));
+    composer
+        .attach_candidates(vec![candidate(encoded_png(4, 1), "good3.png")], &env)
+        .unwrap();
+    assert!(
+        composer.inline_error().is_none(),
+        "success clears prior error"
+    );
+}
+
+#[test]
+fn image_input_false_gates_attach_and_send() {
+    let env = ComposerEnvironment {
+        image_input: false,
+        ..env()
+    };
+    assert_eq!(env.image_attach_gate(), ImageAttachGate::CapabilityDisabled);
+    assert_eq!(
+        env.image_attach_gate().reason(),
+        Some(IMAGE_INPUT_DISABLED_REASON)
+    );
+    let mut composer = ComposerState::new();
+    let error = composer
+        .attach_candidates(vec![candidate(encoded_png(2, 1), "a.png")], &env)
+        .unwrap_err();
+    assert_eq!(error, ComposerError::CapabilityUnsupported);
+    assert_eq!(error.code(), "CAPABILITY_UNSUPPORTED");
+    assert!(error.is_inline(), "capability error is inline");
+    assert_eq!(composer.inline_error(), Some(&error));
+    assert!(composer.attachments().is_empty(), "no image attached");
+    composer.set_draft("hello");
+    let sent = composer.submit(&env).unwrap();
+    assert_eq!(sent.text, "hello");
+    assert!(sent.images.is_empty(), "text-only send stays allowed");
+}
+
+#[test]
+fn send_revalidates_limits_and_capability_after_attach() {
+    let attach_env = env();
+    let mut composer = ComposerState::new();
+    composer.set_draft("look at this");
+    composer
+        .attach_candidates(vec![candidate(encoded_png(2, 1), "shot.png")], &attach_env)
+        .unwrap();
+    let strict_env = ComposerEnvironment {
+        limits: ComposerImageLimits {
+            max_image_bytes: 8,
+            ..default_limits()
+        },
+        ..attach_env
+    };
+    let error = composer.submit(&strict_env).unwrap_err();
+    assert_eq!(error.code(), "IMAGE_TOO_LARGE");
+    assert_eq!(composer.inline_error(), Some(&error));
+    assert_eq!(composer.draft(), "look at this");
+    assert_eq!(composer.attachments().len(), 1);
+    let no_capability = ComposerEnvironment {
+        image_input: false,
+        ..attach_env
+    };
+    let error = composer.submit(&no_capability).unwrap_err();
+    assert_eq!(error, ComposerError::CapabilityUnsupported);
+    assert_eq!(composer.draft(), "look at this");
+    assert_eq!(composer.attachments().len(), 1);
+    let sent = composer.submit(&attach_env).unwrap();
+    assert_eq!(sent.text, "look at this");
+    assert_eq!(sent.images.len(), 1);
+    assert_eq!(sent.images[0].name.as_deref(), Some("shot.png"));
+    assert!(composer.draft().is_empty(), "draft cleared after send");
+    assert!(
+        composer.attachments().is_empty(),
+        "attachments cleared after send"
+    );
+    assert!(composer.inline_error().is_none(), "no inline error");
+}
+
+#[test]
+fn image_only_send_is_allowed() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    let bytes = encoded_png(2, 1);
+    composer
+        .attach_candidates(vec![candidate(bytes.clone(), "only.png")], &env)
+        .unwrap();
+    let sent = composer.submit(&env).unwrap();
+    assert!(sent.text.is_empty(), "image-only text is empty");
+    assert_eq!(sent.images.len(), 1);
+    assert_eq!(sent.images[0].bytes, bytes);
+    assert_eq!(sent.images[0].name.as_deref(), Some("only.png"));
+}
+
+#[test]
+fn empty_message_is_rejected_without_inline_error() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer.set_draft("   \n");
+    let error = composer.submit(&env).unwrap_err();
+    assert_eq!(error, ComposerError::Empty);
+    assert!(
+        composer.inline_error().is_none(),
+        "empty is not inline error"
+    );
+    assert_eq!(composer.draft(), "   \n", "draft preserved");
+}
+
+#[test]
+fn active_work_turns_send_into_stop_for_every_state() {
+    let active = [
+        WorkState::Streaming,
+        WorkState::RetryWait,
+        WorkState::ProgramRunning,
+        WorkState::ShellRunning,
+        WorkState::AwaitingApproval,
+        WorkState::Compacting,
+        WorkState::ModelDiscovery,
+    ];
+    for work in active {
+        assert!(work.is_active(), "{work:?} is active");
+        let env = ComposerEnvironment { work, ..env() };
+        assert_eq!(env.primary_mode(), ComposerMode::Stop);
+        assert_eq!(env.image_attach_gate(), ImageAttachGate::WorkActive);
+        let mut composer = ComposerState::new();
+        composer.set_draft("later");
+        assert_eq!(composer.submit(&env).unwrap_err(), ComposerError::Busy);
+        assert_eq!(composer.draft(), "later", "draft kept while active");
+    }
+    assert!(!WorkState::Idle.is_active(), "idle is not active");
+    assert_eq!(env().primary_mode(), ComposerMode::Send);
+    let closed = ComposerEnvironment {
+        work: WorkState::Closed,
+        ..env()
+    };
+    assert_eq!(
+        closed.primary_mode(),
+        ComposerMode::Disabled(DisabledReason::SessionClosed)
+    );
+    assert!(!WorkState::Closed.is_active(), "closed is not active work");
+}
+
+#[test]
+fn missing_provider_model_disables_composer_with_settings_reason() {
+    let env = ComposerEnvironment {
+        provider_model_configured: false,
+        ..env()
+    };
+    assert_eq!(
+        env.primary_mode(),
+        ComposerMode::Disabled(DisabledReason::NoProviderModel)
+    );
+    assert_eq!(env.image_attach_gate(), ImageAttachGate::NoProviderModel);
+    assert_eq!(
+        env.image_attach_gate().reason(),
+        Some(NO_PROVIDER_MODEL_REASON)
+    );
+    let mut composer = ComposerState::new();
+    composer.set_draft("hello");
+    assert_eq!(
+        composer.submit(&env).unwrap_err(),
+        ComposerError::NoProviderModel
+    );
+    assert_eq!(composer.draft(), "hello");
+    let active_without_config = ComposerEnvironment {
+        work: WorkState::ModelDiscovery,
+        ..env
+    };
+    assert_eq!(active_without_config.primary_mode(), ComposerMode::Stop);
+}
+
+#[test]
+fn session_status_maps_to_work_state_and_labels() {
+    assert_eq!(
+        WorkState::from_session_status(SessionStatus::Idle),
+        WorkState::Idle
+    );
+    assert_eq!(
+        WorkState::from_session_status(SessionStatus::RunningTurn),
+        WorkState::Streaming
+    );
+    assert_eq!(
+        WorkState::from_session_status(SessionStatus::AwaitingApproval),
+        WorkState::AwaitingApproval
+    );
+    assert_eq!(
+        WorkState::from_session_status(SessionStatus::Compacting),
+        WorkState::Compacting
+    );
+    assert_eq!(
+        WorkState::from_session_status(SessionStatus::Closed),
+        WorkState::Closed
+    );
+    assert_eq!(WorkState::Idle.status_label(), "idle");
+    assert_eq!(WorkState::Streaming.status_label(), "streaming");
+    assert_eq!(WorkState::RetryWait.status_label(), "retrying");
+    assert_eq!(WorkState::ProgramRunning.status_label(), "running");
+    assert_eq!(WorkState::ShellRunning.status_label(), "running");
+    assert_eq!(
+        WorkState::AwaitingApproval.status_label(),
+        "awaiting approval"
+    );
+    assert_eq!(WorkState::Compacting.status_label(), "compacting");
+    assert_eq!(
+        WorkState::ModelDiscovery.status_label(),
+        "discovering models"
+    );
+    assert_eq!(WorkState::Closed.status_label(), "closed");
+}
+
+#[test]
+fn keyboard_shortcut_mapping_covers_send_newline_and_stop() {
+    let idle = env();
+    let composer = ComposerState::new();
+    assert_eq!(
+        composer.shortcut_action(ComposerKey::Enter, &idle),
+        ComposerKeyAction::Send
+    );
+    assert_eq!(
+        composer.shortcut_action(ComposerKey::ShiftEnter, &idle),
+        ComposerKeyAction::InsertNewline
+    );
+    assert_eq!(
+        composer.shortcut_action(ComposerKey::Escape, &idle),
+        ComposerKeyAction::None
+    );
+    let active = ComposerEnvironment {
+        work: WorkState::Streaming,
+        ..idle
+    };
+    assert_eq!(
+        composer.shortcut_action(ComposerKey::Enter, &active),
+        ComposerKeyAction::None
+    );
+    assert_eq!(
+        composer.shortcut_action(ComposerKey::ShiftEnter, &active),
+        ComposerKeyAction::None
+    );
+    assert_eq!(
+        composer.shortcut_action(ComposerKey::Escape, &active),
+        ComposerKeyAction::Stop
+    );
+    let disabled = ComposerEnvironment {
+        provider_model_configured: false,
+        ..idle
+    };
+    assert_eq!(
+        composer.shortcut_action(ComposerKey::Enter, &disabled),
+        ComposerKeyAction::None
+    );
+}
+
+#[test]
+fn ime_composition_blocks_enter_until_commit() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer.observe_ime(&Event::Ime(ImeEvent::Preedit {
+        text: "ni".to_owned(),
+        active_range_chars: None,
+    }));
+    assert!(composer.is_ime_composing(), "preedit activates composition");
+    assert_eq!(
+        composer.shortcut_action(ComposerKey::Enter, &env),
+        ComposerKeyAction::None
+    );
+    composer.observe_ime(&Event::Ime(ImeEvent::Commit("你好".to_owned())));
+    assert!(!composer.is_ime_composing(), "commit ends composition");
+    assert_eq!(
+        composer.shortcut_action(ComposerKey::Enter, &env),
+        ComposerKeyAction::Send
+    );
+    composer.observe_ime(&Event::Ime(ImeEvent::Preedit {
+        text: String::new(),
+        active_range_chars: None,
+    }));
+    assert!(!composer.is_ime_composing(), "empty preedit dismisses");
+}
+
+#[test]
+fn picker_reads_temp_file_and_uses_injected_service() {
+    let bytes = encoded_png(2, 1);
+    let (_temp, path) = temp_file(&bytes, "picked.png");
+    let calls = Rc::new(Cell::new(0));
+    let mut picker = FakePicker {
+        paths: vec![path.clone()],
+        calls: Rc::clone(&calls),
+    };
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer.attach_from_picker(&mut picker, &env).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(composer.attachments().len(), 1);
+    assert_eq!(composer.attachments()[0].name(), Some("picked.png"));
+    assert_eq!(composer.attachments()[0].bytes(), bytes.as_slice());
+    let disabled = ComposerEnvironment {
+        image_input: false,
+        ..env
+    };
+    let error = composer
+        .attach_from_picker(&mut picker, &disabled)
+        .unwrap_err();
+    assert_eq!(error, ComposerError::CapabilityUnsupported);
+    assert_eq!(calls.get(), 1, "disabled gate never opens the picker");
+}
+
+#[test]
+fn picker_cancelled_is_not_an_error() {
+    let calls = Rc::new(Cell::new(0));
+    let mut picker = FakePicker {
+        paths: Vec::new(),
+        calls,
+    };
+    let mut composer = ComposerState::new();
+    composer.attach_from_picker(&mut picker, &env()).unwrap();
+    assert!(composer.attachments().is_empty(), "no image attached");
+    assert!(composer.inline_error().is_none(), "no inline error");
+}
+
+#[test]
+fn dropped_file_transform_reads_path_bounded_and_never_calls_bytes() {
+    let bytes = encoded_png(2, 1);
+    let (_temp, path) = temp_file(&bytes, "dropped.png");
+    let bytes_called = Arc::new(AtomicBool::new(false));
+    let handle: egui::DroppedFileHandle = Arc::new(FakeDroppedFile {
+        path: path.clone(),
+        bytes_called: Arc::clone(&bytes_called),
+    });
+    let candidates = dropped_file_candidates(std::slice::from_ref(&handle));
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].name(), Some("dropped.png"));
+    assert_eq!(candidates[0].path(), Some(path.as_path()));
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer
+        .attach_dropped_files(std::slice::from_ref(&handle), &env)
+        .unwrap();
+    assert!(
+        !bytes_called.load(Ordering::SeqCst),
+        "bytes() is never used"
+    );
+    assert_eq!(composer.attachments().len(), 1);
+    assert_eq!(composer.attachments()[0].bytes(), bytes.as_slice());
+}
+
+#[test]
+fn dropped_file_missing_path_reports_unreadable_inline() {
+    let bytes_called = Arc::new(AtomicBool::new(false));
+    let handle: egui::DroppedFileHandle = Arc::new(FakeDroppedFile {
+        path: PathBuf::from("/definitely/missing/image.png"),
+        bytes_called,
+    });
+    let mut composer = ComposerState::new();
+    let error = composer
+        .attach_dropped_files(&[handle], &env())
+        .unwrap_err();
+    assert_eq!(error.code(), "IMAGE_UNREADABLE");
+    assert!(error.is_inline(), "unreadable is inline");
+    assert_eq!(composer.inline_error(), Some(&error));
+    assert!(composer.attachments().is_empty(), "no image attached");
+}
+
+#[test]
+fn rgba_png_encoding_rejects_mismatched_lengths() {
+    let mismatch = encode_rgba_to_png(2, 1, &[0; 4]).unwrap_err();
+    assert_eq!(mismatch.code(), "IMAGE_INVALID");
+}
+
+#[test]
+fn color_image_paste_event_encodes_to_png() {
+    let env = env();
+    let color = ColorImage::from_rgba_unmultiplied([2, 1], &[255, 0, 0, 255, 0, 255, 0, 128]);
+    let png = encode_color_image_png(&color, &env.limits).unwrap();
+    let metadata = validate_image(&png, &BlobLimits::default()).unwrap();
+    assert_eq!(metadata.media_type, ImageMediaType::Png);
+    assert_eq!(metadata.width.get(), 2);
+    assert_eq!(metadata.height.get(), 1);
+    let mut composer = ComposerState::new();
+    composer.attach_paste_image(&color, &env).unwrap();
+    assert_eq!(composer.attachments().len(), 1);
+    assert_eq!(composer.attachments()[0].display_name(), "pasted image");
+}
+
+#[test]
+fn preview_decode_bounds_thumbnail_and_rejects_garbage() {
+    let small = encoded_png(2, 1);
+    let preview = decode_preview(&small).unwrap();
+    assert_eq!(preview.resolution(), [2, 1]);
+    let large = encoded_png(300, 180);
+    let preview = decode_preview(&large).unwrap();
+    let [width, height] = preview.resolution();
+    assert_eq!(width, 256);
+    assert!(
+        height <= usize::try_from(PREVIEW_MAX_EDGE).unwrap(),
+        "thumbnail fits within the preview edge"
+    );
+    assert!((153..=154).contains(&height), "aspect ratio preserved");
+    assert!(
+        decode_preview(b"not an image").is_none(),
+        "garbage has no preview"
+    );
+    assert!(
+        decode_preview(&png_header(10, 10)).is_none(),
+        "header-only fails decode"
+    );
+}
+
+#[test]
+fn remove_attachment_by_index() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer
+        .attach_candidates(
+            vec![
+                candidate(encoded_png(2, 1), "one.png"),
+                candidate(encoded_png(3, 1), "two.png"),
+            ],
+            &env,
+        )
+        .unwrap();
+    let removed = composer.remove_attachment(0).unwrap();
+    assert_eq!(removed.name(), Some("one.png"));
+    assert_eq!(composer.attachments().len(), 1);
+    assert_eq!(composer.attachments()[0].name(), Some("two.png"));
+    assert!(
+        composer.remove_attachment(5).is_none(),
+        "out of range is None"
+    );
+}
+
+#[test]
+fn bounded_file_read_rejects_oversized_without_full_read() {
+    let bytes = encoded_png(2, 1);
+    let (_temp, path) = temp_file(&bytes, "big.png");
+    let error = read_image_file_bounded(&path, 4).unwrap_err();
+    assert!(matches!(
+        error,
+        ComposerError::Image(ImageError::TooLarge { .. })
+    ));
+    assert_eq!(error.code(), "IMAGE_TOO_LARGE");
+    let read = read_image_file_bounded(&path, 1024).unwrap();
+    assert_eq!(read, bytes);
+}
+
+#[test]
+fn enter_key_sends_and_shift_enter_inserts_newline() {
+    let mut app = TestApp::new(ComposerState::new(), env());
+    app.composer.request_focus();
+    let mut harness = harness(app);
+    harness.run();
+    harness.event(Event::Text("line1".to_owned()));
+    harness.run();
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().composer.draft(), "line1\n");
+    assert!(
+        last_send(harness.state()).is_none(),
+        "shift+enter does not send"
+    );
+    harness.event(Event::Text("line2".to_owned()));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    let sent = last_send(harness.state()).expect("enter sends");
+    assert_eq!(sent.text, "line1\nline2");
+    assert!(sent.images.is_empty(), "text-only send has no images");
+    assert!(
+        harness.state().composer.draft().is_empty(),
+        "draft cleared after send"
+    );
+}
+
+#[test]
+fn ime_commit_then_enter_sends_cjk_and_preedit_blocks_send() {
+    let mut app = TestApp::new(ComposerState::new(), env());
+    app.composer.request_focus();
+    let mut harness = harness(app);
+    harness.run();
+    harness.event(Event::Ime(ImeEvent::Preedit {
+        text: "ni".to_owned(),
+        active_range_chars: None,
+    }));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(
+        last_send(harness.state()).is_none(),
+        "enter during preedit does not send"
+    );
+    harness.event(Event::Ime(ImeEvent::Commit("你好".to_owned())));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    let sent = last_send(harness.state()).expect("enter after commit sends");
+    assert_eq!(sent.text, "你好");
+}
+
+#[test]
+fn escape_stops_active_work_without_confirmation_and_is_inert_when_idle() {
+    let idle_app = TestApp::new(ComposerState::new(), env());
+    let mut idle = harness(idle_app);
+    idle.run();
+    idle.key_press(Key::Escape);
+    idle.run();
+    assert!(!last_stop(idle.state()), "escape does nothing while idle");
+
+    let active_env = ComposerEnvironment {
+        work: WorkState::AwaitingApproval,
+        ..env()
+    };
+    let active_app = TestApp::new(ComposerState::new(), active_env);
+    let mut active = harness(active_app);
+    active.run();
+    active.key_press(Key::Escape);
+    active.run();
+    assert!(last_stop(active.state()), "escape stops immediately");
+}
+
+#[test]
+fn stop_button_replaces_send_for_active_work() {
+    let active_env = ComposerEnvironment {
+        work: WorkState::Compacting,
+        ..env()
+    };
+    let app = TestApp::new(ComposerState::new(), active_env);
+    let mut harness = harness(app);
+    harness.run();
+    harness.get_by_label("Stop").click();
+    harness.run();
+    assert!(last_stop(harness.state()), "stop button stops");
+    assert!(
+        harness.query_by_label("Send").is_none(),
+        "no Send button while active"
+    );
+}
+
+#[test]
+fn disabled_composer_without_provider_model_links_to_settings() {
+    let disabled_env = ComposerEnvironment {
+        provider_model_configured: false,
+        ..env()
+    };
+    let mut app = TestApp::new(ComposerState::new(), disabled_env);
+    app.composer.set_draft("cannot send");
+    app.composer.request_focus();
+    let mut harness = harness(app);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains(NO_PROVIDER_MODEL_REASON)
+            .is_some(),
+        "disabled composer explains the Settings reason"
+    );
+    assert!(
+        harness.query_by_label("Open Settings").is_some(),
+        "disabled composer links to Settings"
+    );
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(
+        last_send(harness.state()).is_none(),
+        "disabled composer never sends"
+    );
+    assert_eq!(harness.state().composer.draft(), "cannot send");
+}
+
+#[test]
+fn disabled_composer_settings_button_requests_open_settings() {
+    let disabled_env = ComposerEnvironment {
+        provider_model_configured: false,
+        ..env()
+    };
+    let app = TestApp::new(ComposerState::new(), disabled_env);
+    let mut harness = harness(app);
+    harness.run();
+    harness.get_by_label("Open Settings").click();
+    harness.run();
+    assert!(
+        last_open_settings(harness.state()),
+        "settings link opens Settings"
+    );
+}
+
+#[test]
+fn capability_disabled_shows_settings_reason_and_disables_attach() {
+    let picker_calls = Rc::new(Cell::new(0));
+    let services = ComposerServices::new(Box::new(FakePicker {
+        paths: Vec::new(),
+        calls: Rc::clone(&picker_calls),
+    }));
+    let disabled_env = ComposerEnvironment {
+        image_input: false,
+        ..env()
+    };
+    let mut app = TestApp::new(ComposerState::new(), disabled_env);
+    app.services = services;
+    let mut harness = harness(app);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Enable image_input")
+            .is_some(),
+        "capability reason points to Settings"
+    );
+    harness.get_by_label("Attach images").click();
+    harness.get_by_label("Open Settings").click();
+    harness.run();
+    assert_eq!(picker_calls.get(), 0, "disabled attach never opens picker");
+    assert!(
+        harness.state().composer.attachments().is_empty(),
+        "no image attached"
+    );
+    assert!(
+        last_open_settings(harness.state()),
+        "capability reason links to Settings"
+    );
+}
+
+#[test]
+fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
+    use crate::paradox_tooltip::{ParadoxTooltipState, TooltipData};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
+    struct TipApp {
+        composer: ComposerState,
+        env: ComposerEnvironment,
+        services: ComposerServices,
+        meter: ContextMeterState,
+        tips: ParadoxTooltipState,
+    }
+
+    let app = TipApp {
+        composer: ComposerState::new(),
+        env: env(),
+        services: test_services(),
+        meter: ContextMeterState::default(),
+        tips: ParadoxTooltipState::default(),
+    };
+    let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
+        |ui, state: &mut TipApp| {
+            let theme = crate::os_theme::HarutalTheme::from_ctx_arc(ui.ctx());
+            let _ = show_with_footer(
+                ui,
+                &mut state.composer,
+                &state.env,
+                &mut state.services,
+                Some(ComposerFooterControls {
+                    permission_mode: PermissionMode::DangerFullAccess,
+                    meter_state: &mut state.meter,
+                    meter_model: None,
+                    model_label: "",
+                    tooltips: Some(&mut state.tips),
+                }),
+            );
+            let data = TooltipData {
+                last_input_tokens: None,
+                last_cached_input_tokens: None,
+                session_cache: harutal_core::compaction::CacheUsage::default(),
+                since_compaction_cache: harutal_core::compaction::CacheUsage::default(),
+                effective_input_tokens: 0,
+                context_window: 1_000_000,
+                output_limit_tokens: 128_000,
+                policy: harutal_core::compaction::CompactionPolicy::default(),
+                summaries_count: 0,
+                summaries_chars: 0,
+                provider: None,
+                model: None,
+                reasoning: None,
+                stateful_responses: false,
+                agents_md_files: Vec::new(),
+                agents_md_chars: 0,
+                workspace_path: None,
+                session_count: 0,
+                max_image_bytes: 0,
+                max_images_per_message: 0,
+                max_message_image_bytes: 0,
+            };
+            let _ = state.tips.show(ui.ctx(), &theme, &data);
+        },
+        app,
+    );
+    crate::app::install_system_fonts(&harness.ctx);
+    harness.step();
+
+    let hover_dwell = |harness: &mut Harness<'static, TipApp>| {
+        for _ in 0..25 {
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        harness.step();
+    };
+
+    harness
+        .get_by_label("Permission: danger-full-access")
+        .hover();
+    hover_dwell(&mut harness);
+    assert!(
+        !harness.state().tips.is_open(),
+        "the closed permission selector only states the mode; no card pops up while working"
+    );
+
+    harness
+        .get_by_label("Permission: danger-full-access")
+        .click();
+    harness.step();
+    harness.step();
+    let option = harness
+        .query_all_by_label("danger-full-access")
+        .last()
+        .expect("danger-full-access option in the open dropdown");
+    option.hover();
+    hover_dwell(&mut harness);
+    assert!(
+        harness.state().tips.is_open(),
+        "picking danger-full-access explains the mode"
+    );
+    assert!(
+        harness.query_by_label_contains("Still denied").is_some(),
+        "the card names what the mode still denies"
+    );
+}
+
+#[test]
+fn staged_image_preview_renders_without_a_privacy_notice() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer.set_draft("see this");
+    composer
+        .attach_candidates(vec![candidate(encoded_png(2, 1), "shot.png")], &env)
+        .unwrap();
+    let app = TestApp::new(composer, env);
+    let mut harness = harness(app);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("leave this device")
+            .is_none(),
+        "sending images to the configured provider is presumed, not warned about"
+    );
+    assert!(
+        harness.query_by_label_contains("shot.png").is_some(),
+        "preview shows name"
+    );
+    assert!(
+        harness.query_by_label_contains("2×1").is_some(),
+        "preview shows dimensions"
+    );
+    assert!(
+        harness.query_by_label_contains("PNG").is_some(),
+        "preview shows format"
+    );
+    assert!(
+        harness.query_by_label("Remove").is_some(),
+        "preview has remove control"
+    );
+}
+
+#[test]
+fn rejected_image_renders_inline_error_and_never_sends() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer.request_focus();
+    let error = composer
+        .attach_candidates(vec![candidate(b"GIF89a".to_vec(), "bad.gif")], &env)
+        .unwrap_err();
+    assert_eq!(error.code(), "IMAGE_UNSUPPORTED_FORMAT");
+    let app = TestApp::new(composer, env);
+    let mut harness = harness(app);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("IMAGE_UNSUPPORTED_FORMAT")
+            .is_some()
+    );
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(
+        last_send(harness.state()).is_none(),
+        "rejected input never sends"
+    );
+    assert!(
+        harness.state().composer.attachments().is_empty(),
+        "no image attached"
+    );
+}
+
+#[test]
+fn paste_image_event_attaches_when_text_edit_focused() {
+    let mut app = TestApp::new(ComposerState::new(), env());
+    app.composer.request_focus();
+    let mut harness = harness(app);
+    harness.run();
+    let image = ColorImage::from_rgba_unmultiplied([2, 1], &[255, 0, 0, 255, 0, 255, 0, 255]);
+    harness.event(Event::PasteImage(Arc::new(image)));
+    harness.run();
+    assert_eq!(harness.state().composer.attachments().len(), 1);
+    assert_eq!(
+        harness.state().composer.attachments()[0].media_type(),
+        ImageMediaType::Png
+    );
+}
+
+#[test]
+fn dropped_files_in_raw_input_attach_once_without_bytes_call() {
+    let bytes = encoded_png(2, 1);
+    let (_temp, path) = temp_file(&bytes, "dropped.png");
+    let bytes_called = Arc::new(AtomicBool::new(false));
+    let handle: egui::DroppedFileHandle = Arc::new(FakeDroppedFile {
+        path,
+        bytes_called: Arc::clone(&bytes_called),
+    });
+    let app = TestApp::new(ComposerState::new(), env());
+    let mut harness = harness(app);
+    harness.input_mut().dropped_files.push(handle);
+    harness.run();
+    assert_eq!(harness.state().composer.attachments().len(), 1);
+    assert_eq!(
+        harness.state().composer.attachments()[0].name(),
+        Some("dropped.png")
+    );
+    assert!(
+        !bytes_called.load(Ordering::SeqCst),
+        "bytes() is never used"
+    );
+}
+
+#[test]
+fn remove_button_removes_attachment_and_clears_preview_cache() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer
+        .attach_candidates(
+            vec![
+                candidate(encoded_png(2, 1), "one.png"),
+                candidate(encoded_png(3, 1), "two.png"),
+            ],
+            &env,
+        )
+        .unwrap();
+    let app = TestApp::new(composer, env);
+    let mut harness = harness(app);
+    harness.run();
+    harness.get_all_by_label("Remove").next().unwrap().click();
+    harness.run();
+    assert_eq!(harness.state().composer.attachments().len(), 1);
+    assert_eq!(
+        harness.state().composer.attachments()[0].name(),
+        Some("two.png")
+    );
+}

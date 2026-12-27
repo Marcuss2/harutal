@@ -17,7 +17,9 @@ use harutal_core::ids::BlockId;
 use harutal_core::tools::{HostToolCall, HostToolOutput};
 use harutal_store::projection::UiTimelineItem;
 
-use crate::context_meter::{ContextMeterModel, FullCompactionState, format_count, percent_text};
+use crate::context_meter::{
+    ContextMeterModel, FullCompactionState, cache_usage_text, format_count, percent_text,
+};
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT, highlight_code_job};
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 use crate::view_model::SessionViewModel;
@@ -551,14 +553,35 @@ fn render_context_tab(
             model.stats.last_cached_input_tokens,
         ) {
             (Some(inp), Some(cached)) if inp > 0 => format!(
-                "{} ({:.1}%)",
-                format_count(cached),
-                cached as f64 / inp as f64 * 100.0
+                "{} ({})",
+                format_count(cached.min(inp)),
+                crate::context_meter::cache_hit_percent_text(
+                    &harutal_core::compaction::CacheUsage {
+                        input_tokens: inp,
+                        cached_input_tokens: cached.min(inp),
+                        requests: 1,
+                    }
+                )
+                .unwrap_or_else(|| "—".to_owned())
             ),
             (_, Some(cached)) => format_count(cached),
             _ => "—".to_owned(),
         };
         kv_row(ui, theme, "Cached prefix", &cached_val, theme.pos);
+        kv_row(
+            ui,
+            theme,
+            "Session cache rate",
+            &cache_usage_text(&model.stats.session_cache),
+            theme.pos,
+        );
+        kv_row(
+            ui,
+            theme,
+            "Since compaction",
+            &cache_usage_text(&model.stats.since_compaction_cache),
+            theme.pos,
+        );
         kv_row(
             ui,
             theme,

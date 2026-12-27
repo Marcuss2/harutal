@@ -6,7 +6,7 @@
 
 use egui::{CornerRadius, Pos2, Rect, RichText, Sense, Ui};
 use harutal_agent::protocol::AgentError;
-use harutal_core::compaction::{CompactionPolicy, CompactionWarning, ContextStats};
+use harutal_core::compaction::{CacheUsage, CompactionPolicy, CompactionWarning, ContextStats};
 use harutal_core::error::{CompactionError, ToolError};
 use harutal_core::events::{CompactionStatus, ReminderTier};
 
@@ -243,6 +243,60 @@ pub fn percent_text(stats: &ContextStats) -> String {
     format!("{whole}.{fraction}%")
 }
 
+/// Formats a token-weighted cache-hit rate from exact cumulative counters.
+///
+/// Returns `None` when no measured request contributed prompt tokens. A partial hit is never
+/// rounded to `100%`: once one decimal place would show 100, additional decimals are emitted
+/// until the displayed value is below 100. A true full hit renders exactly `100%`. Rates come
+/// from summed tokens, not an average of per-request percentages.
+#[must_use]
+pub fn cache_hit_percent_text(usage: &CacheUsage) -> Option<String> {
+    if !usage.has_rate() {
+        return None;
+    }
+    let cached = u128::from(usage.cached_input_tokens.min(usage.input_tokens));
+    let total = u128::from(usage.input_tokens);
+    if cached == total {
+        return Some("100%".to_owned());
+    }
+    let mut places = 1usize;
+    loop {
+        let scale = 10u128.pow((places + 2) as u32);
+        let rounded = (cached * scale + total / 2) / total;
+        let full = 10u128.pow(places as u32) * 100;
+        if cached > 0 && rounded == 0 {
+            if places >= 12 {
+                return Some("<0.000000000001%".to_owned());
+            }
+            places += 1;
+            continue;
+        }
+        if rounded < full {
+            let divisor = 10u128.pow(places as u32);
+            let whole = rounded / divisor;
+            let fraction = rounded % divisor;
+            return Some(format!("{whole}.{fraction:0places$}%"));
+        }
+        places += 1;
+        if places > 12 {
+            return Some("<100%".to_owned());
+        }
+    }
+}
+
+/// Formats cumulative cache counters as `cached / input tokens (rate; requests)`.
+#[must_use]
+pub fn cache_usage_text(usage: &CacheUsage) -> String {
+    let rate = cache_hit_percent_text(usage).unwrap_or_else(|| UNMEASURED.to_owned());
+    format!(
+        "{} / {} tokens ({}; {} req)",
+        format_count(usage.cached_input_tokens.min(usage.input_tokens)),
+        format_count(usage.input_tokens),
+        rate,
+        usage.requests
+    )
+}
+
 /// Returns the canonical lowercase tier label.
 #[must_use]
 pub fn tier_text(tier: ReminderTier) -> &'static str {
@@ -264,6 +318,10 @@ pub fn meter_bar_text(model: &ContextMeterModel) -> String {
     if let Some(tier) = model.active_tier {
         text.push_str(" | tier: ");
         text.push_str(tier_text(tier));
+    }
+    if let Some(rate) = cache_hit_percent_text(&model.stats.since_compaction_cache) {
+        text.push_str(" | cache ");
+        text.push_str(&rate);
     }
     text
 }
@@ -348,10 +406,16 @@ pub fn show_compact_context_meter(
 ) -> Option<ContextMeterAction> {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let pct_str = percent_text(&model.stats);
-    let accessible = match model.active_tier {
+    let cache_str = match cache_hit_percent_text(&model.stats.since_compaction_cache) {
+        Some(rate) => format!("cache {rate}"),
+        None => "cache —".to_owned(),
+    };
+    let mut accessible = match model.active_tier {
         Some(tier) => format!("Context {pct_str} {}", tier_text(tier)),
         None => format!("Context {pct_str}"),
     };
+    accessible.push(' ');
+    accessible.push_str(&cache_str);
 
     let font = egui::FontId::monospace(theme.meta_px());
     let text_color = match model.active_tier {
@@ -362,6 +426,9 @@ pub fn show_compact_context_meter(
     let pct_galley = ui
         .painter()
         .layout_no_wrap(pct_str, font.clone(), text_color);
+    let cache_galley = ui
+        .painter()
+        .layout_no_wrap(cache_str.clone(), font.clone(), theme.fg_muted);
 
     let tier_pill = model.active_tier.map(|tier| {
         let (fg, bg) = match tier {
@@ -386,7 +453,14 @@ pub fn show_compact_context_meter(
     let pill_extra_w = tier_pill.as_ref().map_or(0.0, |(galley, _, _)| {
         6.0 + galley.size().x + pill_pad_x * 2.0
     });
-    let total_w = pad_x * 2.0 + bar_w + gap + pct_galley.size().x + pill_extra_w;
+    let cache_gap = 8.0_f32;
+    let total_w = pad_x * 2.0
+        + bar_w
+        + gap
+        + pct_galley.size().x
+        + cache_gap
+        + cache_galley.size().x
+        + pill_extra_w;
     let total_h = (pct_galley.size().y + pad_y * 2.0).max(22.0);
 
     let (rect, response) = ui.allocate_exact_size(egui::vec2(total_w, total_h), Sense::click());
@@ -424,6 +498,12 @@ pub fn show_compact_context_meter(
             rect.center().y - pct_galley.size().y * 0.5,
         );
         painter.galley(text_pos, pct_galley, text_color);
+        let cache_pos = Pos2::new(
+            text_pos.x + pct_w + cache_gap,
+            rect.center().y - cache_galley.size().y * 0.5,
+        );
+        let cache_w = cache_galley.size().x;
+        painter.galley(cache_pos, cache_galley, theme.fg_muted);
         if let Some((pill_galley, fg, bg)) = tier_pill {
             let pill_size = egui::vec2(
                 pill_galley.size().x + pill_pad_x * 2.0,
@@ -431,7 +511,7 @@ pub fn show_compact_context_meter(
             );
             let pill_rect = Rect::from_min_size(
                 Pos2::new(
-                    text_pos.x + pct_w + 6.0,
+                    cache_pos.x + cache_w + 6.0,
                     rect.center().y - pill_size.y * 0.5,
                 ),
                 pill_size,
@@ -511,6 +591,14 @@ fn show_context_popover(
                 "Usage: {} ({})",
                 ratio_text(&model.stats),
                 percent_text(&model.stats)
+            ));
+            ui.label(format!(
+                "Session cache rate: {}",
+                cache_usage_text(&model.stats.session_cache)
+            ));
+            ui.label(format!(
+                "Since compaction cache rate: {}",
+                cache_usage_text(&model.stats.since_compaction_cache)
             ));
             if let Some(tier) = model.active_tier {
                 ui.label(format!("Active tier: {}", tier_text(tier)));
@@ -599,6 +687,8 @@ mod tests {
         ContextStats {
             last_input_tokens: last,
             last_cached_input_tokens: None,
+            session_cache: CacheUsage::default(),
+            since_compaction_cache: CacheUsage::default(),
             protected_user_seq: None,
             context_window: window,
             output_limit_tokens: output,
@@ -686,6 +776,64 @@ mod tests {
         assert_eq!(last_input_tokens_text(&unmeasured), UNMEASURED);
         assert_eq!(ratio_text(&unmeasured), "— / 1,000,000");
         assert_eq!(percent_text(&unmeasured), UNMEASURED);
+    }
+
+    #[test]
+    fn cache_hit_rate_is_token_weighted_and_never_rounds_a_partial_hit_to_100() {
+        assert_eq!(cache_hit_percent_text(&CacheUsage::default()), None);
+        assert_eq!(
+            cache_hit_percent_text(&CacheUsage {
+                input_tokens: 0,
+                cached_input_tokens: 0,
+                requests: 1,
+            }),
+            None
+        );
+        let full = CacheUsage {
+            input_tokens: 400,
+            cached_input_tokens: 400,
+            requests: 2,
+        };
+        assert_eq!(cache_hit_percent_text(&full).as_deref(), Some("100%"));
+        let weighted = CacheUsage {
+            input_tokens: 400,
+            cached_input_tokens: 380,
+            requests: 2,
+        };
+        assert_eq!(cache_hit_percent_text(&weighted).as_deref(), Some("95.0%"));
+        assert_eq!(
+            cache_usage_text(&weighted),
+            "380 / 400 tokens (95.0%; 2 req)"
+        );
+        let nearly_full = CacheUsage {
+            input_tokens: 100_000,
+            cached_input_tokens: 99_999,
+            requests: 1,
+        };
+        assert_eq!(
+            cache_hit_percent_text(&nearly_full).as_deref(),
+            Some("99.999%")
+        );
+        let missing = CacheUsage {
+            input_tokens: 100_000,
+            cached_input_tokens: 99_950,
+            requests: 1,
+        };
+        assert_eq!(cache_hit_percent_text(&missing).as_deref(), Some("99.95%"));
+        let tiny = CacheUsage {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 1,
+            requests: 1,
+        };
+        assert_eq!(cache_hit_percent_text(&tiny).as_deref(), Some("0.0001%"));
+        let mut model = model_with(
+            stats(None, 1_000_000, 128_000),
+            None,
+            true,
+            FullCompactionState::Idle,
+        );
+        model.stats.since_compaction_cache = weighted;
+        assert!(meter_bar_text(&model).contains("cache 95.0%"));
     }
 
     #[test]

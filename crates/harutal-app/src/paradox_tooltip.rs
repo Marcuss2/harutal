@@ -23,9 +23,9 @@ use egui::{
     Area, Color32, Context, Id, Margin, Order, Pos2, Rect, Response, RichText, Sense, Stroke, Ui,
 };
 use egui_phosphor::regular as icon;
-use harutal_core::compaction::CompactionPolicy;
+use harutal_core::compaction::{CacheUsage, CompactionPolicy};
 
-use crate::context_meter::format_count;
+use crate::context_meter::{cache_hit_percent_text, cache_usage_text, format_count};
 use crate::inspector::{ContextBarData, paint_context_bar};
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme};
 use crate::settings::SettingsTab;
@@ -124,6 +124,10 @@ pub struct TooltipData<'a> {
     pub last_input_tokens: Option<u64>,
     /// Exact provider-reported cached input tokens, if available.
     pub last_cached_input_tokens: Option<u64>,
+    /// Token-weighted prompt-cache usage over every recorded `usage` event.
+    pub session_cache: CacheUsage,
+    /// Token-weighted prompt-cache usage since the latest committed compaction.
+    pub since_compaction_cache: CacheUsage,
     /// Effective live input budget `E = max(0, W - O - B)`.
     pub effective_input_tokens: u64,
     /// Total model native context window `W`.
@@ -1190,31 +1194,50 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             open_context_tab: false,
         },
         TipId::CacheHit => {
-            let pct = match (data.last_input_tokens, data.last_cached_input_tokens) {
-                (Some(inp), Some(cached)) if inp > 0 => {
-                    Some(format!("{:.1}%", cached as f64 / inp as f64 * 100.0))
-                }
-                _ => None,
-            };
+            let session_pct = cache_hit_percent_text(&data.session_cache);
+            let since_pct = cache_hit_percent_text(&data.since_compaction_cache);
             let uncached = match (data.last_input_tokens, data.last_cached_input_tokens) {
                 (Some(inp), Some(cached)) => format_count(inp.saturating_sub(cached)),
                 _ => "—".to_owned(),
             };
             TipContent {
                 title: "Prompt prefix cache".to_owned(),
-                value: pct,
+                value: session_pct.clone(),
                 context_hero: None,
                 rows: vec![
                     plain_row(
-                        "Cached",
-                        data.last_cached_input_tokens
-                            .map_or_else(|| "—".to_owned(), format_count),
+                        "Session cumulative",
+                        cache_usage_text(&data.session_cache),
+                        None,
+                    ),
+                    plain_row(
+                        "Since compaction",
+                        if since_pct.is_some() {
+                            cache_usage_text(&data.since_compaction_cache)
+                        } else {
+                            "—".to_owned()
+                        },
+                        None,
+                    ),
+                    plain_row(
+                        "Latest request",
+                        match (data.last_input_tokens, data.last_cached_input_tokens) {
+                            (Some(inp), Some(cached)) if inp > 0 => {
+                                let latest = CacheUsage {
+                                    input_tokens: inp,
+                                    cached_input_tokens: cached.min(inp),
+                                    requests: 1,
+                                };
+                                cache_usage_text(&latest)
+                            }
+                            _ => "—".to_owned(),
+                        },
                         None,
                     ),
                     plain_row("Uncached tail", uncached, None),
                     plain_row("Cache reset", "On compaction", Some(TipId::CompactionTiers)),
                 ],
-                note: "Compacting rewrites earlier history and invalidates the cached prefix until the next turn."
+                note: "Rates are token-weighted sums over provider-reported usage; requests without cache telemetry are excluded. A committed compaction resets the since-compaction rate."
                     .to_owned(),
                 settings_jump: Some((
                     SettingsTab::ProviderModel,
@@ -1524,6 +1547,16 @@ mod tests {
         TooltipData {
             last_input_tokens: Some(276_592),
             last_cached_input_tokens: Some(276_044),
+            session_cache: CacheUsage {
+                input_tokens: 1_500_000,
+                cached_input_tokens: 1_400_000,
+                requests: 4,
+            },
+            since_compaction_cache: CacheUsage {
+                input_tokens: 276_592,
+                cached_input_tokens: 276_044,
+                requests: 1,
+            },
             effective_input_tokens: 869_952,
             context_window: 1_000_000,
             output_limit_tokens: 128_000,
@@ -1828,5 +1861,30 @@ mod tests {
                 }
             });
         harness.step();
+    }
+
+    #[test]
+    fn cache_hit_tooltip_reports_session_and_since_compaction_rates() {
+        let theme = HarutalTheme::breeze_dark();
+        let data = sample_data(CompactionPolicy::default());
+        let content = build_tip_content(TipId::CacheHit, &data, &theme);
+        assert_eq!(content.value.as_deref(), Some("93.3%"));
+        let rows = content
+            .rows
+            .iter()
+            .map(|row| (row.label.as_str(), row.value.as_str()))
+            .collect::<Vec<_>>();
+        assert!(rows.contains(&(
+            "Session cumulative",
+            "1,400,000 / 1,500,000 tokens (93.3%; 4 req)"
+        )));
+        assert!(rows.contains(&(
+            "Since compaction",
+            "276,044 / 276,592 tokens (99.8%; 1 req)"
+        )));
+        assert!(
+            rows.iter()
+                .any(|(label, value)| *label == "Latest request" && !value.contains("100%"))
+        );
     }
 }

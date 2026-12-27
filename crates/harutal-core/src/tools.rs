@@ -949,6 +949,8 @@ mod tests {
         let stats = ContextStats {
             last_input_tokens: None,
             last_cached_input_tokens: None,
+            session_cache: crate::compaction::CacheUsage::default(),
+            since_compaction_cache: crate::compaction::CacheUsage::default(),
             protected_user_seq: None,
             context_window: NonZeroU64::new(1_000_000).unwrap(),
             output_limit_tokens: NonZeroU64::new(128_000).unwrap(),
