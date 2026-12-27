@@ -949,14 +949,6 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         deny_btn.rect(),
         stop_btn.rect()
     );
-    let stateful_pill = harness
-        .query_by_label("Stateful")
-        .expect("top bar Stateful pill");
-    assert!(
-        stateful_pill.rect().height() <= 24.0,
-        "top bar Stateful pill stretched vertically: {:?}",
-        stateful_pill.rect()
-    );
     let img_approval = harness.render().expect("wgpu render approval 1280");
     save_if_requested("05-approval-gate-1280", &img_approval);
     assert_hover_changes_widget_pixels(&mut harness, "Allow for session", None);

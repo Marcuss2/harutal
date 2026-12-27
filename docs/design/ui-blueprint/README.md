@@ -42,7 +42,7 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
     3. **Recent** *(idle sessions sorted by `updated_at` desc, showing relative time + sanitized 1-line preview)*
   - **Footer (pinned to bottom of sidebar):** Current workspace chip (`harutal`, hover tooltip shows full path + click opens folder picker) + `Settings` toggle button (`Ctrl+,`).
 - **Contextual Top Header Bar (inside `CentralPanel`, `42 px` height, exception-only):**
-  - On session screens: active session title + quiet status dot on the left; exception-only alerts (`Danger: Full Access`, explicit `Stateful` retention caveat, or `<1M window`) and `Changes 3` Inspector toggle on the right. Loaded workspace instructions (`AGENTS.md`, Paradox-hoverable) live in the Inspector `Context` tab to keep the top bar sparse.
+  - On session screens: active session title + quiet status dot on the left; exception-only alerts (`Danger: Full Access` or `<1M window`) and `Changes 3` Inspector toggle on the right. Provider-side response state is not advertised as a top-bar pill; the composer model readout's Paradox card states `stateful / autodetect` vs `stateless`. Loaded workspace instructions (`AGENTS.md`, Paradox-hoverable) live in the Inspector `Context` tab to keep the top bar sparse.
   - On Settings and States & Recovery screens: hides session-specific chrome and Right Inspector, displaying the view title and `Back to session`.
   - Below `880 px` (portrait monitors & narrow tiling splits down to `480 px` minimum window width): exposes a `☰` button to slide the sidebar over without crushing central content.
 - **Unified Composer Footer (directly inside the composer card — replaces two stacked bottom bars):**
@@ -94,9 +94,9 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
 - **Action Button:**
   - Idle → `Send` button (`Selection.BackgroundNormal` fill, `Selection.ForegroundNormal` text).
   - Active (any streaming, retry wait, program/shell run, approval wait, compaction, discovery) → solid **`■ STOP`** breaker (`ForegroundNegative` fill, high-contrast text, enabled immediately, `Esc` triggers immediately without confirmation).
-- **Conditional Image Strip:**
-  - `+ Attach` and `Paste` icon buttons sit cleanly on the left of the composer footer (disabled with Paradox tooltip pointing to `Settings → Provider & Model → image_input` when capability is false).
-  - **Privacy notice suppression:** *"Attached images leave this device; avoid secrets in screenshots"* renders **only** when ≥1 image is staged in the composer (or inside the Attach button's hover tooltip), removing permanent 3-line clutter from text-only turns.
+- **Image attachments:**
+  - One `Attach images` button sits on the left of the composer footer (disabled with a reason pointing to `Settings → Provider & Model → image_input` when capability is false). Images also attach by drag-and-drop and `Ctrl+V` clipboard paste.
+  - Sending an image to the configured provider is presumed: there is no privacy strip or secrets warning.
 
 ### Host-Rendered Approval Gate (`UI-02`)
 - Pinned directly above the Composer inside `CentralPanel` whenever an approval is pending.

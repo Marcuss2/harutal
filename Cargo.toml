@@ -30,7 +30,6 @@ harutal-store = { version = "0.0.0", path = "crates/harutal-store" }
 harutal-runtime = { version = "0.0.0", path = "crates/harutal-runtime" }
 
 aho-corasick = "1.1.5"
-arboard = { version = "3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }
 ashpd = { version = "0.11.1", default-features = false, features = ["tokio"] }
 base64 = "0.22.1"
 const-hex = "1.20.0"

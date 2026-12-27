@@ -2315,7 +2315,6 @@ dependencies = [
 name = "harutal-app"
 version = "0.0.0"
 dependencies = [
- "arboard",
  "ashpd",
  "eframe",
  "egui",

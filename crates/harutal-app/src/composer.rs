@@ -38,11 +38,6 @@ pub const PREVIEW_MAX_EDGE: u32 = 256;
 /// Maximum characters of an untrusted attachment name shown in the composer.
 const MAX_DISPLAY_NAME_CHARS: usize = 64;
 
-/// Notice shown when images can be attached: images leave the device when sent.
-pub const PROVIDER_IMAGE_NOTICE: &str = "Attached images are sent to the configured provider when you send the message; they leave this device.";
-/// Warning shown with image attachments about secrets in screenshots.
-pub const SCREENSHOT_SECRET_WARNING: &str =
-    "Avoid including secrets (API keys, tokens, passwords, personal data) in screenshots.";
 /// Reason shown when the active model does not accept image input.
 pub const IMAGE_INPUT_DISABLED_REASON: &str =
     "Image input is disabled for the active model. Enable image_input for this model in Settings.";
@@ -63,8 +58,6 @@ pub enum ComposerError {
     CapabilityUnsupported,
     /// A picked, dropped, or pasted image could not be read or encoded.
     Unreadable(String),
-    /// The clipboard contained no image.
-    NoClipboardImage,
     /// The message has neither text nor images.
     Empty,
     /// Work is active; press Stop before sending another message.
@@ -83,7 +76,6 @@ impl ComposerError {
             Self::Image(error) => error.code(),
             Self::CapabilityUnsupported => "CAPABILITY_UNSUPPORTED",
             Self::Unreadable(_) => "IMAGE_UNREADABLE",
-            Self::NoClipboardImage => "NO_CLIPBOARD_IMAGE",
             Self::Empty => "EMPTY_MESSAGE",
             Self::Busy => "WORK_ACTIVE",
             Self::NoProviderModel => "NO_PROVIDER_MODEL",
@@ -96,10 +88,7 @@ impl ComposerError {
     pub fn is_inline(&self) -> bool {
         matches!(
             self,
-            Self::Image(_)
-                | Self::CapabilityUnsupported
-                | Self::Unreadable(_)
-                | Self::NoClipboardImage
+            Self::Image(_) | Self::CapabilityUnsupported | Self::Unreadable(_)
         )
     }
 }
@@ -112,9 +101,6 @@ impl fmt::Display for ComposerError {
                 "the selected model does not accept image input; enable image_input in Settings",
             ),
             Self::Unreadable(reason) => write!(formatter, "could not read image: {reason}"),
-            Self::NoClipboardImage => {
-                formatter.write_str("the clipboard does not contain an image")
-            }
             Self::Empty => formatter.write_str("the message is empty"),
             Self::Busy => formatter
                 .write_str("work is already active; press Stop before sending another message"),
@@ -696,78 +682,6 @@ impl ImagePicker for RfdImagePicker {
     }
 }
 
-/// Image content read from the system clipboard.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClipboardImage {
-    /// Encoded PNG/JPEG/WebP bytes.
-    Encoded(Vec<u8>),
-    /// Raw unmultiplied RGBA pixels (as supplied by `arboard`).
-    Rgba {
-        /// Image width in pixels.
-        width: usize,
-        /// Image height in pixels.
-        height: usize,
-        /// Row-major RGBA bytes.
-        bytes: Vec<u8>,
-    },
-}
-
-/// Reads image content from the system clipboard.
-pub trait ImageClipboard {
-    /// Reads one image from the clipboard; `Ok(None)` when no image is available.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ComposerError::Unreadable`] when the clipboard cannot be accessed.
-    fn read_image(&mut self) -> Result<Option<ClipboardImage>, ComposerError>;
-}
-
-/// System clipboard backed by `arboard` image data.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ArboardImageClipboard;
-
-impl ImageClipboard for ArboardImageClipboard {
-    fn read_image(&mut self) -> Result<Option<ClipboardImage>, ComposerError> {
-        let mut clipboard = arboard::Clipboard::new().map_err(|error| {
-            ComposerError::Unreadable(format!("clipboard unavailable: {error}"))
-        })?;
-        match clipboard.get_image() {
-            Ok(image) => Ok(Some(ClipboardImage::Rgba {
-                width: image.width,
-                height: image.height,
-                bytes: image.bytes.into_owned(),
-            })),
-            Err(arboard::Error::ContentNotAvailable) => Ok(None),
-            Err(error) => Err(ComposerError::Unreadable(format!(
-                "clipboard read failed: {error}"
-            ))),
-        }
-    }
-}
-
-fn clipboard_content_to_encoded(
-    content: ClipboardImage,
-    limits: ComposerImageLimits,
-) -> Result<Vec<u8>, ComposerError> {
-    match content {
-        ClipboardImage::Encoded(bytes) => Ok(bytes),
-        ClipboardImage::Rgba {
-            width,
-            height,
-            bytes,
-        } => {
-            let width = u32::try_from(width).map_err(|_conversion_error| {
-                invalid_image("clipboard image width does not fit in 32 bits")
-            })?;
-            let height = u32::try_from(height).map_err(|_conversion_error| {
-                invalid_image("clipboard image height does not fit in 32 bits")
-            })?;
-            check_pixel_limit(width, height, limits.max_pixels)?;
-            encode_rgba_to_png(width, height, &bytes)
-        }
-    }
-}
-
 /// A normalized keyboard shortcut handled by the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerKey {
@@ -1005,43 +919,6 @@ impl ComposerState {
         self.attach_candidates(candidates, env)
     }
 
-    /// Reads one image from the injected clipboard and attaches it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first validation error and stores it as the inline error.
-    pub fn attach_from_clipboard(
-        &mut self,
-        clipboard: &mut dyn ImageClipboard,
-        env: &ComposerEnvironment,
-    ) -> Result<(), ComposerError> {
-        if let Err(error) = ensure_can_attach(env) {
-            self.record_error(&error);
-            return Err(error);
-        }
-        let content = match clipboard.read_image() {
-            Ok(Some(content)) => content,
-            Ok(None) => {
-                let error = ComposerError::NoClipboardImage;
-                self.record_error(&error);
-                return Err(error);
-            }
-            Err(error) => {
-                self.record_error(&error);
-                return Err(error);
-            }
-        };
-        let bytes = match clipboard_content_to_encoded(content, env.limits) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.record_error(&error);
-                return Err(error);
-            }
-        };
-        let candidate = LocalImageCandidate::from_encoded(None, bytes);
-        self.attach_candidates(vec![candidate], env)
-    }
-
     /// Encodes and attaches an egui clipboard paste event image.
     ///
     /// # Errors
@@ -1197,27 +1074,25 @@ fn validate_for_send(
 /// Injected OS services and cached preview textures for the composer panel.
 pub struct ComposerServices {
     picker: Box<dyn ImagePicker>,
-    clipboard: Box<dyn ImageClipboard>,
     previews: BTreeMap<Sha256Digest, egui::TextureHandle>,
     preview_failures: BTreeSet<Sha256Digest>,
 }
 
 impl ComposerServices {
-    /// Builds services with an injected picker and clipboard.
+    /// Builds services with an injected file picker.
     #[must_use]
-    pub fn new(picker: Box<dyn ImagePicker>, clipboard: Box<dyn ImageClipboard>) -> Self {
+    pub fn new(picker: Box<dyn ImagePicker>) -> Self {
         Self {
             picker,
-            clipboard,
             previews: BTreeMap::new(),
             preview_failures: BTreeSet::new(),
         }
     }
 
-    /// Builds the native `rfd` picker and `arboard` clipboard services.
+    /// Builds the native `rfd` picker service.
     #[must_use]
     pub fn native() -> Self {
-        Self::new(Box::new(RfdImagePicker), Box::new(ArboardImageClipboard))
+        Self::new(Box::new(RfdImagePicker))
     }
 
     fn preview_texture(
@@ -1451,9 +1326,7 @@ pub fn show_with_footer(
                                                         });
                                                 });
                                             });
-                                            if ui
-                                                .add(theme.quiet_button("Remove", false))
-                                                .clicked()
+                                            if ui.add(theme.quiet_button("Remove", false)).clicked()
                                             {
                                                 remove_index = Some(index);
                                             }
@@ -1465,27 +1338,6 @@ pub fn show_with_footer(
                             let _removed = state.remove_attachment(index);
                         }
                         services.retain_previews(&state.attachments);
-
-                        // Conditional privacy strip: shown ONLY while at least one image is staged.
-                        if !state.attachments.is_empty() {
-                            egui::Frame::new()
-                                .fill(theme.warn_soft)
-                                .stroke(Stroke::new(1.0, theme.warn_border))
-                                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                                .inner_margin(Margin::symmetric(8, 5))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "{PROVIDER_IMAGE_NOTICE} {SCREENSHOT_SECRET_WARNING}"
-                                            ))
-                                            .small()
-                                            .color(theme.warn),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                        }
                     }
 
                     if matches!(gate, ImageAttachGate::CapabilityDisabled) {
@@ -1537,10 +1389,7 @@ pub fn show_with_footer(
                     }
 
                     if let Some(error) = state.inline_error() {
-                        ui.colored_label(
-                            theme.danger,
-                            format!("{}: {error}", error.code()),
-                        );
+                        ui.colored_label(theme.danger, format!("{}: {error}", error.code()));
                     }
 
                     // Handle keyboard Enter / Escape submission right here.
@@ -1572,9 +1421,7 @@ pub fn show_with_footer(
                                             .small()
                                             .color(theme.warn),
                                     );
-                                    if ui
-                                        .add(theme.quiet_button("Open Settings", false))
-                                        .clicked()
+                                    if ui.add(theme.quiet_button("Open Settings", false)).clicked()
                                     {
                                         output.open_settings = true;
                                     }
@@ -1592,8 +1439,9 @@ pub fn show_with_footer(
                 });
 
             // Unified instrument footer bar (recessed `view_alt` with 1 px top hairline).
-            let hairline_rect =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover()).0;
+            let hairline_rect = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover())
+                .0;
             ui.painter().line_segment(
                 [
                     egui::pos2(hairline_rect.left(), hairline_rect.center().y),
@@ -1663,16 +1511,19 @@ pub fn show_with_footer(
                                     },
                                 );
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                render_composer_primary_button(
-                                    ui,
-                                    &theme,
-                                    mode,
-                                    state,
-                                    env,
-                                    &mut output,
-                                );
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    render_composer_primary_button(
+                                        ui,
+                                        &theme,
+                                        mode,
+                                        state,
+                                        env,
+                                        &mut output,
+                                    );
+                                },
+                            );
                         });
                     } else {
                         // Wide single-row footer: left controls bounded strictly inside `left_w`
@@ -1728,16 +1579,19 @@ pub fn show_with_footer(
                                 },
                             );
 
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                render_composer_primary_button(
-                                    ui,
-                                    &theme,
-                                    mode,
-                                    state,
-                                    env,
-                                    &mut output,
-                                );
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    render_composer_primary_button(
+                                        ui,
+                                        &theme,
+                                        mode,
+                                        state,
+                                        env,
+                                        &mut output,
+                                    );
+                                },
+                            );
                         });
                     }
                 });
@@ -1774,19 +1628,6 @@ fn render_composer_attach_and_controls(
         let _tooltip = attach.on_disabled_hover_text(reason);
     }
 
-    let paste = ui.add_enabled(
-        gate_enabled,
-        theme
-            .quiet_button("Paste image", false)
-            .with_icon(icon::CLIPBOARD),
-    );
-    if paste.clicked() {
-        let _outcome = state.attach_from_clipboard(services.clipboard.as_mut(), env);
-    }
-    if !gate_enabled && let Some(reason) = gate.reason() {
-        let _tooltip = paste.on_disabled_hover_text(reason);
-    }
-
     if let Some(controls) = footer {
         let selected = controls.permission_mode;
         let combo_resp = egui::ComboBox::from_id_salt("harutal_composer_perm")
@@ -1797,10 +1638,17 @@ fn render_composer_attach_and_controls(
                     PermissionMode::WorkspaceWrite,
                     PermissionMode::DangerFullAccess,
                 ] {
-                    if ui
-                        .selectable_label(selected == candidate, permission_label(candidate))
-                        .clicked()
+                    let option =
+                        ui.selectable_label(selected == candidate, permission_label(candidate));
+                    // The danger explanation belongs to picking a mode: hovering the closed
+                    // selector only states the current mode, so the card never pops up while
+                    // the user is working.
+                    if candidate == PermissionMode::DangerFullAccess
+                        && let Some(tips) = controls.tooltips.as_deref_mut()
                     {
+                        tips.register_trigger(&option, TipId::DangerMode);
+                    }
+                    if option.clicked() {
                         output.permission_change = Some(candidate);
                     }
                 }
@@ -1813,12 +1661,10 @@ fn render_composer_attach_and_controls(
                 format!("Permission: {}", permission_label(selected)),
             )
         });
-        if let Some(tips) = controls.tooltips.as_deref_mut() {
-            if combo_resp.clicked() {
-                tips.close_all();
-            } else if selected == PermissionMode::DangerFullAccess {
-                tips.register_trigger(&combo_resp, TipId::DangerMode);
-            }
+        if let Some(tips) = controls.tooltips.as_deref_mut()
+            && combo_resp.clicked()
+        {
+            tips.close_all();
         }
 
         if let Some(model) = controls.meter_model
@@ -1994,18 +1840,6 @@ mod tests {
         }
     }
 
-    struct FakeClipboard {
-        response: Result<Option<ClipboardImage>, ComposerError>,
-        calls: Rc<Cell<usize>>,
-    }
-
-    impl ImageClipboard for FakeClipboard {
-        fn read_image(&mut self) -> Result<Option<ClipboardImage>, ComposerError> {
-            self.calls.set(self.calls.get() + 1);
-            self.response.clone()
-        }
-    }
-
     #[derive(Debug)]
     struct FakeDroppedFile {
         path: PathBuf,
@@ -2024,16 +1858,10 @@ mod tests {
     }
 
     fn test_services() -> ComposerServices {
-        ComposerServices::new(
-            Box::new(FakePicker {
-                paths: Vec::new(),
-                calls: Rc::new(Cell::new(0)),
-            }),
-            Box::new(FakeClipboard {
-                response: Ok(None),
-                calls: Rc::new(Cell::new(0)),
-            }),
-        )
+        ComposerServices::new(Box::new(FakePicker {
+            paths: Vec::new(),
+            calls: Rc::new(Cell::new(0)),
+        }))
     }
 
     fn harness(app: TestApp) -> Harness<'static, TestApp> {
@@ -2671,108 +2499,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_rgba_and_encoded_paste_transforms_validate_png() {
-        let env = env();
-        let calls = Rc::new(Cell::new(0));
-        let mut clipboard = FakeClipboard {
-            response: Ok(Some(ClipboardImage::Rgba {
-                width: 2,
-                height: 1,
-                bytes: vec![255, 0, 0, 255, 0, 255, 0, 255],
-            })),
-            calls: Rc::clone(&calls),
-        };
-        let mut composer = ComposerState::new();
-        composer
-            .attach_from_clipboard(&mut clipboard, &env)
-            .unwrap();
-        assert_eq!(calls.get(), 1);
-        assert_eq!(composer.attachments().len(), 1);
-        let image = &composer.attachments()[0];
-        assert_eq!(image.media_type(), ImageMediaType::Png);
-        assert_eq!(image.width().get(), 2);
-        assert_eq!(image.height().get(), 1);
-        assert_eq!(image.display_name(), "pasted image");
-        assert!(
-            image.bytes().starts_with(b"\x89PNG\r\n\x1a\n"),
-            "encoded as PNG"
-        );
-        assert!(validate_image(image.bytes(), &BlobLimits::default()).is_ok());
-
-        let mut encoded_clipboard = FakeClipboard {
-            response: Ok(Some(ClipboardImage::Encoded(jpeg_header(3, 2)))),
-            calls: Rc::clone(&calls),
-        };
-        composer
-            .attach_from_clipboard(&mut encoded_clipboard, &env)
-            .unwrap();
-        assert_eq!(composer.attachments().len(), 2);
-        assert_eq!(composer.attachments()[1].media_type(), ImageMediaType::Jpeg);
-        assert_eq!(calls.get(), 2);
-    }
-
-    #[test]
-    fn clipboard_empty_and_errors_are_inline_without_attaching() {
-        let env = env();
-        let calls = Rc::new(Cell::new(0));
-        let mut empty = FakeClipboard {
-            response: Ok(None),
-            calls: Rc::clone(&calls),
-        };
-        let mut composer = ComposerState::new();
-        let error = composer
-            .attach_from_clipboard(&mut empty, &env)
-            .unwrap_err();
-        assert_eq!(error, ComposerError::NoClipboardImage);
-        assert_eq!(error.code(), "NO_CLIPBOARD_IMAGE");
-        assert!(error.is_inline(), "no clipboard image is inline");
-        assert_eq!(composer.inline_error(), Some(&error));
-        assert!(composer.attachments().is_empty(), "no image attached");
-
-        let mut failing = FakeClipboard {
-            response: Err(ComposerError::Unreadable("clipboard busy".to_owned())),
-            calls: Rc::clone(&calls),
-        };
-        let error = composer
-            .attach_from_clipboard(&mut failing, &env)
-            .unwrap_err();
-        assert_eq!(error.code(), "IMAGE_UNREADABLE");
-        assert!(composer.attachments().is_empty(), "no image attached");
-
-        let disabled = ComposerEnvironment {
-            image_input: false,
-            ..env
-        };
-        let before = calls.get();
-        let error = composer
-            .attach_from_clipboard(&mut empty, &disabled)
-            .unwrap_err();
-        assert_eq!(error, ComposerError::CapabilityUnsupported);
-        assert_eq!(calls.get(), before, "disabled gate never reads clipboard");
-    }
-
-    #[test]
-    fn clipboard_rgba_pixel_limit_and_mismatched_length_are_rejected() {
-        let limits = ComposerImageLimits {
-            max_pixels: 2,
-            ..default_limits()
-        };
-        let env = env_with(limits);
-        let calls = Rc::new(Cell::new(0));
-        let mut clipboard = FakeClipboard {
-            response: Ok(Some(ClipboardImage::Rgba {
-                width: 3,
-                height: 2,
-                bytes: vec![0; 3 * 2 * 4],
-            })),
-            calls,
-        };
-        let mut composer = ComposerState::new();
-        let error = composer
-            .attach_from_clipboard(&mut clipboard, &env)
-            .unwrap_err();
-        assert_eq!(error.code(), "IMAGE_INVALID");
-        assert!(composer.attachments().is_empty(), "no image attached");
+    fn rgba_png_encoding_rejects_mismatched_lengths() {
         let mismatch = encode_rgba_to_png(2, 1, &[0; 4]).unwrap_err();
         assert_eq!(mismatch.code(), "IMAGE_INVALID");
     }
@@ -2995,17 +2722,10 @@ mod tests {
     #[test]
     fn capability_disabled_shows_settings_reason_and_disables_attach() {
         let picker_calls = Rc::new(Cell::new(0));
-        let clipboard_calls = Rc::new(Cell::new(0));
-        let services = ComposerServices::new(
-            Box::new(FakePicker {
-                paths: Vec::new(),
-                calls: Rc::clone(&picker_calls),
-            }),
-            Box::new(FakeClipboard {
-                response: Ok(None),
-                calls: Rc::clone(&clipboard_calls),
-            }),
-        );
+        let services = ComposerServices::new(Box::new(FakePicker {
+            paths: Vec::new(),
+            calls: Rc::clone(&picker_calls),
+        }));
         let disabled_env = ComposerEnvironment {
             image_input: false,
             ..env()
@@ -3021,15 +2741,9 @@ mod tests {
             "capability reason points to Settings"
         );
         harness.get_by_label("Attach images").click();
-        harness.get_by_label("Paste image").click();
         harness.get_by_label("Open Settings").click();
         harness.run();
         assert_eq!(picker_calls.get(), 0, "disabled attach never opens picker");
-        assert_eq!(
-            clipboard_calls.get(),
-            0,
-            "disabled paste never reads clipboard"
-        );
         assert!(
             harness.state().composer.attachments().is_empty(),
             "no image attached"
@@ -3041,7 +2755,110 @@ mod tests {
     }
 
     #[test]
-    fn image_notices_and_inline_error_render_in_composer() {
+    fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
+        use crate::paradox_tooltip::{ParadoxTooltipState, TooltipData};
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        struct TipApp {
+            composer: ComposerState,
+            env: ComposerEnvironment,
+            services: ComposerServices,
+            meter: ContextMeterState,
+            tips: ParadoxTooltipState,
+        }
+
+        let app = TipApp {
+            composer: ComposerState::new(),
+            env: env(),
+            services: test_services(),
+            meter: ContextMeterState::default(),
+            tips: ParadoxTooltipState::default(),
+        };
+        let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
+            |ui, state: &mut TipApp| {
+                let theme = crate::os_theme::HarutalTheme::from_ctx_arc(ui.ctx());
+                let _ = show_with_footer(
+                    ui,
+                    &mut state.composer,
+                    &state.env,
+                    &mut state.services,
+                    Some(ComposerFooterControls {
+                        permission_mode: PermissionMode::DangerFullAccess,
+                        meter_state: &mut state.meter,
+                        meter_model: None,
+                        model_label: "",
+                        tooltips: Some(&mut state.tips),
+                    }),
+                );
+                let data = TooltipData {
+                    last_input_tokens: None,
+                    last_cached_input_tokens: None,
+                    effective_input_tokens: 0,
+                    context_window: 1_000_000,
+                    output_limit_tokens: 128_000,
+                    policy: harutal_core::compaction::CompactionPolicy::default(),
+                    summaries_count: 0,
+                    summaries_chars: 0,
+                    provider: None,
+                    model: None,
+                    reasoning: None,
+                    stateful_responses: false,
+                    agents_md_files: Vec::new(),
+                    agents_md_chars: 0,
+                    workspace_path: None,
+                    session_count: 0,
+                    max_image_bytes: 0,
+                    max_images_per_message: 0,
+                    max_message_image_bytes: 0,
+                };
+                let _ = state.tips.show(ui.ctx(), &theme, &data);
+            },
+            app,
+        );
+        crate::app::install_system_fonts(&harness.ctx);
+        harness.step();
+
+        let hover_dwell = |harness: &mut Harness<'static, TipApp>| {
+            for _ in 0..25 {
+                harness.step();
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            harness.step();
+        };
+
+        harness
+            .get_by_label("Permission: danger-full-access")
+            .hover();
+        hover_dwell(&mut harness);
+        assert!(
+            !harness.state().tips.is_open(),
+            "the closed permission selector only states the mode; no card pops up while working"
+        );
+
+        harness
+            .get_by_label("Permission: danger-full-access")
+            .click();
+        harness.step();
+        harness.step();
+        let option = harness
+            .query_all_by_label("danger-full-access")
+            .last()
+            .expect("danger-full-access option in the open dropdown");
+        option.hover();
+        hover_dwell(&mut harness);
+        assert!(
+            harness.state().tips.is_open(),
+            "picking danger-full-access explains the mode"
+        );
+        assert!(
+            harness.query_by_label_contains("Still denied").is_some(),
+            "the card names what the mode still denies"
+        );
+    }
+
+    #[test]
+    fn staged_image_preview_renders_without_a_privacy_notice() {
         let env = env();
         let mut composer = ComposerState::new();
         composer.set_draft("see this");
@@ -3054,12 +2871,8 @@ mod tests {
         assert!(
             harness
                 .query_by_label_contains("leave this device")
-                .is_some()
-        );
-        assert!(
-            harness
-                .query_by_label_contains("Avoid including secrets")
-                .is_some()
+                .is_none(),
+            "sending images to the configured provider is presumed, not warned about"
         );
         assert!(
             harness.query_by_label_contains("shot.png").is_some(),

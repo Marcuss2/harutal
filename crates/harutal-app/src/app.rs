@@ -1648,7 +1648,6 @@ impl eframe::App for HarutalApp {
                                     inspector_open,
                                     file_changes_count: file_changes.len(),
                                 },
-                                Some(&mut self.tooltips),
                             );
                         }
                     });
@@ -3537,12 +3536,6 @@ mod tests {
         assert!(
             send_rect.right() < inspector_log_rect.left(),
             "composer must stay to the left of docked Inspector: send={send_rect:?}, inspector_log={inspector_log_rect:?}"
-        );
-        assert!(
-            harness
-                .query_by_label_contains("leave this device")
-                .is_none(),
-            "image privacy warning must stay hidden on text-only composer"
         );
 
         // Inspector Context tab owns AGENTS.md instructions readout (not the top bar).

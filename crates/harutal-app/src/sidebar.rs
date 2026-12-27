@@ -5,7 +5,7 @@
 //!   `+ New session`, Herdr-style triage groups (`Needs attention`, `Active`, `Recent`),
 //!   and bottom-pinned workspace switcher + Settings control.
 //! - Slim `42 px` contextual top bar inside the central workspace pane showing only the
-//!   active session title, exception alerts (`Danger: Full Access`, `Stateful`, `<1M window`),
+//!   active session title, exception alerts (`Danger: Full Access`, `<1M window`),
 //!   and the Inspector drawer toggle (`Changes N`). `AGENTS.md` lives in the Inspector
 //!   `Context` tab, not in the top bar.
 
@@ -615,14 +615,13 @@ fn render_session_row(
 /// Renders the slim `42 px` contextual top bar for the active session workspace.
 ///
 /// Only renders the session title, active status pill (hidden when idle), exception-only
-/// alerts (`Danger: Full Access`, `Stateful`, `<1M window`, unconfigured provider), and the
+/// alerts (`Danger: Full Access`, `<1M window`, unconfigured provider), and the
 /// Inspector drawer toggle (`Changes N`). `AGENTS.md` lives in the Inspector `Context` tab.
 pub fn show_session_top_bar(
     ui: &mut Ui,
     top_bar: &TopBarView,
     session_title: &str,
     options: SessionTopBarOptions,
-    mut tooltips: Option<&mut ParadoxTooltipState>,
 ) -> Vec<TopBarAction> {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut actions = Vec::new();
@@ -719,37 +718,17 @@ pub fn show_session_top_bar(
 
                                 // Exception-only alerts (zero noise in normal operation).
                                 if top_bar.danger_full_access() {
-                                    let resp = theme.paint_pill(
-                                        ui,
-                                        "Danger: Full Access",
-                                        theme.danger,
-                                        theme.danger_soft,
-                                        theme.danger_border,
-                                    );
-                                    if let Some(tips) = tooltips.as_deref_mut() {
-                                        tips.register_trigger(&resp, TipId::DangerMode);
-                                    } else {
-                                        resp.on_hover_text(
+                                    theme
+                                        .paint_pill(
+                                            ui,
+                                            "Danger: Full Access",
+                                            theme.danger,
+                                            theme.danger_soft,
+                                            theme.danger_border,
+                                        )
+                                        .on_hover_text(
                                             "Full access is active: tools run without approval prompts. Change the mode in Settings.",
                                         );
-                                    }
-                                }
-
-                                if top_bar.stateful_responses {
-                                    let resp = theme.paint_pill(
-                                        ui,
-                                        "Stateful",
-                                        theme.accent,
-                                        theme.accent_soft,
-                                        theme.border,
-                                    );
-                                    if let Some(tips) = tooltips {
-                                        tips.register_trigger(&resp, TipId::ResponseState);
-                                    } else {
-                                        resp.on_hover_text(
-                                            "Provider-side response state is enabled; the provider retains response state per its retention policy.",
-                                        );
-                                    }
                                 }
 
                                 if !top_bar.provider_model_configured {
@@ -1247,7 +1226,6 @@ mod tests {
                     inspector_open: true,
                     file_changes_count: 3,
                 },
-                None,
             );
         });
         assert!(quiet.contains("Refactor theme"), "{quiet}");
@@ -1269,11 +1247,13 @@ mod tests {
                     inspector_open: false,
                     file_changes_count: 0,
                 },
-                None,
             );
         });
         assert!(alerts.contains("Danger: Full Access"), "{alerts}");
-        assert!(alerts.contains("Stateful"), "{alerts}");
+        assert!(
+            !alerts.contains("Stateful"),
+            "the top bar never advertises provider-side response state: {alerts}"
+        );
         assert!(alerts.contains("Inspector"), "{alerts}");
     }
 

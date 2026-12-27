@@ -1345,19 +1345,17 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             open_context_tab: false,
         },
         TipId::DangerMode => TipContent {
-            title: "Danger: Full Access".to_owned(),
-            value: Some("Approvals off".to_owned()),
+            title: "danger-full-access".to_owned(),
+            value: None,
             context_hero: None,
             rows: vec![
-                plain_row("Approvals", "Disabled", None),
-                plain_row("Stop breaker", "Always active (Esc)", None),
+                plain_row("Shell commands", "No approval", None),
+                plain_row("Outside workspace", "Allowed", None),
+                plain_row(".git writes", "Still denied", None),
             ],
-            note: "Shell commands and writes run without prompts. Use only in isolated dev workspaces."
+            note: "Every tool call runs without an approval prompt. Use only in isolated workspaces."
                 .to_owned(),
-            settings_jump: Some((
-                SettingsTab::Permissions,
-                "Permission settings ↗".to_owned(),
-            )),
+            settings_jump: None,
             open_context_tab: false,
         },
         TipId::Workspace => TipContent {
@@ -1395,7 +1393,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                     None,
                 ),
             ],
-            note: "Attached images leave this device when sent. Avoid secrets in screenshots."
+            note: "Images are validated when attached; oversized or unsupported files are rejected before sending."
                 .to_owned(),
             settings_jump: Some((SettingsTab::Limits, "Media limits ↗".to_owned())),
             open_context_tab: false,
