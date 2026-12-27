@@ -245,6 +245,28 @@ impl SessionDir {
         create_dir_all(&self.blobs_dir())?;
         Ok(())
     }
+
+    /// Permanently removes this session directory, including its log, lock file, and blobs.
+    ///
+    /// Callers must first close any writer for the session and hold its writer lock so a
+    /// concurrent writer cannot append while the directory is removed. Removing an absent
+    /// session directory succeeds so a retried deletion is idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] when the directory or its parent cannot be updated.
+    pub fn remove_all(&self) -> Result<(), StoreError> {
+        match fs::remove_dir_all(&self.root) {
+            Ok(()) => {
+                if let Some(parent) = self.root.parent() {
+                    fsync_dir(parent)?;
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(&self.root, error)),
+        }
+    }
 }
 
 /// Wraps an I/O failure with the path that caused it.
@@ -366,6 +388,24 @@ mod tests {
         dir.ensure_layout().unwrap();
         assert!(dir.root().is_dir());
         assert!(dir.blobs_dir().is_dir());
+    }
+
+    #[test]
+    fn remove_all_deletes_session_directory_log_and_blobs_idempotently() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::new(temp.path().join("session"));
+        dir.ensure_layout().unwrap();
+        fs::write(dir.events_path(), b"header\n").unwrap();
+        let digest = Sha256Digest::from_bytes(b"blob");
+        fs::write(dir.blob_path(&digest), b"blob").unwrap();
+        assert!(dir.root().is_dir());
+
+        dir.remove_all().unwrap();
+        assert!(!dir.root().exists());
+        assert!(temp.path().is_dir());
+        // Retried deletion is a no-op rather than an error.
+        dir.remove_all().unwrap();
+        assert!(!dir.root().exists());
     }
 
     #[test]

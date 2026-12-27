@@ -753,6 +753,54 @@ impl HarutalApp {
         Ok(())
     }
 
+    /// Deletes one session from disk and the UI after the user holds its delete control.
+    ///
+    /// Any open actor/runtime is closed first so its writer lock is released; deletion then
+    /// takes the writer lock itself so a concurrent writer cannot append while the directory is
+    /// removed. On failure the session stays listed and a notice explains why.
+    fn delete_session(&mut self, session_id: SessionId) {
+        self.close_session(session_id);
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        if dir.root().exists() {
+            let _writer_lock = match SessionLock::acquire_writer(&dir) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    self.push_session_notice(
+                        session_id,
+                        Notice::error(format!("Could not delete the session: {error}")),
+                    );
+                    return;
+                }
+            };
+            if let Err(error) = dir.remove_all() {
+                self.push_session_notice(
+                    session_id,
+                    Notice::error(format!("Could not delete the session: {error}")),
+                );
+                return;
+            }
+        }
+        self.composers.remove(&session_id);
+        self.in_memory_sessions.remove(&session_id);
+        self.full_compaction.remove(&session_id);
+        if self
+            .cached_file_changes
+            .as_ref()
+            .is_some_and(|cached| cached.session_id == session_id)
+        {
+            self.cached_file_changes = None;
+        }
+        let was_active = self.view.active_session_id == Some(session_id);
+        self.view.remove_session(session_id);
+        if was_active {
+            if let Some(next) = self.view.sessions.first().map(|item| item.session_id) {
+                self.select_session(next);
+            } else {
+                self.new_session();
+            }
+        }
+    }
+
     fn close_session(&mut self, session_id: SessionId) {
         self.full_compaction.remove(&session_id);
         self.session_cursors.remove(&session_id);
@@ -1389,6 +1437,9 @@ impl HarutalApp {
                 self.sidebar_drawer_open = false;
                 self.settings_open = false;
                 self.select_session(*session_id);
+            }
+            SidebarAction::DeleteSession(session_id) => {
+                self.delete_session(*session_id);
             }
             SidebarAction::ToggleSettings => {
                 self.sidebar_drawer_open = false;
@@ -3682,6 +3733,122 @@ mod tests {
         assert!(
             harness.query_by_label("Reload OS theme").is_some(),
             "Data & About exposes Reload OS theme action"
+        );
+        harness.state_mut().shutdown();
+    }
+
+    fn write_turn_session(env: &TestEnv, seconds: i64) -> SessionId {
+        let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+        dir.ensure_layout().unwrap();
+        let log = JsonlLog::for_session(&dir);
+        let ts = jiff::Timestamp::from_second(1_800_000_000 + seconds).unwrap();
+        log.create(&SessionHeader::new(
+            session_id,
+            ts,
+            env.workspace.clone(),
+            "0.0.0",
+        ))
+        .unwrap();
+        let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            (seconds + 1).max(1) as u64,
+            0,
+        ));
+        log.append_batch(&[EventEnvelope::new(
+            Seq(0),
+            ts,
+            SessionEvent::TurnStart { turn_id },
+        )])
+        .unwrap();
+        session_id
+    }
+
+    #[test]
+    fn deleting_sessions_removes_directories_and_moves_selection() {
+        let env = TestEnv::new();
+        let older = write_turn_session(&env, 10);
+        let newer = write_turn_session(&env, 20);
+        let mut harness = env.harness(true);
+        harness.run();
+        harness.state_mut().refresh_session_list();
+        harness.state_mut().select_session(newer);
+        harness.step();
+        assert_eq!(harness.state().view.sessions.len(), 2);
+
+        let newer_dir = SessionDir::for_session(&env.xdg.sessions_dir(), &newer);
+        assert!(newer_dir.root().is_dir());
+        harness
+            .state_mut()
+            .handle_sidebar_action(&SidebarAction::DeleteSession(newer));
+        assert!(!newer_dir.root().exists());
+        assert!(
+            harness
+                .state()
+                .view
+                .sessions
+                .iter()
+                .all(|item| item.session_id != newer)
+        );
+        assert_eq!(harness.state().view.active_session_id, Some(older));
+
+        let older_dir = SessionDir::for_session(&env.xdg.sessions_dir(), &older);
+        harness
+            .state_mut()
+            .handle_sidebar_action(&SidebarAction::DeleteSession(older));
+        assert!(!older_dir.root().exists());
+        assert!(
+            harness
+                .state()
+                .view
+                .sessions
+                .iter()
+                .all(|item| item.session_id != older)
+        );
+        assert_eq!(
+            harness.state().view.sessions.len(),
+            1,
+            "deleting the last session leaves a fresh empty session"
+        );
+        assert!(harness.state().view.active_session_id.is_some());
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn deleting_a_locked_session_keeps_it_and_reports_an_error() {
+        let env = TestEnv::new();
+        let id = write_turn_session(&env, 5);
+        let mut harness = env.harness(true);
+        harness.run();
+        harness.state_mut().refresh_session_list();
+        harness.state_mut().select_session(id);
+        harness.step();
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &id);
+        let _held = SessionLock::acquire_writer(&dir).unwrap();
+        harness
+            .state_mut()
+            .handle_sidebar_action(&SidebarAction::DeleteSession(id));
+        assert!(dir.root().is_dir());
+        assert!(
+            harness
+                .state()
+                .view
+                .sessions
+                .iter()
+                .any(|item| item.session_id == id)
+        );
+        let session = harness
+            .state()
+            .view
+            .session(id)
+            .expect("session stays loaded");
+        assert!(
+            session
+                .notices
+                .iter()
+                .any(|notice| notice.message.contains("Could not delete the session")),
+            "{:?}",
+            session.notices
         );
         harness.state_mut().shutdown();
     }

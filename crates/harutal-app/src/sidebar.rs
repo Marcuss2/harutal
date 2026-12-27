@@ -10,6 +10,7 @@
 //!   `Context` tab, not in the top bar.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_extras::{Size, StripBuilder};
@@ -21,6 +22,7 @@ use harutal_core::policy::PermissionMode;
 
 use crate::os_theme::{
     CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT, paint_brand_wordmark, paint_pinch_h_logo,
+    phosphor_family,
 };
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 use crate::view_model::{AppViewModel, PreviewRole, SessionListItem, SessionUiStatus, TopBarView};
@@ -34,6 +36,8 @@ pub enum SidebarAction {
     NewSession,
     /// The user selected one session from the list.
     SelectSession(SessionId),
+    /// The user held the row's delete button until it filled; delete the session.
+    DeleteSession(SessionId),
     /// The user asked to toggle the Settings panel.
     ToggleSettings,
     /// The user asked to close the narrow overlay sidebar drawer.
@@ -66,6 +70,16 @@ pub struct SessionTopBarOptions {
 
 /// Maximum characters kept in one-line session previews and untrusted captions.
 const MAX_PREVIEW_CHARS: usize = 120;
+
+/// How long a session row's delete button must be held before it fills and deletes.
+const DELETE_HOLD_DURATION: Duration = Duration::from_millis(800);
+
+/// Press-and-hold progress for one session row's delete button.
+#[derive(Debug, Clone, Copy, Default)]
+struct DeleteHoldState {
+    started_at: Option<f64>,
+    completed: bool,
+}
 
 /// Opens the native folder picker for choosing the single v1 workspace root.
 ///
@@ -531,6 +545,7 @@ fn render_session_row(
         }
     });
 
+    let delete_size = (theme.body_px() * 1.65).clamp(20.0, 30.0);
     let row_id = ui.scope_id().with(("sidebar_session_row", item.session_id));
     let mut prepared = egui::Frame::new()
         .fill(fill)
@@ -547,13 +562,21 @@ fn render_session_row(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 paint_status_square(ui, 6.0, dot_color);
                 let title = preview_line.as_deref().unwrap_or(&ws_name);
-                ui.add(
-                    egui::Label::new(RichText::new(title).color(if selected {
-                        theme.fg
-                    } else {
-                        theme.fg_sec
-                    }))
-                    .truncate(),
+                egui::Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(title).color(if selected {
+                                theme.fg
+                            } else {
+                                theme.fg_sec
+                            }))
+                            .truncate(),
+                        );
+                    },
+                    |ui| {
+                        ui.add_space(delete_size + 2.0);
+                    },
                 );
             });
             ui.horizontal(|ui| {
@@ -610,8 +633,109 @@ fn render_session_row(
         );
     }
     prepared.paint(ui);
-    if click_resp.clicked() {
+
+    // The row's delete control is registered after the row so it wins hit-testing on the
+    // top-right corner; holding it fills bottom-up before emitting `DeleteSession`.
+    let delete_rect = Rect::from_min_size(
+        Pos2::new(row_rect.right() - 8.0 - delete_size, row_rect.top() + 5.0),
+        egui::vec2(delete_size, delete_size),
+    );
+    let delete_id = ui.make_persistent_id(("sidebar_session_delete", item.session_id));
+    let delete_resp = ui
+        .interact(delete_rect, delete_id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    delete_resp
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Delete session"));
+    let hold_id = ui.make_persistent_id(("sidebar_session_delete_hold", item.session_id));
+    let mut hold = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<DeleteHoldState>(hold_id))
+        .unwrap_or_default();
+    let now = ui.input(|input| input.time);
+    let (primary_down, primary_pressed, pointer_pos) = ui.input(|input| {
+        (
+            input.pointer.primary_down(),
+            input.pointer.primary_pressed(),
+            input.pointer.interact_pos(),
+        )
+    });
+    let pressed_here = primary_pressed && pointer_pos.is_some_and(|pos| delete_rect.contains(pos));
+    let pointer_on_button =
+        primary_down && pointer_pos.is_some_and(|pos| delete_rect.contains(pos));
+    let mut progress = 0.0_f32;
+    if pressed_here && !hold.completed {
+        hold.started_at = Some(now);
+        progress = 0.0;
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    } else if pointer_on_button && !hold.completed {
+        let started_at = *hold.started_at.get_or_insert(now);
+        let elapsed = (now - started_at).max(0.0);
+        progress = (elapsed / DELETE_HOLD_DURATION.as_secs_f64()).clamp(0.0, 1.0) as f32;
+        if elapsed >= DELETE_HOLD_DURATION.as_secs_f64() {
+            hold.completed = true;
+            hold.started_at = None;
+            progress = 1.0;
+            actions.push(SidebarAction::DeleteSession(item.session_id));
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+    } else if !primary_down {
+        hold = DeleteHoldState::default();
+    } else if hold.completed {
+        progress = 1.0;
+    } else {
+        // The pointer left the control while held: cancel the pending delete.
+        hold.started_at = None;
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(hold_id, hold));
+    paint_session_delete_button(ui, theme, delete_rect, &delete_resp, progress);
+    let _ignored = delete_resp.clone().on_hover_text("Hold to delete session");
+
+    if click_resp.clicked() && !delete_resp.hovered() && !pointer_on_button {
         actions.push(SidebarAction::SelectSession(item.session_id));
+    }
+}
+
+fn paint_session_delete_button(
+    ui: &Ui,
+    theme: &HarutalTheme,
+    rect: Rect,
+    response: &egui::Response,
+    progress: f32,
+) {
+    let painter = ui.painter();
+    let radius = CornerRadius::same(3);
+    let active = progress > 0.0 || response.hovered() || response.is_pointer_button_down_on();
+    if active {
+        painter.rect_filled(rect, radius, theme.danger_soft);
+    }
+    let border = if active {
+        theme.danger
+    } else {
+        theme.danger_border
+    };
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    let font = egui::FontId::new((rect.height() * 0.58).clamp(11.0, 22.0), phosphor_family());
+    let galley = painter.layout_no_wrap(icon::TRASH.to_owned(), font, theme.danger);
+    let icon_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(icon_pos, std::sync::Arc::clone(&galley), theme.danger);
+    let progress = progress.clamp(0.0, 1.0);
+    if progress > 0.0 {
+        let fill_rect = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.bottom() - rect.height() * progress),
+            rect.right_bottom(),
+        );
+        let fill_painter = painter.with_clip_rect(fill_rect.intersect(rect));
+        fill_painter.rect_filled(rect, radius, theme.danger);
+        fill_painter.galley(icon_pos, galley, Color32::WHITE);
     }
 }
 
@@ -1214,6 +1338,105 @@ mod tests {
         assert!(text.contains("Open workspace…"), "{text}");
         assert!(text.contains("New session"), "{text}");
         assert!(text.contains("Settings"), "{text}");
+    }
+
+    #[test]
+    fn sidebar_delete_button_requires_a_full_hold_and_cancels_on_early_release() {
+        let mut app = AppViewModel::new();
+        app.workspace = Some(PathBuf::from("/workspace/demo"));
+        let id = session_id(12);
+        app.sessions = vec![SessionListItem {
+            session_id: id,
+            workspace: PathBuf::from("/workspace/demo"),
+            created_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            updated_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            preview: Some("Delete me".to_owned()),
+            preview_role: Some(PreviewRole::User),
+            running: false,
+        }];
+        let mut harness = Harness::builder()
+            .with_step_dt(0.05)
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, actions: &mut Vec<SidebarAction>| {
+                    actions.extend(show_sidebar(ui, &app, false));
+                },
+                Vec::new(),
+            );
+        harness.run();
+        let rect = harness.get_by_label_contains("Delete session").rect();
+        let center = rect.center();
+
+        // Press and release before the fill completes: nothing is deleted or selected.
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(center));
+        harness.step();
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        for _ in 0..4 {
+            harness.step();
+        }
+        assert!(
+            !harness
+                .state()
+                .iter()
+                .any(|action| matches!(action, SidebarAction::DeleteSession(_))),
+            "early release must not delete: {:?}",
+            harness.state()
+        );
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.step();
+        assert!(harness.state().is_empty(), "{:?}", harness.state());
+
+        // Press and hold past the threshold: the row emits exactly one delete action.
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        for _ in 0..24 {
+            harness.step();
+            if harness
+                .state()
+                .iter()
+                .any(|action| matches!(action, SidebarAction::DeleteSession(_)))
+            {
+                break;
+            }
+        }
+        assert_eq!(harness.state(), &vec![SidebarAction::DeleteSession(id)]);
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        assert_eq!(
+            harness
+                .state()
+                .iter()
+                .filter(|action| matches!(action, SidebarAction::DeleteSession(_)))
+                .count(),
+            1,
+            "holding must emit one delete action, not repeat"
+        );
     }
 
     #[test]

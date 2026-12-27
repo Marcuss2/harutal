@@ -1813,3 +1813,87 @@ fn visual_minimap_hover_preview_and_4k_scaling() {
     );
     harness.state_mut().shutdown();
 }
+
+
+#[test]
+fn visual_delete_hold_fills_from_bottom_and_cancels_on_release() {
+    let env = TestEnv::new();
+    let session_id = build_rich_session(&env);
+    let mut harness = env.harness(true);
+    let dark = HarutalTheme::breeze_dark();
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    apply_theme(&mut harness, dark.clone());
+    seed_sidebar_triage_sessions(&mut harness, session_id);
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.step();
+
+    let row_rect = harness
+        .query_by_label_contains("You: Audit native")
+        .expect("active sidebar row renders")
+        .rect();
+    let rect = harness
+        .query_all_by_label_contains("Delete session")
+        .map(|node| node.rect())
+        .find(|rect| rect.center().y >= row_rect.top() && rect.center().y <= row_rect.bottom())
+        .expect("active session row exposes a red delete button");
+    let center = rect.center();
+    let sample_x = (rect.left() + 5.0) as u32;
+    let top_y = (rect.top() + 4.0) as u32;
+    let bottom_y = (rect.bottom() - 4.0) as u32;
+
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(center));
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    harness.step();
+    harness.step();
+    let held = harness.render().expect("wgpu render held delete button");
+    save_if_requested("20-delete-hold-fill-1440", &held);
+    assert_pixel_near(
+        &held,
+        sample_x,
+        bottom_y,
+        dark.danger,
+        28,
+        "held delete button fills from the bottom with danger red",
+    );
+    assert!(
+        color_distance(pixel_at(&held, sample_x, top_y), dark.danger) > 80,
+        "unfilled top of the held delete button must stay unfilled at partial progress"
+    );
+
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    harness.step();
+    let released = harness
+        .render()
+        .expect("wgpu render released delete button");
+    assert!(
+        color_distance(pixel_at(&released, sample_x, bottom_y), dark.danger) > 80,
+        "releasing early cancels the red fill"
+    );
+    assert!(
+        harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .any(|item| item.session_id == session_id),
+        "early release must not delete the session"
+    );
+    harness.state_mut().shutdown();
+}
