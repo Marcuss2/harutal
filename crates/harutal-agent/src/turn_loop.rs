@@ -1,6 +1,6 @@
 //! Serialized turn/step lifecycle, Stop settlement, reminders, and complete compaction.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,15 +9,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harutal_config::schema::{ConfigV1, ProviderConfig, ResponseState};
 use harutal_core::compaction::CompactionPolicy;
-use harutal_core::content::{AssistantPart, OriginIdentity, ProgramValue, ProviderItem};
-use harutal_core::error::{CompactionError, DiagnosticWarning, SessionDiagnostic, ToolError};
+use harutal_core::content::{
+    AssistantPart, OriginIdentity, ProgramValue, ProviderItem, UserContentPart,
+};
+use harutal_core::error::{
+    CompactionError, DiagnosticError, DiagnosticWarning, SessionDiagnostic, ToolError,
+};
 use harutal_core::events::{
     ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope, ProgramOutcome,
     SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload, TurnEndReason,
 };
 use harutal_core::ids::{
-    BlockId, CallId, ChainId, PromptCacheKey, ProviderId, RequestId, ResponseId, Seq, SessionId,
-    Sha256Digest, StepId, ToolName, TurnId,
+    ApiProtocol, BaseUrl, BlockId, CallId, ChainId, ModelId, PromptCacheKey, ProviderId, RequestId,
+    ResponseId, Seq, SessionId, Sha256Digest, StepId, ToolName, TurnId,
 };
 use harutal_core::llm::{
     FinishReason, GenerateRequest, HistoryItem, ProviderError, ProviderErrorKind, RequestProtocol,
@@ -48,6 +52,13 @@ use crate::tools::pipeline::{EventSink, StepContext, ToolPipeline};
 const MAX_LOGGED_TOOL_RESULT_BYTES: usize = 1024 * 1024;
 /// Maximum Unicode characters kept in a block one-line preview.
 const PREVIEW_CHARS: usize = 120;
+/// Syntactically valid, nonexistent `previous_response_id` sent by the stateful preflight probe.
+const STATEFUL_PROBE_PREVIOUS_RESPONSE_ID: &str =
+    "resp_harutal_stateful_probe_00000000000000000000000000000000";
+/// Minimal instruction sent by the stateful preflight probe.
+const STATEFUL_PROBE_SYSTEM: &str = "Reply with one period.";
+/// Minimal user input sent by the stateful preflight probe.
+const STATEFUL_PROBE_INPUT: &str = "ping";
 
 /// Shared per-session runtime snapshot rebuilt by settings changes.
 pub(crate) struct SessionRuntime {
@@ -355,6 +366,94 @@ fn is_stateful(protocol: &RequestProtocol) -> bool {
     )
 }
 
+/// Why autodetect resolved a provider to stateless Responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectionCause {
+    /// Two expiry recoveries with no successful continuation.
+    Expiry,
+    /// The provider explicitly rejected `store`/`previous_response_id`.
+    ExplicitUnsupported,
+    /// The preflight probe was accepted, so the provider ignores `previous_response_id`.
+    ProbeIgnored,
+}
+
+/// Outcome of one stateful preflight probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatefulProbeOutcome {
+    /// The provider completed or streamed a response despite the nonexistent previous id.
+    Ignored,
+    /// The provider rejected the nonexistent previous id as unknown/expired, proving it checks it.
+    Validated,
+    /// The provider explicitly rejected stateful Responses parameters as unsupported.
+    Unsupported,
+    /// The probe failed for another reason, such as auth, rate limit, or a network error.
+    Inconclusive,
+    /// Stop cancelled the probe.
+    Cancelled,
+}
+
+/// Sends a minimal stateful continuation with a nonexistent previous id to see how the provider
+/// reacts.
+///
+/// A provider that validates `previous_response_id` rejects the probe as unknown/expired. A
+/// provider that silently ignores the parameter returns a normal stream event. The probe is not
+/// logged as a session request and never appends usage or attempt events.
+async fn probe_stateful_support(
+    ctx: &TurnContext,
+    origin: &OriginIdentity,
+    blobs: &Arc<BlobStore>,
+) -> StatefulProbeOutcome {
+    let Ok(previous_response_id) =
+        ResponseId::try_new(STATEFUL_PROBE_PREVIOUS_RESPONSE_ID.to_owned())
+    else {
+        return StatefulProbeOutcome::Inconclusive;
+    };
+    let request = GenerateRequest {
+        origin: origin.clone(),
+        protocol: RequestProtocol::Responses {
+            state: ResponsesRequestState::Stateful {
+                previous_response_id: Some(previous_response_id),
+            },
+        },
+        system: STATEFUL_PROBE_SYSTEM.to_owned(),
+        history: vec![HistoryItem::User {
+            content: vec![UserContentPart::Text {
+                text: STATEFUL_PROBE_INPUT.to_owned(),
+            }],
+        }],
+        tool_mode: WireToolMode::None,
+        reasoning: None,
+        output_limit: NonZeroU64::MIN,
+        prompt_cache_key: None,
+    };
+    let mut stream = ctx.llm.stream(request, blobs.as_ref(), ctx.cancel.clone());
+    if ctx.cancel.is_cancelled() {
+        return StatefulProbeOutcome::Cancelled;
+    }
+    let next = {
+        let cancelled_future = ctx.cancel.cancelled();
+        tokio::pin!(cancelled_future);
+        tokio::select! {
+            biased;
+            () = &mut cancelled_future => None,
+            event = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)) => event,
+        }
+    };
+    if ctx.cancel.is_cancelled() {
+        return StatefulProbeOutcome::Cancelled;
+    }
+    match next {
+        None => StatefulProbeOutcome::Inconclusive,
+        Some(StreamEvent::Failed(error)) => match error.kind {
+            ProviderErrorKind::ExpiredPreviousResponseId => StatefulProbeOutcome::Validated,
+            ProviderErrorKind::StatefulUnsupported => StatefulProbeOutcome::Unsupported,
+            ProviderErrorKind::Cancelled => StatefulProbeOutcome::Cancelled,
+            _ => StatefulProbeOutcome::Inconclusive,
+        },
+        Some(_) => StatefulProbeOutcome::Ignored,
+    }
+}
+
 /// Persists one confirmed autodetect downgrade and records a durable runtime warning.
 ///
 /// This runs only after a provider has failed two continuations without ever continuing one, so a
@@ -366,6 +465,7 @@ fn record_response_state_detection(
     state_cache: &ResponseStateCache,
     provider_id: &ProviderId,
     provider: &ProviderConfig,
+    cause: DetectionCause,
 ) -> Result<(), AgentError> {
     if let Err(error) =
         state_cache.record_stateful_unsupported(provider_id, &provider.base_url, provider.api)
@@ -383,8 +483,19 @@ fn record_response_state_detection(
             provider_id.as_ref()
         )
     };
+    let reason = match cause {
+        DetectionCause::Expiry => {
+            "repeatedly failed stateful Responses continuation (`previous_response_id`)"
+        }
+        DetectionCause::ExplicitUnsupported => {
+            "explicitly rejected stateful Responses parameters (`previous_response_id`/`store`)"
+        }
+        DetectionCause::ProbeIgnored => {
+            "ignored a stateful preflight probe with an invalid `previous_response_id`"
+        }
+    };
     let message = format!(
-        "Response state autodetect: provider `{}` rejected stateful Responses continuation (`previous_response_id`/`store`), so this session now uses stateless Responses and the detection is remembered for the provider.{cache_hint}",
+        "Response state autodetect: provider `{}` {reason}, so this session now uses stateless Responses and the detection is remembered for the provider.{cache_hint}",
         provider_id.as_ref()
     );
     emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Warning(
@@ -393,6 +504,47 @@ fn record_response_state_detection(
         },
     ))])?;
     emitter.emit(UiEvent::Warning(message));
+    Ok(())
+}
+
+/// Logs a chain reset when a probe resolves the session away from an existing stateful chain.
+fn reset_existing_chain_for_probe(
+    emitter: &UiEmitter,
+    ctx: &TurnContext,
+    origin: &OriginIdentity,
+    reason: ChainResetReason,
+) -> Result<(), AgentError> {
+    let events = ctx.events()?;
+    let current = ProjectionEngine::derive_model_history(&events, origin, Some(ctx.turn_id));
+    if let Some(tip) = current.chain_tip.as_ref() {
+        emitter.append(&[SessionEvent::ResponseChainReset {
+            reason,
+            previous_response_id: Some(tip.response_id.clone()),
+        }])?;
+    }
+    Ok(())
+}
+
+/// Ends the turn when an explicit stateful preflight probe proves the provider cannot continue a
+/// chain.
+fn fail_stateful_probe(
+    emitter: &UiEmitter,
+    ctx: &TurnContext,
+    provider_id: &ProviderId,
+    reason: &str,
+) -> Result<(), AgentError> {
+    let message = format!(
+        "provider `{}` {reason} in the stateful preflight probe; explicit response_state = \"stateful\" cannot continue safely. Set response_state to \"stateless\" or \"autodetect\" in Settings.",
+        provider_id.as_ref()
+    );
+    emitter.emit(UiEvent::Error(message.clone()));
+    emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Error(
+        DiagnosticError::Runtime { message },
+    ))])?;
+    emitter.append(&[SessionEvent::TurnEnd {
+        turn_id: ctx.turn_id,
+        reason: TurnEndReason::Error,
+    }])?;
     Ok(())
 }
 
@@ -705,6 +857,8 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
     let mut step_count: u32 = 0;
     let mut first_request_of_turn = true;
     let mut pending_tail: Option<HistoryItem> = None;
+    let mut probed_stateful: HashSet<(ProviderId, ModelId, BaseUrl, ApiProtocol, ResponseState)> =
+        HashSet::new();
     loop {
         if ctx.cancel.is_cancelled() {
             let reason = cancel_end_reason(&ctx);
@@ -797,6 +951,92 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
         let mut expiry_retried = false;
         let mut force_full_history = false;
         let mut detection_eligible = false;
+        let mut detection_cause: Option<DetectionCause> = None;
+
+        let probe_key = (
+            settings.agent.provider.clone(),
+            settings.agent.model.clone(),
+            provider.base_url.clone(),
+            provider.api,
+            provider.response_state,
+        );
+        let should_probe = provider.api == ApiProtocol::Responses
+            && is_stateful(&base_protocol)
+            && !state_cache.stateful_supported(
+                &settings.agent.provider,
+                &provider.base_url,
+                provider.api,
+            )
+            && probed_stateful.insert(probe_key);
+        if should_probe {
+            match probe_stateful_support(&ctx, &origin, &blobs).await {
+                StatefulProbeOutcome::Validated => {
+                    if let Err(error) = state_cache.record_stateful_supported(
+                        &settings.agent.provider,
+                        &provider.base_url,
+                        provider.api,
+                    ) {
+                        emitter.emit(UiEvent::Warning(format!(
+                            "could not cache the detected Responses state for provider `{}`: {error}",
+                            settings.agent.provider.as_ref()
+                        )));
+                    }
+                }
+                StatefulProbeOutcome::Ignored => {
+                    reset_existing_chain_for_probe(
+                        &emitter,
+                        &ctx,
+                        &origin,
+                        ChainResetReason::StatefulProbeIgnored,
+                    )?;
+                    if autodetect {
+                        base_protocol = resolve_base_protocol(provider, true);
+                        step_config.stateful = false;
+                        detection_eligible = true;
+                        detection_cause = Some(DetectionCause::ProbeIgnored);
+                    } else {
+                        fail_stateful_probe(
+                            &emitter,
+                            &ctx,
+                            &settings.agent.provider,
+                            "ignored `previous_response_id`",
+                        )?;
+                        return Ok(());
+                    }
+                }
+                StatefulProbeOutcome::Unsupported => {
+                    reset_existing_chain_for_probe(
+                        &emitter,
+                        &ctx,
+                        &origin,
+                        ChainResetReason::StatefulUnsupported,
+                    )?;
+                    if autodetect {
+                        base_protocol = resolve_base_protocol(provider, true);
+                        step_config.stateful = false;
+                        detection_eligible = true;
+                        detection_cause = Some(DetectionCause::ExplicitUnsupported);
+                    } else {
+                        fail_stateful_probe(
+                            &emitter,
+                            &ctx,
+                            &settings.agent.provider,
+                            "explicitly rejected stateful Responses parameters (`previous_response_id`/`store`)",
+                        )?;
+                        return Ok(());
+                    }
+                }
+                StatefulProbeOutcome::Inconclusive => {}
+                StatefulProbeOutcome::Cancelled => {
+                    let reason = cancel_end_reason(&ctx);
+                    emitter.append(&[SessionEvent::TurnEnd {
+                        turn_id: ctx.turn_id,
+                        reason,
+                    }])?;
+                    return Ok(());
+                }
+            }
+        }
 
         let (completed, protocol, projected, request_id, attempts) = loop {
             let events = ctx.events()?;
@@ -1080,6 +1320,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                             if detection_eligible {
                                 base_protocol = resolve_base_protocol(provider, true);
                                 step_config.stateful = false;
+                                detection_cause = Some(DetectionCause::Expiry);
                             }
                         }
                         continue;
@@ -1107,6 +1348,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                             step_config.stateful = false;
                             force_full_history = true;
                             detection_eligible = true;
+                            detection_cause = Some(DetectionCause::ExplicitUnsupported);
                             continue;
                         }
                         emitter.emit(UiEvent::Error(error.message.clone()));
@@ -1121,12 +1363,16 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                     );
                 }
                 AttemptOutcome::Completed(completed) => {
-                    if detection_eligible && !detection_persisted {
+                    if detection_eligible
+                        && !detection_persisted
+                        && let Some(cause) = detection_cause
+                    {
                         record_response_state_detection(
                             &emitter,
                             &state_cache,
                             &settings.agent.provider,
                             provider,
+                            cause,
                         )?;
                     }
                     break (completed, protocol, projected, request_id, attempts);

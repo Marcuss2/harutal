@@ -1,10 +1,10 @@
 //! Rebuildable provider Responses-state detection cache (ADR 0026).
 //!
-//! `response_state = "autodetect"` starts stateful. When a provider rejects
-//! `previous_response_id` chain continuation and the stateless retry succeeds, the agent records
-//! that outcome here so later turns — and later sessions — go straight to stateless instead of
-//! paying one doomed stateful request per step. The cache is rebuildable and never
-//! authoritative: deleting the file only costs one extra detection per provider.
+//! `response_state = "autodetect"` starts stateful. A preflight probe, an explicit rejection of
+//! stateful Responses parameters, or repeated chain-expiry failures resolve the provider's
+//! capability here so later turns — and later sessions — go straight to the resolved mode instead
+//! of repeating the detection. The cache is rebuildable and never authoritative: deleting the file
+//! only costs one extra detection per provider.
 
 use std::fs;
 use std::path::PathBuf;
@@ -23,6 +23,8 @@ pub const RESPONSE_STATE_CACHE_FILE: &str = "response_state.json";
 pub const RESPONSE_STATE_CACHE_VERSION: u32 = 1;
 /// Canonical recorded value for "stateful continuation is unsupported; use stateless".
 pub const RESOLVED_STATELESS: &str = "stateless";
+/// Canonical recorded value for "the provider validated stateful continuation; keep stateful".
+pub const RESOLVED_STATEFUL: &str = "stateful";
 
 /// Reads and writes per-provider Responses state detection results.
 ///
@@ -60,17 +62,45 @@ impl ResponseStateCache {
         base_url: &BaseUrl,
         api: ApiProtocol,
     ) -> bool {
-        let Some(providers) = read_cached_providers(&self.cache_file()) else {
-            return false;
-        };
-        let Some(entry) = providers.get(provider.as_ref()).and_then(Value::as_object) else {
-            return false;
-        };
+        self.resolved_response_state(provider, base_url, api) == Some(RESOLVED_STATELESS)
+    }
+
+    /// Returns whether a previous session validated that this provider checks stateful
+    /// `previous_response_id` continuation.
+    ///
+    /// Returns `false` when the cache is missing, corrupt, written for a different provider,
+    /// base URL, or protocol, or records any other resolved state.
+    #[must_use]
+    pub fn stateful_supported(
+        &self,
+        provider: &ProviderId,
+        base_url: &BaseUrl,
+        api: ApiProtocol,
+    ) -> bool {
+        self.resolved_response_state(provider, base_url, api) == Some(RESOLVED_STATEFUL)
+    }
+
+    fn resolved_response_state(
+        &self,
+        provider: &ProviderId,
+        base_url: &BaseUrl,
+        api: ApiProtocol,
+    ) -> Option<&'static str> {
+        let providers = read_cached_providers(&self.cache_file())?;
+        let entry = providers
+            .get(provider.as_ref())
+            .and_then(Value::as_object)?;
         let matches_origin = entry.get("base_url").and_then(Value::as_str)
             == Some(base_url.as_str())
             && entry.get("api").and_then(Value::as_str) == Some(api_name(api));
-        let resolved = entry.get("resolved_response_state").and_then(Value::as_str);
-        matches_origin && resolved == Some(RESOLVED_STATELESS)
+        if !matches_origin {
+            return None;
+        }
+        match entry.get("resolved_response_state").and_then(Value::as_str) {
+            Some(RESOLVED_STATELESS) => Some(RESOLVED_STATELESS),
+            Some(RESOLVED_STATEFUL) => Some(RESOLVED_STATEFUL),
+            _ => None,
+        }
     }
 
     /// Records that stateful chain continuation is unsupported for one provider and returns the
@@ -86,6 +116,32 @@ impl ResponseStateCache {
         base_url: &BaseUrl,
         api: ApiProtocol,
     ) -> std::io::Result<PathBuf> {
+        self.record_resolved_response_state(provider, base_url, api, RESOLVED_STATELESS)
+    }
+
+    /// Records that stateful chain continuation was validated for one provider and returns the
+    /// written cache file path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the cache directory or file cannot be written. Callers treat a
+    /// failed cache write as non-fatal: the detection still applies to the running session.
+    pub fn record_stateful_supported(
+        &self,
+        provider: &ProviderId,
+        base_url: &BaseUrl,
+        api: ApiProtocol,
+    ) -> std::io::Result<PathBuf> {
+        self.record_resolved_response_state(provider, base_url, api, RESOLVED_STATEFUL)
+    }
+
+    fn record_resolved_response_state(
+        &self,
+        provider: &ProviderId,
+        base_url: &BaseUrl,
+        api: ApiProtocol,
+        resolved_response_state: &'static str,
+    ) -> std::io::Result<PathBuf> {
         fs::create_dir_all(&self.cache_dir)?;
         let path = self.cache_file();
         let mut providers = read_cached_providers(&path).unwrap_or_default();
@@ -98,7 +154,7 @@ impl ResponseStateCache {
             json!({
                 "base_url": base_url.as_str(),
                 "api": api_name(api),
-                "resolved_response_state": RESOLVED_STATELESS,
+                "resolved_response_state": resolved_response_state,
                 "detected_at_unix_secs": detected_at,
             }),
         );
@@ -266,6 +322,52 @@ mod tests {
             &BaseUrl::parse("https://other.example/v1").unwrap(),
             ApiProtocol::Responses,
         ));
+    }
+
+    #[test]
+    fn recorded_stateful_support_round_trips_and_is_scoped_to_origin() {
+        let temp = TempDir::new("stateful-round-trip");
+        let cache = ResponseStateCache::new(temp.path());
+        let path = cache
+            .record_stateful_supported(&provider(), &base_url(), ApiProtocol::Responses)
+            .unwrap();
+        assert!(cache.stateful_supported(&provider(), &base_url(), ApiProtocol::Responses));
+        assert!(!cache.stateful_unsupported(&provider(), &base_url(), ApiProtocol::Responses));
+        assert!(
+            !cache.stateful_supported(&other_provider(), &base_url(), ApiProtocol::Responses),
+            "another provider has no detection"
+        );
+        assert!(
+            !cache.stateful_supported(
+                &provider(),
+                &BaseUrl::parse("https://elsewhere.example/v1").unwrap(),
+                ApiProtocol::Responses,
+            ),
+            "a different base URL invalidates the detection"
+        );
+        assert!(
+            !cache.stateful_supported(&provider(), &base_url(), ApiProtocol::ChatCompletions),
+            "a different protocol invalidates the detection"
+        );
+        assert_eq!(
+            cached_resolved_response_state(&path, &provider(), &base_url(), ApiProtocol::Responses)
+                .as_deref(),
+            Some(RESOLVED_STATEFUL)
+        );
+    }
+
+    #[test]
+    fn recording_stateful_support_replaces_a_stateless_detection() {
+        let temp = TempDir::new("replace-detection");
+        let cache = ResponseStateCache::new(temp.path());
+        cache
+            .record_stateful_unsupported(&provider(), &base_url(), ApiProtocol::Responses)
+            .unwrap();
+        cache
+            .record_stateful_supported(&provider(), &base_url(), ApiProtocol::Responses)
+            .unwrap();
+        assert!(cache.stateful_supported(&provider(), &base_url(), ApiProtocol::Responses));
+        assert!(!cache.stateful_unsupported(&provider(), &base_url(), ApiProtocol::Responses));
     }
 
     #[test]

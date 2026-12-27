@@ -4,6 +4,7 @@
 - **Date:** 2026-12-27
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0031](0031-autodetect-responses-state.md), [ADR 0026](0026-stateful-responses.md)
+- **Amended by:** [ADR 0038](0038-stateful-preflight-probe.md) — a preflight probe catches silent `previous_response_id` ignores before real requests
 - **Related:** [design/llm.md](../design/llm.md), [design/sessions.md](../design/sessions.md), [design/skills-and-config.md](../design/skills-and-config.md)
 
 ## Context

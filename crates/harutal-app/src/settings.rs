@@ -2155,6 +2155,8 @@ impl SettingsState {
                                     .to_owned(),
                             ),
                             ResponseState::Autodetect => Some(match detected {
+                                Some(resolved) if resolved == "stateful" => "Autodetected: this provider validated stateful chain continuation, so requests use stateful Responses. The detection is cached per provider; choose an explicit mode to override it."
+                                    .to_owned(),
                                 Some(resolved) => format!(
                                     "Autodetected: this provider rejected stateful chain continuation, so requests use {resolved} Responses. The detection is cached per provider; choose an explicit mode to override it."
                                 ),
@@ -5957,6 +5959,38 @@ credential = "credential:openai"
         assert_eq!(
             about.response_state_cache_file,
             env.xdg.response_state_cache_file()
+        );
+    }
+
+    #[test]
+    fn autodetect_note_reports_the_validated_stateful_result() {
+        let config = r#"version = 1
+
+[agent]
+provider = "openai"
+model = "gpt-5.2"
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+api = "responses"
+credential = "credential:openai"
+"#;
+        let env = TestEnv::new(config);
+        let detected = r#"{"version":1,"providers":{"openai":{"base_url":"https://api.openai.com/v1","api":"responses","resolved_response_state":"stateful","detected_at_unix_secs":1}}}"#;
+        fs::create_dir_all(env.xdg.cache_dir()).unwrap();
+        fs::write(env.xdg.response_state_cache_file(), detected).unwrap();
+        let state = env.open();
+        let row = state
+            .provider_rows("openai")
+            .into_iter()
+            .find(|row| row.schema_path == "providers.<name>.response_state")
+            .unwrap();
+        let warning = row.warning.expect("autodetect note");
+        assert!(
+            warning.contains("Autodetected")
+                && warning.contains("validated")
+                && warning.contains("stateful"),
+            "the setting explains the positive autodetect result: {warning}"
         );
     }
 

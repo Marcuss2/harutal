@@ -4,7 +4,7 @@
 - **Date:** 2026-12-26
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0004](0004-openai-wire-protocol.md), [ADR 0026](0026-stateful-responses.md)
-- **Amended by:** [ADR 0037](0037-stateful-unsupported-fallback.md) — an explicit `store`/`previous_response_id` unsupported rejection falls back immediately instead of waiting for two expiry recoveries
+- **Amended by:** [ADR 0037](0037-stateful-unsupported-fallback.md) — an explicit `store`/`previous_response_id` unsupported rejection falls back immediately instead of waiting for two expiry recoveries; [ADR 0038](0038-stateful-preflight-probe.md) — a preflight probe resolves silent ignores and caches positive stateful support
 - **Related:** [design/llm.md](../design/llm.md), [design/skills-and-config.md](../design/skills-and-config.md), [design/gui.md](../design/gui.md), [design/security.md](../design/security.md)
 
 ## Context

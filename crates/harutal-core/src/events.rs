@@ -577,6 +577,8 @@ pub enum ChainResetReason {
     ExpiryRecovery,
     /// The provider explicitly rejected stateful Responses parameters as unsupported.
     StatefulUnsupported,
+    /// A stateful preflight probe showed the provider ignores `previous_response_id`.
+    StatefulProbeIgnored,
 }
 
 /// What started a compaction transaction.
@@ -4101,6 +4103,10 @@ mod tests {
             (
                 ChainResetReason::StatefulUnsupported,
                 "stateful_unsupported",
+            ),
+            (
+                ChainResetReason::StatefulProbeIgnored,
+                "stateful_probe_ignored",
             ),
         ];
         for (value, expected) in chain_reset {

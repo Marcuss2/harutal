@@ -24,7 +24,7 @@ use harutal_core::policy::ApprovalDecision;
 use harutal_core::traits::CancelToken;
 use harutal_core::traits::{CodeRuntime, LlmClient};
 use harutal_llm::test_support::{CapturedRequest, MockOpenAiServer};
-use harutal_llm::{HttpLlmClient, ProviderResolver};
+use harutal_llm::{HttpLlmClient, ProviderResolver, ResponseStateCache};
 use harutal_runtime::{MontyRuntime, MontyRuntimeConfig};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::JsonlLog;
@@ -150,9 +150,10 @@ impl HarnessEnvironment {
             reasoning_replay: Some(false),
             ..ModelConfig::default()
         };
+        let base_url = BaseUrl::parse(&server.base_url())?;
         let provider = ProviderConfig {
             display_name: "Offline Mock".to_owned(),
-            base_url: BaseUrl::parse(&server.base_url())?,
+            base_url: base_url.clone(),
             api: options.protocol,
             response_state: options.response_state,
             credential: CredentialRef::parse("credential:offline")?,
@@ -164,8 +165,18 @@ impl HarnessEnvironment {
         let mut config = ConfigV1::default();
         config.agent.provider = provider_id.clone();
         config.agent.model = model_id.clone();
-        config.providers.insert(provider_id, provider);
+        config.providers.insert(provider_id.clone(), provider);
         config.validate()?;
+        if options.response_state == ResponseState::Stateful {
+            // Most explicit-stateful behavioral tests exercise continuation behavior, not the
+            // preflight probe. Seed the positive detection so they keep their original request
+            // counts; probe-specific tests remove this cache entry before starting the actor.
+            ResponseStateCache::new(xdg.cache_dir()).record_stateful_supported(
+                &provider_id,
+                &base_url,
+                options.protocol,
+            )?;
+        }
         let worker_binary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/debug/harutal-monty-worker");
         if !worker_binary.is_file() {
