@@ -1,0 +1,204 @@
+# Harutal UI Design Tokens & Layout Contract (Agent-Verifiable)
+#
+# Single source of truth for dimensions, breakpoints, Qt/OS color-role mappings,
+# OS typography derivation, macro-step grouping rules, and Paradox nested tooltip
+# timings. Both `prototype.html` and `crates/harutal-app` must match these values.
+
+schema_version = 1
+
+[layout]
+# Supports portrait side monitors and narrow half-screen tiling WM splits.
+min_window_width_px = 480
+min_window_height_px = 600
+default_window_width_px = 1360
+default_window_height_px = 840
+
+# Panel mounting order (critical egui invariant):
+# 1. Panel::left("harutal_sidebar")   — full window height
+# 2. Panel::right("harutal_inspector") — optional collapsible drawer (full height)
+# 3. CentralPanel:
+#      a. Top header bar (slim, single row)
+#      b. Bottom approval card (only when approval pending)
+#      c. Bottom composer + calibrated status strip
+#      d. Remaining center: Turn minimap + virtualized scrollable timeline
+panel_order = [
+  "left:harutal_sidebar",
+  "right:harutal_inspector",
+  "central:top_header",
+  "central:bottom_status_and_composer",
+  "central:bottom_approval_gate",
+  "central:timeline_and_minimap",
+]
+
+[layout.sidebar]
+default_width_px = 236
+min_width_px = 200
+max_width_px = 340
+logo_size_px = 20
+header_height_px = 42
+
+[layout.top_bar]
+height_px = 42
+horizontal_padding_px = 18
+item_gap_px = 10
+# Exception-only chrome: never show chips for normal defaults (e.g. autodetect stateless).
+# Only show alerts for DANGER full-access, explicit STATEFUL retention caveat, or <1M window.
+exception_chips_only = true
+
+[layout.timeline]
+reading_max_width_px = 800
+horizontal_padding_px = 24
+row_gap_px = 14
+turn_gap_px = 18
+minimap_width_px = 20
+minimap_border = false # Borderless floating rail; avoids extra vertical box lines
+minimap_teardrop_radius_px = 3.5
+minimap_side = "left"
+
+[layout.composer]
+# Single unified composer + telemetry footer (no second stacked status strip).
+unified_footer_row = true
+min_input_height_px = 36
+max_input_height_px = 140
+horizontal_padding_px = 12
+vertical_padding_px = 10
+stop_button_min_width_px = 78
+
+[layout.inspector]
+default_width_px = 368
+min_width_px = 300
+max_width_px = 600
+auto_collapse_below_window_width_px = 1320
+overlay_drawer_below_window_width_px = 1320
+hide_on_non_session_views = true
+tabs = ["changes", "context", "raw_events"]
+
+[layout.responsive]
+sidebar_drawer_below_px = 880
+settings_stack_below_px = 680
+mobile_compact_below_px = 560
+
+[shape]
+# Swiss Technical Instrument geometry — sharp architectural corners, zero decorative left accents.
+corner_radius_xs_px = 0
+corner_radius_sm_px = 2
+corner_radius_md_px = 2
+hairline_px = 1.0
+active_border_px = 1.0
+host_gate_border_px = 2.0 # Approval card, Stop breaker, fatal error banner
+colored_left_accent_bars = false # Never use colored left borders as decorative accents
+font_weight_shift_on_selection = false # Prevent horizontal layout jitter across tabs/rows
+
+[spacing]
+xs_px = 4
+sm_px = 6
+md_px = 10
+lg_px = 14
+xl_px = 20
+card_pad_x_px = 12
+card_pad_y_px = 9
+compact_row_pad_x_px = 10
+compact_row_pad_y_px = 5
+
+[typography]
+# Never bundle font files. Resolve family + base size from OS/Qt settings:
+# 1. $XDG_CONFIG_HOME/kdeglobals -> [General] font, fixed
+# 2. $XDG_CONFIG_HOME/qt6ct/qt6ct.conf -> [Fonts] general, fixed
+# 3. XDG Desktop Portal / fontconfig -> sans-serif, monospace
+# 4. egui_system_font_provider fallback
+fallback_ui_pt = 10.0
+fallback_mono_pt = 9.5
+pt_to_logical_px = 1.3333 # 96 DPI logical baseline; eframe applies display DPI scaling
+
+# Scale offsets relative to resolved OS UI logical px (base_px = ui_pt * 1.3333)
+heading_delta_px = 3.0
+subheading_delta_px = 1.0
+body_delta_px = 0.0
+button_delta_px = -0.5
+code_delta_px = -1.0
+meta_delta_px = -1.5
+meta_min_px = 10.5 # Hard floor: never render illegible 8-9 px text
+micro_label_tracking_em = 0.06
+
+[os_theme]
+# Resolution order (zero Qt C++ linkage; pure Rust INI + optional XDG Portal):
+# 1. kdeglobals (KDE Plasma)
+# 2. qt6ct / qt5ct color_scheme_path
+# 3. org.freedesktop.portal.Settings (color-scheme + accent-color + live SettingChanged)
+# 4. egui::Visuals::dark() / light() fallback
+sources = ["kdeglobals", "qt6ct", "xdg_portal", "egui_fallback"]
+min_text_contrast_ratio = 4.5
+min_muted_contrast_ratio = 4.5
+
+[os_theme.kdeglobals_map]
+# Key = Harutal semantic slot, Value = kdeglobals [Section] Key
+canvas_bg = "Colors:Window.BackgroundNormal"
+sidebar_bg = "Colors:Window.BackgroundAlternate"
+surface_bg = "Colors:View.BackgroundNormal"
+surface_alt_bg = "Colors:View.BackgroundAlternate"
+code_well_bg = "derived:darken_or_recess(Colors:View.BackgroundNormal, 0.06)"
+button_bg = "Colors:Button.BackgroundNormal"
+button_fg = "Colors:Button.ForegroundNormal"
+text_primary = "Colors:Window.ForegroundNormal"
+text_view = "Colors:View.ForegroundNormal"
+text_muted = "Colors:Window.ForegroundInactive"
+accent_bg = "Colors:Selection.BackgroundNormal"
+accent_fg = "Colors:Selection.ForegroundNormal"
+link_fg = "Colors:Window.ForegroundLink"
+focus_border = "Colors:Window.DecorationFocus"
+hover_border = "Colors:Window.DecorationHover"
+signal_positive = "Colors:Window.ForegroundPositive"
+signal_warning = "Colors:Window.ForegroundNeutral"
+signal_danger = "Colors:Window.ForegroundNegative"
+tooltip_bg = "Colors:Tooltip.BackgroundNormal"
+tooltip_fg = "Colors:Tooltip.ForegroundNormal"
+hairline_border = "derived:mix(Colors:Window.BackgroundNormal, Colors:Window.ForegroundNormal, 0.18)"
+strong_border = "derived:mix(Colors:Window.BackgroundNormal, Colors:Window.ForegroundNormal, 0.34)"
+
+[timeline_grouping]
+# Consecutive completed blocks that contain ONLY read/probe operations (no file writes/edits,
+# no compaction commit, no tool error, no non-zero shell exit, no assistant final text) fold
+# into a single macro-row once at least `min_consecutive_blocks` appear in a row.
+min_consecutive_blocks = 2
+probe_tools = ["fs.read", "fs.list", "fs.glob", "fs.grep", "context.stats", "context.recall"]
+# shell.exec with exit_code == 0 and no file mutation in the same block also folds as a probe
+# unless it is the currently running/streaming block.
+fold_ok_shell_probes = true
+# Hide default metadata noise on completed probe rows:
+hide_null_program_result = true
+hide_default_timeout_when_not_approached = true
+timeout_warning_fraction = 0.75
+
+[context_meter]
+bar_height_px = 6
+bar_width_px = 88
+tick_ratios = [0.40, 0.50, 0.60, 0.80]
+show_cache_hit_percent = true
+
+[paradox_tooltips]
+# Nested lockable tooltip system (CK3 / Victoria 3 style, avoiding Vic3's "tooltip maze"):
+# Rule 1: Layer 1 ALWAYS shows live numbers/state first; definitions/formulas live on Layer 2.
+# Rule 2: Never hide primary controls (Stop, Approval, Send, Diffs) inside hover tooltips.
+# Rule 3: Cycle-free glossary graph, capped at max_depth.
+# Rule 4: Clean at rest — no permanent dotted underlines on main chrome; dotted links appear
+#         inside opened tooltip layers so the main workspace stays visually calm.
+default_lock_mode = "timer_and_middle_click" # options: "timer_and_middle_click" | "manual_only"
+clean_at_rest = true
+underline_inside_tooltip_only = true
+open_delay_ms = 250
+lock_dwell_ms = 450
+pointer_grace_ms = 200
+max_depth = 3
+max_width_px = 332
+progress_bar_height_px = 2
+locked_border_uses_accent = true
+escape_behavior = "pop_one_layer"
+outside_click_behavior = "close_all"
+
+[settings_ui]
+# Hairline-divided typographic rows (no per-setting card boxes).
+# Show human-readable units (MiB, sec, %, k/M tokens) in UI controls while storing canonical TOML.
+# Badge only non-default provenance (`discovered`, `user`); default provenance shows on hover.
+row_style = "hairline_divided"
+human_units = true
+badge_non_default_provenance_only = true

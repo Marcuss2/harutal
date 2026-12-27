@@ -12,13 +12,23 @@ use std::io::{Cursor, Read as _};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
-use egui::{ColorImage, Context, Event, ImeEvent, Key, Modifiers, RichText, Ui};
+use egui::{
+    ColorImage, Context, CornerRadius, Event, ImeEvent, Key, Margin, Modifiers, RichText, Sense,
+    Stroke, Ui,
+};
 use harutal_agent::{SessionStatus, UserImageAttachment};
 use harutal_config::schema::LimitsConfig;
 use harutal_core::content::ImageMediaType;
 use harutal_core::error::ImageError;
 use harutal_core::ids::Sha256Digest;
+use harutal_core::policy::PermissionMode;
 use harutal_store::blobs::{BlobLimits, DEFAULT_MAX_PIXELS, ImageMetadata, validate_image};
+
+use crate::context_meter::{
+    ContextMeterAction, ContextMeterModel, ContextMeterState, show_compact_context_meter,
+};
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme};
+use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 
 /// Maximum decoded allocation for an inline composer thumbnail preview.
 const PREVIEW_MAX_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
@@ -1244,6 +1254,20 @@ impl ComposerServices {
     }
 }
 
+/// Optional integrated footer instrument controls rendered inside the unified composer card.
+pub struct ComposerFooterControls<'a> {
+    /// Active session permission mode.
+    pub permission_mode: PermissionMode,
+    /// Persistent context meter popover state.
+    pub meter_state: &'a mut ContextMeterState,
+    /// Exact context meter model for the active session, when available.
+    pub meter_model: Option<&'a ContextMeterModel>,
+    /// Compact active model/reasoning summary.
+    pub model_label: &'a str,
+    /// Paradox nested tooltip controller.
+    pub tooltips: Option<&'a mut ParadoxTooltipState>,
+}
+
 /// Actions the composer requests from the application shell for one frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComposerOutput {
@@ -1253,6 +1277,10 @@ pub struct ComposerOutput {
     pub stop: bool,
     /// The user asked to open Settings.
     pub open_settings: bool,
+    /// The user selected a different permission mode from the composer footer.
+    pub permission_change: Option<PermissionMode>,
+    /// Action emitted by the integrated context meter popover.
+    pub meter_action: Option<ContextMeterAction>,
 }
 
 fn is_plain_key_press(event: &Event, key: Key) -> bool {
@@ -1295,6 +1323,18 @@ pub fn show(
     env: &ComposerEnvironment,
     services: &mut ComposerServices,
 ) -> ComposerOutput {
+    show_with_footer(ui, state, env, services, None)
+}
+
+/// Renders the unified blueprint composer card with optional integrated instrument footer.
+pub fn show_with_footer(
+    ui: &mut Ui,
+    state: &mut ComposerState,
+    env: &ComposerEnvironment,
+    services: &mut ComposerServices,
+    mut footer: Option<ComposerFooterControls<'_>>,
+) -> ComposerOutput {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
     let mut output = ComposerOutput::default();
     let frame_events: Vec<Event> = ui.input(|input| input.events.clone());
     for event in &frame_events {
@@ -1309,168 +1349,386 @@ pub fn show(
     }
     let mode = env.primary_mode();
     let gate = env.image_attach_gate();
-    let editable = matches!(mode, ComposerMode::Send);
+    let send_enabled = matches!(mode, ComposerMode::Send);
+    // Allow drafting the next message while work is running; Enter only sends when idle.
+    let draft_editable = matches!(mode, ComposerMode::Send | ComposerMode::Stop);
     let context = ui.ctx().clone();
+    let text_edit_id = ui.make_persistent_id("harutal-composer-text");
+    let focused_before = ui.memory(|m| m.has_focus(text_edit_id));
+    let card_stroke = if focused_before {
+        Stroke::new(1.0, theme.accent)
+    } else {
+        Stroke::new(1.0, theme.border_strong)
+    };
 
-    ui.vertical(|ui| {
-        if !state.attachments.is_empty() {
-            let mut remove_index: Option<usize> = None;
-            for (index, attachment) in state.attachments.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if let Some(texture) = services.preview_texture(&context, attachment) {
-                        let size = texture.resolution_vec2();
-                        let max_edge = PREVIEW_MAX_EDGE as f32;
-                        let scale = (max_edge / size.x.max(1.0))
-                            .min(max_edge / size.y.max(1.0))
-                            .min(1.0);
-                        let display_size = size * scale;
-                        ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
-                            texture.id(),
-                            display_size,
-                        )));
-                    } else {
-                        ui.label(RichText::new("Preview unavailable").italics());
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(attachment.display_name()).strong());
-                        ui.label(format!(
-                            "{} · {} · {}",
-                            attachment.size_label(),
-                            attachment.dimensions_label(),
-                            attachment.format_label()
-                        ));
-                    });
-                    if ui.button("Remove").clicked() {
-                        remove_index = Some(index);
-                    }
-                });
-            }
-            if let Some(index) = remove_index {
-                let _removed = state.remove_attachment(index);
-            }
-            services.retain_previews(&state.attachments);
-        }
+    egui::Frame::new()
+        .fill(theme.view_bg)
+        .stroke(card_stroke)
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
 
-        if env.image_input && env.provider_model_configured {
-            ui.label(RichText::new(PROVIDER_IMAGE_NOTICE).small());
-            ui.label(
-                RichText::new(SCREENSHOT_SECRET_WARNING)
-                    .small()
-                    .color(ui.visuals().warn_fg_color),
-            );
-        }
+            // Body section: staged image previews, conditional privacy notice, text area, inline errors.
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
 
-        ui.horizontal(|ui| {
-            let gate_enabled = matches!(gate, ImageAttachGate::Enabled);
-            let attach = ui.add_enabled(gate_enabled, egui::Button::new("Attach images"));
-            if attach.clicked() {
-                let _outcome = state.attach_from_picker(services.picker.as_mut(), env);
-            }
-            if !gate_enabled && let Some(reason) = gate.reason() {
-                let _tooltip = attach.on_disabled_hover_text(reason);
-            }
-            let paste = ui.add_enabled(gate_enabled, egui::Button::new("Paste image"));
-            if paste.clicked() {
-                let _outcome = state.attach_from_clipboard(services.clipboard.as_mut(), env);
-            }
-            if !gate_enabled && let Some(reason) = gate.reason() {
-                let _tooltip = paste.on_disabled_hover_text(reason);
-            }
-        });
-        if let Some(reason) = gate.reason()
-            && matches!(
-                gate,
-                ImageAttachGate::CapabilityDisabled | ImageAttachGate::WorkActive
-            )
-        {
-            ui.label(
-                RichText::new(reason)
-                    .small()
-                    .color(ui.visuals().warn_fg_color),
-            );
-            if matches!(gate, ImageAttachGate::CapabilityDisabled)
-                && ui.button("Open Settings").clicked()
-            {
-                output.open_settings = true;
-            }
-        }
+                    if !state.attachments.is_empty() {
+                        let mut remove_index: Option<usize> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            for (index, attachment) in state.attachments.iter().enumerate() {
+                                egui::Frame::new()
+                                    .fill(theme.view_alt)
+                                    .stroke(Stroke::new(1.0, theme.border))
+                                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if let Some(texture) =
+                                                services.preview_texture(&context, attachment)
+                                            {
+                                                let size = texture.resolution_vec2();
+                                                let max_edge = 44.0_f32;
+                                                let scale = (max_edge / size.x.max(1.0))
+                                                    .min(max_edge / size.y.max(1.0))
+                                                    .min(1.0);
+                                                let display_size = size * scale;
+                                                ui.add(egui::Image::from_texture(
+                                                    egui::load::SizedTexture::new(
+                                                        texture.id(),
+                                                        display_size,
+                                                    ),
+                                                ));
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("Preview unavailable")
+                                                        .small()
+                                                        .italics(),
+                                                );
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.label(
+                                                    RichText::new(attachment.display_name())
+                                                        .small()
+                                                        .strong()
+                                                        .color(theme.fg),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} · {} · {}",
+                                                        attachment.size_label(),
+                                                        attachment.dimensions_label(),
+                                                        attachment.format_label()
+                                                    ))
+                                                    .small()
+                                                    .color(theme.fg_muted),
+                                                );
+                                            });
+                                            if ui
+                                                .add(theme.quiet_button("Remove", false))
+                                                .clicked()
+                                            {
+                                                remove_index = Some(index);
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                        if let Some(index) = remove_index {
+                            let _removed = state.remove_attachment(index);
+                        }
+                        services.retain_previews(&state.attachments);
 
-        let label = ui.label(RichText::new("Message").small());
-        let text_edit_id = ui.make_persistent_id("harutal-composer-text");
-        let response = ui
-            .add_enabled_ui(editable, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(state.draft_mut())
-                        .id(text_edit_id)
-                        .hint_text("Message (Markdown). Enter to send, Shift+Enter for a new line.")
-                        .desired_rows(3)
-                        .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
-                )
-            })
-            .inner
-            .labelled_by(label.id);
-        if editable && state.focus_requested {
-            response.request_focus();
-            state.focus_requested = false;
-        }
-        let has_focus = response.has_focus();
-
-        if editable && has_focus {
-            for event in &frame_events {
-                if let Event::PasteImage(image) = event {
-                    let _outcome = state.attach_paste_image(image, env);
-                }
-            }
-        }
-
-        if let Some(error) = state.inline_error() {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("{}: {error}", error.code()),
-            );
-        }
-
-        ui.horizontal(|ui| match mode {
-            ComposerMode::Send => {
-                let send_clicked = ui
-                    .add_enabled(state.has_content(), egui::Button::new("Send"))
-                    .clicked();
-                let enter_pressed = editable
-                    && has_focus
-                    && !ime_event_this_frame
-                    && state.shortcut_action(ComposerKey::Enter, env) == ComposerKeyAction::Send
-                    && consume_plain_key(ui, Key::Enter);
-                let should_submit = send_clicked || enter_pressed;
-                if should_submit && let Ok(request) = state.submit(env) {
-                    output.send = Some(request);
-                }
-            }
-            ComposerMode::Stop => {
-                let stop_clicked = ui.button("Stop").clicked();
-                let escape_pressed = state.shortcut_action(ComposerKey::Escape, env)
-                    == ComposerKeyAction::Stop
-                    && consume_plain_key(ui, Key::Escape);
-                if stop_clicked || escape_pressed {
-                    output.stop = true;
-                }
-            }
-            ComposerMode::Disabled(reason) => {
-                let _disabled_send = ui.add_enabled(false, egui::Button::new("Send"));
-                match reason {
-                    DisabledReason::NoProviderModel => {
-                        ui.label(RichText::new(NO_PROVIDER_MODEL_REASON).small());
-                        if ui.button("Open Settings").clicked() {
-                            output.open_settings = true;
+                        // Conditional privacy strip: shown ONLY while at least one image is staged.
+                        if !state.attachments.is_empty() {
+                            egui::Frame::new()
+                                .fill(theme.warn_soft)
+                                .stroke(Stroke::new(1.0, theme.warn_border))
+                                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{PROVIDER_IMAGE_NOTICE} {SCREENSHOT_SECRET_WARNING}"
+                                            ))
+                                            .small()
+                                            .color(theme.warn),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                         }
                     }
-                    DisabledReason::SessionClosed => {
-                        ui.label(RichText::new(SESSION_CLOSED_REASON).small());
+
+                    if matches!(gate, ImageAttachGate::CapabilityDisabled) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(IMAGE_INPUT_DISABLED_REASON)
+                                    .small()
+                                    .color(theme.warn),
+                            );
+                            if ui.add(theme.quiet_button("Open Settings", false)).clicked() {
+                                output.open_settings = true;
+                            }
+                        });
                     }
-                }
-            }
+
+                    let hint = if matches!(mode, ComposerMode::Stop) {
+                        "Draft next message… (Esc stops active work)"
+                    } else {
+                        "Message Harutal… (Enter to send, Shift+Enter for new line)"
+                    };
+                    let response = ui
+                        .add_enabled_ui(draft_editable, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(state.draft_mut())
+                                    .id(text_edit_id)
+                                    .frame(egui::Frame::NONE)
+                                    .hint_text(hint)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(2)
+                                    .return_key(egui::KeyboardShortcut::new(
+                                        Modifiers::SHIFT,
+                                        Key::Enter,
+                                    )),
+                            )
+                        })
+                        .inner;
+                    if send_enabled && state.focus_requested {
+                        response.request_focus();
+                        state.focus_requested = false;
+                    }
+                    let has_focus = response.has_focus();
+
+                    if send_enabled && has_focus {
+                        for event in &frame_events {
+                            if let Event::PasteImage(image) = event {
+                                let _outcome = state.attach_paste_image(image, env);
+                            }
+                        }
+                    }
+
+                    if let Some(error) = state.inline_error() {
+                        ui.colored_label(
+                            theme.danger,
+                            format!("{}: {error}", error.code()),
+                        );
+                    }
+
+                    // Handle keyboard Enter / Escape submission right here.
+                    match mode {
+                        ComposerMode::Send => {
+                            let enter_pressed = send_enabled
+                                && has_focus
+                                && !ime_event_this_frame
+                                && state.shortcut_action(ComposerKey::Enter, env)
+                                    == ComposerKeyAction::Send
+                                && consume_plain_key(ui, Key::Enter);
+                            if enter_pressed && let Ok(request) = state.submit(env) {
+                                output.send = Some(request);
+                            }
+                        }
+                        ComposerMode::Stop => {
+                            let escape_pressed = state.shortcut_action(ComposerKey::Escape, env)
+                                == ComposerKeyAction::Stop
+                                && consume_plain_key(ui, Key::Escape);
+                            if escape_pressed {
+                                output.stop = true;
+                            }
+                        }
+                        ComposerMode::Disabled(reason) => {
+                            ui.horizontal_wrapped(|ui| match reason {
+                                DisabledReason::NoProviderModel => {
+                                    ui.label(
+                                        RichText::new(NO_PROVIDER_MODEL_REASON)
+                                            .small()
+                                            .color(theme.warn),
+                                    );
+                                    if ui
+                                        .add(theme.quiet_button("Open Settings", false))
+                                        .clicked()
+                                    {
+                                        output.open_settings = true;
+                                    }
+                                }
+                                DisabledReason::SessionClosed => {
+                                    ui.label(
+                                        RichText::new(SESSION_CLOSED_REASON)
+                                            .small()
+                                            .color(theme.fg_muted),
+                                    );
+                                }
+                            });
+                        }
+                    }
+                });
+
+            // Unified instrument footer bar (recessed `view_alt` with 1 px top hairline).
+            let hairline_rect =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover()).0;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(hairline_rect.left(), hairline_rect.center().y),
+                    egui::pos2(hairline_rect.right(), hairline_rect.center().y),
+                ],
+                Stroke::new(1.0, theme.hairline),
+            );
+
+            egui::Frame::new()
+                .fill(theme.view_alt)
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+
+                        let gate_enabled = matches!(gate, ImageAttachGate::Enabled);
+                        let attach = ui.add_enabled(
+                            gate_enabled,
+                            theme.quiet_button("Attach images", false),
+                        );
+                        if attach.clicked() {
+                            let _outcome = state.attach_from_picker(services.picker.as_mut(), env);
+                        }
+                        if !gate_enabled && let Some(reason) = gate.reason() {
+                            let _tooltip = attach.on_disabled_hover_text(reason);
+                        }
+
+                        let paste = ui.add_enabled(
+                            gate_enabled,
+                            theme.quiet_button("Paste image", false),
+                        );
+                        if paste.clicked() {
+                            let _outcome =
+                                state.attach_from_clipboard(services.clipboard.as_mut(), env);
+                        }
+                        if !gate_enabled && let Some(reason) = gate.reason() {
+                            let _tooltip = paste.on_disabled_hover_text(reason);
+                        }
+
+                        if let Some(controls) = footer.as_mut() {
+                            // Permission mode selector.
+                            let selected = controls.permission_mode;
+                            let combo_resp = egui::ComboBox::from_id_salt("harutal_composer_perm")
+                                .selected_text(permission_label(selected))
+                                .show_ui(ui, |ui| {
+                                    for candidate in [
+                                        PermissionMode::ReadOnly,
+                                        PermissionMode::WorkspaceWrite,
+                                        PermissionMode::DangerFullAccess,
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                selected == candidate,
+                                                permission_label(candidate),
+                                            )
+                                            .clicked()
+                                        {
+                                            output.permission_change = Some(candidate);
+                                        }
+                                    }
+                                })
+                                .response;
+                            combo_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::ComboBox,
+                                    true,
+                                    format!("Permission: {}", permission_label(selected)),
+                                )
+                            });
+                            if let Some(tips) = controls.tooltips.as_deref_mut() {
+                                tips.register_trigger(&combo_resp, TipId::DangerMode);
+                            }
+
+                            // Calibrated compact context meter + popover trigger.
+                            if let Some(model) = controls.meter_model
+                                && let Some(action) = show_compact_context_meter(
+                                    ui,
+                                    controls.meter_state,
+                                    model,
+                                    controls.tooltips.as_deref_mut(),
+                                )
+                            {
+                                output.meter_action = Some(action);
+                            }
+
+                            // Active model/reasoning label (hidden on ultra-narrow widths to prevent wrap crowding).
+                            if ui.available_width() > 200.0 && !controls.model_label.is_empty() {
+                                let model_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(controls.model_label)
+                                            .monospace()
+                                            .small()
+                                            .color(theme.fg_muted),
+                                    )
+                                    .sense(Sense::hover())
+                                    .truncate(),
+                                );
+                                if let Some(tips) = controls.tooltips.as_deref_mut() {
+                                    tips.register_trigger(&model_resp, TipId::ResponseState);
+                                }
+                            }
+                        }
+
+                        // Right-aligned primary action button (Send or solid Stop).
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            match mode {
+                                ComposerMode::Send => {
+                                    let send_clicked = ui
+                                        .add_enabled(
+                                            state.has_content(),
+                                            theme
+                                                .primary_button("Send")
+                                                .min_size(egui::vec2(72.0, 26.0)),
+                                        )
+                                        .clicked();
+                                    if send_clicked
+                                        && output.send.is_none()
+                                        && let Ok(request) = state.submit(env)
+                                    {
+                                        output.send = Some(request);
+                                    }
+                                }
+                                ComposerMode::Stop => {
+                                    let stop_clicked = ui
+                                        .add(
+                                            theme
+                                                .danger_button("Stop")
+                                                .min_size(egui::vec2(78.0, 26.0)),
+                                        )
+                                        .clicked();
+                                    if stop_clicked {
+                                        output.stop = true;
+                                    }
+                                }
+                                ComposerMode::Disabled(_) => {
+                                    let _disabled_send = ui.add_enabled(
+                                        false,
+                                        egui::Button::new("Send")
+                                            .min_size(egui::vec2(72.0, 26.0)),
+                                    );
+                                }
+                            }
+                        });
+                    });
+                });
         });
-    });
+
     output
+}
+
+fn permission_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::ReadOnly => "read-only",
+        PermissionMode::WorkspaceWrite => "workspace-write",
+        PermissionMode::DangerFullAccess => "danger-full-access",
+    }
 }
 
 #[cfg(test)]

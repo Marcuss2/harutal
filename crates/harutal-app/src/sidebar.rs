@@ -1,13 +1,24 @@
-//! Workspace/session sidebar and provider/model top bar.
+//! Workspace/session sidebar and contextual session top bar.
+//!
+//! Matches the audited Harutal blueprint:
+//! - Recessed `236 px` full-height sidebar with the Pinch H brand header, full-width
+//!   `+ New session`, Herdr-style triage groups (`Needs attention`, `Active`, `Recent`),
+//!   and bottom-pinned workspace switcher + Settings control.
+//! - Slim `42 px` contextual top bar inside the central workspace pane showing only the
+//!   active session title, exception alerts (`Danger: Full Access`, `Stateful`, `<1M window`),
+//!   and the Inspector drawer toggle (`Changes N`). `AGENTS.md` lives in the Inspector
+//!   `Context` tab, not in the top bar.
 
 use std::path::{Path, PathBuf};
 
-use egui::{Color32, RichText, ScrollArea, Ui};
+use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use harutal_core::compaction::CONTEXT_WINDOW_BASELINE;
 use harutal_core::events::ReminderTier;
 use harutal_core::ids::SessionId;
 use harutal_core::policy::PermissionMode;
 
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT, paint_pinch_h_logo};
+use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 use crate::view_model::{AppViewModel, PreviewRole, SessionListItem, SessionUiStatus, TopBarView};
 
 /// User actions emitted by the sidebar.
@@ -21,16 +32,36 @@ pub enum SidebarAction {
     SelectSession(SessionId),
     /// The user asked to toggle the Settings panel.
     ToggleSettings,
+    /// The user asked to close the narrow overlay sidebar drawer.
+    CloseDrawer,
+}
+
+/// User actions emitted by the contextual top bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopBarAction {
+    /// Open or close the narrow overlay sidebar drawer (`< 880 px`).
+    ToggleSidebarDrawer,
+    /// Open or close the right Inspector drawer.
+    ToggleInspector,
+    /// Return from Settings/recovery view to the active session.
+    BackToSession,
+    /// Open Settings (for example from an unconfigured-provider alert).
+    OpenSettings,
+}
+
+/// Configuration for the contextual session top bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTopBarOptions {
+    /// Whether the sidebar is collapsed into an overlay drawer (`width < 880 px`).
+    pub narrow_sidebar: bool,
+    /// Whether the right Inspector is currently visible.
+    pub inspector_open: bool,
+    /// Number of edited/created files in the active session (shown on the Inspector toggle).
+    pub file_changes_count: usize,
 }
 
 /// Maximum characters kept in one-line session previews and untrusted captions.
 const MAX_PREVIEW_CHARS: usize = 120;
-
-/// Danger colour used for the persistent `danger-full-access` warning badge.
-const DANGER_COLOR: Color32 = Color32::from_rgb(220, 70, 60);
-
-/// Informational colour used for the persistent stateful Responses badge.
-const INFO_COLOR: Color32 = Color32::from_rgb(86, 148, 230);
 
 /// Opens the native folder picker for choosing the single v1 workspace root.
 ///
@@ -103,123 +134,572 @@ pub fn format_updated_at(updated_at: jiff::Timestamp, now: jiff::Timestamp) -> S
     }
 }
 
-/// Renders the sidebar: Open workspace, New session, session list, and Settings.
-///
-/// `settings_open` reflects whether the Settings panel is currently shown. Every user action is
-/// returned to the caller; the widget never opens pickers or mutates the view model itself.
+/// Renders the full-height sidebar with brand header, `+ New session`, triage session list,
+/// and bottom-pinned workspace switcher + Settings control.
 pub fn show_sidebar(ui: &mut Ui, app: &AppViewModel, settings_open: bool) -> Vec<SidebarAction> {
+    show_sidebar_with_options(ui, app, settings_open, false, None)
+}
+
+/// Renders the sidebar with optional drawer close button and Paradox tooltip registration.
+pub fn show_sidebar_with_options(
+    ui: &mut Ui,
+    app: &AppViewModel,
+    settings_open: bool,
+    show_close_button: bool,
+    tooltips: Option<&mut ParadoxTooltipState>,
+) -> Vec<SidebarAction> {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
     let mut actions = Vec::new();
-    ui.vertical(|ui| {
-        ui.heading("Harutal");
-        if ui
-            .button("Open workspace…")
-            .on_hover_text("Choose the single workspace folder for v1")
-            .clicked()
-        {
-            actions.push(SidebarAction::OpenWorkspace);
-        }
-        match &app.workspace {
-            Some(path) => {
-                ui.label(RichText::new(workspace_display_name(path)).strong());
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(path.display().to_string())
-                            .small()
-                            .weak()
-                            .monospace(),
-                    )
-                    .selectable(true),
-                );
-            }
-            None => {
-                ui.label(RichText::new("No workspace open").weak());
-            }
-        }
-        let can_create = app.workspace.is_some();
-        if ui
-            .add_enabled(can_create, egui::Button::new("+ New session"))
-            .on_disabled_hover_text("Open a workspace before creating a session")
-            .clicked()
-        {
-            actions.push(SidebarAction::NewSession);
-        }
-        ui.separator();
-        ui.label(RichText::new(format!("Sessions ({})", app.sessions.len())).strong());
-        let list_height = (ui.available_height() - 36.0).max(60.0);
-        ScrollArea::vertical()
-            .id_salt("harutal_session_list")
-            .max_height(list_height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if app.sessions.is_empty() {
-                    ui.label(RichText::new("No sessions yet").weak());
-                } else {
-                    let now = jiff::Timestamp::now();
-                    for item in &app.sessions {
-                        render_session_row(
-                            ui,
-                            item,
-                            app.active_session_id == Some(item.session_id),
-                            now,
-                            &mut actions,
-                        );
+
+    // 42 px Brand header: Pinch H logo + "Harutal" (+ close button in overlay drawer mode).
+    egui::Frame::new()
+        .fill(theme.win_alt)
+        .inner_margin(Margin::symmetric(12, 0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), TOP_BAR_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (logo_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
+                    paint_pinch_h_logo(ui.painter(), logo_rect, theme.fg, theme.accent);
+                    ui.label(RichText::new("Harutal").size(14.0).strong().color(theme.fg));
+                    if show_close_button {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(theme.quiet_button("×", false))
+                                .on_hover_text("Close sidebar")
+                                .clicked()
+                            {
+                                actions.push(SidebarAction::CloseDrawer);
+                            }
+                        });
                     }
+                },
+            );
+        });
+    paint_hairline(ui, theme.hairline);
+
+    // Reserve space at the bottom for the pinned workspace + Settings footer.
+    let footer_height = if app.workspace.is_some() { 96.0 } else { 88.0 };
+
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(10, 10))
+        .show(ui, |ui| {
+            let can_create = app.workspace.is_some();
+            let new_btn = ui
+                .add_enabled(
+                    can_create,
+                    egui::Button::new(RichText::new("+ New session").color(if can_create {
+                        theme.fg
+                    } else {
+                        theme.fg_muted
+                    }))
+                    .fill(theme.btn_bg)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                    .min_size(egui::vec2(ui.available_width(), 30.0)),
+                )
+                .on_disabled_hover_text("Open a workspace before creating a session");
+            if new_btn.clicked() {
+                actions.push(SidebarAction::NewSession);
+            }
+        });
+
+    // Triage session list.
+    let list_height = (ui.available_height() - footer_height).max(60.0);
+    ScrollArea::vertical()
+        .id_salt("harutal_session_list")
+        .max_height(list_height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    if app.sessions.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("No sessions yet")
+                                .small()
+                                .color(theme.fg_muted),
+                        );
+                    } else {
+                        let now = jiff::Timestamp::now();
+                        let (attention, active_items, recent) = triage_sessions(app);
+                        if !attention.is_empty() {
+                            render_triage_group_header(ui, "Needs attention", theme.warn);
+                            for item in attention {
+                                render_session_row(
+                                    ui,
+                                    &theme,
+                                    item,
+                                    app.active_session_id == Some(item.session_id),
+                                    RowStatus::Attention,
+                                    now,
+                                    &mut actions,
+                                );
+                            }
+                            ui.add_space(6.0);
+                        }
+                        if !active_items.is_empty() {
+                            render_triage_group_header(ui, "Active", theme.accent);
+                            for item in active_items {
+                                render_session_row(
+                                    ui,
+                                    &theme,
+                                    item,
+                                    app.active_session_id == Some(item.session_id),
+                                    RowStatus::Active,
+                                    now,
+                                    &mut actions,
+                                );
+                            }
+                            ui.add_space(6.0);
+                        }
+                        if !recent.is_empty() {
+                            render_triage_group_header(ui, "Recent", theme.fg_muted);
+                            for item in recent {
+                                render_session_row(
+                                    ui,
+                                    &theme,
+                                    item,
+                                    app.active_session_id == Some(item.session_id),
+                                    RowStatus::Idle,
+                                    now,
+                                    &mut actions,
+                                );
+                            }
+                        }
+                    }
+                });
+        });
+
+    // Bottom-pinned workspace switcher + Settings button.
+    paint_hairline(ui, theme.hairline);
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(8, 8))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if let Some(path) = &app.workspace {
+                let display = workspace_display_name(path);
+                let path_str = path.display().to_string();
+                let ws_frame = egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(
+                                egui::Label::new(RichText::new(&display).color(theme.fg))
+                                    .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&path_str)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg_muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                let ws_resp = ui.interact(
+                    ws_frame.response.rect,
+                    ui.scope_id().with("sidebar_workspace_switch"),
+                    Sense::click(),
+                );
+                if ws_resp.hovered() {
+                    ui.painter().rect_stroke(
+                        ws_frame.response.rect,
+                        CornerRadius::same(CORNER_RADIUS_PX),
+                        Stroke::new(1.0, theme.border),
+                        egui::StrokeKind::Inside,
+                    );
                 }
-            });
-        ui.separator();
-        if ui
-            .selectable_label(settings_open, "Settings")
-            .on_hover_text("Open schema-generated settings")
-            .clicked()
-        {
-            actions.push(SidebarAction::ToggleSettings);
-        }
-    });
+                if let Some(tips) = tooltips {
+                    tips.register_trigger(&ws_resp, TipId::Workspace);
+                } else {
+                    ws_resp
+                        .clone()
+                        .on_hover_text("Click to switch workspace folder");
+                }
+                if ws_resp.clicked() {
+                    actions.push(SidebarAction::OpenWorkspace);
+                }
+            } else {
+                ui.label(
+                    RichText::new("No workspace open")
+                        .small()
+                        .color(theme.fg_muted),
+                );
+                if ui
+                    .add(
+                        egui::Button::new("Open workspace…")
+                            .min_size(egui::vec2(ui.available_width(), 28.0)),
+                    )
+                    .on_hover_text("Choose the single workspace folder for v1")
+                    .clicked()
+                {
+                    actions.push(SidebarAction::OpenWorkspace);
+                }
+            }
+
+            let settings_btn = ui
+                .add(
+                    theme
+                        .quiet_button("Settings", settings_open)
+                        .min_size(egui::vec2(ui.available_width(), 28.0)),
+                )
+                .on_hover_text("Open schema-generated settings (Ctrl+,)");
+            if settings_btn.clicked() {
+                actions.push(SidebarAction::ToggleSettings);
+            }
+        });
+
     actions
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowStatus {
+    Attention,
+    Active,
+    Idle,
+}
+
+fn triage_sessions(
+    app: &AppViewModel,
+) -> (
+    Vec<&SessionListItem>,
+    Vec<&SessionListItem>,
+    Vec<&SessionListItem>,
+) {
+    let mut attention = Vec::new();
+    let mut active = Vec::new();
+    let mut recent = Vec::new();
+    let error_session = app.session_load_error.as_ref().and_then(|e| e.session_id);
+
+    for item in &app.sessions {
+        let is_selected = app.active_session_id == Some(item.session_id);
+        let needs_attention = error_session == Some(item.session_id)
+            || (is_selected && app.top_bar.status == SessionUiStatus::AwaitingApproval);
+        let is_active = item.running || (is_selected && app.top_bar.status.is_active());
+        if needs_attention {
+            attention.push(item);
+        } else if is_active {
+            active.push(item);
+        } else {
+            recent.push(item);
+        }
+    }
+    (attention, active, recent)
+}
+
+fn render_triage_group_header(ui: &mut Ui, label: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new(label).size(11.0).color(color));
+    });
 }
 
 fn render_session_row(
     ui: &mut Ui,
+    theme: &HarutalTheme,
     item: &SessionListItem,
-    active: bool,
+    selected: bool,
+    status: RowStatus,
     now: jiff::Timestamp,
     actions: &mut Vec<SidebarAction>,
 ) {
-    let mut label = format!(
-        "{} · {}",
-        workspace_display_name(&item.workspace),
-        format_updated_at(item.updated_at, now)
-    );
-    if item.running {
-        label.push_str(" · [running]");
-    }
-    if let Some(preview) = &item.preview {
-        let one_line = sanitize_untrusted_text(preview, MAX_PREVIEW_CHARS);
-        if !one_line.is_empty() {
-            label.push('\n');
-            match item.preview_role {
-                Some(PreviewRole::User) => label.push_str("You: "),
-                Some(PreviewRole::Assistant) => label.push_str("Assistant: "),
-                None => {}
-            }
-            label.push_str(&one_line);
+    let (fill, stroke) = if selected {
+        (theme.view_bg, Stroke::new(1.0, theme.border))
+    } else if status == RowStatus::Attention {
+        (theme.warn_soft, Stroke::new(1.0, theme.warn_border))
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE)
+    };
+    let dot_color = match status {
+        RowStatus::Attention => theme.warn,
+        RowStatus::Active => theme.accent,
+        RowStatus::Idle => theme.fg_muted,
+    };
+
+    let ws_name = workspace_display_name(&item.workspace);
+    let age = format_updated_at(item.updated_at, now);
+    let preview_line = item.preview.as_deref().and_then(|raw| {
+        let one_line = sanitize_untrusted_text(raw, MAX_PREVIEW_CHARS);
+        if one_line.is_empty() {
+            None
+        } else {
+            let prefix = match item.preview_role {
+                Some(PreviewRole::User) => "You: ",
+                Some(PreviewRole::Assistant) => "Assistant: ",
+                None => "",
+            };
+            Some(format!("{prefix}{one_line}"))
         }
+    });
+
+    let frame_resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    paint_status_square(ui, 6.0, dot_color);
+                    let title = preview_line.as_deref().unwrap_or(&ws_name);
+                    ui.add(
+                        egui::Label::new(RichText::new(title).color(if selected {
+                            theme.fg
+                        } else {
+                            theme.fg_sec
+                        }))
+                        .truncate(),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    let meta = if status == RowStatus::Attention {
+                        format!("{ws_name} · Approval · {age}")
+                    } else if status == RowStatus::Active {
+                        format!("{ws_name} · Active · {age}")
+                    } else {
+                        format!("{ws_name} · {age}")
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(meta).small().color(theme.fg_muted))
+                            .truncate(),
+                    );
+                });
+            });
+        });
+
+    let click_resp = ui.interact(
+        frame_resp.response.rect,
+        ui.scope_id().with(("sidebar_session_row", item.session_id)),
+        Sense::click(),
+    );
+    if click_resp.hovered() && !selected {
+        ui.painter().rect_stroke(
+            frame_resp.response.rect,
+            CornerRadius::same(CORNER_RADIUS_PX),
+            Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
     }
-    let clicked = ui
-        .push_id(item.session_id, |ui| ui.selectable_label(active, label))
-        .inner
-        .clicked();
-    if clicked {
+    if click_resp.clicked() {
         actions.push(SidebarAction::SelectSession(item.session_id));
     }
 }
 
-/// Renders the top bar for the open workspace and active session.
+/// Renders the slim `42 px` contextual top bar for the active session workspace.
 ///
-/// Shows the workspace path, provider/model/reasoning, permission mode with a persistent
-/// `danger-full-access` warning, the persistent stateful Responses badge, context pressure, the
-/// active reminder tier, and the session state.
+/// Only renders the session title, active status pill (hidden when idle), exception-only
+/// alerts (`Danger: Full Access`, `Stateful`, `<1M window`, unconfigured provider), and the
+/// Inspector drawer toggle (`Changes N`). `AGENTS.md` lives in the Inspector `Context` tab.
+pub fn show_session_top_bar(
+    ui: &mut Ui,
+    top_bar: &TopBarView,
+    session_title: &str,
+    options: SessionTopBarOptions,
+    mut tooltips: Option<&mut ParadoxTooltipState>,
+) -> Vec<TopBarAction> {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let mut actions = Vec::new();
+    let dot_color = status_color_for_theme(&top_bar.status, &theme);
+
+    egui::Frame::new()
+        .fill(theme.win_bg)
+        .inner_margin(Margin::symmetric(12, 0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), TOP_BAR_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                if options.narrow_sidebar
+                    && ui
+                        .add(theme.quiet_button("☰", false))
+                        .on_hover_text("Open sessions sidebar")
+                        .clicked()
+                {
+                    actions.push(TopBarAction::ToggleSidebarDrawer);
+                }
+
+                paint_status_square(ui, 7.0, dot_color);
+                ui.add(
+                    egui::Label::new(RichText::new(session_title).strong().color(theme.fg))
+                        .truncate(),
+                );
+
+                if top_bar.status != SessionUiStatus::Idle {
+                    let status_bg = match top_bar.status {
+                        SessionUiStatus::AwaitingApproval | SessionUiStatus::Retrying { .. } => {
+                            theme.warn_soft
+                        }
+                        _ => theme.accent_soft,
+                    };
+                    let status_border = match top_bar.status {
+                        SessionUiStatus::AwaitingApproval | SessionUiStatus::Retrying { .. } => {
+                            theme.warn_border
+                        }
+                        _ => theme.accent,
+                    };
+                    render_pill(
+                        ui,
+                        &status_text(&top_bar.status),
+                        dot_color,
+                        status_bg,
+                        status_border,
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let insp_label = if options.file_changes_count > 0 {
+                        format!("Changes {}", options.file_changes_count)
+                    } else {
+                        "Inspector".to_owned()
+                    };
+                    if ui
+                        .add(theme.quiet_button(insp_label, options.inspector_open))
+                        .on_hover_text("Toggle Inspector drawer (Ctrl+Shift+I)")
+                        .clicked()
+                    {
+                        actions.push(TopBarAction::ToggleInspector);
+                    }
+
+                    // Exception-only alerts (zero noise in normal operation).
+                    if top_bar.danger_full_access() {
+                        let resp = render_pill(
+                            ui,
+                            "Danger: Full Access",
+                            theme.danger,
+                            theme.danger_soft,
+                            theme.danger_border,
+                        );
+                        if let Some(tips) = tooltips.as_deref_mut() {
+                            tips.register_trigger(&resp, TipId::DangerMode);
+                        } else {
+                            resp.on_hover_text(
+                                "Full access is active: tools run without approval prompts. Change the mode in Settings.",
+                            );
+                        }
+                    }
+
+                    if top_bar.stateful_responses {
+                        let resp = render_pill(
+                            ui,
+                            "Stateful",
+                            theme.accent,
+                            theme.accent_soft,
+                            theme.border,
+                        );
+                        if let Some(tips) = tooltips {
+                            tips.register_trigger(&resp, TipId::ResponseState);
+                        } else {
+                            resp.on_hover_text(
+                                "Provider-side response state is enabled; the provider retains response state per its retention policy.",
+                            );
+                        }
+                    }
+
+                    if !top_bar.provider_model_configured {
+                        let cfg_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new("Configure provider")
+                                    .small()
+                                    .color(theme.warn),
+                            )
+                            .fill(theme.warn_soft)
+                            .stroke(Stroke::new(1.0, theme.warn_border))
+                            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX)),
+                        );
+                        if cfg_btn.clicked() {
+                            actions.push(TopBarAction::OpenSettings);
+                        }
+                    }
+
+                    if top_bar.context_window < CONTEXT_WINDOW_BASELINE {
+                        render_pill(
+                            ui,
+                            "<1M window",
+                            theme.warn,
+                            theme.warn_soft,
+                            theme.warn_border,
+                        );
+                    }
+
+                    if top_bar.effective_input_tokens == 0 {
+                        render_pill(
+                            ui,
+                            "0 budget",
+                            theme.danger,
+                            theme.danger_soft,
+                            theme.danger_border,
+                        );
+                    }
+                });
+                },
+            );
+        });
+    paint_hairline(ui, theme.hairline);
+    actions
+}
+
+/// Renders a slim contextual top bar for non-session screens (Settings, Workspace, Recovery).
+pub fn show_utility_top_bar(
+    ui: &mut Ui,
+    title: &str,
+    narrow_sidebar: bool,
+    back_label: Option<&str>,
+) -> Vec<TopBarAction> {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let mut actions = Vec::new();
+    egui::Frame::new()
+        .fill(theme.win_bg)
+        .inner_margin(Margin::symmetric(12, 0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), TOP_BAR_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if narrow_sidebar
+                        && ui
+                            .add(theme.quiet_button("☰", false))
+                            .on_hover_text("Open sessions sidebar")
+                            .clicked()
+                    {
+                        actions.push(TopBarAction::ToggleSidebarDrawer);
+                    }
+                    ui.label(RichText::new(title).strong().color(theme.fg));
+                    if let Some(label) = back_label {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(theme.quiet_button(label, false)).clicked() {
+                                actions.push(TopBarAction::BackToSession);
+                            }
+                        });
+                    }
+                },
+            );
+        });
+    paint_hairline(ui, theme.hairline);
+    actions
+}
+
+/// Renders the legacy diagnostic summary bar for direct callers and unit tests.
 pub fn show_top_bar(ui: &mut Ui, top_bar: &TopBarView) {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
     ui.horizontal_wrapped(|ui| {
         match &top_bar.workspace {
             Some(path) => {
@@ -235,13 +715,17 @@ pub fn show_top_bar(ui: &mut Ui, top_bar: &TopBarView) {
         ui.separator();
         ui.label(RichText::new(model_summary(top_bar)).strong());
         ui.separator();
-        permission_badge(ui, top_bar.permission_mode);
+        permission_badge(ui, top_bar.permission_mode, &theme);
         if top_bar.stateful_responses {
             ui.separator();
-            ui.label(RichText::new("Responses: stateful").strong().color(INFO_COLOR))
-                .on_hover_text(
-                    "Provider-side response state is enabled; the provider retains response state per its retention policy. With response_state = autodetect this falls back to stateless after the provider rejects chain continuation.",
-                );
+            ui.label(
+                RichText::new("Responses: stateful")
+                    .strong()
+                    .color(theme.accent),
+            )
+            .on_hover_text(
+                "Provider-side response state is enabled; the provider retains response state per its retention policy. With response_state = autodetect this falls back to stateless after the provider rejects chain continuation.",
+            );
         }
         ui.separator();
         ui.label(RichText::new(context_pressure_text(top_bar)).strong())
@@ -253,12 +737,12 @@ pub fn show_top_bar(ui: &mut Ui, top_bar: &TopBarView) {
         ui.label(
             RichText::new(format!("state: {}", status_text(&top_bar.status)))
                 .strong()
-                .color(status_color(&top_bar.status)),
+                .color(status_color_for_theme(&top_bar.status, &theme)),
         );
     });
 }
 
-fn permission_badge(ui: &mut Ui, mode: PermissionMode) {
+fn permission_badge(ui: &mut Ui, mode: PermissionMode, theme: &HarutalTheme) {
     match mode {
         PermissionMode::ReadOnly => {
             ui.label(RichText::new("permission: read-only").weak());
@@ -270,7 +754,7 @@ fn permission_badge(ui: &mut Ui, mode: PermissionMode) {
             ui.label(
                 RichText::new("DANGER: danger-full-access (no approval prompts)")
                     .strong()
-                    .color(DANGER_COLOR),
+                    .color(theme.danger),
             )
             .on_hover_text(
                 "Full access is active for this session: tools run without approval prompts. Change the mode in Settings.",
@@ -344,14 +828,13 @@ fn status_text(status: &SessionUiStatus) -> String {
     }
 }
 
-fn status_color(status: &SessionUiStatus) -> Color32 {
+fn status_color_for_theme(status: &SessionUiStatus, theme: &HarutalTheme) -> Color32 {
     match status {
-        SessionUiStatus::Idle => Color32::GRAY,
+        SessionUiStatus::Idle => theme.fg_muted,
         SessionUiStatus::Streaming | SessionUiStatus::Running | SessionUiStatus::Compacting => {
-            INFO_COLOR
+            theme.accent
         }
-        SessionUiStatus::AwaitingApproval => DANGER_COLOR,
-        SessionUiStatus::Retrying { .. } => Color32::from_rgb(220, 170, 60),
+        SessionUiStatus::AwaitingApproval | SessionUiStatus::Retrying { .. } => theme.warn,
     }
 }
 
@@ -361,6 +844,44 @@ fn reminder_tier_label(tier: ReminderTier) -> &'static str {
         ReminderTier::Hard => "hard",
         ReminderTier::Enforced => "enforced",
     }
+}
+
+fn render_pill(
+    ui: &mut Ui,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) -> egui::Response {
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text).small().color(fg)).sense(Sense::hover()))
+        })
+        .inner
+}
+
+fn paint_status_square(ui: &mut Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    ui.painter().rect_filled(
+        Rect::from_center_size(rect.center(), egui::vec2(size, size)),
+        1.0,
+        color,
+    );
+}
+
+fn paint_hairline(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), rect.center().y),
+            Pos2::new(rect.right(), rect.center().y),
+        ],
+        Stroke::new(1.0, color),
+    );
 }
 
 #[cfg(test)]
@@ -524,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_renders_session_rows_with_preview_running_marker_and_relative_time() {
+    fn sidebar_renders_triage_groups_with_sanitized_preview_and_relative_time() {
         let now = jiff::Timestamp::now();
         let updated_at = jiff::Timestamp::from_second(now.as_second() - 120).unwrap();
         let mut app = AppViewModel::new();
@@ -541,10 +1062,10 @@ mod tests {
         let text = render_ui_text(|ui| {
             let _ = show_sidebar(ui, &app, false);
         });
-        assert!(text.contains("project · 2m ago · [running]"), "{text}");
+        assert!(text.contains("Active"), "{text}");
+        assert!(text.contains("project · Active · 2m ago"), "{text}");
         assert!(text.contains("You: hello world evil"), "{text}");
         assert!(!text.contains('\u{202E}'), "{text}");
-        assert!(text.contains("Sessions (1)"), "{text}");
         assert!(!text.contains("No workspace open"), "{text}");
     }
 
@@ -559,6 +1080,49 @@ mod tests {
         assert!(text.contains("Open workspace…"), "{text}");
         assert!(text.contains("+ New session"), "{text}");
         assert!(text.contains("Settings"), "{text}");
+    }
+
+    #[test]
+    fn session_top_bar_shows_exception_alerts_only_when_active() {
+        let idle = sample_top_bar();
+        let quiet = render_ui_text(|ui| {
+            let _ = show_session_top_bar(
+                ui,
+                &idle,
+                "Refactor theme",
+                SessionTopBarOptions {
+                    narrow_sidebar: false,
+                    inspector_open: true,
+                    file_changes_count: 3,
+                },
+                None,
+            );
+        });
+        assert!(quiet.contains("Refactor theme"), "{quiet}");
+        assert!(quiet.contains("Changes 3"), "{quiet}");
+        assert!(!quiet.contains("Danger"), "{quiet}");
+        assert!(!quiet.contains("Stateful"), "{quiet}");
+        assert!(!quiet.contains("AGENTS.md"), "{quiet}");
+
+        let mut noisy = sample_top_bar();
+        noisy.permission_mode = PermissionMode::DangerFullAccess;
+        noisy.stateful_responses = true;
+        let alerts = render_ui_text(|ui| {
+            let _ = show_session_top_bar(
+                ui,
+                &noisy,
+                "Refactor theme",
+                SessionTopBarOptions {
+                    narrow_sidebar: true,
+                    inspector_open: false,
+                    file_changes_count: 0,
+                },
+                None,
+            );
+        });
+        assert!(alerts.contains("Danger: Full Access"), "{alerts}");
+        assert!(alerts.contains("Stateful"), "{alerts}");
+        assert!(alerts.contains("Inspector"), "{alerts}");
     }
 
     #[test]

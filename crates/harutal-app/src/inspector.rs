@@ -1,0 +1,938 @@
+//! Collapsible right Inspector drawer (`Changes` | `Context` | `Log`) (`UI-03`, `UI-04`).
+//!
+//! Displays session-scoped file diffs, exact provider context usage (including loaded `AGENTS.md`
+//! instructions and the block summary table), and filterable read-only raw `events.jsonl` records.
+
+use std::collections::BTreeMap;
+
+use egui::epaint::CornerRadius;
+use egui::{Color32, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use harutal_core::events::{EventEnvelope, ToolOutcome, ToolResultPayload};
+use harutal_core::ids::BlockId;
+use harutal_core::tools::{HostToolCall, HostToolOutput};
+use harutal_store::projection::UiTimelineItem;
+
+use crate::context_meter::{ContextMeterModel, FullCompactionState, format_count, percent_text};
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT};
+use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
+use crate::view_model::SessionViewModel;
+
+/// Active tab inside the right Inspector drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    /// Aggregated files created or edited during the active session with unified diffs.
+    #[default]
+    Changes,
+    /// Exact provider usage, `AGENTS.md` instructions, Full compaction button, and block table.
+    Context,
+    /// Filterable verbatim read-only `events.jsonl` viewer.
+    Log,
+}
+
+/// Filter category for the Inspector `Log` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RawEventFilter {
+    /// Every recorded event.
+    #[default]
+    All,
+    /// `tool/*` and `program/*` events.
+    Tools,
+    /// `compaction/*` events.
+    Compaction,
+    /// Errors, retries, diagnostics, and chain resets.
+    Diagnostics,
+}
+
+impl RawEventFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Tools, Self::Compaction, Self::Diagnostics];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Tools => "Tools",
+            Self::Compaction => "Compaction",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    fn matches(self, event_type: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Tools => event_type.starts_with("tool/") || event_type.starts_with("program/"),
+            Self::Compaction => event_type.starts_with("compaction/"),
+            Self::Diagnostics => {
+                event_type.starts_with("diagnostic")
+                    || event_type.contains("failed")
+                    || event_type.contains("retry")
+                    || event_type.contains("reset")
+                    || event_type.contains("error")
+            }
+        }
+    }
+}
+
+/// Action emitted by the Inspector drawer back to the app shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorAction {
+    /// Close the Inspector drawer.
+    Close,
+    /// Trigger idle host complete compaction.
+    RequestFullCompaction,
+    /// Cancel an active compaction.
+    StopCompaction,
+}
+
+/// Persistent UI state for the right Inspector drawer.
+#[derive(Debug, Default)]
+pub struct InspectorState {
+    /// Selected Inspector tab.
+    pub tab: InspectorTab,
+    /// Currently selected file path in the `Changes` tab.
+    pub selected_file: Option<String>,
+    /// Active event filter in the `Log` tab.
+    pub raw_filter: RawEventFilter,
+}
+
+/// Aggregated diff summary for one file modified during the active session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFileChange {
+    /// Path relative to workspace (or verbatim tool argument).
+    pub path: String,
+    /// Short display basename.
+    pub basename: String,
+    /// Total added lines across edits in this session.
+    pub added: u32,
+    /// Total removed lines across edits in this session.
+    pub removed: u32,
+    /// Latest recorded unified diff for this file.
+    pub diff: String,
+    /// Block identifier of the most recent edit, when known.
+    pub block_id: Option<BlockId>,
+}
+
+/// Collects every file created or edited in `session`'s committed timeline projection.
+#[must_use]
+pub fn collect_session_file_changes(session: &SessionViewModel) -> Vec<SessionFileChange> {
+    let mut by_path: BTreeMap<String, SessionFileChange> = BTreeMap::new();
+    for item in session.timeline() {
+        let UiTimelineItem::HostTool {
+            block_id,
+            call,
+            result,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let (path, diff) = match call {
+            HostToolCall::FsEdit(args) => {
+                let diff = result.as_ref().and_then(|res| match &res.outcome {
+                    ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(out))) => {
+                        Some(out.diff.clone())
+                    }
+                    _ => None,
+                });
+                (args.path.clone(), diff)
+            }
+            HostToolCall::FsWrite(args) => {
+                let diff = result.as_ref().and_then(|res| match &res.outcome {
+                    ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsWrite(out))) => {
+                        out.diff.clone()
+                    }
+                    _ => None,
+                });
+                (args.path.clone(), diff)
+            }
+            _ => continue,
+        };
+        let diff_text = diff.unwrap_or_default();
+        let (added, removed) = count_diff_lines(&diff_text);
+        let basename = std::path::Path::new(&path)
+            .file_name()
+            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+        by_path
+            .entry(path.clone())
+            .and_modify(|existing| {
+                existing.added = existing.added.saturating_add(added);
+                existing.removed = existing.removed.saturating_add(removed);
+                if !diff_text.is_empty() {
+                    existing.diff = diff_text.clone();
+                }
+                if block_id.is_some() {
+                    existing.block_id = *block_id;
+                }
+            })
+            .or_insert(SessionFileChange {
+                path,
+                basename,
+                added,
+                removed,
+                diff: diff_text,
+                block_id: *block_id,
+            });
+    }
+    by_path.into_values().collect()
+}
+
+/// Renders the complete right Inspector drawer (`Changes` | `Context` | `Log`).
+pub fn show_inspector(
+    ui: &mut Ui,
+    state: &mut InspectorState,
+    theme: &HarutalTheme,
+    session: &SessionViewModel,
+    meter: Option<&ContextMeterModel>,
+    changes: &[SessionFileChange],
+    tooltips: &mut ParadoxTooltipState,
+) -> Option<InspectorAction> {
+    let mut action = None;
+
+    // Top 42 px underline tab bar.
+    egui::Frame::new()
+        .fill(theme.win_alt)
+        .inner_margin(Margin::symmetric(10, 0))
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), TOP_BAR_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    for (tab, label) in [
+                        (InspectorTab::Changes, "Changes"),
+                        (InspectorTab::Context, "Context"),
+                        (InspectorTab::Log, "Log"),
+                    ] {
+                        if theme.tab_button(ui, label, state.tab == tab).clicked() {
+                            state.tab = tab;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme.quiet_button("×", false))
+                            .on_hover_text("Close inspector")
+                            .clicked()
+                        {
+                            action = Some(InspectorAction::Close);
+                        }
+                    });
+                },
+            );
+        });
+    paint_divider(ui, theme.hairline);
+
+    ScrollArea::vertical()
+        .id_salt(("harutal_inspector_body", session.session_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    match state.tab {
+                        InspectorTab::Changes => {
+                            render_changes_tab(ui, state, theme, changes);
+                        }
+                        InspectorTab::Context => {
+                            if let Some(act) =
+                                render_context_tab(ui, theme, session, meter, tooltips)
+                            {
+                                action = Some(act);
+                            }
+                        }
+                        InspectorTab::Log => {
+                            render_log_tab(ui, state, theme, session);
+                        }
+                    }
+                });
+        });
+
+    action
+}
+
+fn render_changes_tab(
+    ui: &mut Ui,
+    state: &mut InspectorState,
+    theme: &HarutalTheme,
+    changes: &[SessionFileChange],
+) {
+    if changes.is_empty() {
+        ui.label(
+            RichText::new("No modified files in this session yet.")
+                .small()
+                .color(theme.fg_muted),
+        );
+        return;
+    }
+
+    let total_add: u32 = changes.iter().map(|c| c.added).sum();
+    let total_del: u32 = changes.iter().map(|c| c.removed).sum();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Modified files ({})", changes.len()))
+                .small()
+                .color(theme.fg_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("-{total_del}"))
+                    .monospace()
+                    .small()
+                    .color(theme.danger),
+            );
+            ui.label(
+                RichText::new(format!("+{total_add}"))
+                    .monospace()
+                    .small()
+                    .color(theme.pos),
+            );
+        });
+    });
+
+    if state
+        .selected_file
+        .as_deref()
+        .is_none_or(|sel| !changes.iter().any(|c| c.path == sel))
+    {
+        state.selected_file = changes.first().map(|c| c.path.clone());
+    }
+
+    ui.spacing_mut().item_spacing.y = 3.0;
+    for file in changes {
+        let selected = state.selected_file.as_deref() == Some(file.path.as_str());
+        let fill = if selected {
+            theme.view_bg
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if selected {
+            Stroke::new(1.0, theme.border)
+        } else {
+            Stroke::NONE
+        };
+        let frame_resp = egui::Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&file.basename)
+                                .monospace()
+                                .color(if selected { theme.fg } else { theme.fg_sec }),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("-{}", file.removed))
+                                .monospace()
+                                .small()
+                                .color(theme.danger),
+                        );
+                        ui.label(
+                            RichText::new(format!("+{}", file.added))
+                                .monospace()
+                                .small()
+                                .color(theme.pos),
+                        );
+                    });
+                });
+            });
+        let click = ui.interact(
+            frame_resp.response.rect,
+            ui.scope_id().with(("insp-file", &file.path)),
+            Sense::click(),
+        );
+        if click.clicked() {
+            state.selected_file = Some(file.path.clone());
+        }
+    }
+
+    if let Some(current) = state
+        .selected_file
+        .as_deref()
+        .and_then(|sel| changes.iter().find(|c| c.path == sel))
+    {
+        ui.add_space(4.0);
+        paint_divider(ui, theme.hairline);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&current.path)
+                        .monospace()
+                        .small()
+                        .color(theme.fg_sec),
+                )
+                .truncate(),
+            );
+            if let Some(block_id) = current.block_id {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(block_id.to_string())
+                            .monospace()
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                });
+            }
+        });
+        render_non_wrapping_diff(
+            ui,
+            ("insp-diff", &current.path),
+            &current.diff,
+            theme,
+            360.0,
+        );
+    }
+}
+
+fn render_context_tab(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    session: &SessionViewModel,
+    meter: Option<&ContextMeterModel>,
+    tooltips: &mut ParadoxTooltipState,
+) -> Option<InspectorAction> {
+    let mut action = None;
+
+    if let Some(model) = meter {
+        let pct_label = percent_text(&model.stats);
+        let pct_ratio = match model.stats.last_input_tokens {
+            Some(tokens) if model.stats.effective_input_tokens > 0 => {
+                (tokens as f64 / model.stats.effective_input_tokens as f64).clamp(0.0, 1.0) as f32
+            }
+            _ => 0.0,
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Provider usage")
+                    .small()
+                    .color(theme.fg_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(&pct_label)
+                        .monospace()
+                        .strong()
+                        .color(theme.accent),
+                );
+            });
+        });
+
+        paint_threshold_bar(
+            ui,
+            ui.available_width(),
+            6.0,
+            pct_ratio,
+            &model.policy,
+            theme,
+        );
+
+        kv_row(
+            ui,
+            theme,
+            "Input / Budget E",
+            &format!(
+                "{} / {}",
+                model
+                    .stats
+                    .last_input_tokens
+                    .map_or_else(|| "—".to_owned(), format_count),
+                format_count(model.stats.effective_input_tokens)
+            ),
+            theme.fg,
+        );
+
+        let cached_val = match (
+            model.stats.last_input_tokens,
+            model.stats.last_cached_input_tokens,
+        ) {
+            (Some(inp), Some(cached)) if inp > 0 => format!(
+                "{} ({:.1}%)",
+                format_count(cached),
+                cached as f64 / inp as f64 * 100.0
+            ),
+            (_, Some(cached)) => format_count(cached),
+            _ => "—".to_owned(),
+        };
+        kv_row(ui, theme, "Cached prefix", &cached_val, theme.pos);
+        kv_row(
+            ui,
+            theme,
+            "Summaries",
+            &format!(
+                "{} ({} chars)",
+                model.stats.summaries.count,
+                format_count(model.stats.summaries.chars)
+            ),
+            theme.fg,
+        );
+
+        // Workspace AGENTS.md instructions (moved here from top bar per finalized design).
+        let inst_text = match session.instructions() {
+            Some(inst) if !inst.files.is_empty() => {
+                let names = inst
+                    .files
+                    .iter()
+                    .map(|p| {
+                        p.file_name().map_or_else(
+                            || p.display().to_string(),
+                            |n| n.to_string_lossy().into_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{names} ({} chars)",
+                    format_count(inst.text.chars().count() as u64)
+                )
+            }
+            _ => "none loaded".to_owned(),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Instructions").small().color(theme.fg_muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(&inst_text)
+                            .monospace()
+                            .small()
+                            .color(theme.fg),
+                    )
+                    .sense(Sense::hover())
+                    .truncate(),
+                );
+                tooltips.register_trigger(&resp, TipId::AgentsMd);
+            });
+        });
+
+        for warning in model.warning_texts() {
+            ui.add(egui::Label::new(RichText::new(warning).small().color(theme.warn)).wrap());
+        }
+
+        ui.add_space(4.0);
+        match &model.full_compaction {
+            FullCompactionState::InProgress => {
+                if ui
+                    .add_sized(
+                        egui::vec2(ui.available_width(), 28.0),
+                        theme.danger_button("Stop compaction"),
+                    )
+                    .clicked()
+                {
+                    action = Some(InspectorAction::StopCompaction);
+                }
+            }
+            FullCompactionState::Idle | FullCompactionState::Finished(_) => {
+                let label = if model.idle {
+                    "Run full compaction"
+                } else {
+                    "Run full compaction (idle only)"
+                };
+                if ui
+                    .add_enabled(
+                        model.idle,
+                        egui::Button::new(label).min_size(egui::vec2(ui.available_width(), 28.0)),
+                    )
+                    .clicked()
+                {
+                    action = Some(InspectorAction::RequestFullCompaction);
+                }
+                if let FullCompactionState::Finished(outcome) = &model.full_compaction {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(outcome.message())
+                                .small()
+                                .color(theme.fg_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        }
+        paint_divider(ui, theme.hairline);
+    }
+
+    // Block summary table with right-aligned tabular numeric columns.
+    if session.block_summaries.is_empty() {
+        ui.label(
+            RichText::new("No completed blocks yet.")
+                .small()
+                .color(theme.fg_muted),
+        );
+    } else {
+        egui::Grid::new("harutal_inspector_block_table")
+            .num_columns(3)
+            .spacing([12.0, 6.0])
+            .min_col_width(48.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Block").small().color(theme.fg_muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Chars").small().color(theme.fg_muted));
+                });
+                ui.label(RichText::new("Summary").small().color(theme.fg_muted));
+                ui.end_row();
+
+                for (block_id, summary) in &session.block_summaries {
+                    let block_btn = ui.add(
+                        egui::Label::new(
+                            RichText::new(block_id.to_string())
+                                .monospace()
+                                .small()
+                                .color(theme.fg),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if block_btn.clicked() {
+                        ui.ctx().copy_text(block_id.to_string());
+                    }
+                    block_btn.on_hover_text(format!("Click to copy {block_id}"));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format_compact_chars(summary.chars))
+                                .monospace()
+                                .small()
+                                .color(theme.fg_sec),
+                        );
+                    });
+
+                    let preview = if summary.preview.is_empty() {
+                        format!("{} tools", summary.tools.values().sum::<u32>())
+                    } else {
+                        summary.preview.clone()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(preview)
+                                .monospace()
+                                .small()
+                                .color(theme.fg_muted),
+                        )
+                        .truncate(),
+                    );
+                    ui.end_row();
+                }
+            });
+    }
+
+    action
+}
+
+fn render_log_tab(
+    ui: &mut Ui,
+    state: &mut InspectorState,
+    theme: &HarutalTheme,
+    session: &SessionViewModel,
+) {
+    let events = session.raw_events();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("events.jsonl")
+                .monospace()
+                .small()
+                .color(theme.fg_sec),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{} lines", format_count(events.len() as u64)))
+                    .small()
+                    .color(theme.fg_muted),
+            );
+        });
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for filter in RawEventFilter::ALL {
+            if ui
+                .add(theme.quiet_button(filter.label(), state.raw_filter == filter))
+                .clicked()
+            {
+                state.raw_filter = filter;
+            }
+        }
+    });
+
+    if events.is_empty() {
+        ui.label(
+            RichText::new("No recorded events yet.")
+                .small()
+                .color(theme.fg_muted),
+        );
+        return;
+    }
+
+    // Show newest 120 matching events first for crisp responsiveness on long logs.
+    let mut shown = 0usize;
+    for envelope in events.iter().rev() {
+        let kind = envelope.event.event_type();
+        if !state.raw_filter.matches(kind) {
+            continue;
+        }
+        render_raw_event_card(ui, envelope, theme);
+        shown += 1;
+        if shown >= 120 {
+            ui.label(
+                RichText::new("Showing newest 120 matching events.")
+                    .small()
+                    .color(theme.fg_muted),
+            );
+            break;
+        }
+    }
+    if shown == 0 {
+        ui.label(
+            RichText::new("No events match this filter.")
+                .small()
+                .color(theme.fg_muted),
+        );
+    }
+}
+
+fn render_raw_event_card(ui: &mut Ui, envelope: &EventEnvelope, theme: &HarutalTheme) {
+    let header = format!("{}  {}", envelope.seq.0, envelope.event.event_type());
+    egui::CollapsingHeader::new(RichText::new(header).monospace().small().color(theme.fg))
+        .id_salt(("insp-raw-ev", envelope.seq.0))
+        .default_open(false)
+        .show(ui, |ui| {
+            let pretty = serde_json::to_string_pretty(envelope)
+                .unwrap_or_else(|err| format!("<unavailable: {err}>"));
+            egui::Frame::new()
+                .fill(theme.code_bg)
+                .stroke(Stroke::new(1.0, theme.hairline))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ScrollArea::both()
+                        .id_salt(("insp-raw-json", envelope.seq.0))
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&pretty)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg_sec),
+                                )
+                                .selectable(true)
+                                .extend(),
+                            );
+                        });
+                });
+            if ui.small_button("Copy JSON").clicked() {
+                ui.ctx().copy_text(pretty);
+            }
+        });
+}
+
+/// Renders a horizontal-scroll, non-wrapping unified diff well (`white-space: pre` equivalent).
+pub fn render_non_wrapping_diff(
+    ui: &mut Ui,
+    id_salt: impl egui::AsIdSalt,
+    diff: &str,
+    theme: &HarutalTheme,
+    max_height: f32,
+) {
+    egui::Frame::new()
+        .fill(theme.code_bg)
+        .stroke(Stroke::new(1.0, theme.hairline))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            if diff.is_empty() {
+                ui.label(
+                    RichText::new("(no diff recorded)")
+                        .small()
+                        .color(theme.fg_muted),
+                );
+                return;
+            }
+            ScrollArea::both()
+                .id_salt(id_salt)
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    for line in diff.lines() {
+                        let (fg, bg) = if line.starts_with("+++")
+                            || line.starts_with("---")
+                            || line.starts_with("@@")
+                        {
+                            (theme.fg_muted, Color32::TRANSPARENT)
+                        } else if line.starts_with('+') {
+                            (theme.pos, theme.pos_soft)
+                        } else if line.starts_with('-') {
+                            (theme.danger, theme.danger_soft)
+                        } else {
+                            (theme.fg_sec, Color32::TRANSPARENT)
+                        };
+                        let rich = RichText::new(line)
+                            .monospace()
+                            .small()
+                            .color(fg)
+                            .background_color(bg);
+                        ui.add(egui::Label::new(rich).selectable(true).extend());
+                    }
+                });
+        });
+}
+
+/// Paints the calibrated compaction threshold bar (`40% / 50% / 60% / 80%` tick marks).
+pub fn paint_threshold_bar(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    fill_fraction: f32,
+    policy: &harutal_core::compaction::CompactionPolicy,
+    theme: &HarutalTheme,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(32.0), height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 1.0, theme.code_bg);
+    let fill_w = (rect.width() * fill_fraction.clamp(0.0, 1.0)).max(0.0);
+    if fill_w > 0.5 {
+        let fill_color = if fill_fraction >= policy.thresholds.complete.get() as f32 {
+            theme.danger
+        } else if fill_fraction >= policy.thresholds.hard_push.get() as f32 {
+            theme.warn
+        } else {
+            theme.accent
+        };
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height())),
+            1.0,
+            fill_color,
+        );
+    }
+    let tick_color = Color32::from_rgba_unmultiplied(theme.fg.r(), theme.fg.g(), theme.fg.b(), 90);
+    for ratio in [
+        policy.thresholds.reminder.get(),
+        policy.thresholds.hard_push.get(),
+        policy.thresholds.enforce.get(),
+        policy.thresholds.complete.get(),
+    ] {
+        let x = rect.left() + rect.width() * (ratio as f32).clamp(0.0, 1.0);
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0, tick_color),
+        );
+    }
+    response
+}
+
+fn kv_row(ui: &mut Ui, theme: &HarutalTheme, label: &str, value: &str, val_color: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).small().color(theme.fg_muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(value).monospace().small().color(val_color));
+        });
+    });
+}
+
+fn paint_divider(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), rect.center().y),
+            Pos2::new(rect.right(), rect.center().y),
+        ],
+        Stroke::new(1.0, color),
+    );
+}
+
+fn count_diff_lines(diff: &str) -> (u32, u32) {
+    let mut added = 0_u32;
+    let mut removed = 0_u32;
+    for line in diff.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            added = added.saturating_add(1);
+        } else if line.starts_with('-') {
+            removed = removed.saturating_add(1);
+        }
+    }
+    (added, removed)
+}
+
+fn format_compact_chars(chars: u64) -> String {
+    if chars >= 1_000_000 {
+        format!("{:.1}M", chars as f64 / 1_000_000.0)
+    } else if chars >= 1_000 {
+        format!("{:.1}k", chars as f64 / 1_000.0)
+    } else {
+        chars.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use harutal_core::events::{SessionEvent, ToolCallPayload};
+    use harutal_core::ids::{CallId, Seq, SessionId, Sha256Digest, StepId, TurnId};
+    use harutal_core::tools::{FsEditArgs, FsEditOutput};
+
+    use super::*;
+
+    #[test]
+    fn collects_and_aggregates_session_file_changes() {
+        let session_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+        let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 2, 0));
+        let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 3, 0));
+        let ts = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+        let parent = CallId::try_new("call_prog".to_owned()).unwrap();
+        let call = CallId::try_new("call_edit".to_owned()).unwrap();
+        let events = vec![
+            EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id }),
+            EventEnvelope::new(
+                Seq(1),
+                ts,
+                SessionEvent::ToolCall {
+                    turn_id,
+                    step_id,
+                    call_id: call.clone(),
+                    payload: ToolCallPayload::HostTool {
+                        parent_call_id: parent,
+                        call: HostToolCall::FsEdit(FsEditArgs {
+                            path: "crates/harutal-app/src/app.rs".to_owned(),
+                            old_string: Some("old".to_owned()),
+                            new_string: Some("new1\nnew2".to_owned()),
+                            replace_all: Some(false),
+                            edits: None,
+                            expected_sha256: None,
+                        }),
+                    },
+                },
+            ),
+            EventEnvelope::new(
+                Seq(2),
+                ts,
+                SessionEvent::ToolResult {
+                    call_id: call,
+                    duration: Duration::from_millis(5),
+                    outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(
+                        FsEditOutput {
+                            replacements: 1,
+                            diff: "@@ -1,1 +1,2 @@\n-old\n+new1\n+new2\n".to_owned(),
+                            first_changed_line: Some(1),
+                            sha256: Sha256Digest::from_bytes(b"new1\nnew2"),
+                        },
+                    ))),
+                },
+            ),
+        ];
+        let view = SessionViewModel::from_events(session_id, PathBuf::from("/work"), &events);
+        let changes = collect_session_file_changes(&view);
+        assert_eq!(changes.len(), 1, "should aggregate one edited file");
+        assert_eq!(changes[0].basename, "app.rs", "basename matches file");
+        assert_eq!(changes[0].added, 2, "two added lines counted");
+        assert_eq!(changes[0].removed, 1, "one removed line counted");
+    }
+}

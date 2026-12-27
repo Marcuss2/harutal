@@ -5,11 +5,17 @@
 //! Model or tool text can never construct or alter the controls, and every argument is shown
 //! verbatim without truncation.
 
-use egui::{EventFilter, FocusDirection, Id, Key, Modifiers, RichText, Ui};
+use egui::{
+    CornerRadius, EventFilter, FocusDirection, Id, Key, Margin, Modifiers, RichText, ScrollArea,
+    Stroke, Ui,
+};
 use harutal_core::ids::ApprovalId;
 use harutal_core::policy::{ApprovalDecision, ApprovalPrompt, SessionGrantKey};
 use harutal_core::tools::{HostToolCall, ShellExecArgs};
 use harutal_store::projection::UiApprovalCard;
+
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme};
+use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 
 /// Host-owned data for one pending approval card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +292,17 @@ pub fn show_approval_card(
     state: &mut ApprovalCardState,
     data: &ApprovalCardData,
 ) -> Option<ApprovalCardAction> {
+    show_approval_card_with_tooltips(ui, state, data, None)
+}
+
+/// Renders the host-rendered approval card into `ui`, optionally wiring Paradox tooltips.
+pub fn show_approval_card_with_tooltips(
+    ui: &mut Ui,
+    state: &mut ApprovalCardState,
+    data: &ApprovalCardData,
+    tooltips: Option<&mut ParadoxTooltipState>,
+) -> Option<ApprovalCardAction> {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
     let is_new = state.active_approval != Some(data.approval_id);
     if is_new {
         let focused = ui.memory(|memory| memory.focused());
@@ -350,41 +367,116 @@ pub fn show_approval_card(
     let explanation = session_grant_explanation(data);
     let mut clicked: Option<ApprovalDecision> = None;
     let mut button_ids: [Option<Id>; 3] = [None; 3];
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.heading("Approval required");
-        ui.label(tool_line);
-        ui.label(reason);
-        ui.separator();
-        ui.label(RichText::new("Exact arguments (untruncated)").strong());
-        for field in &fields {
-            ui.label(RichText::new(format!("{}:", field.label)).strong());
-            ui.add(egui::Label::new(RichText::new(&field.value).monospace()).wrap());
-        }
-        ui.separator();
-        ui.colored_label(ui.visuals().warn_fg_color, caveat);
-        ui.add(egui::Label::new(RichText::new(explanation).italics()).wrap());
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            let allow_once = ui.button(ApprovalButton::AllowOnce.label());
-            if allow_once.clicked() {
-                clicked = Some(ApprovalButton::AllowOnce.decision());
-            }
-            let allow_session = ui.button(ApprovalButton::AllowForSession.label());
-            if allow_session.clicked() {
-                clicked = Some(ApprovalButton::AllowForSession.decision());
-            }
-            let deny = ui.button(ApprovalButton::Deny.label());
-            if deny.clicked() {
-                clicked = Some(ApprovalButton::Deny.decision());
-            }
-            button_ids = [Some(allow_once.id), Some(allow_session.id), Some(deny.id)];
+
+    // Blueprint approval gate: crisp 2 px warning perimeter on `view_bg` (zero colored left bar, zero offset shadow).
+    egui::Frame::new()
+        .fill(theme.view_bg)
+        .stroke(Stroke::new(2.0, theme.warn))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // Header row: amber pill + mono tool name + right-aligned redaction indicator.
+            ui.horizontal_wrapped(|ui| {
+                egui::Frame::new()
+                    .fill(theme.warn_soft)
+                    .stroke(Stroke::new(1.0, theme.warn_border))
+                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Approval required")
+                                .small()
+                                .strong()
+                                .color(theme.warn),
+                        );
+                    });
+                ui.label(
+                    RichText::new(&tool_line)
+                        .monospace()
+                        .strong()
+                        .color(theme.fg),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Secrets redacted")
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                });
+            });
+
+            ui.label(RichText::new(&reason).color(theme.fg_sec));
+
+            // Recessed code well with horizontal scrolling for exact, untruncated arguments.
+            egui::Frame::new()
+                .fill(theme.code_bg)
+                .stroke(Stroke::new(1.0, theme.hairline))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ScrollArea::both()
+                        .id_salt(("harutal_approval_args", data.approval_id))
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for field in &fields {
+                                ui.label(
+                                    RichText::new(format!("{}:", field.label))
+                                        .small()
+                                        .color(theme.fg_muted),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&field.value).monospace().color(theme.fg),
+                                    )
+                                    .selectable(true)
+                                    .extend(),
+                                );
+                            }
+                        });
+                });
+
+            ui.add(egui::Label::new(RichText::new(&caveat).small().color(theme.warn)).wrap());
+            ui.add(
+                egui::Label::new(RichText::new(&explanation).small().color(theme.fg_muted)).wrap(),
+            );
+
+            // Action row: ONE filled primary button (`Allow once`), neutral `Allow for session`,
+            // subtle danger-outline `Deny` (distinct from solid red `Stop`).
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let allow_once = ui.add(theme.primary_button(ApprovalButton::AllowOnce.label()));
+                if allow_once.clicked() {
+                    clicked = Some(ApprovalButton::AllowOnce.decision());
+                }
+                let allow_session = ui.add(
+                    egui::Button::new(ApprovalButton::AllowForSession.label())
+                        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX)),
+                );
+                if let Some(tips) = tooltips {
+                    tips.register_trigger(&allow_session, TipId::ExactGrant);
+                }
+                if allow_session.clicked() {
+                    clicked = Some(ApprovalButton::AllowForSession.decision());
+                }
+                let deny = ui.add(theme.danger_outline_button(ApprovalButton::Deny.label()));
+                if deny.clicked() {
+                    clicked = Some(ApprovalButton::Deny.decision());
+                }
+                button_ids = [Some(allow_once.id), Some(allow_session.id), Some(deny.id)];
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Enter: Allow once · Esc: Deny · Tab: cycle")
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                });
+            });
         });
-        ui.label(
-            RichText::new("Keyboard: Enter = Allow once, Escape = Deny, Tab moves between buttons")
-                .small()
-                .weak(),
-        );
-    });
     state.button_ids = button_ids;
 
     let outcome = keyboard_decision.or_else(|| clicked.map(|decision| (decision, false, false)));

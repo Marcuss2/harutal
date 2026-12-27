@@ -37,6 +37,10 @@ use harutal_llm::{ModelDiscovery, cached_resolved_response_state};
 use harutal_store::jsonl::JsonlLog;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
+use crate::inspector::paint_threshold_bar;
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, SETTINGS_MAX_WIDTH};
+use crate::paradox_tooltip::TooltipLockMode;
+
 /// Application version shown in the Data & About section.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// License identifier shown in the Data & About section.
@@ -173,6 +177,10 @@ impl MidSessionReason {
 pub enum SettingsAction {
     /// Open the resolved log directory in the system file manager.
     OpenLogs(PathBuf),
+    /// Re-read the OS / Qt color scheme and font configuration.
+    ReloadOsTheme,
+    /// Toggle between dwell-to-lock and manual-only Paradox tooltip locking.
+    ToggleTooltipLockMode,
 }
 
 /// Error returned when starting an explicit model refresh.
@@ -721,6 +729,8 @@ enum UiAction {
     ConfirmPending,
     CancelPending,
     OpenLogs,
+    ReloadOsTheme,
+    ToggleTooltipLockMode,
 }
 
 /// Schema-generated live Settings state.
@@ -2887,74 +2897,105 @@ impl SettingsState {
 
     /// Renders the Settings panel into `ui`.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.ui_with_tooltip_mode(ui, TooltipLockMode::DwellAndMiddleClick);
+    }
+
+    /// Renders the centered, hairline-divided Settings panel with live OS theme & tooltip metadata.
+    pub fn ui_with_tooltip_mode(&mut self, ui: &mut egui::Ui, tooltip_mode: TooltipLockMode) {
+        let theme = HarutalTheme::from_ctx(ui.ctx());
         let mut actions = Vec::new();
         let current_tab = self.tab;
-        ui.horizontal_wrapped(|ui| {
-            for tab in SettingsTab::ALL {
-                if ui
-                    .selectable_label(current_tab == tab, tab.title())
-                    .clicked()
-                {
-                    actions.push(UiAction::SelectTab(tab));
-                }
-            }
-        });
-        ui.separator();
-        if self.read_only {
-            ui.colored_label(
-                Color32::from_rgb(200, 60, 60),
-                "Configuration is read-only (newer schema version); edits are disabled.",
-            );
-        }
-        if let Some(error) = &self.load_error {
-            ui.colored_label(
-                Color32::from_rgb(200, 60, 60),
-                format!("Configuration error: {error}"),
-            );
-        }
-        if !self.diagnostics.is_empty() {
-            egui::CollapsingHeader::new(format!("Diagnostics ({})", self.diagnostics.len())).show(
-                ui,
-                |ui| {
-                    for diagnostic in &self.diagnostics {
-                        ui.label(format!("{}: {}", diagnostic.path, diagnostic.message));
+        let avail = ui.available_width();
+        let pad = if avail > SETTINGS_MAX_WIDTH + 32.0 {
+            ((avail - SETTINGS_MAX_WIDTH) * 0.5).floor()
+        } else {
+            12.0
+        };
+
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(pad as i8, 8))
+            .show(ui, |ui| {
+                ui.set_max_width(SETTINGS_MAX_WIDTH);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for tab in SettingsTab::ALL {
+                        if theme
+                            .tab_button(ui, tab.title(), current_tab == tab)
+                            .clicked()
+                        {
+                            actions.push(UiAction::SelectTab(tab));
+                        }
                     }
-                },
-            );
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            self.render_current_tab(ui, &mut actions);
-        });
-        self.render_confirmation(ui.ctx(), &mut actions);
+                });
+                paint_settings_hairline(ui, theme.hairline);
+                if self.read_only {
+                    ui.colored_label(
+                        theme.danger,
+                        "Configuration is read-only (newer schema version); edits are disabled.",
+                    );
+                }
+                if let Some(error) = &self.load_error {
+                    ui.colored_label(theme.danger, format!("Configuration error: {error}"));
+                }
+                if !self.diagnostics.is_empty() {
+                    egui::CollapsingHeader::new(format!(
+                        "Diagnostics ({})",
+                        self.diagnostics.len()
+                    ))
+                    .show(ui, |ui| {
+                        for diagnostic in &self.diagnostics {
+                            ui.label(format!("{}: {}", diagnostic.path, diagnostic.message));
+                        }
+                    });
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        self.render_current_tab(ui, &theme, tooltip_mode, &mut actions);
+                    });
+            });
+        self.render_confirmation(ui.ctx(), &theme, &mut actions);
         for action in actions {
             self.apply_ui_action(action);
         }
     }
 
-    fn render_current_tab(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+    fn render_current_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        tooltip_mode: TooltipLockMode,
+        actions: &mut Vec<UiAction>,
+    ) {
         match self.tab {
-            SettingsTab::ProviderModel => self.render_provider_model(ui, actions),
+            SettingsTab::ProviderModel => self.render_provider_model(ui, theme, actions),
             SettingsTab::Agent
             | SettingsTab::Permissions
             | SettingsTab::Compaction
             | SettingsTab::Limits => {
                 let rows = self.static_rows(self.tab);
                 for row in &rows {
-                    self.render_row(ui, row, actions);
+                    self.render_row(ui, theme, row, actions);
                 }
                 if self.tab == SettingsTab::Compaction {
-                    self.render_compaction_preview(ui);
+                    self.render_compaction_preview(ui, theme);
                 }
             }
-            SettingsTab::DataAbout => self.render_data_about(ui, actions),
+            SettingsTab::DataAbout => self.render_data_about(ui, theme, tooltip_mode, actions),
         }
     }
 
-    fn render_provider_model(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+    fn render_provider_model(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        actions: &mut Vec<UiAction>,
+    ) {
         let providers = self.providers();
         let selected_provider = self.selected_provider.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.label("Provider");
+            ui.label(RichText::new("Provider").strong().color(theme.fg));
             let selected_label = selected_provider
                 .as_ref()
                 .and_then(|id| {
@@ -2981,7 +3022,9 @@ impl SettingsState {
                 actions.push(UiAction::ToggleAddProvider);
             }
             if let Some(provider) = &selected_provider
-                && ui.button("Delete provider").clicked()
+                && ui
+                    .add(theme.danger_outline_button("Delete provider"))
+                    .clicked()
             {
                 actions.push(UiAction::DeleteProvider {
                     provider: provider.to_string(),
@@ -2989,21 +3032,26 @@ impl SettingsState {
             }
         });
         if self.add_provider_open {
-            self.render_add_provider_form(ui, actions);
+            self.render_add_provider_form(ui, theme, actions);
         }
-        let Some(provider) = selected_provider.clone() else {
-            ui.label("No provider configured yet. Add one to select a model.");
+        let Some(provider) = selected_provider else {
+            ui.label(
+                RichText::new("No provider configured yet. Add one to select a model.")
+                    .color(theme.fg_muted),
+            );
             return;
         };
         let rows = self.provider_rows(provider.as_ref());
         for row in &rows {
-            self.render_row(ui, row, actions);
+            self.render_row(ui, theme, row, actions);
         }
         let models = self.models_for_provider(provider.as_ref());
         let selected_model = self.selected_model.clone();
-        ui.separator();
+        ui.add_space(6.0);
+        paint_settings_hairline(ui, theme.border);
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Model");
+            ui.label(RichText::new("Model").strong().color(theme.fg));
             let selected_label = selected_model
                 .as_ref()
                 .map(ToString::to_string)
@@ -3033,13 +3081,20 @@ impl SettingsState {
                     provider: provider.to_string(),
                 });
             }
-            if running && ui.button("Cancel refresh").clicked() {
+            if running && ui.add(theme.danger_button("Cancel refresh")).clicked() {
                 actions.push(UiAction::CancelRefresh);
             }
         });
-        ui.label(RichText::new(self.refresh_status_text()).small().weak());
+        ui.label(
+            RichText::new(self.refresh_status_text())
+                .small()
+                .color(theme.fg_muted),
+        );
         if let Some(model) = selected_model {
-            if ui.button("Remove model override").clicked() {
+            if ui
+                .add(theme.quiet_button("Remove model override", false))
+                .clicked()
+            {
                 actions.push(UiAction::RemoveModel {
                     provider: provider.to_string(),
                     model: model.to_string(),
@@ -3047,83 +3102,93 @@ impl SettingsState {
             }
             let rows = self.model_rows(provider.as_ref(), model.as_ref());
             for row in &rows {
-                self.render_row(ui, row, actions);
+                self.render_row(ui, theme, row, actions);
             }
         }
     }
 
-    fn render_add_provider_form(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
-        ui.group(|ui| {
-            ui.strong("Add provider");
-            ui.horizontal(|ui| {
-                ui.label("Provider id");
-                ui.add(egui::TextEdit::singleline(&mut self.new_provider.id));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Display name");
-                ui.add(egui::TextEdit::singleline(
-                    &mut self.new_provider.display_name,
-                ));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Base URL");
-                ui.add(egui::TextEdit::singleline(&mut self.new_provider.base_url));
-            });
-            ui.horizontal(|ui| {
-                ui.label("API protocol");
-                egui::ComboBox::from_id_salt("settings_new_provider_api")
-                    .selected_text(self.new_provider.api.clone())
-                    .show_ui(ui, |ui| {
-                        for option in ["responses", "chat_completions"] {
-                            if ui
-                                .selectable_label(self.new_provider.api == option, option)
-                                .clicked()
-                            {
-                                self.new_provider.api = option.to_owned();
-                            }
-                        }
-                    });
-            });
-            ui.horizontal(|ui| {
-                ui.label("Response state");
-                let stateful_enabled = self.new_provider.api == "responses";
-                ui.add_enabled_ui(stateful_enabled, |ui| {
-                    egui::ComboBox::from_id_salt("settings_new_provider_state")
-                        .selected_text(self.new_provider.response_state.clone())
+    fn render_add_provider_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        actions: &mut Vec<UiAction>,
+    ) {
+        egui::Frame::new()
+            .fill(theme.view_alt)
+            .stroke(egui::Stroke::new(1.0, theme.border))
+            .corner_radius(egui::CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.strong("Add provider");
+                ui.horizontal(|ui| {
+                    ui.label("Provider id");
+                    ui.add(egui::TextEdit::singleline(&mut self.new_provider.id));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Display name");
+                    ui.add(egui::TextEdit::singleline(
+                        &mut self.new_provider.display_name,
+                    ));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Base URL");
+                    ui.add(egui::TextEdit::singleline(&mut self.new_provider.base_url));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("API protocol");
+                    egui::ComboBox::from_id_salt("settings_new_provider_api")
+                        .selected_text(self.new_provider.api.clone())
                         .show_ui(ui, |ui| {
-                            for option in ["autodetect", "stateless", "stateful"] {
+                            for option in ["responses", "chat_completions"] {
                                 if ui
-                                    .selectable_label(
-                                        self.new_provider.response_state == option,
-                                        option,
-                                    )
+                                    .selectable_label(self.new_provider.api == option, option)
                                     .clicked()
                                 {
-                                    self.new_provider.response_state = option.to_owned();
+                                    self.new_provider.api = option.to_owned();
                                 }
                             }
                         });
                 });
-                if !stateful_enabled {
-                    self.new_provider.response_state = "stateless".to_owned();
-                }
+                ui.horizontal(|ui| {
+                    ui.label("Response state");
+                    let stateful_enabled = self.new_provider.api == "responses";
+                    ui.add_enabled_ui(stateful_enabled, |ui| {
+                        egui::ComboBox::from_id_salt("settings_new_provider_state")
+                            .selected_text(self.new_provider.response_state.clone())
+                            .show_ui(ui, |ui| {
+                                for option in ["autodetect", "stateless", "stateful"] {
+                                    if ui
+                                        .selectable_label(
+                                            self.new_provider.response_state == option,
+                                            option,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.new_provider.response_state = option.to_owned();
+                                    }
+                                }
+                            });
+                    });
+                    if !stateful_enabled {
+                        self.new_provider.response_state = "stateless".to_owned();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Credential reference");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_provider.credential)
+                            .hint_text("credential:<name> or env:<VAR>"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if ui.add(theme.primary_button("Create provider")).clicked() {
+                        actions.push(UiAction::AddProvider);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(UiAction::ToggleAddProvider);
+                    }
+                });
             });
-            ui.horizontal(|ui| {
-                ui.label("Credential reference");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_provider.credential)
-                        .hint_text("credential:<name> or env:<VAR>"),
-                );
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Create provider").clicked() {
-                    actions.push(UiAction::AddProvider);
-                }
-                if ui.button("Cancel").clicked() {
-                    actions.push(UiAction::ToggleAddProvider);
-                }
-            });
-        });
     }
 
     fn refresh_status_text(&self) -> String {
@@ -3146,217 +3211,426 @@ impl SettingsState {
         }
     }
 
-    fn render_compaction_preview(&self, ui: &mut egui::Ui) {
+    fn render_compaction_preview(&self, ui: &mut egui::Ui, theme: &HarutalTheme) {
         let preview = self.compaction_preview();
-        ui.separator();
-        ui.strong("Recomputed thresholds");
-        ui.label(format!(
-            "W = {} · O = {} · B = {} · E = {}",
-            preview.context_window,
-            preview.output_limit,
-            preview.safety_margin_tokens,
-            preview.effective_input_budget
-        ));
-        ui.label(format!(
-            "Reminder {} · Hard push {} · Enforce {} · Complete {} · Retain {:.2}",
-            preview.reminder_threshold,
-            preview.hard_push_threshold,
-            preview.enforce_threshold,
-            preview.complete_threshold,
-            preview.retain_ratio
-        ));
-        for warning in &preview.warnings {
-            ui.colored_label(
-                Color32::from_rgb(180, 120, 20),
-                compaction_warning_text(warning),
-            );
-        }
+        let policy = self.config().compaction_policy().unwrap_or_default();
+        ui.add_space(8.0);
+        egui::Frame::new()
+            .fill(theme.view_alt)
+            .stroke(egui::Stroke::new(1.0, theme.border))
+            .corner_radius(egui::CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    RichText::new("Recomputed thresholds")
+                        .strong()
+                        .color(theme.fg),
+                );
+                paint_threshold_bar(
+                    ui,
+                    ui.available_width().min(540.0),
+                    7.0,
+                    0.0,
+                    &policy,
+                    theme,
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "W = {} · O = {} · B = {} · E = {}",
+                        preview.context_window,
+                        preview.output_limit,
+                        preview.safety_margin_tokens,
+                        preview.effective_input_budget
+                    ))
+                    .monospace()
+                    .small()
+                    .color(theme.fg_sec),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Reminder {} · Hard push {} · Enforce {} · Complete {} · Retain {:.2}",
+                        preview.reminder_threshold,
+                        preview.hard_push_threshold,
+                        preview.enforce_threshold,
+                        preview.complete_threshold,
+                        preview.retain_ratio
+                    ))
+                    .monospace()
+                    .small()
+                    .color(theme.fg_muted),
+                );
+                for warning in &preview.warnings {
+                    ui.colored_label(theme.warn, compaction_warning_text(warning));
+                }
+            });
     }
 
-    fn render_data_about(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+    fn render_data_about(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        tooltip_mode: TooltipLockMode,
+        actions: &mut Vec<UiAction>,
+    ) {
         let rows = self.static_rows(SettingsTab::DataAbout);
         for row in &rows {
-            self.render_row(ui, row, actions);
+            self.render_row(ui, theme, row, actions);
         }
+
+        // Desktop appearance (native Qt / KDE OS palette & font inheritance).
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Desktop appearance (OS / Qt)")
+                .strong()
+                .color(theme.fg),
+        );
+        ui.label(
+            RichText::new(
+                "Harutal inherits your Linux Qt/KDE color palette and OS font sizes instead of imposing a bundled theme.",
+            )
+            .small()
+            .color(theme.fg_muted),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("Color palette: {}", theme.source_label))
+                .monospace()
+                .small()
+                .color(theme.fg_sec),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Fonts: UI {} · Mono {}",
+                theme.ui_font_label, theme.mono_font_label
+            ))
+            .monospace()
+            .small()
+            .color(theme.fg_sec),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reload OS theme").clicked() {
+                actions.push(UiAction::ReloadOsTheme);
+            }
+            let mode_label = match tooltip_mode {
+                TooltipLockMode::DwellAndMiddleClick => {
+                    "Tooltip lock: Dwell (450 ms) + middle-click"
+                }
+                TooltipLockMode::ManualOnly => "Tooltip lock: Manual only (middle/right-click)",
+            };
+            if ui.button(mode_label).clicked() {
+                actions.push(UiAction::ToggleTooltipLockMode);
+            }
+        });
+
+        paint_settings_hairline(ui, theme.hairline);
         let about = self.about.clone();
-        ui.separator();
-        ui.strong("Data & About");
-        ui.label(format!("Config directory: {}", about.config_dir.display()));
-        ui.label(format!("Config file: {}", about.config_file.display()));
-        ui.label(format!("Data directory: {}", about.data_dir.display()));
-        ui.label(format!(
-            "Fallback credentials file: {}",
-            about.credentials_file.display()
-        ));
-        ui.label(format!("State directory: {}", about.state_dir.display()));
-        ui.label(format!("Cache directory: {}", about.cache_dir.display()));
-        ui.label(format!(
-            "Model discovery cache: {}",
-            about.models_cache_file.display()
-        ));
-        ui.label(format!(
-            "Sessions directory: {}",
-            about.sessions_dir.display()
-        ));
+        ui.add_space(6.0);
+        ui.label(RichText::new("Data & About").strong().color(theme.fg));
+        ui.label(
+            RichText::new(format!("Config directory: {}", about.config_dir.display()))
+                .monospace()
+                .small()
+                .color(theme.fg_sec),
+        );
+        ui.label(
+            RichText::new(format!("Config file: {}", about.config_file.display()))
+                .monospace()
+                .small()
+                .color(theme.fg_sec),
+        );
+        ui.label(
+            RichText::new(format!("Data directory: {}", about.data_dir.display()))
+                .monospace()
+                .small()
+                .color(theme.fg_sec),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Fallback credentials file: {}",
+                about.credentials_file.display()
+            ))
+            .monospace()
+            .small()
+            .color(theme.fg_sec),
+        );
+        ui.label(
+            RichText::new(format!("State directory: {}", about.state_dir.display()))
+                .monospace()
+                .small()
+                .color(theme.fg_sec),
+        );
+        ui.label(
+            RichText::new(format!("Cache directory: {}", about.cache_dir.display()))
+                .monospace()
+                .small()
+                .color(theme.fg_sec),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Model discovery cache: {}",
+                about.models_cache_file.display()
+            ))
+            .monospace()
+            .small()
+            .color(theme.fg_sec),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Sessions directory: {}",
+                about.sessions_dir.display()
+            ))
+            .monospace()
+            .small()
+            .color(theme.fg_sec),
+        );
         ui.label(format!(
             "Workspace session count: {}",
             about.workspace_session_count
         ));
-        ui.label(format!("Log folder: {}", about.logs_dir.display()));
+        ui.label(
+            RichText::new(format!("Log folder: {}", about.logs_dir.display()))
+                .monospace()
+                .small()
+                .color(theme.fg_sec),
+        );
         if ui.button("Open logs").clicked() {
             actions.push(UiAction::OpenLogs);
         }
         ui.label(format!("Version: {}", about.app_version));
         ui.label(format!("License: {}", about.license));
-        ui.label("No telemetry or update checks in v1.");
+        ui.label(
+            RichText::new("No telemetry or update checks in v1.")
+                .small()
+                .color(theme.fg_muted),
+        );
     }
 
-    fn render_row(&mut self, ui: &mut egui::Ui, row: &SettingRow, actions: &mut Vec<UiAction>) {
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.strong(row.label);
-                ui.label(
-                    RichText::new(provenance_label(row.provenance))
-                        .small()
-                        .weak(),
-                );
-                if row.can_reset && ui.button("Reset to default").clicked() {
-                    actions.push(UiAction::ResetField {
-                        segments: row.segments.clone(),
-                    });
-                }
-            });
-            ui.label(RichText::new(row.help).small().weak());
-            match &row.control {
-                RowControl::Group | RowControl::ReadOnly => {
-                    ui.label(format!("Effective: {}", row.effective));
-                }
-                RowControl::Bool { value } => {
-                    let mut current = *value;
-                    if ui
-                        .add_enabled(row.editable, egui::Checkbox::new(&mut current, ""))
-                        .changed()
+    fn render_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        row: &SettingRow,
+        actions: &mut Vec<UiAction>,
+    ) {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(0, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(row.label).strong().color(theme.fg));
+                    render_provenance_pill(ui, theme, row.provenance);
+                    if row.can_reset
+                        && ui
+                            .add(theme.quiet_button("Reset to default", false))
+                            .clicked()
                     {
-                        actions.push(UiAction::SetFieldBool {
+                        actions.push(UiAction::ResetField {
                             segments: row.segments.clone(),
-                            value: current,
                         });
                     }
-                    ui.label(format!("Effective: {}", row.effective));
-                }
-                RowControl::Integer { value, .. } => {
-                    self.render_text_control(ui, row, &value.to_string(), false, actions);
-                    ui.label(format!("Effective: {}", row.effective));
-                }
-                RowControl::Float { value } => {
-                    self.render_text_control(ui, row, &format!("{value:.2}"), false, actions);
-                    ui.label(format!("Effective: {}", row.effective));
-                }
-                RowControl::Text { value, multiline } => {
-                    self.render_text_control(ui, row, value, *multiline, actions);
-                    ui.label(format!("Effective: {}", row.effective));
-                }
-                RowControl::Url { value } => {
-                    self.render_text_control(ui, row, value, false, actions);
-                    ui.label(format!("Effective: {}", row.effective));
-                }
-                RowControl::StringList { values } => {
-                    let initial = values.join(", ");
-                    self.render_text_control(ui, row, &initial, false, actions);
-                    ui.label(format!("Effective: {}", row.effective));
-                }
-                RowControl::Enum { options, selected } => {
-                    let mut current = selected.clone();
-                    ui.add_enabled_ui(row.editable, |ui| {
-                        egui::ComboBox::from_id_salt(row.path.as_str())
-                            .selected_text(current.clone())
-                            .show_ui(ui, |ui| {
-                                for option in options {
-                                    if ui.selectable_label(&current == option, option).clicked() {
-                                        current = option.clone();
-                                    }
-                                }
+                });
+                ui.add(
+                    egui::Label::new(RichText::new(row.help).small().color(theme.fg_muted)).wrap(),
+                );
+                match &row.control {
+                    RowControl::Group | RowControl::ReadOnly => {
+                        ui.label(
+                            RichText::new(format!("Effective: {}", row.effective))
+                                .monospace()
+                                .small()
+                                .color(theme.fg_sec),
+                        );
+                    }
+                    RowControl::Bool { value } => {
+                        let mut current = *value;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(row.editable, egui::Checkbox::new(&mut current, ""))
+                                .changed()
+                            {
+                                actions.push(UiAction::SetFieldBool {
+                                    segments: row.segments.clone(),
+                                    value: current,
+                                });
+                            }
+                            ui.label(
+                                RichText::new(format!("Effective: {}", row.effective))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_sec),
+                            );
+                        });
+                    }
+                    RowControl::Integer { value, .. } => {
+                        self.render_text_control(ui, row, &value.to_string(), false, actions);
+                        ui.label(
+                            RichText::new(format!("Effective: {}", row.effective))
+                                .monospace()
+                                .small()
+                                .color(theme.fg_sec),
+                        );
+                    }
+                    RowControl::Float { value } => {
+                        self.render_text_control(ui, row, &format!("{value:.2}"), false, actions);
+                        ui.label(
+                            RichText::new(format!("Effective: {}", row.effective))
+                                .monospace()
+                                .small()
+                                .color(theme.fg_sec),
+                        );
+                    }
+                    RowControl::Text { value, multiline } => {
+                        self.render_text_control(ui, row, value, *multiline, actions);
+                        ui.label(
+                            RichText::new(format!("Effective: {}", row.effective))
+                                .monospace()
+                                .small()
+                                .color(theme.fg_sec),
+                        );
+                    }
+                    RowControl::Url { value } => {
+                        self.render_text_control(ui, row, value, false, actions);
+                        ui.label(
+                            RichText::new(format!("Effective: {}", row.effective))
+                                .monospace()
+                                .small()
+                                .color(theme.fg_sec),
+                        );
+                    }
+                    RowControl::StringList { values } => {
+                        let initial = values.join(", ");
+                        self.render_text_control(ui, row, &initial, false, actions);
+                        ui.label(
+                            RichText::new(format!("Effective: {}", row.effective))
+                                .monospace()
+                                .small()
+                                .color(theme.fg_sec),
+                        );
+                    }
+                    RowControl::Enum { options, selected } => {
+                        let mut current = selected.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(row.editable, |ui| {
+                                egui::ComboBox::from_id_salt(row.path.as_str())
+                                    .selected_text(current.clone())
+                                    .show_ui(ui, |ui| {
+                                        for option in options {
+                                            if ui
+                                                .selectable_label(&current == option, option)
+                                                .clicked()
+                                            {
+                                                current = option.clone();
+                                            }
+                                        }
+                                    });
                             });
-                    });
-                    if current != *selected {
-                        actions.push(UiAction::SetFieldEnum {
-                            segments: row.segments.clone(),
-                            value: current,
+                            ui.label(
+                                RichText::new(format!("Effective: {}", row.effective))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_sec),
+                            );
                         });
-                    }
-                    ui.label(format!("Effective: {}", row.effective));
-                }
-                RowControl::ReasoningLevel { options, selected } => {
-                    let mut current = selected.clone();
-                    ui.add_enabled_ui(row.editable, |ui| {
-                        egui::ComboBox::from_id_salt(row.path.as_str())
-                            .selected_text(if current.is_empty() {
-                                "(model default)".to_owned()
-                            } else {
-                                current.clone()
-                            })
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(current.is_empty(), "(model default)")
-                                    .clicked()
-                                {
-                                    current.clear();
-                                }
-                                for option in options {
-                                    if ui.selectable_label(&current == option, option).clicked() {
-                                        current = option.clone();
-                                    }
-                                }
+                        if current != *selected {
+                            actions.push(UiAction::SetFieldEnum {
+                                segments: row.segments.clone(),
+                                value: current,
                             });
-                    });
-                    if current != *selected {
-                        actions.push(UiAction::SetFieldText {
-                            segments: row.segments.clone(),
-                            raw: current,
-                        });
+                        }
                     }
-                    ui.label(format!("Effective: {}", row.effective));
-                }
-                RowControl::Choice { options, selected } => {
-                    let mut current = selected.clone();
-                    ui.add_enabled_ui(row.editable, |ui| {
-                        egui::ComboBox::from_id_salt(row.path.as_str())
-                            .selected_text(current.clone())
-                            .show_ui(ui, |ui| {
-                                for option in options {
-                                    if ui.selectable_label(&current == option, option).clicked() {
-                                        current = option.clone();
-                                    }
-                                }
+                    RowControl::ReasoningLevel { options, selected } => {
+                        let mut current = selected.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(row.editable, |ui| {
+                                egui::ComboBox::from_id_salt(row.path.as_str())
+                                    .selected_text(if current.is_empty() {
+                                        "(model default)".to_owned()
+                                    } else {
+                                        current.clone()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(current.is_empty(), "(model default)")
+                                            .clicked()
+                                        {
+                                            current.clear();
+                                        }
+                                        for option in options {
+                                            if ui
+                                                .selectable_label(&current == option, option)
+                                                .clicked()
+                                            {
+                                                current = option.clone();
+                                            }
+                                        }
+                                    });
                             });
-                    });
-                    if current != *selected {
-                        actions.push(UiAction::SetFieldText {
-                            segments: row.segments.clone(),
-                            raw: current,
+                            ui.label(
+                                RichText::new(format!("Effective: {}", row.effective))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_sec),
+                            );
                         });
+                        if current != *selected {
+                            actions.push(UiAction::SetFieldText {
+                                segments: row.segments.clone(),
+                                raw: current,
+                            });
+                        }
                     }
-                    ui.label(format!("Effective: {}", row.effective));
+                    RowControl::Choice { options, selected } => {
+                        let mut current = selected.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(row.editable, |ui| {
+                                egui::ComboBox::from_id_salt(row.path.as_str())
+                                    .selected_text(current.clone())
+                                    .show_ui(ui, |ui| {
+                                        for option in options {
+                                            if ui
+                                                .selectable_label(&current == option, option)
+                                                .clicked()
+                                            {
+                                                current = option.clone();
+                                            }
+                                        }
+                                    });
+                            });
+                            ui.label(
+                                RichText::new(format!("Effective: {}", row.effective))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_sec),
+                            );
+                        });
+                        if current != *selected {
+                            actions.push(UiAction::SetFieldText {
+                                segments: row.segments.clone(),
+                                raw: current,
+                            });
+                        }
+                    }
+                    RowControl::CredentialReference { display } => {
+                        self.render_credential_control(ui, theme, row, display, actions);
+                    }
                 }
-                RowControl::CredentialReference { display } => {
-                    self.render_credential_control(ui, row, display, actions);
+                if let Some(reason) = &row.disabled_reason {
+                    ui.label(RichText::new(reason).small().color(theme.fg_muted));
                 }
-            }
-            if let Some(reason) = &row.disabled_reason {
-                ui.label(RichText::new(reason).small().weak());
-            }
-            if let Some(error) = &row.validation_error {
-                ui.colored_label(Color32::from_rgb(200, 60, 60), error);
-            }
-            if let Some(warning) = &row.warning {
-                ui.colored_label(Color32::from_rgb(180, 120, 20), warning);
-            }
-            ui.label(
-                RichText::new(format!("Default: {}", row.default_text))
-                    .small()
-                    .weak(),
-            );
-        });
+                if let Some(error) = &row.validation_error {
+                    ui.colored_label(theme.danger, error);
+                }
+                if let Some(warning) = &row.warning {
+                    ui.colored_label(theme.warn, warning);
+                }
+                ui.label(
+                    RichText::new(format!("Default: {}", row.default_text))
+                        .small()
+                        .color(theme.fg_muted),
+                );
+            });
+        paint_settings_hairline(ui, theme.hairline);
     }
 
     fn render_text_control(
@@ -3369,30 +3643,32 @@ impl SettingsState {
     ) {
         let path = row.path.clone();
         let mut commit = false;
-        {
-            let draft = self
-                .drafts
-                .entry(path.clone())
-                .or_insert_with(|| initial.to_owned());
-            let response = if multiline {
-                ui.add_enabled(
-                    row.editable,
-                    egui::TextEdit::multiline(draft).desired_rows(5),
-                )
-            } else {
-                ui.add_enabled(row.editable, egui::TextEdit::singleline(draft))
-            };
-            if response.changed() {
-                self.dirty_drafts.insert(path.clone());
+        ui.horizontal_wrapped(|ui| {
+            {
+                let draft = self
+                    .drafts
+                    .entry(path.clone())
+                    .or_insert_with(|| initial.to_owned());
+                let response = if multiline {
+                    ui.add_enabled(
+                        row.editable,
+                        egui::TextEdit::multiline(draft).desired_rows(5),
+                    )
+                } else {
+                    ui.add_enabled(row.editable, egui::TextEdit::singleline(draft))
+                };
+                if response.changed() {
+                    self.dirty_drafts.insert(path.clone());
+                }
+                if response.lost_focus() && self.dirty_drafts.contains(&path) {
+                    self.dirty_drafts.remove(&path);
+                    commit = true;
+                }
             }
-            if response.lost_focus() && self.dirty_drafts.contains(&path) {
-                self.dirty_drafts.remove(&path);
+            if row.editable && ui.button("Apply").clicked() {
                 commit = true;
             }
-        }
-        if row.editable && ui.button("Apply").clicked() {
-            commit = true;
-        }
+        });
         if commit {
             let raw = self.drafts.get(&path).cloned().unwrap_or_default();
             actions.push(UiAction::SetFieldText {
@@ -3405,23 +3681,23 @@ impl SettingsState {
     fn render_credential_control(
         &mut self,
         ui: &mut egui::Ui,
+        theme: &HarutalTheme,
         row: &SettingRow,
         display: &CredentialDisplay,
         actions: &mut Vec<UiAction>,
     ) {
         self.render_text_control(ui, row, &display.reference, false, actions);
-        ui.label(format!("Effective: {}", credential_effective(display)));
+        ui.label(
+            RichText::new(format!("Effective: {}", credential_effective(display)))
+                .monospace()
+                .small()
+                .color(theme.fg_sec),
+        );
         if let Some(error) = &display.preview_error {
-            ui.colored_label(
-                Color32::from_rgb(200, 60, 60),
-                format!("Credential preview error: {error}"),
-            );
+            ui.colored_label(theme.danger, format!("Credential preview error: {error}"));
         }
         for warning in &display.warnings {
-            ui.colored_label(
-                Color32::from_rgb(180, 120, 20),
-                credential_warning_text(warning),
-            );
+            ui.colored_label(theme.warn, credential_warning_text(warning));
         }
         if let Some(cleanup) = &display.stale_cleanup {
             match cleanup {
@@ -3433,7 +3709,7 @@ impl SettingsState {
                 }
                 FallbackCleanup::Failed { path, error } => {
                     ui.colored_label(
-                        Color32::from_rgb(180, 120, 20),
+                        theme.warn,
                         format!(
                             "Stale fallback cleanup failed for {}: {error}",
                             path.display()
@@ -3449,7 +3725,7 @@ impl SettingsState {
             && let Some(path) = &display.fallback_path
         {
             ui.colored_label(
-                Color32::from_rgb(180, 120, 20),
+                theme.warn,
                 format!(
                     "Saved to the unencrypted fallback credentials file {}.",
                     path.display()
@@ -3458,15 +3734,18 @@ impl SettingsState {
         }
         let provider = row.segments.get(1).cloned().unwrap_or_default();
         if let Some(name) = credential_reference_name(&display.reference) {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("New API key (write-only)");
                 ui.add(egui::TextEdit::singleline(&mut self.credential_input).password(true));
-                if ui.button("Save key").clicked() {
+                if ui.add(theme.primary_button("Save key")).clicked() {
                     actions.push(UiAction::SaveCredential {
                         provider: provider.clone(),
                     });
                 }
-                if ui.button("Clear stored key").clicked() {
+                if ui
+                    .add(theme.danger_outline_button("Clear stored key"))
+                    .clicked()
+                {
                     actions.push(UiAction::ClearCredential { provider });
                 }
             });
@@ -3475,7 +3754,7 @@ impl SettingsState {
                     "Stored key for credential:{name}; the value is never read back into the UI."
                 ))
                 .small()
-                .weak(),
+                .color(theme.fg_muted),
             );
         } else if display.reference.starts_with("env:") {
             ui.label(
@@ -3483,12 +3762,17 @@ impl SettingsState {
                     "Explicit env:<VAR> reference resolved only at use time; change the reference to credential:<name> to store a key.",
                 )
                 .small()
-                .weak(),
+                .color(theme.fg_muted),
             );
         }
     }
 
-    fn render_confirmation(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+    fn render_confirmation(
+        &self,
+        ctx: &egui::Context,
+        theme: &HarutalTheme,
+        actions: &mut Vec<UiAction>,
+    ) {
         let Some(pending) = &self.pending else {
             return;
         };
@@ -3501,10 +3785,16 @@ impl SettingsState {
             ConfirmationKind::DangerFullAccess => "Enable danger-full-access",
         };
         egui::Modal::new(egui::Id::unique("settings-confirmation")).show(ctx, |ui| {
-            ui.heading(title);
-            ui.label(&pending.message);
+            ui.set_max_width(480.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+            ui.label(RichText::new(title).strong().size(15.0).color(theme.fg));
+            ui.add(egui::Label::new(RichText::new(&pending.message).color(theme.fg_sec)).wrap());
             ui.horizontal(|ui| {
-                if ui.button(confirm_label).clicked() {
+                let confirm_btn = match pending.kind {
+                    ConfirmationKind::DangerFullAccess => theme.danger_button(confirm_label),
+                    ConfirmationKind::MidSessionSwitch => theme.primary_button(confirm_label),
+                };
+                if ui.add(confirm_btn).clicked() {
                     actions.push(UiAction::ConfirmPending);
                 }
                 if ui.button("Cancel").clicked() {
@@ -3576,8 +3866,44 @@ impl SettingsState {
             }
             UiAction::CancelPending => self.cancel_pending(),
             UiAction::OpenLogs => self.request_open_logs(),
+            UiAction::ReloadOsTheme => self.actions.push(SettingsAction::ReloadOsTheme),
+            UiAction::ToggleTooltipLockMode => {
+                self.actions.push(SettingsAction::ToggleTooltipLockMode);
+            }
         }
     }
+}
+
+fn render_provenance_pill(ui: &mut egui::Ui, theme: &HarutalTheme, provenance: Provenance) {
+    let label = provenance_label(provenance);
+    let (fg, bg, border) = match provenance {
+        Provenance::User => (theme.accent, theme.accent_soft, theme.border),
+        Provenance::Discovered => (theme.pos, theme.pos_soft, theme.border),
+        Provenance::Default => {
+            ui.label(RichText::new(label).small().color(theme.fg_muted));
+            return;
+        }
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).small().color(fg));
+        });
+}
+
+fn paint_settings_hairline(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left(), rect.center().y),
+            egui::pos2(rect.right(), rect.center().y),
+        ],
+        egui::Stroke::new(1.0, color),
+    );
 }
 
 fn segment_refs(segments: &[String]) -> Vec<&str> {

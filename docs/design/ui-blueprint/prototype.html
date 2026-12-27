@@ -1,0 +1,2245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Harutal — UI Blueprint Prototype</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    height: 100%; width: 100%;
+    font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif;
+    font-size: 13.5px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  code, pre, .mono {
+    font-family: ui-monospace, "JetBrains Mono", "IBM Plex Mono", "DejaVu Sans Mono", monospace;
+  }
+  .num { font-variant-numeric: tabular-nums; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--qt-accent, #3daee9); outline-offset: -1px; }
+
+  /* ── External Prototype Harness Bar (outside Harutal window chrome) ──── */
+  .proto-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh; width: 100vw;
+    background: #0c0d0f; color: #cfd5dd;
+  }
+  .proto-bar {
+    flex: 0 0 36px;
+    display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 0 12px;
+    background: #08090b; border-bottom: 1px solid #1e2228;
+    font-size: 11.5px; z-index: 50;
+    overflow-x: auto; scrollbar-width: none;
+  }
+  .proto-bar::-webkit-scrollbar { display: none; }
+  .proto-group { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .proto-label { font-size: 11px; color: #7a8391; margin: 0 4px 0 6px; font-weight: 500; white-space: nowrap; }
+  .proto-label:first-child { margin-left: 0; }
+  .proto-btn, .proto-select {
+    background: #14171b; border: 1px solid #262b33; color: #c7cdd6;
+    height: 24px; padding: 0 8px; border-radius: 2px; font-size: 11.5px; font-weight: 500;
+    white-space: nowrap; display: inline-flex; align-items: center;
+  }
+  .proto-btn:hover, .proto-select:hover { border-color: #464f5e; color: #fff; }
+  .proto-btn.active { background: #254edb; border-color: #3b66ff; color: #fff; }
+  .proto-compact { display: none; width: 100%; align-items: center; gap: 6px; }
+  @media (max-width: 1180px) {
+    .proto-label { display: none; }
+    .proto-bar { gap: 6px; padding: 0 8px; }
+    .proto-btn, .proto-select { padding: 0 6px; }
+  }
+  @media (max-width: 768px) {
+    .proto-bar { padding: 0 8px; gap: 6px; overflow: hidden; }
+    .proto-desktop { display: none; }
+    .proto-compact { display: flex; }
+  }
+  .proto-stage {
+    flex: 1 1 auto; min-height: 0;
+    display: flex; justify-content: center; align-items: stretch;
+    background: #08090b; overflow: hidden;
+  }
+  .proto-stage.framed { padding: 12px; }
+
+  /* ── Harutal Native Window & Qt / KDE Color Roles ────────────────────── */
+  #harutal-window {
+    --r: 2px;
+    --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 20px; --sp-6: 24px;
+    --fs-title: 16px;
+    --fs-body: 13.5px;
+    --fs-ui: 12.5px;
+    --fs-meta: 11.5px;
+    --fs-micro: 11px;
+
+    display: flex;
+    width: 100%; height: 100%; min-width: 0; min-height: 0; max-width: 100%;
+    background: var(--qt-win-bg);
+    color: var(--qt-fg);
+    position: relative;
+    overflow: hidden;
+  }
+  #harutal-window[data-qt-theme="breeze-dark"] {
+    --qt-win-bg: #1b1e20;
+    --qt-win-alt: #16191b;
+    --qt-view-bg: #202427;
+    --qt-view-alt: #25292d;
+    --qt-code-bg: #131618;
+    --qt-btn-bg: #262a2e;
+    --qt-btn-hover: #30353a;
+    --qt-fg: #eff0f1;
+    --qt-fg-sec: #c2c9d0;
+    --qt-fg-muted: #8a949e;
+    --qt-accent: #3daee9;
+    --qt-accent-fg: #091318;
+    --qt-accent-soft: rgba(61, 174, 233, 0.13);
+    --qt-link: #5bc0f3;
+    --qt-pos: #2ecc71;
+    --qt-pos-soft: rgba(46, 204, 113, 0.11);
+    --qt-warn: #f67400;
+    --qt-warn-soft: rgba(246, 116, 0, 0.13);
+    --qt-warn-border: rgba(246, 116, 0, 0.42);
+    --qt-danger: #da4453;
+    --qt-danger-soft: rgba(218, 68, 83, 0.14);
+    --qt-danger-border: rgba(218, 68, 83, 0.55);
+    --qt-tip-bg: #24282c;
+    --qt-tip-fg: #eff0f1;
+    --qt-hairline: rgba(239, 240, 241, 0.08);
+    --qt-border: rgba(239, 240, 241, 0.14);
+    --qt-border-strong: rgba(239, 240, 241, 0.24);
+    --qt-shadow: rgba(0, 0, 0, 0.42);
+  }
+  #harutal-window[data-qt-theme="breeze-light"] {
+    --qt-win-bg: #f6f7f8;
+    --qt-win-alt: #eceef0;
+    --qt-view-bg: #ffffff;
+    --qt-view-alt: #eff1f3;
+    --qt-code-bg: #eef0f2;
+    --qt-btn-bg: #ffffff;
+    --qt-btn-hover: #e8ecf0;
+    --qt-fg: #202326;
+    --qt-fg-sec: #434950;
+    --qt-fg-muted: #5c646d;
+    --qt-accent: #1d99f3;
+    --qt-accent-fg: #ffffff;
+    --qt-accent-soft: rgba(29, 153, 243, 0.10);
+    --qt-link: #1277c4;
+    --qt-pos: #1a7f45;
+    --qt-pos-soft: rgba(26, 127, 69, 0.09);
+    --qt-warn: #b85600;
+    --qt-warn-soft: rgba(184, 86, 0, 0.10);
+    --qt-warn-border: rgba(184, 86, 0, 0.38);
+    --qt-danger: #c62839;
+    --qt-danger-soft: rgba(198, 40, 57, 0.10);
+    --qt-danger-border: rgba(198, 40, 57, 0.50);
+    --qt-tip-bg: #ffffff;
+    --qt-tip-fg: #202326;
+    --qt-hairline: rgba(32, 35, 38, 0.08);
+    --qt-border: rgba(32, 35, 38, 0.15);
+    --qt-border-strong: rgba(32, 35, 38, 0.26);
+    --qt-shadow: rgba(32, 35, 38, 0.16);
+  }
+  #harutal-window[data-qt-theme="catppuccin-mocha"] {
+    --qt-win-bg: #1e1e2e;
+    --qt-win-alt: #181825;
+    --qt-view-bg: #232336;
+    --qt-view-alt: #28283d;
+    --qt-code-bg: #141420;
+    --qt-btn-bg: #2a2b3d;
+    --qt-btn-hover: #34354b;
+    --qt-fg: #cdd6f4;
+    --qt-fg-sec: #bac2de;
+    --qt-fg-muted: #9399b2;
+    --qt-accent: #89b4fa;
+    --qt-accent-fg: #11111b;
+    --qt-accent-soft: rgba(137, 180, 250, 0.13);
+    --qt-link: #89dceb;
+    --qt-pos: #a6e3a1;
+    --qt-pos-soft: rgba(166, 227, 161, 0.11);
+    --qt-warn: #f9e2af;
+    --qt-warn-soft: rgba(249, 226, 175, 0.11);
+    --qt-warn-border: rgba(249, 226, 175, 0.38);
+    --qt-danger: #f38ba8;
+    --qt-danger-soft: rgba(243, 139, 168, 0.13);
+    --qt-danger-border: rgba(243, 139, 168, 0.50);
+    --qt-tip-bg: #26273a;
+    --qt-tip-fg: #cdd6f4;
+    --qt-hairline: rgba(205, 214, 244, 0.08);
+    --qt-border: rgba(205, 214, 244, 0.14);
+    --qt-border-strong: rgba(205, 214, 244, 0.24);
+    --qt-shadow: rgba(8, 8, 14, 0.5);
+  }
+  #harutal-window[data-qt-theme="gruvbox-dark"] {
+    --qt-win-bg: #282828;
+    --qt-win-alt: #1f2020;
+    --qt-view-bg: #2f2d2b;
+    --qt-view-alt: #353230;
+    --qt-code-bg: #1c1d1d;
+    --qt-btn-bg: #3c3836;
+    --qt-btn-hover: #4a4440;
+    --qt-fg: #ebdbb2;
+    --qt-fg-sec: #d5c4a1;
+    --qt-fg-muted: #a89984;
+    --qt-accent: #83a598;
+    --qt-accent-fg: #1d2021;
+    --qt-accent-soft: rgba(131, 165, 152, 0.15);
+    --qt-link: #8ec07c;
+    --qt-pos: #b8bb26;
+    --qt-pos-soft: rgba(184, 187, 38, 0.11);
+    --qt-warn: #fabd2f;
+    --qt-warn-soft: rgba(250, 189, 47, 0.12);
+    --qt-warn-border: rgba(250, 189, 47, 0.42);
+    --qt-danger: #fb4934;
+    --qt-danger-soft: rgba(251, 73, 52, 0.14);
+    --qt-danger-border: rgba(251, 73, 52, 0.55);
+    --qt-tip-bg: #32302f;
+    --qt-tip-fg: #ebdbb2;
+    --qt-hairline: rgba(235, 219, 178, 0.08);
+    --qt-border: rgba(235, 219, 178, 0.14);
+    --qt-border-strong: rgba(235, 219, 178, 0.25);
+    --qt-shadow: rgba(0, 0, 0, 0.45);
+  }
+
+  /* ── Shared Primitives (consistent heights, radii, zero weight shift) ── */
+  .section-label {
+    font-size: var(--fs-meta);
+    font-weight: 500;
+    color: var(--qt-fg-muted);
+  }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 30px; padding: 0 11px;
+    font-size: var(--fs-ui); font-weight: 500;
+    border-radius: var(--r); border: 1px solid var(--qt-border);
+    background: var(--qt-btn-bg); color: var(--qt-fg); white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { background: var(--qt-btn-hover); border-color: var(--qt-border-strong); }
+  .btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn-sm { height: 26px; padding: 0 8px; font-size: var(--fs-meta); }
+
+  .btn-primary {
+    background: var(--qt-accent); border-color: var(--qt-accent);
+    color: var(--qt-accent-fg); font-weight: 600;
+  }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--qt-accent); border-color: var(--qt-accent); }
+
+  .btn-danger {
+    background: var(--qt-danger); border-color: var(--qt-danger);
+    color: #fff; font-weight: 600;
+  }
+  .btn-danger:hover:not(:disabled) { filter: brightness(1.06); background: var(--qt-danger); border-color: var(--qt-danger); }
+
+  .btn-danger-outline {
+    background: transparent; border-color: var(--qt-danger-border);
+    color: var(--qt-danger); font-weight: 500;
+  }
+  .btn-danger-outline:hover:not(:disabled) { background: var(--qt-danger-soft); border-color: var(--qt-danger); }
+
+  .btn-quiet {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 28px; padding: 0 8px;
+    font-size: var(--fs-ui); font-weight: 500;
+    border-radius: var(--r); border: 1px solid transparent;
+    background: transparent; color: var(--qt-fg-sec); white-space: nowrap;
+  }
+  .btn-quiet:hover:not(:disabled) { background: var(--qt-btn-bg); color: var(--qt-fg); }
+  .btn-quiet.active { background: var(--qt-view-bg); border-color: var(--qt-border); color: var(--qt-fg); }
+  .btn-icon { width: 28px; height: 28px; padding: 0; }
+
+  /* Shared tab bar (Settings, Inspector, States) — zero font-weight shift */
+  .tab-bar {
+    flex: 0 0 40px;
+    display: flex; align-items: stretch; gap: 4px;
+    padding: 0 var(--sp-3);
+    border-bottom: 1px solid var(--qt-hairline);
+    overflow-x: auto; scrollbar-width: none;
+  }
+  .tab-bar::-webkit-scrollbar { display: none; }
+  .tab-btn {
+    background: transparent; border: 0; border-bottom: 2px solid transparent;
+    padding: 0 10px; font-size: var(--fs-ui); font-weight: 500;
+    color: var(--qt-fg-muted); white-space: nowrap;
+    display: inline-flex; align-items: center;
+  }
+  .tab-btn:hover { color: var(--qt-fg); }
+  .tab-btn.active { color: var(--qt-fg); border-bottom-color: var(--qt-accent); }
+
+  /* Paradox tooltip triggers: quiet at rest, underlined inside opened tooltips */
+  .ptip { cursor: help; border-radius: var(--r); }
+  .ptip:hover { color: var(--qt-fg); background: var(--qt-accent-soft); }
+  .paradox-layer .ptip {
+    text-decoration: underline dotted var(--qt-accent) 1.5px;
+    text-underline-offset: 2px;
+    color: var(--qt-link);
+  }
+
+  /* Exception-only status badges */
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 7px; font-size: var(--fs-micro); font-weight: 600;
+    border-radius: var(--r); white-space: nowrap;
+  }
+  .badge-danger { background: var(--qt-danger-soft); color: var(--qt-danger); }
+  .badge-warn { background: var(--qt-warn-soft); color: var(--qt-warn); }
+
+  .dot { display: inline-block; width: 6px; height: 6px; border-radius: 1px; flex-shrink: 0; }
+  .dot-active { background: var(--qt-accent); }
+  .dot-warn { background: var(--qt-warn); }
+  .dot-idle { background: var(--qt-fg-muted); opacity: 0.5; }
+
+  .kv-row {
+    display: flex; align-items: baseline; justify-content: space-between;
+    gap: var(--sp-3); font-size: var(--fs-meta);
+  }
+  .kv-label { color: var(--qt-fg-muted); }
+  .kv-val { text-align: right; color: var(--qt-fg); }
+  .inline-feedback { font-size: var(--fs-meta); color: var(--qt-pos); }
+
+  /* Drawer backdrop scrim for narrow overlays */
+  .drawer-scrim {
+    position: absolute; inset: 0; background: rgba(0, 0, 0, 0.45);
+    z-index: 70;
+  }
+
+  /* ── 1. Left Sidebar (recessed plane, zero colored left borders) ─────── */
+  .sidebar {
+    flex: 0 0 236px; width: 236px;
+    display: flex; flex-direction: column;
+    background: var(--qt-win-alt);
+    border-right: 1px solid var(--qt-hairline);
+    min-height: 0;
+  }
+  .sidebar-header {
+    height: 42px; flex: 0 0 42px;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 9px;
+    font-weight: 700; font-size: 12.5px; letter-spacing: 0.16em;
+  }
+  .sidebar-action { padding: var(--sp-1) var(--sp-3) var(--sp-2); }
+  .new-btn {
+    width: 100%; height: 32px; justify-content: flex-start;
+    padding: 0 10px; font-size: var(--fs-ui); font-weight: 500;
+    background: var(--qt-view-bg); border: 1px solid var(--qt-border);
+    color: var(--qt-fg); border-radius: var(--r);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .new-btn:hover { border-color: var(--qt-border-strong); background: var(--qt-btn-hover); }
+
+  .sidebar-sessions { flex: 1 1 auto; overflow-y: auto; padding: 2px var(--sp-2) var(--sp-3); min-height: 0; }
+  .triage-label {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px var(--sp-2) var(--sp-1);
+  }
+  .row-item {
+    width: 100%; text-align: left; display: block;
+    padding: 7px 9px; margin-bottom: 2px;
+    border: 1px solid transparent; border-radius: var(--r);
+    background: transparent; color: var(--qt-fg-sec);
+  }
+  .row-item:hover { background: var(--qt-view-alt); color: var(--qt-fg); }
+  .row-item.selected {
+    background: var(--qt-view-bg);
+    border-color: var(--qt-border);
+    color: var(--qt-fg);
+  }
+  .row-item.attention {
+    background: var(--qt-warn-soft);
+    border-color: var(--qt-warn-border);
+    color: var(--qt-fg);
+  }
+  .session-top {
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    font-size: var(--fs-ui); font-weight: 500;
+  }
+  .session-title { display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .session-meta { font-size: var(--fs-micro); color: var(--qt-fg-muted); flex-shrink: 0; }
+  .session-sub {
+    font-size: var(--fs-meta); color: var(--qt-fg-muted);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px;
+  }
+
+  .sidebar-footer {
+    flex: 0 0 auto;
+    border-top: 1px solid var(--qt-hairline);
+    padding: var(--sp-2) 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .ws-btn {
+    flex: 1 1 auto; min-width: 0; text-align: left;
+    padding: 4px 6px; border: 1px solid transparent; border-radius: var(--r); background: transparent;
+  }
+  .ws-btn:hover { background: var(--qt-view-alt); }
+
+  /* ── 2. Central Canvas & Contextual Top Bar ──────────────────────────── */
+  .central {
+    flex: 1 1 auto; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column;
+    background: var(--qt-win-bg);
+  }
+  .topbar {
+    flex: 0 0 42px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 0 var(--sp-4);
+    border-bottom: 1px solid var(--qt-hairline);
+    min-width: 0;
+  }
+  .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 auto; }
+  .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .topbar-title {
+    font-size: var(--fs-body); font-weight: 600;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  /* Timeline + Borderless Minimap */
+  .timeline-wrap { flex: 1 1 auto; min-height: 0; display: flex; position: relative; overflow: hidden; }
+  .minimap {
+    flex: 0 0 20px;
+    display: flex; flex-direction: column; align-items: center;
+    padding: var(--sp-5) 0 var(--sp-4); position: relative; user-select: none;
+  }
+  .minimap-rail {
+    position: absolute; top: 24px; bottom: 28px; left: 50%;
+    width: 1px; background: var(--qt-hairline); transform: translateX(-50%);
+  }
+  .minimap-markers {
+    position: relative; z-index: 2; flex: 1 1 auto;
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    padding: var(--sp-1) 0 var(--sp-3);
+  }
+  .mm-tick {
+    width: 6px; height: 10px; border: 0; padding: 0; border-radius: 1px;
+    background: var(--qt-border-strong); opacity: 0.7;
+  }
+  .mm-tick:hover { opacity: 1; background: var(--qt-accent); }
+  .mm-tick.active { background: var(--qt-accent); opacity: 1; height: 16px; }
+  .mm-tick.comp { background: var(--qt-pos); opacity: 0.85; height: 4px; width: 8px; }
+  .mm-drop {
+    position: relative; z-index: 2; width: 8px; height: 8px;
+    border-radius: 50% 50% 0 50%; transform: rotate(45deg);
+    background: var(--qt-accent); border: 0; padding: 0; opacity: 0.85;
+  }
+  .mm-drop:hover { opacity: 1; }
+
+  .timeline-scroll { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: var(--sp-4) var(--sp-6) var(--sp-5) var(--sp-3); }
+  .timeline-col { max-width: 800px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+
+  .tl-item { position: relative; }
+  .block-badge {
+    position: absolute; top: 4px; right: 4px;
+    opacity: 0;
+    font-size: var(--fs-micro); padding: 1px 6px; border-radius: var(--r);
+    border: 1px solid var(--qt-border); background: var(--qt-view-bg); color: var(--qt-fg-muted);
+    z-index: 3;
+  }
+  .tl-item:hover .block-badge, .block-badge:focus-visible, .block-badge.copied { opacity: 1; }
+  .block-badge:hover { color: var(--qt-fg); border-color: var(--qt-accent); }
+
+  .load-link {
+    display: inline-flex; align-items: center; gap: 6px; align-self: center;
+    background: transparent; border: 0; color: var(--qt-fg-muted);
+    font-size: var(--fs-meta); padding: var(--sp-1) 10px; border-radius: var(--r);
+  }
+  .load-link:hover { color: var(--qt-fg); background: var(--qt-view-alt); }
+
+  .compaction-rule {
+    display: flex; align-items: center; gap: 10px;
+    color: var(--qt-fg-muted); font-size: var(--fs-meta);
+  }
+  .compaction-rule::before, .compaction-rule::after {
+    content: ""; flex: 1 1 auto; height: 1px; background: var(--qt-hairline);
+  }
+  .compaction-btn {
+    background: transparent; border: 0; padding: 3px 8px; border-radius: var(--r);
+    color: var(--qt-fg-muted); font-size: var(--fs-meta);
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  .compaction-btn:hover { color: var(--qt-fg); background: var(--qt-view-alt); }
+  .compaction-detail {
+    margin-top: var(--sp-2); padding: 9px var(--sp-3);
+    background: var(--qt-view-alt); border-radius: var(--r);
+    color: var(--qt-fg-sec); font-size: var(--fs-ui);
+  }
+
+  /* User prompt: calm tonal surface */
+  .user-msg {
+    padding: var(--sp-3) var(--sp-4);
+    background: var(--qt-view-alt);
+    border-radius: var(--r);
+    color: var(--qt-fg);
+  }
+  .thumb-btn {
+    margin-top: 10px; display: inline-flex; align-items: center; gap: 10px;
+    padding: 5px 10px 5px 6px; border-radius: var(--r);
+    border: 1px solid var(--qt-border); background: var(--qt-view-bg); text-align: left;
+  }
+  .thumb-btn:hover { border-color: var(--qt-accent); }
+
+  /* Quiet Typographic Exploration Fold (full-width clickable trigger) */
+  .explore-trigger {
+    width: 100%; text-align: left;
+    background: transparent; border: 0; padding: 4px 6px; border-radius: var(--r);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: var(--fs-ui); color: var(--qt-fg-muted);
+  }
+  .explore-trigger:hover { color: var(--qt-fg); background: var(--qt-view-alt); }
+  .explore-list {
+    margin-top: var(--sp-1); padding-left: 18px;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .probe-line {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3);
+    font-size: var(--fs-meta); padding: 3px 6px; border-radius: var(--r); color: var(--qt-fg-muted);
+  }
+  .probe-line:hover { color: var(--qt-fg-sec); background: var(--qt-view-alt); }
+  .probe-cmd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+  /* Mutation Card: crisp uniform 1px border, full-row clickable header */
+  .edit-artifact {
+    border: 1px solid var(--qt-border);
+    border-radius: var(--r);
+    background: var(--qt-view-bg);
+    overflow: hidden;
+  }
+  .edit-head {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+    padding: 4px var(--sp-2) 4px 0;
+  }
+  .edit-toggle {
+    flex: 1 1 auto; min-width: 0; text-align: left;
+    background: transparent; border: 0; padding: 6px var(--sp-3);
+    display: flex; align-items: center; gap: 10px;
+    font-size: var(--fs-ui); color: var(--qt-fg);
+  }
+  .edit-toggle:hover { background: var(--qt-view-alt); }
+  .diff-well {
+    background: var(--qt-code-bg);
+    border-top: 1px solid var(--qt-hairline);
+    padding: 9px var(--sp-3);
+    font-size: var(--fs-meta); line-height: 1.5;
+    white-space: pre; overflow-x: auto;
+  }
+  .diff-line { display: block; white-space: pre; min-width: max-content; padding: 0 4px; }
+  .diff-hunk { color: var(--qt-fg-muted); }
+  .diff-add { color: var(--qt-pos); background: var(--qt-pos-soft); }
+  .diff-del { color: var(--qt-danger); background: var(--qt-danger-soft); }
+  .diff-ctx { color: var(--qt-fg-sec); }
+
+  /* Assistant prose */
+  .prose { padding: 2px; color: var(--qt-fg); }
+  .prose p { margin: 0 0 10px; }
+  .prose p:last-child { margin-bottom: 0; }
+  .inline-code {
+    padding: 1px 5px; border-radius: var(--r);
+    background: var(--qt-code-bg); font-size: var(--fs-meta); color: var(--qt-fg-sec);
+  }
+
+  /* Live Step: hairline top rule, zero colored left bar */
+  .live-step {
+    padding-top: var(--sp-3);
+    border-top: 1px solid var(--qt-hairline);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .code-well {
+    background: var(--qt-code-bg);
+    border: 1px solid var(--qt-hairline);
+    border-radius: var(--r);
+    padding: 8px var(--sp-3); font-size: var(--fs-meta); line-height: 1.48; margin: 0;
+    white-space: pre; overflow-x: auto; color: var(--qt-fg-sec);
+  }
+
+  /* ── 3. Unified Single-Row Composer & Host Approval Gate ─────────────── */
+  .dock {
+    flex: 0 0 auto;
+    padding: var(--sp-2) var(--sp-6) var(--sp-3) 32px;
+    background: var(--qt-win-bg);
+  }
+  .dock-col { max-width: 800px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+
+  .approval-gate {
+    border: 2px solid var(--qt-warn);
+    box-shadow: 0 2px 10px var(--qt-shadow);
+    border-radius: var(--r);
+    background: var(--qt-view-bg);
+    padding: var(--sp-3) 14px;
+    display: flex; flex-direction: column; gap: 9px;
+  }
+
+  .composer {
+    border: 1px solid var(--qt-border-strong);
+    border-radius: var(--r);
+    background: var(--qt-view-bg);
+    padding: 10px var(--sp-3) var(--sp-2);
+    display: flex; flex-direction: column; gap: var(--sp-2);
+  }
+  .composer:focus-within { border-color: var(--qt-accent); }
+  .composer-staged {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+    padding: 5px var(--sp-2); border-radius: var(--r);
+    background: var(--qt-warn-soft); font-size: var(--fs-meta);
+  }
+  .composer-input {
+    width: 100%; min-height: 36px; max-height: 140px;
+    resize: none; border: 0; outline: none; background: transparent;
+    color: var(--qt-fg); font-size: var(--fs-body); line-height: 1.45;
+  }
+  .composer-input::placeholder { color: var(--qt-fg-muted); }
+
+  .composer-footer {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: var(--sp-2); padding-top: 6px;
+    border-top: 1px solid var(--qt-hairline);
+    font-size: var(--fs-meta);
+  }
+  .footer-left, .footer-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .quiet-select {
+    background: transparent; border: 1px solid transparent; border-radius: var(--r);
+    height: 26px; padding: 0 4px; color: var(--qt-fg-sec); font-size: var(--fs-meta); cursor: pointer;
+  }
+  .quiet-select:hover { background: var(--qt-btn-bg); color: var(--qt-fg); }
+  .quiet-select.danger { color: var(--qt-danger); font-weight: 600; }
+
+  .meter { display: inline-flex; align-items: center; gap: 7px; padding: 2px 5px; border-radius: var(--r); }
+  .meter-bar {
+    position: relative; width: 68px; height: 5px;
+    background: var(--qt-code-bg); border-radius: 1px; overflow: hidden; flex-shrink: 0;
+  }
+  .meter-fill { height: 100%; background: var(--qt-accent); }
+  .meter-tick { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--qt-fg); opacity: 0.35; }
+
+  /* ── 4. Collapsible Right Inspector ──────────────────────────────────── */
+  .inspector {
+    flex: 0 0 368px; width: 368px; max-width: 100%;
+    display: flex; flex-direction: column;
+    border-left: 1px solid var(--qt-hairline);
+    background: var(--qt-win-alt);
+    min-height: 0;
+  }
+  .inspector.hidden { display: none; }
+  .insp-body {
+    flex: 1 1 auto; overflow-y: auto; padding: var(--sp-3);
+    display: flex; flex-direction: column; gap: 10px; min-height: 0;
+  }
+  .insp-file-row {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+    font-size: var(--fs-ui); padding: 6px var(--sp-2);
+  }
+  .block-table { width: 100%; border-collapse: collapse; font-size: var(--fs-meta); }
+  .block-table th, .block-table td {
+    padding: 6px 6px; border-bottom: 1px solid var(--qt-hairline); text-align: left;
+  }
+  .block-table th { color: var(--qt-fg-muted); font-size: var(--fs-micro); font-weight: 500; }
+  .block-table th.num, .block-table td.num { text-align: right; padding-right: 12px; }
+  .raw-item { padding: var(--sp-2) 0; border-bottom: 1px solid var(--qt-hairline); font-size: var(--fs-meta); }
+
+  /* ── 6. Settings (Hairline-divided rows, no competing Inspector) ─────── */
+  .view-wrap { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .settings-scroll { flex: 1 1 auto; overflow-y: auto; padding: var(--sp-4) var(--sp-6) 36px; }
+  .settings-col { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; }
+  .s-row {
+    display: grid; grid-template-columns: minmax(210px, 0.9fr) minmax(280px, 1.3fr);
+    gap: 20px; align-items: start;
+    padding: var(--sp-4) var(--sp-1);
+    border-bottom: 1px solid var(--qt-hairline);
+  }
+  .s-row.flash { background: var(--qt-accent-soft); padding-left: 10px; padding-right: 10px; }
+  .s-label { font-size: var(--fs-ui); font-weight: 600; color: var(--qt-fg); }
+  .s-help { font-size: var(--fs-meta); color: var(--qt-fg-muted); margin-top: 3px; }
+  .s-field-label { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-meta); color: var(--qt-fg-muted); }
+
+  .s-input, .s-select {
+    width: 100%; height: 32px; padding: 0 9px;
+    border: 1px solid var(--qt-border); border-radius: var(--r);
+    background: var(--qt-code-bg); color: var(--qt-fg); font-size: var(--fs-ui);
+  }
+  textarea.s-input { height: auto; padding: 7px 9px; resize: vertical; }
+  .s-input:focus, .s-select:focus { outline: none; border-color: var(--qt-accent); }
+  .unit-field {
+    display: flex; align-items: center; height: 32px;
+    border: 1px solid var(--qt-border); border-radius: var(--r);
+    background: var(--qt-code-bg); overflow: hidden;
+  }
+  .unit-field:focus-within { border-color: var(--qt-accent); }
+  .unit-field input {
+    flex: 1 1 auto; min-width: 0; height: 100%;
+    border: 0; background: transparent; padding: 0 var(--sp-2); outline: none; font-size: var(--fs-ui);
+  }
+  .unit-suffix {
+    padding: 0 9px; font-size: var(--fs-meta); color: var(--qt-fg-muted);
+    border-left: 1px solid var(--qt-hairline); white-space: nowrap; flex-shrink: 0;
+  }
+  .ratio-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--sp-2); }
+  .two-col-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-2); }
+
+  .prov-tag { font-size: var(--fs-micro); font-weight: 500; padding: 1px 6px; border-radius: var(--r); }
+  .prov-tag.user { color: var(--qt-accent); background: var(--qt-accent-soft); }
+  .prov-tag.discovered { color: var(--qt-pos); background: var(--qt-pos-soft); }
+
+  /* ── 7. Empty, Recovery & Single Accurate Loading Skeleton ───────────── */
+  .empty-box {
+    max-width: 520px; margin: 48px auto; padding: var(--sp-6);
+    display: flex; flex-direction: column; gap: 14px;
+    border-radius: var(--r);
+  }
+  .empty-box.alert-warn {
+    border: 2px solid var(--qt-warn); box-shadow: 0 2px 10px var(--qt-shadow);
+    background: var(--qt-view-bg);
+  }
+  .empty-box.alert-danger {
+    border: 2px solid var(--qt-danger); box-shadow: 0 2px 10px var(--qt-shadow);
+    background: var(--qt-view-bg);
+  }
+  .skel-block { background: var(--qt-view-alt); border-radius: var(--r); }
+  .skel-line { height: 12px; background: var(--qt-view-alt); border-radius: var(--r); }
+
+  /* ── 5. Paradox Nested Tooltips (no decorative left border) ──────────── */
+  .paradox-layer {
+    position: fixed; z-index: 200; width: 328px; max-width: calc(100vw - 24px);
+    background: var(--qt-tip-bg); color: var(--qt-tip-fg);
+    border: 1px solid var(--qt-border-strong); border-radius: var(--r);
+    box-shadow: 0 8px 24px var(--qt-shadow);
+    font-size: var(--fs-meta); overflow: hidden;
+  }
+  .paradox-layer.locked { border-color: var(--qt-accent); }
+  .paradox-progress { height: 2px; width: 0%; background: var(--qt-accent); }
+  .paradox-head {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+    padding: 7px 11px; border-bottom: 1px solid var(--qt-hairline); font-weight: 600;
+  }
+  .paradox-body { padding: 9px 11px; display: flex; flex-direction: column; gap: 6px; }
+  .paradox-foot {
+    padding: 6px 11px; border-top: 1px solid var(--qt-hairline);
+    font-size: var(--fs-micro); color: var(--qt-fg-muted);
+  }
+
+  /* ── Modals ──────────────────────────────────────────────────────────── */
+  .modal-backdrop {
+    position: absolute; inset: 0; background: rgba(0, 0, 0, 0.52);
+    display: flex; align-items: center; justify-content: center; z-index: 150; padding: var(--sp-5);
+  }
+  .modal-card {
+    width: 100%; max-width: 500px; background: var(--qt-view-bg);
+    border: 1px solid var(--qt-border-strong); box-shadow: 0 12px 32px var(--qt-shadow);
+    border-radius: var(--r); padding: 18px var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-3);
+  }
+  .hidden { display: none !important; }
+
+  /* ── Responsive Breakpoints (driven by real container width!) ────────── */
+  /* < 1320px: Inspector slides over as right drawer when opened */
+  #harutal-window.bp-narrow-insp .inspector:not(.hidden) {
+    position: absolute; top: 0; right: 0; bottom: 0; z-index: 80;
+    box-shadow: -8px 0 24px var(--qt-shadow);
+    border-left-color: var(--qt-border-strong);
+  }
+
+  /* < 880px: Sidebar collapses behind topbar menu button */
+  #harutal-window.bp-compact .sidebar {
+    position: absolute; top: 0; left: 0; bottom: 0; z-index: 80;
+    display: none;
+    box-shadow: 8px 0 24px var(--qt-shadow);
+    border-right-color: var(--qt-border-strong);
+  }
+  #harutal-window.bp-compact .sidebar.drawer-open { display: flex; }
+
+  /* < 680px: Stack Settings rows cleanly */
+  #harutal-window.bp-stack-settings .s-row {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  #harutal-window.bp-stack-settings .settings-scroll { padding: var(--sp-3) var(--sp-4) 28px; }
+
+  /* < 560px: Mobile / narrow split pane polish */
+  #harutal-window.bp-mobile .minimap { display: none; }
+  #harutal-window.bp-mobile .topbar { padding: 0 var(--sp-3); gap: 6px; }
+  #harutal-window.bp-mobile .timeline-scroll { padding: var(--sp-3) var(--sp-3) var(--sp-4); }
+  #harutal-window.bp-mobile .dock { padding: var(--sp-2) var(--sp-3) var(--sp-3); }
+  #harutal-window.bp-mobile .composer-footer { flex-wrap: wrap; gap: 6px; }
+  #harutal-window.bp-mobile .footer-left { flex-wrap: wrap; gap: 6px; }
+  #harutal-window.bp-mobile .footer-right { width: 100%; justify-content: space-between; }
+  #harutal-window.bp-mobile .ratio-grid { grid-template-columns: 1fr 1fr; }
+  #harutal-window.bp-mobile .two-col-grid { grid-template-columns: 1fr; }
+  #harutal-window.bp-mobile .empty-box { margin: 20px auto; padding: var(--sp-4); }
+  #harutal-window.bp-mobile .hide-mobile { display: none; }
+</style>
+</head>
+<body>
+<div class="proto-shell">
+  <div id="proto-bar" class="proto-bar" role="region" aria-label="Prototype controls">
+    <div class="proto-group proto-desktop">
+      <span class="proto-label">Screen</span>
+      <button class="proto-btn active" data-screen="active">Active run</button>
+      <button class="proto-btn" data-screen="approval">Approval gate</button>
+      <button class="proto-btn" data-screen="settings">Settings</button>
+      <button class="proto-btn" data-screen="empty">States &amp; recovery</button>
+    </div>
+    <div class="proto-group proto-desktop">
+      <span class="proto-label">Qt theme</span>
+      <select id="theme-select" class="proto-select" aria-label="Qt color scheme">
+        <option value="breeze-dark">Breeze Dark</option>
+        <option value="breeze-light">Breeze Light</option>
+        <option value="catppuccin-mocha">Catppuccin Mocha</option>
+        <option value="gruvbox-dark">Gruvbox Dark</option>
+      </select>
+      <span class="proto-label">Width</span>
+      <button class="proto-btn vp-btn active" data-vp="100%">Full</button>
+      <button class="proto-btn vp-btn" data-vp="1440px">1440</button>
+      <button class="proto-btn vp-btn" data-vp="1280px">1280</button>
+      <button class="proto-btn vp-btn" data-vp="1024px">1024</button>
+      <button class="proto-btn vp-btn" data-vp="768px">768</button>
+      <button class="proto-btn vp-btn" data-vp="480px">480</button>
+      <button class="proto-btn vp-btn" data-vp="390px">390</button>
+      <span class="proto-label">Tooltips</span>
+      <button id="tip-mode-btn" class="proto-btn">Lock: 450ms dwell</button>
+    </div>
+    <div class="proto-compact">
+      <select id="screen-select-sm" class="proto-select" style="flex:1 1 0;min-width:0" aria-label="Screen">
+        <option value="active">Active run</option>
+        <option value="approval">Approval gate</option>
+        <option value="settings">Settings</option>
+        <option value="empty">States &amp; recovery</option>
+      </select>
+      <select id="theme-select-sm" class="proto-select" style="flex:1 1 0;min-width:0" aria-label="Qt color scheme">
+        <option value="breeze-dark">Breeze Dark</option>
+        <option value="breeze-light">Breeze Light</option>
+        <option value="catppuccin-mocha">Catppuccin</option>
+        <option value="gruvbox-dark">Gruvbox</option>
+      </select>
+      <select id="vp-select-sm" class="proto-select" style="flex:0 0 66px" aria-label="Viewport width">
+        <option value="100%">Full</option>
+        <option value="1440px">1440</option>
+        <option value="1280px">1280</option>
+        <option value="1024px">1024</option>
+        <option value="768px">768</option>
+        <option value="480px">480</option>
+        <option value="390px">390</option>
+      </select>
+      <button id="tip-mode-btn-sm" class="proto-btn" style="flex:0 0 auto" aria-label="Toggle tooltip lock mode">Dwell</button>
+    </div>
+  </div>
+
+  <div id="stage" class="proto-stage">
+    <div id="harutal-window" data-qt-theme="breeze-dark">
+      <div id="drawer-scrim" class="drawer-scrim hidden" aria-hidden="true"></div>
+
+      <!-- 1. LEFT SIDEBAR -->
+      <aside id="sidebar" class="sidebar" aria-label="Sessions and workspace">
+        <div class="sidebar-header">
+          <div class="brand">
+            <svg viewBox="0 0 64 64" width="20" height="20" role="img" aria-label="Harutal logo">
+              <path fill="var(--qt-fg)" d="M8 8 H16 V16 L24 24 V40 L16 48 V56 H8 Z"/>
+              <path fill="var(--qt-fg)" d="M56 8 H48 V16 L40 24 V40 L48 48 V56 H56 Z"/>
+              <rect fill="var(--qt-accent)" x="28" y="24" width="8" height="16"/>
+            </svg>
+            <span>HARUTAL</span>
+          </div>
+          <button id="close-sidebar-btn" class="btn-quiet btn-icon hidden" aria-label="Close sidebar">×</button>
+        </div>
+
+        <div class="sidebar-action">
+          <button id="new-session-btn" class="new-btn"><span style="color:var(--qt-accent);font-weight:600" aria-hidden="true">+</span> New session</button>
+        </div>
+
+        <div id="sidebar-sessions" class="sidebar-sessions"></div>
+
+        <div class="sidebar-footer">
+          <button id="ws-btn" class="ws-btn ptip" data-tip="workspace" aria-label="Switch workspace: harutal">
+            <div style="font-size:12.5px;font-weight:500">harutal</div>
+            <div class="mono" style="font-size:11px;color:var(--qt-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">~/Projects/harutal</div>
+          </button>
+          <button id="sidebar-settings-btn" class="btn-quiet" title="Settings (Ctrl+,)">Settings</button>
+        </div>
+      </aside>
+
+      <!-- 2. CENTRAL CANVAS -->
+      <main class="central">
+        <header id="topbar" class="topbar"></header>
+
+        <div id="central-body" class="view-wrap"></div>
+
+        <!-- 3. COMPOSER & HOST APPROVAL GATE (session screens only) -->
+        <div id="bottom-dock" class="dock">
+          <div class="dock-col">
+            <section id="approval-gate" class="approval-gate hidden" aria-label="Host approval required">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <div style="display:flex;align-items:center;gap:8px">
+                  <span class="badge badge-warn">Approval required</span>
+                  <strong class="mono" style="font-size:12.5px">shell.exec</strong>
+                </div>
+                <span class="section-label">Secrets redacted</span>
+              </div>
+              <pre class="code-well mono">cargo test -p harutal-agent --test turn_sync
+cwd: ~/Projects/harutal</pre>
+              <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">
+                <div style="display:flex;flex-wrap:wrap;gap:6px">
+                  <button class="btn btn-primary" data-approve="once">Allow once <span class="mono" style="opacity:.75;font-size:11px">↵</span></button>
+                  <button class="btn ptip" data-approve="session" data-tip="exact_grant">Allow for session</button>
+                  <button class="btn btn-danger-outline" data-approve="deny">Deny <span class="mono" style="opacity:.8;font-size:11px">Esc</span></button>
+                </div>
+                <span style="font-size:11.5px;color:var(--qt-fg-muted)">Session approval matches this exact command and directory</span>
+              </div>
+            </section>
+
+            <div class="composer">
+              <div id="staged-image-strip" class="composer-staged hidden">
+                <div style="min-width:0">
+                  <strong class="mono">gui-b1424.png</strong>
+                  <span class="mono num" style="color:var(--qt-fg-muted);margin-left:6px">182 KiB</span>
+                  <span class="mono num" style="color:var(--qt-fg-muted);margin-left:6px">2560×1440</span>
+                  <span style="color:var(--qt-warn);margin-left:8px">Sent to provider; avoid secrets in screenshots.</span>
+                </div>
+                <button id="remove-staged-btn" class="btn-quiet btn-icon" aria-label="Remove staged image">×</button>
+              </div>
+              <textarea id="composer-input" class="composer-input" placeholder="Draft next message…" aria-label="Message Harutal"></textarea>
+              <div class="composer-footer">
+                <div class="footer-left">
+                  <button id="attach-img-btn" class="btn-quiet btn-sm ptip" data-tip="image_attach" aria-label="Attach image">+ Image</button>
+                  <select id="perm-select" class="quiet-select" aria-label="Permission mode">
+                    <option value="read-only">read-only</option>
+                    <option value="workspace-write" selected>workspace-write</option>
+                    <option value="danger-full-access">danger-full-access</option>
+                  </select>
+                  <div class="meter ptip" data-tip="context_meter">
+                    <div class="meter-bar" role="progressbar" aria-label="Context usage" aria-valuenow="26" aria-valuemin="0" aria-valuemax="100">
+                      <div class="meter-fill" style="width:26.2%"></div>
+                      <div class="meter-tick" style="left:40%"></div>
+                      <div class="meter-tick" style="left:50%"></div>
+                      <div class="meter-tick" style="left:60%"></div>
+                      <div class="meter-tick" style="left:80%"></div>
+                    </div>
+                    <span class="mono num" style="color:var(--qt-fg-sec)">26%</span>
+                    <span class="mono num ptip hide-mobile" data-tip="cache_hit" style="color:var(--qt-pos);padding:0 3px">91% cached</span>
+                  </div>
+                </div>
+                <div class="footer-right">
+                  <span class="ptip" data-tip="response_state" style="display:inline-flex;align-items:center;gap:6px;padding:2px 5px;min-width:0">
+                    <span class="mono" style="color:var(--qt-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">deepseek-v4p1-flash</span>
+                    <span class="hide-mobile" style="color:var(--qt-fg-muted)">high</span>
+                  </span>
+                  <button id="send-stop-btn" class="btn btn-danger" style="min-width:78px">■ Stop</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- 4. COLLAPSIBLE RIGHT INSPECTOR (session screens only) -->
+      <aside id="inspector" class="inspector" aria-label="Session inspector">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn active" role="tab" data-insp="changes">Changes</button>
+          <button class="tab-btn" role="tab" data-insp="context">Context</button>
+          <button class="tab-btn" role="tab" data-insp="raw">Log</button>
+          <button id="close-inspector-btn" class="btn-quiet btn-icon" style="margin-left:auto;align-self:center" aria-label="Close inspector">×</button>
+        </div>
+        <div id="insp-body" class="insp-body"></div>
+      </aside>
+
+      <!-- Image Lightbox -->
+      <div id="lightbox-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Image attachment preview">
+        <div class="modal-card" style="max-width:620px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+            <div style="min-width:0">
+              <strong class="mono" style="font-size:13px">b1424-dogfood-ui.jpg</strong>
+              <div class="mono num" style="font-size:11.5px;color:var(--qt-fg-muted);display:flex;gap:10px;flex-wrap:wrap;margin-top:2px">
+                <span>2560×1440</span>
+                <span>182 KiB</span>
+                <span>sha256 7e4c19a2…d08f</span>
+              </div>
+            </div>
+            <button id="close-lightbox-btn" class="btn">Close preview</button>
+          </div>
+          <div style="background:var(--qt-code-bg);padding:16px;border-radius:var(--r)">
+            <svg viewBox="0 0 420 210" width="100%" style="max-height:230px;display:block" role="img" aria-label="Screenshot preview">
+              <rect width="420" height="210" fill="var(--qt-win-bg)"/>
+              <rect width="84" height="210" fill="var(--qt-win-alt)"/>
+              <rect x="98" y="20" width="210" height="8" fill="var(--qt-border)"/>
+              <rect x="98" y="40" width="230" height="26" fill="var(--qt-pos-soft)" stroke="var(--qt-pos)"/>
+              <rect x="98" y="150" width="302" height="42" fill="var(--qt-view-bg)" stroke="var(--qt-accent)"/>
+              <text x="210" y="114" text-anchor="middle" fill="var(--qt-fg-muted)" font-size="11" font-family="monospace">Local Blob Viewer (100%)</text>
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mid-session Confirmation Modal (triggered when switching protocol/state mid-session) -->
+      <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Confirm provider change">
+        <div class="modal-card">
+          <strong style="font-size:15px">Switch protocol mid-session?</strong>
+          <div style="font-size:13px;color:var(--qt-fg-sec)">
+            The change applies on the next request while in-flight work finishes. Switching resets the prompt prefix cache (<span class="mono num">219k</span> tokens), prior opaque reasoning items, and any active stateful chain.
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+            <button id="cancel-confirm-btn" class="btn">Cancel</button>
+            <button id="apply-confirm-btn" class="btn btn-primary">Switch protocol</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="paradox-root"></div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const VALID_SCREENS = new Set(["active", "approval", "settings", "empty"]);
+const VALID_THEMES = new Set(["breeze-dark", "breeze-light", "catppuccin-mocha", "gruvbox-dark"]);
+const VALID_ITABS = new Set(["changes", "context", "raw"]);
+const VALID_STABS = new Set(["provider", "agent", "permissions", "compaction", "limits", "about"]);
+const VALID_EVARS = new Set(["no_workspace", "no_provider", "repair", "fatal", "loading"]);
+const VALID_RFILTS = new Set(["all", "tools", "compaction", "errors"]);
+
+const state = {
+  screen: VALID_SCREENS.has(params.get("screen")) ? params.get("screen") : "active",
+  theme: VALID_THEMES.has(params.get("theme")) ? params.get("theme") : "breeze-dark",
+  viewport: params.get("viewport") || "100%",
+  inspectorPref: params.get("inspector") === "open" ? true : params.get("inspector") === "closed" ? false : null,
+  inspectorTab: VALID_ITABS.has(params.get("tab")) ? params.get("tab") : "changes",
+  selectedFile: "turn_sync.rs",
+  settingsTab: VALID_STABS.has(params.get("stab")) ? params.get("stab") : "provider",
+  emptyVariant: VALID_EVARS.has(params.get("evar")) ? params.get("evar") : "repair",
+  rawFilter: VALID_RFILTS.has(params.get("rfilt")) ? params.get("rfilt") : "all",
+  tipMode: params.get("tipMode") === "manual" ? "manual" : "dwell",
+  sidebarDrawerOpen: false,
+  explorationExpanded: false,
+  explorationShowAll: false,
+  editDiffExpanded: false,
+  compactionExpanded: false,
+  running: true,
+  stagedImage: false,
+  permissionMode: "workspace-write",
+  protocol: "Responses",
+  pendingProtocol: null,
+  responseState: "autodetect",
+  flashSetting: null,
+  feedback: { key: "", text: "" },
+  winWidth: window.innerWidth,
+};
+
+if (params.get("chrome") === "0") {
+  document.getElementById("proto-bar").classList.add("hidden");
+}
+
+function syncUrl() {
+  try {
+    const next = new URLSearchParams();
+    if (params.get("chrome") === "0") next.set("chrome", "0");
+    if (state.screen !== "active") next.set("screen", state.screen);
+    if (state.theme !== "breeze-dark") next.set("theme", state.theme);
+    if (state.viewport !== "100%") next.set("viewport", state.viewport);
+    if (state.inspectorPref === true) next.set("inspector", "open");
+    else if (state.inspectorPref === false) next.set("inspector", "closed");
+    if (state.inspectorTab !== "changes") next.set("tab", state.inspectorTab);
+    if (state.settingsTab !== "provider") next.set("stab", state.settingsTab);
+    if (state.emptyVariant !== "repair") next.set("evar", state.emptyVariant);
+    if (state.rawFilter !== "all") next.set("rfilt", state.rawFilter);
+    if (state.tipMode !== "dwell") next.set("tipMode", state.tipMode);
+    const qs = next.toString();
+    const target = `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`;
+    history.replaceState(null, "", target);
+  } catch (_) {}
+}
+
+function setFeedback(key, text) {
+  state.feedback = { key, text };
+  render();
+  setTimeout(() => {
+    if (state.feedback.key === key && state.feedback.text === text) {
+      state.feedback = { key: "", text: "" };
+      render();
+    }
+  }, 2400);
+}
+
+const PROBE_STEPS = [
+  { block: "block 1409", cmd: "grep -n 'run_complete_driver' crates/harutal-agent/src/...", ms: "3 ms" },
+  { block: "block 1410", cmd: "sed -n 1316,1380p crates/harutal-agent/src/turn_loop.rs", ms: "2 ms" },
+  { block: "block 1411", cmd: "grep -rn 'async fn .*stop' crates/harutal-agent/src/", ms: "3 ms" },
+  { block: "block 1412", cmd: "sed -n 1,120p crates/harutal-agent/tests/turn_sync.rs", ms: "2 ms" },
+  { block: "block 1413", cmd: "grep -n 'pub fn \\| pub async fn' crates/harutal-agent/...", ms: "2 ms" },
+  { block: "block 1414", cmd: "sed -n 640,860p crates/harutal-agent/tests/turn_sync.rs", ms: "2 ms" },
+  { block: "block 1415", cmd: "sed -n 540,645p crates/harutal-agent/tests/turn_sync.rs", ms: "2 ms" },
+  { block: "block 1416", cmd: "sed -n 286,420p crates/harutal-agent/tests/turn_sync.rs", ms: "2 ms" },
+  { block: "block 1417", cmd: "grep -n 'fn compaction_starts\\|fn compaction_settles' ...", ms: "2 ms" },
+  { block: "block 1418", cmd: "sed -n 60,150p crates/harutal-agent/tests/compaction.rs", ms: "2 ms" },
+  { block: "block 1419", cmd: "sed -n 1,100p crates/harutal-agent/tests/turn_sync.rs", ms: "2 ms" },
+];
+
+const CHANGED_FILES = {
+  "turn_sync.rs": {
+    path: "crates/harutal-agent/tests/turn_sync.rs", block: "block 1420", add: 210, del: 0,
+    diff: [
+      { t: "hunk", s: "@@ -412,6 +412,15 @@ mod cancellation_tests {" },
+      { t: "ctx",  s: "     harness.assert_gap_free().await;" },
+      { t: "add",  s: "+#[tokio::test]" },
+      { t: "add",  s: "+async fn stop_during_idle_full_compaction_settles_cancelled() {" },
+      { t: "add",  s: "+    let harness = TestHarness::with_compaction_gate().await;" },
+      { t: "add",  s: "+    harness.send_full_compaction().await;" },
+      { t: "add",  s: "+    harness.wait_for_compaction_start().await;" },
+      { t: "add",  s: "+    harness.stop().await;" },
+      { t: "add",  s: "+    assert_eq!(harness.last_compaction_status(), CompactionStatus::Cancelled);" },
+      { t: "add",  s: "+}" },
+    ]
+  },
+  "actor.rs": {
+    path: "crates/harutal-agent/src/actor.rs", block: "block 1398", add: 42, del: 8,
+    diff: [
+      { t: "hunk", s: "@@ -814,8 +814,13 @@ impl SessionActor {" },
+      { t: "del",  s: "-        self.emit_request_failed(err);" },
+      { t: "add",  s: "+        if recovery.is_chain_reset() {" },
+      { t: "add",  s: "+            self.emit_chain_reset_diagnostic(recovery);" },
+      { t: "add",  s: "+        } else {" },
+      { t: "add",  s: "+            self.emit_request_failed(err);" },
+      { t: "add",  s: "+        }" },
+    ]
+  },
+  "projection.rs": {
+    path: "crates/harutal-store/src/projection.rs", block: "block 1384", add: 18, del: 3,
+    diff: [
+      { t: "hunk", s: "@@ -1904,5 +1904,9 @@ impl ProjectionEngine {" },
+      { t: "del",  s: "-    pub last_input_tokens: Option<u64>," },
+      { t: "add",  s: "+    pub last_input_tokens: Option<u64>," },
+      { t: "add",  s: "+    pub last_cached_input_tokens: Option<u64>," },
+    ]
+  }
+};
+
+const RAW_EVENTS = [
+  { seq: 20072, kind: "tool/call", cat: "tools", ts: "22:28:41Z", body: '{"tool":"shell.exec","block":"block 1424","command":"pgrep -af turn_sync"}' },
+  { seq: 20071, kind: "usage", cat: "all", ts: "22:28:39Z", body: '{"input_tokens":241017,"cached_input_tokens":219325,"output_tokens":412}' },
+  { seq: 20070, kind: "compaction/reminder", cat: "compaction", ts: "22:26:12Z", body: '{"tier":"soft","input_tokens":401200,"effective_budget":918528}' },
+  { seq: 20069, kind: "tool/result", cat: "tools", ts: "22:25:01Z", body: '{"tool":"fs.edit","path":"crates/harutal-agent/tests/turn_sync.rs","added":210,"removed":0}' },
+  { seq: 20068, kind: "response/chain-reset", cat: "errors", ts: "22:24:10Z", body: '{"reason":"autodetected_stateless","provider":"fireworks-nexus"}' },
+];
+
+const PARADOX_TIPS = {
+  context_meter: {
+    title: "Context usage", value: "26.2%",
+    rows: [
+      ["Input tokens", "241,017 (exact)"],
+      ["Effective budget", "<span class='ptip' data-tip='effective_budget'>918,528 tokens</span>"],
+      ["Cached prefix", "<span class='ptip' data-tip='cache_hit'>219,325 (91.0%)</span>"],
+      ["Summaries", "1 (14.8k chars)"],
+      ["Thresholds", "<span class='ptip' data-tip='compaction_tiers'>40% / 50% / 60% / 80%</span>"],
+    ],
+    note: "Exact provider usage only. Clears until the next response after compaction.",
+    jump: { tab: "compaction", row: "row-ratios", label: "Compaction settings ↗" },
+    extraAction: { id: "open-ctx-insp", label: "Open Context tab" }
+  },
+  effective_budget: {
+    title: "Effective budget", value: "E = W − O − M",
+    rows: [
+      ["Context window (W)", "1.05M (discovered)"],
+      ["Output limit (O)", "128k"],
+      ["Safety margin (M)", "2,048"],
+    ],
+    note: "Compaction thresholds are measured against E. Windows below 1M display a warning.",
+    jump: { tab: "compaction", row: "row-safety", label: "Edit limits ↗" }
+  },
+  cache_hit: {
+    title: "Prompt prefix cache", value: "91.0%",
+    rows: [
+      ["Cached", "219,325 / 241,017 tokens"],
+      ["Uncached tail", "21,692 tokens"],
+      ["prompt_cache_key", "off"],
+    ],
+    note: "Exposed to the model in <code class='inline-code'>context.stats</code>. <span class='ptip' data-tip='compaction_tiers'>Compacting</span> rewrites earlier history and resets this cache.",
+    jump: { tab: "provider", row: "row-cache-key", label: "Configure cache key ↗" }
+  },
+  compaction_tiers: {
+    title: "SelfCompact thresholds", value: "4 tiers",
+    rows: [
+      ["40% Soft", "Reminder in runtime tail"],
+      ["50% Hard", "Stronger compaction prompt"],
+      ["60% Enforce", "Audit violation and retry"],
+      ["80% Complete", "Host complete-summary fallback"],
+    ],
+    note: "Values must increase strictly: 0 < soft < hard < enforce < complete < 1.",
+    jump: { tab: "compaction", row: "row-ratios", label: "Adjust thresholds ↗" }
+  },
+  response_state: {
+    title: "fireworks-nexus", value: "deepseek-v4p1-flash",
+    rows: [
+      ["Protocol", "Responses API"],
+      ["Responses state", "autodetect → stateless"],
+      ["Reasoning effort", "high"],
+    ],
+    note: "Autodetect cached stateless Responses after the provider rejected previous_response_id.",
+    jump: { tab: "provider", row: "row-resp-state", label: "Provider settings ↗" }
+  },
+  agents_md: {
+    title: "Workspace instructions", value: "AGENTS.md",
+    rows: [
+      ["Size", "4.1k chars"],
+      ["Pinned at", "seq 1"],
+    ],
+    note: "Re-checked automatically if <span class='ptip' data-tip='head_absorption'>block 0 head absorption</span> replaces the session head.",
+    jump: { tab: "agent", row: "row-sysprompt", label: "Agent settings ↗" }
+  },
+  head_absorption: {
+    title: "Head absorption", value: "block 0",
+    rows: [
+      ["Compacted", "blocks 0–1408"],
+      ["Freed", "612k chars"],
+      ["Boundary guard", "<span class='ptip' data-tip='protected_boundary'>PROTECTED_BOUNDARY</span>"],
+    ],
+    note: "Originals stay intact in the append-only session log and remain readable via context.recall.",
+  },
+  protected_boundary: {
+    title: "Protected boundary", value: "Active turn",
+    rows: [
+      ["Rule", "Spans cannot cross the active user message"],
+      ["On rejection", "No events written"],
+    ],
+    note: "Rejections identify the exact block split so the model can compact before and after separately.",
+  },
+  exact_grant: {
+    title: "Session approval scope", value: "Exact match",
+    rows: [
+      ["Matches", "Tool, identical args, and cwd"],
+      ["Cleared on", "Mode change or session end"],
+    ],
+    note: "Never grants wildcards or prefix matches, and never overrides hard denials.",
+    jump: { tab: "permissions", row: "row-perm-mode", label: "Permission settings ↗" }
+  },
+  danger_mode: {
+    title: "Danger: Full Access", value: "Approvals off",
+    rows: [
+      ["Approvals", "Disabled for shell and file writes"],
+      ["Stop control", "Always active (Esc)"],
+    ],
+    note: "Use only in isolated development workspaces.",
+    jump: { tab: "permissions", row: "row-perm-mode", label: "Permission settings ↗" }
+  },
+  workspace: {
+    title: "Workspace", value: "harutal",
+    rows: [
+      ["Path", "~/Projects/harutal"],
+      ["Sessions", "3 local sessions"],
+    ],
+    note: "Click to choose another directory through the system file picker.",
+    jump: { tab: "about", row: "row-xdg", label: "Storage & data ↗" }
+  },
+  image_attach: {
+    title: "Attach images", value: "PNG, JPEG, WebP",
+    rows: [
+      ["Limits", "10 MiB each, 8 per message"],
+      ["Total cap", "20 MiB per message"],
+    ],
+    note: "Click to toggle a staged screenshot preview.",
+    jump: { tab: "limits", row: "row-img-limits", label: "Media limits ↗" }
+  },
+  prov_discovered: {
+    title: "Value source", value: "discovered",
+    rows: [
+      ["Default", "1.0M tokens"],
+      ["Discovered", "1.05M (fireworks-nexus)"],
+      ["Override", "none"],
+    ],
+    note: "Editing this value saves a user override. Reset restores the discovered value.",
+  },
+  prov_user: {
+    title: "Value source", value: "user",
+    rows: [
+      ["Default", "40% / 50% / 60% / 80%"],
+      ["Config", "~/.config/harutal/config.toml"],
+    ],
+    note: "Saved atomically while preserving existing comments in your config file.",
+  }
+};
+
+// ── Paradox Nested Tooltip Stack ──────────────────────────────────────────
+let tipStack = [];
+let openDelayTimer = null;
+let closeGraceTimer = null;
+
+function clearOpenTimer() { if (openDelayTimer) { clearTimeout(openDelayTimer); openDelayTimer = null; } }
+function closeTipsFrom(i) {
+  while (tipStack.length > i) {
+    const t = tipStack.pop();
+    if (t.raf) cancelAnimationFrame(t.raf);
+    t.el.remove();
+  }
+}
+function lockTip(i) {
+  const item = tipStack[i];
+  if (!item || item.locked) return;
+  item.locked = true;
+  if (item.raf) { cancelAnimationFrame(item.raf); item.raf = null; }
+  item.el.classList.add("locked");
+  const bar = item.el.querySelector(".paradox-progress");
+  if (bar) bar.style.width = "100%";
+  const st = item.el.querySelector(".tip-status");
+  if (st) st.textContent = "Locked — hover underlined terms or press Esc";
+  const x = item.el.querySelector(".tip-close");
+  if (x) x.classList.remove("hidden");
+}
+function openTip(key, anchor, depth, forceLock = false) {
+  const def = PARADOX_TIPS[key];
+  if (!def || depth >= 3) return;
+  if (tipStack.slice(0, depth).some(t => t.key === key)) return;
+  if (tipStack[depth] && tipStack[depth].key === key) { if (forceLock) lockTip(depth); return; }
+  closeTipsFrom(depth);
+
+  const el = document.createElement("div");
+  el.className = "paradox-layer";
+  el.dataset.depth = String(depth);
+  const ws = getComputedStyle(document.getElementById("harutal-window"));
+  ["--qt-tip-bg","--qt-tip-fg","--qt-hairline","--qt-border","--qt-border-strong","--qt-accent","--qt-accent-soft",
+   "--qt-fg","--qt-fg-sec","--qt-fg-muted","--qt-link","--qt-view-alt","--qt-code-bg","--qt-shadow",
+   "--qt-btn-bg","--qt-btn-hover","--r","--fs-meta","--fs-micro","--sp-2","--sp-3"].forEach(v => el.style.setProperty(v, ws.getPropertyValue(v)));
+
+  const rowsHtml = (def.rows || []).map(([k, v]) =>
+    `<div class="kv-row"><span class="kv-label">${k}</span><span class="mono num kv-val">${v}</span></div>`
+  ).join("");
+  const jumpBtn = def.jump ? `<button class="btn btn-sm" data-jump-tab="${def.jump.tab}" data-jump-row="${def.jump.row}">${def.jump.label}</button>` : "";
+  const extraBtn = def.extraAction ? `<button class="btn-quiet btn-sm" data-extra="${def.extraAction.id}">${def.extraAction.label}</button>` : "";
+
+  el.innerHTML = `
+    <div class="paradox-progress"></div>
+    <div class="paradox-head">
+      <span>${def.title}</span>
+      <div style="display:flex;align-items:center;gap:6px">
+        ${def.value ? `<span class="mono num" style="font-weight:500;color:var(--qt-fg-muted)">${def.value}</span>` : ""}
+        <button class="btn-quiet btn-icon tip-close hidden" style="width:22px;height:22px" aria-label="Close tooltip">×</button>
+      </div>
+    </div>
+    <div class="paradox-body">
+      ${rowsHtml}
+      <div style="color:var(--qt-fg-sec);border-top:1px solid var(--qt-hairline);padding-top:6px">${def.note}</div>
+      ${(jumpBtn || extraBtn) ? `<div style="display:flex;gap:6px;margin-top:2px">${jumpBtn}${extraBtn}</div>` : ""}
+    </div>
+    <div class="paradox-foot"><span class="tip-status">${state.tipMode === "dwell" ? "Hold 450ms or middle-click to lock" : "Click or middle-click to lock"}</span></div>
+  `;
+
+  document.getElementById("paradox-root").appendChild(el);
+  const r = anchor.getBoundingClientRect();
+  const w = el.offsetWidth, h = el.offsetHeight;
+  let left = depth === 0 ? r.left : r.right + 8;
+  let top = depth === 0 ? r.bottom + 6 : r.top;
+  if (left + w > window.innerWidth - 12) left = Math.max(12, depth === 0 ? window.innerWidth - w - 12 : r.left - w - 8);
+  if (top + h > window.innerHeight - 12) top = Math.max(40, r.top - h - 6);
+  el.style.left = `${left}px`; el.style.top = `${top}px`;
+
+  const entry = { key, locked: false, el, raf: null };
+  tipStack.push(entry);
+
+  el.querySelector(".tip-close").addEventListener("click", () => closeTipsFrom(depth));
+  el.querySelectorAll("[data-jump-tab]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.screen = "settings"; state.settingsTab = btn.dataset.jumpTab; state.flashSetting = btn.dataset.jumpRow;
+      closeTipsFrom(0); render();
+      setTimeout(() => { const t = document.getElementById(state.flashSetting); if (t) t.scrollIntoView({ behavior: "smooth", block: "center" }); }, 40);
+    });
+  });
+  el.querySelectorAll("[data-extra='open-ctx-insp']").forEach(btn => {
+    btn.addEventListener("click", () => { state.inspectorPref = true; state.inspectorTab = "context"; closeTipsFrom(0); render(); });
+  });
+  el.addEventListener("mouseenter", () => { if (closeGraceTimer) { clearTimeout(closeGraceTimer); closeGraceTimer = null; } });
+  el.addEventListener("mouseleave", schedulePruneUnlocked);
+
+  if (forceLock) lockTip(depth);
+  else if (state.tipMode === "dwell") {
+    const start = performance.now();
+    const bar = el.querySelector(".paradox-progress");
+    function tick(now) {
+      if (!tipStack.includes(entry) || entry.locked) return;
+      const p = Math.min(1, (now - start) / 450);
+      if (bar) bar.style.width = `${(p * 100).toFixed(1)}%`;
+      if (p >= 1) lockTip(depth); else entry.raf = requestAnimationFrame(tick);
+    }
+    entry.raf = requestAnimationFrame(tick);
+  }
+}
+function schedulePruneUnlocked() {
+  if (closeGraceTimer) clearTimeout(closeGraceTimer);
+  closeGraceTimer = setTimeout(() => {
+    let keep = tipStack.length;
+    while (keep > 0 && !tipStack[keep - 1].locked) keep--;
+    closeTipsFrom(keep);
+  }, 200);
+}
+
+document.addEventListener("mouseover", (e) => {
+  const tr = e.target.closest(".ptip");
+  if (!tr || !tr.dataset.tip) return;
+  const inside = tr.closest(".paradox-layer");
+  const depth = inside ? Number(inside.dataset.depth) + 1 : 0;
+  if (depth === 0 && tipStack.length > 0 && tipStack[0].locked) return;
+  if (closeGraceTimer) { clearTimeout(closeGraceTimer); closeGraceTimer = null; }
+  clearOpenTimer();
+  openDelayTimer = setTimeout(() => openTip(tr.dataset.tip, tr, depth, false), depth === 0 ? 250 : 180);
+});
+document.addEventListener("mouseout", (e) => { if (e.target.closest(".ptip")) { clearOpenTimer(); schedulePruneUnlocked(); } });
+document.addEventListener("auxclick", (e) => {
+  if (e.button !== 1) return;
+  const tr = e.target.closest(".ptip");
+  if (!tr || !tr.dataset.tip) return;
+  e.preventDefault();
+  const inside = tr.closest(".paradox-layer");
+  openTip(tr.dataset.tip, tr, inside ? Number(inside.dataset.depth) + 1 : 0, true);
+});
+document.addEventListener("click", (e) => {
+  const tr = e.target.closest(".ptip");
+  if (tr && state.tipMode === "manual") {
+    const inside = tr.closest(".paradox-layer");
+    openTip(tr.dataset.tip, tr, inside ? Number(inside.dataset.depth) + 1 : 0, true);
+    return;
+  }
+  if (!e.target.closest(".paradox-layer") && !tr && tipStack.length > 0) closeTipsFrom(0);
+});
+
+// ── Layout Helpers ────────────────────────────────────────────────────────
+function isSessionScreen() { return state.screen === "active" || state.screen === "approval"; }
+function effectiveWinWidth() {
+  const win = document.getElementById("harutal-window");
+  return (win && win.clientWidth > 0) ? win.clientWidth : state.winWidth;
+}
+function isInspectorOpen() {
+  if (!isSessionScreen()) return false;
+  if (state.inspectorPref !== null) return state.inspectorPref;
+  return effectiveWinWidth() >= 1320;
+}
+function applyBreakpoints() {
+  const win = document.getElementById("harutal-window");
+  const w = effectiveWinWidth();
+  win.classList.toggle("bp-narrow-insp", w < 1320);
+  win.classList.toggle("bp-compact", w < 880);
+  win.classList.toggle("bp-stack-settings", w < 680);
+  win.classList.toggle("bp-mobile", w < 560);
+
+  const sidebar = document.getElementById("sidebar");
+  const isCompact = w < 880;
+  if (!isCompact) state.sidebarDrawerOpen = false;
+  sidebar.classList.toggle("drawer-open", isCompact && state.sidebarDrawerOpen);
+  document.getElementById("close-sidebar-btn").classList.toggle("hidden", !isCompact);
+
+  const inspOverlayOpen = w < 1320 && isInspectorOpen();
+  const showScrim = (isCompact && state.sidebarDrawerOpen) || inspOverlayOpen;
+  document.getElementById("drawer-scrim").classList.toggle("hidden", !showScrim);
+}
+
+// ── Renderers ─────────────────────────────────────────────────────────────
+function renderSidebar() {
+  const needsApproval = state.screen === "approval";
+  const needsRepair = state.screen === "empty" && state.emptyVariant === "repair";
+  let html = "";
+  if (needsApproval || needsRepair) {
+    html += `
+      <div class="triage-label"><span class="section-label" style="color:var(--qt-warn)">Needs attention</span><span class="num" style="font-size:11px;color:var(--qt-warn)">1</span></div>
+      <button class="row-item attention" data-select-screen="${needsApproval ? "approval" : "empty"}">
+        <div class="session-top">
+          <span class="session-title"><span class="dot dot-warn"></span>Dogfooding v1</span>
+          <span class="session-meta" style="color:var(--qt-warn)">${needsApproval ? "Approve" : "Repair"}</span>
+        </div>
+        <div class="session-sub">${needsApproval ? "shell.exec: cargo test turn_sync" : "142 B truncated tail"}</div>
+      </button>`;
+  } else {
+    html += `
+      <div class="triage-label"><span class="section-label">Active</span></div>
+      <button class="row-item ${state.screen === "active" ? "selected" : ""}" data-select-screen="active">
+        <div class="session-top">
+          <span class="session-title"><span class="dot dot-active"></span>Dogfooding v1</span>
+          <span class="session-meta num">${state.running ? "23m" : "Idle"}</span>
+        </div>
+        <div class="session-sub">Cancellation tests &amp; exit criteria</div>
+      </button>`;
+  }
+  html += `
+    <div class="triage-label"><span class="section-label">Recent</span></div>
+    <button class="row-item" data-select-screen="active">
+      <div class="session-top"><span class="session-title"><span class="dot dot-idle"></span>Legacy fixture test</span><span class="session-meta num">3h</span></div>
+      <div class="session-sub">Pushed 8ed31f5 (format-1 fixture)</div>
+    </button>
+    <button class="row-item" data-select-screen="active">
+      <div class="session-top"><span class="session-title"><span class="dot dot-idle"></span>Head absorption audit</span><span class="session-meta num">1d</span></div>
+      <div class="session-sub">Verified ADR-0028 &amp; recall paging</div>
+    </button>
+  `;
+  const box = document.getElementById("sidebar-sessions");
+  box.innerHTML = html;
+  box.querySelectorAll("[data-select-screen]").forEach(b => b.addEventListener("click", () => {
+    state.screen = b.dataset.selectScreen;
+    state.sidebarDrawerOpen = false;
+    render();
+  }));
+  document.getElementById("sidebar-settings-btn").classList.toggle("active", state.screen === "settings");
+}
+
+function renderTopbar() {
+  const bar = document.getElementById("topbar");
+  const isCompact = effectiveWinWidth() < 880;
+  const menuBtn = isCompact
+    ? `<button id="open-sidebar-btn" class="btn-quiet btn-icon" aria-label="Open sessions sidebar">☰</button>`
+    : "";
+
+  if (state.screen === "settings") {
+    bar.innerHTML = `
+      <div class="topbar-left">
+        ${menuBtn}
+        <span class="topbar-title">Settings</span>
+      </div>
+      <div class="topbar-right">
+        <button id="back-session-btn" class="btn-quiet">Back to session</button>
+      </div>`;
+  } else if (state.screen === "empty") {
+    const titles = {
+      no_workspace: "Workspace",
+      no_provider: "Provider setup",
+      repair: "Log recovery",
+      fatal: "Corrupted log",
+      loading: "Loading session",
+    };
+    bar.innerHTML = `
+      <div class="topbar-left">
+        ${menuBtn}
+        <span class="topbar-title">${titles[state.emptyVariant] || "Recovery"}</span>
+      </div>
+      <div class="topbar-right">
+        <button id="back-session-btn" class="btn-quiet">Back to session</button>
+      </div>`;
+  } else {
+    const isDanger = state.permissionMode === "danger-full-access";
+    const dotClass = state.screen === "approval" ? "dot-warn" : (state.running ? "dot-active" : "dot-idle");
+    const inspOpen = isInspectorOpen();
+    bar.innerHTML = `
+      <div class="topbar-left">
+        ${menuBtn}
+        <span class="dot ${dotClass}" aria-hidden="true"></span>
+        <span class="topbar-title">Dogfooding v1 exit criteria</span>
+      </div>
+      <div class="topbar-right">
+        ${isDanger ? `<span class="badge badge-danger ptip" data-tip="danger_mode">Danger: Full Access</span>` : ""}
+        <button id="toggle-inspector-btn" class="btn-quiet ${inspOpen ? "active" : ""}" aria-label="Toggle session inspector" aria-pressed="${inspOpen}">
+          <span>Changes</span><span class="mono num" style="color:var(--qt-pos)">3</span>
+        </button>
+      </div>`;
+  }
+
+  const openSidebar = document.getElementById("open-sidebar-btn");
+  if (openSidebar) openSidebar.addEventListener("click", () => {
+    state.sidebarDrawerOpen = !state.sidebarDrawerOpen;
+    if (state.sidebarDrawerOpen && effectiveWinWidth() < 1320) state.inspectorPref = false;
+    render();
+  });
+  const backBtn = document.getElementById("back-session-btn");
+  if (backBtn) backBtn.addEventListener("click", () => { state.screen = "active"; render(); });
+  const inspBtn = document.getElementById("toggle-inspector-btn");
+  if (inspBtn) inspBtn.addEventListener("click", () => {
+    state.inspectorPref = !isInspectorOpen();
+    if (state.inspectorPref && effectiveWinWidth() < 880) state.sidebarDrawerOpen = false;
+    render();
+  });
+}
+
+function renderDiffLines(lines) {
+  return lines.map(l => {
+    const cls = l.t === "hunk" ? "diff-hunk" : l.t === "add" ? "diff-add" : l.t === "del" ? "diff-del" : "diff-ctx";
+    return `<span class="diff-line ${cls}">${l.s}</span>`;
+  }).join("");
+}
+
+function renderTimeline() {
+  const visibleProbes = state.explorationShowAll ? PROBE_STEPS : PROBE_STEPS.slice(0, 4);
+  const probes = visibleProbes.map(p => `
+    <div class="probe-line">
+      <span class="probe-cmd mono"><span style="color:var(--qt-fg-sec);margin-right:8px">${p.block}</span>${p.cmd}</span>
+      <span class="mono num" style="flex-shrink:0">${p.ms}</span>
+    </div>`).join("");
+  const moreBtn = !state.explorationShowAll
+    ? `<button id="show-all-probes-btn" class="btn-quiet btn-sm" style="align-self:flex-start;margin-top:2px">Show 7 more steps</button>`
+    : `<button id="show-all-probes-btn" class="btn-quiet btn-sm" style="align-self:flex-start;margin-top:2px">Show fewer</button>`;
+
+  const f = CHANGED_FILES["turn_sync.rs"];
+  const diffHtml = renderDiffLines(f.diff);
+  const liveLabel = state.screen === "approval"
+    ? "Awaiting approval for shell.exec"
+    : (state.running ? "Running shell.exec" : "Completed shell.exec");
+
+  return `
+    <div class="timeline-wrap">
+      <nav class="minimap" aria-label="Turn navigation">
+        <div class="minimap-rail"></div>
+        <div class="minimap-markers">
+          <button class="mm-tick comp" data-jump="tl-compaction" title="Compacted blocks 0–1408" aria-label="Jump to compaction summary"></button>
+          <button class="mm-tick" data-jump="tl-turn" title="Turn 3: Verify Stop coverage" aria-label="Jump to user prompt"></button>
+          <button class="mm-tick" data-jump="tl-edit" title="Edited turn_sync.rs" aria-label="Jump to edited file"></button>
+          <button class="mm-tick active" data-jump="tl-live" title="Current step (block 1424)" aria-label="Jump to active step"></button>
+        </div>
+        <button class="mm-drop" data-jump="tl-live" title="Jump to latest" aria-label="Jump to latest message"></button>
+      </nav>
+
+      <div id="timeline-scroll" class="timeline-scroll">
+        <div class="timeline-col">
+          <button id="load-earlier-btn" class="load-link">↑ Load 1,408 earlier messages</button>
+
+          <div id="tl-compaction" class="tl-item">
+            <div class="compaction-rule">
+              <button id="toggle-comp-btn" class="compaction-btn ptip" data-tip="head_absorption" aria-expanded="${state.compactionExpanded}">
+                <span aria-hidden="true">${state.compactionExpanded ? "▾" : "▸"}</span>
+                <span>Compacted blocks 0–1408</span>
+                <span class="mono num" style="opacity:.8">612k chars freed</span>
+              </button>
+            </div>
+            ${state.compactionExpanded ? `<div class="compaction-detail">Completed M1–M6 verification, cached stateless autodetect for fireworks-nexus, and verified hover block chips and turn navigation. Remaining: Stop coverage during idle full compaction.</div>` : ""}
+          </div>
+
+          <div id="tl-turn" class="tl-item user-msg">
+            <button class="block-badge mono" data-copy="block 1409" aria-label="Copy block 1409">block 1409</button>
+            <div>Check whether in-turn cancellation during <code class="inline-code">run_complete_driver</code> is covered by a test, and add tests for Stop during idle full compaction.</div>
+            <button id="open-lightbox-btn" class="thumb-btn" aria-label="Inspect attached image b1424-dogfood-ui.jpg">
+              <svg viewBox="0 0 40 28" width="40" height="28" aria-hidden="true">
+                <rect width="40" height="28" fill="var(--qt-win-bg)"/>
+                <rect width="9" height="28" fill="var(--qt-win-alt)"/>
+                <rect x="12" y="5" width="22" height="4" fill="var(--qt-pos)"/>
+                <rect x="12" y="18" width="24" height="7" fill="var(--qt-view-alt)" stroke="var(--qt-accent)"/>
+              </svg>
+              <div style="font-size:11.5px">
+                <div class="mono" style="font-weight:500">b1424-dogfood-ui.jpg</div>
+                <div class="mono num" style="font-size:11px;color:var(--qt-fg-muted);display:flex;gap:8px">
+                  <span>2560×1440</span><span>182 KiB</span>
+                </div>
+              </div>
+            </button>
+          </div>
+
+          <div class="tl-item">
+            <button id="toggle-explore-btn" class="explore-trigger" aria-expanded="${state.explorationExpanded}">
+              <span style="display:inline-flex;align-items:center;gap:7px">
+                <span aria-hidden="true">${state.explorationExpanded ? "▾" : "▸"}</span>
+                <span>Explored 11 steps</span>
+              </span>
+              <span class="mono num" style="font-size:11.5px;display:inline-flex;gap:10px">
+                <span>blocks 1409–1419</span><span>82 ms</span>
+              </span>
+            </button>
+            ${state.explorationExpanded ? `<div class="explore-list">${probes}${moreBtn}</div>` : ""}
+          </div>
+
+          <div id="tl-edit" class="tl-item edit-artifact">
+            <button class="block-badge mono" data-copy="block 1420" aria-label="Copy block 1420">block 1420</button>
+            <div class="edit-head">
+              <button id="toggle-diff-btn" class="edit-toggle" aria-expanded="${state.editDiffExpanded}">
+                <span style="color:var(--qt-fg-muted)" aria-hidden="true">${state.editDiffExpanded ? "▾" : "▸"}</span>
+                <span class="mono num" style="color:var(--qt-pos);font-weight:600;flex-shrink:0">+210 -0</span>
+                <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">crates/harutal-agent/tests/turn_sync.rs</span>
+              </button>
+              <button class="btn-quiet btn-sm" data-open-file="turn_sync.rs" style="flex-shrink:0">Inspector ↗</button>
+            </div>
+            ${state.editDiffExpanded ? `<div class="diff-well mono">${diffHtml}</div>` : ""}
+          </div>
+
+          <div class="tl-item prose">
+            <button class="block-badge mono" data-copy="block 1423" aria-label="Copy block 1423">block 1423</button>
+            <p>Added the two cancellation tests in <code class="inline-code">turn_sync.rs</code> covering Stop during <code class="inline-code">run_complete_driver</code> and idle full compaction. Running targeted verification now before checking the full workspace gate.</p>
+          </div>
+
+          <div id="tl-live" class="tl-item live-step">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px">
+              <span style="display:flex;align-items:center;gap:8px;color:var(--qt-fg-sec)">
+                <span class="dot ${state.screen === "approval" ? "dot-warn" : (state.running ? "dot-active" : "dot-idle")}" aria-hidden="true"></span>
+                <span>${liveLabel}</span>
+              </span>
+              <span class="mono num" style="font-size:11.5px;color:var(--qt-fg-muted);display:inline-flex;gap:10px">
+                <span>block 1424</span><span>19 ms</span>
+              </span>
+            </div>
+            <div style="font-size:12.5px;color:var(--qt-fg-muted)">
+              Checking why the second test hung — <code class="inline-code">harness.send_message</code> holds the actor lock while driving…
+            </div>
+            <pre class="code-well mono">r = await tools.shell.exec(command="pgrep -af 'turn_sync' | head -5", timeout_ms=20000)
+print(r["stdout"])</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderSettings() {
+  const tabs = [
+    ["provider", "Provider"],
+    ["agent", "Agent"],
+    ["permissions", "Permissions"],
+    ["compaction", "Compaction"],
+    ["limits", "Limits"],
+    ["about", "System & Data"],
+  ];
+  const nav = tabs.map(([id, label]) =>
+    `<button class="tab-btn ${state.settingsTab === id ? "active" : ""}" role="tab" data-stab="${id}">${label}</button>`
+  ).join("");
+
+  let rows = "";
+  if (state.settingsTab === "provider") {
+    rows = `
+      <div class="s-row" id="row-provider">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px"><label class="s-label" for="inp-url">Endpoint URL</label><span class="prov-tag user ptip" data-tip="prov_user">user</span></div>
+        </div>
+        <input id="inp-url" class="s-input mono" value="https://api.fireworks.ai/inference/v1"/>
+      </div>
+      <div class="s-row">
+        <div>
+          <label class="s-label" for="sel-proto">Protocol</label>
+          <div class="s-help">Switching mid-session resets the prompt cache.</div>
+        </div>
+        <select id="sel-proto" class="s-select">
+          <option value="Responses" ${state.protocol === "Responses" ? "selected" : ""}>Responses</option>
+          <option value="Chat Completions" ${state.protocol === "Chat Completions" ? "selected" : ""}>Chat Completions</option>
+        </select>
+      </div>
+      <div class="s-row ${state.flashSetting === "row-resp-state" ? "flash" : ""}" id="row-resp-state">
+        <div>
+          <label class="s-label" for="sel-resp-state">Responses state</label>
+          <div class="s-help">Autodetect starts stateful and falls back to stateless if rejected.</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <select id="sel-resp-state" class="s-select">
+            <option value="autodetect" ${state.responseState === "autodetect" ? "selected" : ""}>Autodetect (default)</option>
+            <option value="stateless" ${state.responseState === "stateless" ? "selected" : ""}>Stateless</option>
+            <option value="stateful" ${state.responseState === "stateful" ? "selected" : ""}>Stateful</option>
+          </select>
+          <span style="font-size:11.5px;color:var(--qt-fg-muted)">Cached for <span class="mono">fireworks-nexus</span>: stateless</span>
+        </div>
+      </div>
+      <div class="s-row ${state.flashSetting === "row-cache-key" ? "flash" : ""}" id="row-cache-key">
+        <div>
+          <label class="s-label" for="chk-cache">Prompt cache key</label>
+          <div class="s-help">Send session ID as <code class="inline-code">prompt_cache_key</code>.</div>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:8px;height:32px"><input id="chk-cache" type="checkbox"/> Enabled</label>
+      </div>
+      <div class="s-row" id="row-ctx-win">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px"><label class="s-label" for="inp-ctx">Context window</label><span class="prov-tag discovered ptip" data-tip="prov_discovered">discovered</span></div>
+          <div class="s-help">Updated when you refresh models.</div>
+        </div>
+        <div class="unit-field"><input id="inp-ctx" class="mono num" value="1.05M"/><span class="unit-suffix mono num">1,048,576 tok</span></div>
+      </div>
+      <div class="s-row">
+        <div>
+          <label class="s-label" for="inp-key">API key</label>
+          <div class="s-help">Stored in OS keychain, never written to config.</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;gap:8px">
+            <input id="inp-key" class="s-input mono" type="password" value="••••••••••••••••"/>
+            <button id="save-key-btn" class="btn">Save API key</button>
+          </div>
+          ${state.feedback.key === "key" ? `<span class="inline-feedback" role="status">${state.feedback.text}</span>` : ""}
+        </div>
+      </div>
+    `;
+  } else if (state.settingsTab === "compaction") {
+    rows = `
+      <div class="s-row ${state.flashSetting === "row-ratios" ? "flash" : ""}" id="row-ratios">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px"><span class="s-label">Threshold ratios</span><span class="prov-tag user ptip" data-tip="prov_user">user</span></div>
+          <div class="s-help">Share of effective input budget <span class="ptip" data-tip="effective_budget">E</span>.</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <div class="ratio-grid">
+            <label class="s-field-label">Soft<div class="unit-field"><input class="mono num" value="40"/><span class="unit-suffix">%</span></div></label>
+            <label class="s-field-label">Hard<div class="unit-field"><input class="mono num" value="50"/><span class="unit-suffix">%</span></div></label>
+            <label class="s-field-label">Enforce<div class="unit-field"><input class="mono num" value="60"/><span class="unit-suffix">%</span></div></label>
+            <label class="s-field-label">Complete<div class="unit-field"><input class="mono num" value="80"/><span class="unit-suffix">%</span></div></label>
+          </div>
+          <div class="meter-bar" style="width:100%;height:6px" aria-hidden="true">
+            <div class="meter-fill" style="width:26.2%"></div>
+            <div class="meter-tick" style="left:40%"></div>
+            <div class="meter-tick" style="left:50%"></div>
+            <div class="meter-tick" style="left:60%"></div>
+            <div class="meter-tick" style="left:80%"></div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <button id="reset-ratios-btn" class="btn-quiet btn-sm">Reset defaults</button>
+            ${state.feedback.key === "ratios" ? `<span class="inline-feedback" role="status">${state.feedback.text}</span>` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="s-row ${state.flashSetting === "row-safety" ? "flash" : ""}" id="row-safety">
+        <div>
+          <span class="s-label">Summary &amp; reminder limits</span>
+          <div class="s-help">Exact character and token limits.</div>
+        </div>
+        <div class="two-col-grid">
+          <label class="s-field-label">Max summary<div class="unit-field"><input class="mono num" value="128k"/><span class="unit-suffix">chars</span></div></label>
+          <label class="s-field-label">Reminder interval<div class="unit-field"><input class="mono num" value="50k"/><span class="unit-suffix">tok</span></div></label>
+        </div>
+      </div>
+    `;
+  } else if (state.settingsTab === "permissions") {
+    rows = `
+      <div class="s-row ${state.flashSetting === "row-perm-mode" ? "flash" : ""}" id="row-perm-mode">
+        <div>
+          <label class="s-label" for="sel-perm-settings">Permission mode</label>
+          <div class="s-help"><span class="ptip" data-tip="exact_grant">Session approvals</span> clear when the mode changes.</div>
+        </div>
+        <select id="sel-perm-settings" class="s-select">
+          <option value="read-only" ${state.permissionMode === "read-only" ? "selected" : ""}>read-only</option>
+          <option value="workspace-write" ${state.permissionMode === "workspace-write" ? "selected" : ""}>workspace-write (recommended)</option>
+          <option value="danger-full-access" ${state.permissionMode === "danger-full-access" ? "selected" : ""}>danger-full-access</option>
+        </select>
+      </div>
+      <div class="s-row">
+        <div>
+          <span class="s-label">Active session approvals</span>
+          <div class="s-help">Exact tool, argument, and directory grants for this session.</div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;height:32px">
+          <span class="num" style="color:var(--qt-fg-muted)">0 grants</span>
+          <button class="btn btn-sm" disabled>Clear grants</button>
+        </div>
+      </div>
+    `;
+  } else if (state.settingsTab === "agent") {
+    rows = `
+      <div class="s-row">
+        <div>
+          <label class="s-label" for="inp-model">Model &amp; reasoning</label>
+        </div>
+        <div class="two-col-grid">
+          <input id="inp-model" class="s-input mono" value="deepseek-v4p1-flash"/>
+          <select class="s-select" aria-label="Reasoning effort"><option>low</option><option>medium</option><option selected>high</option></select>
+        </div>
+      </div>
+      <div class="s-row ${state.flashSetting === "row-sysprompt" ? "flash" : ""}" id="row-sysprompt">
+        <div>
+          <label class="s-label" for="inp-sys">System prompt</label>
+          <div class="s-help">Workspace <code class="inline-code">AGENTS.md</code> is appended separately.</div>
+        </div>
+        <textarea id="inp-sys" class="s-input mono" rows="3">You are Harutal, a local-first coding agent operating via run_code.</textarea>
+      </div>
+      <div class="s-row">
+        <div>
+          <span class="s-label">Turn caps</span>
+        </div>
+        <div class="two-col-grid">
+          <label class="s-field-label">Output limit<div class="unit-field"><input class="mono num" value="128k"/><span class="unit-suffix">tok</span></div></label>
+          <label class="s-field-label">Max steps / turn<div class="unit-field"><input class="mono num" value="64"/><span class="unit-suffix">steps</span></div></label>
+        </div>
+      </div>
+    `;
+  } else if (state.settingsTab === "limits") {
+    rows = `
+      <div class="s-row ${state.flashSetting === "row-img-limits" ? "flash" : ""}" id="row-img-limits">
+        <div>
+          <span class="s-label">Execution limits</span>
+        </div>
+        <div class="two-col-grid">
+          <label class="s-field-label">Program timeout<div class="unit-field"><input class="mono num" value="300"/><span class="unit-suffix">sec</span></div></label>
+          <label class="s-field-label">Tool calls / run<div class="unit-field"><input class="mono num" value="2,048"/><span class="unit-suffix">calls</span></div></label>
+        </div>
+      </div>
+      <div class="s-row">
+        <div>
+          <span class="s-label">Image attachment limits</span>
+        </div>
+        <div class="two-col-grid">
+          <label class="s-field-label">Max image size<div class="unit-field"><input class="mono num" value="10"/><span class="unit-suffix">MiB</span></div></label>
+          <label class="s-field-label">Images / message<div class="unit-field"><input class="mono num" value="8"/><span class="unit-suffix">max</span></div></label>
+        </div>
+      </div>
+    `;
+  } else {
+    rows = `
+      <div class="s-row">
+        <div>
+          <span class="s-label">Desktop appearance</span>
+          <div class="s-help">Read from your Linux desktop theme and font settings.</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:7px">
+          <div class="kv-row"><span class="kv-label">Palette source</span><span class="mono kv-val">${state.theme}</span></div>
+          <div class="kv-row"><span class="kv-label">UI font</span><span class="kv-val">system-ui 10 pt</span></div>
+          <div class="kv-row"><span class="kv-label">Monospace font</span><span class="mono kv-val">monospace 9.5 pt</span></div>
+          <div class="kv-row"><span class="kv-label">Tooltip lock</span><span class="kv-val">${state.tipMode === "dwell" ? "450 ms dwell or middle-click" : "Manual lock"}</span></div>
+          <div style="display:flex;align-items:center;gap:10px;margin-top:4px">
+            <button id="reload-theme-btn" class="btn btn-sm">Reload OS theme</button>
+            ${state.feedback.key === "theme" ? `<span class="inline-feedback" role="status">${state.feedback.text}</span>` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="s-row ${state.flashSetting === "row-xdg" ? "flash" : ""}" id="row-xdg">
+        <div>
+          <span class="s-label">Storage &amp; license</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:7px">
+          <div class="kv-row"><span class="kv-label">Config</span><span class="mono kv-val">~/.config/harutal/config.toml</span></div>
+          <div class="kv-row"><span class="kv-label">Sessions</span><span class="mono kv-val">~/.local/share/harutal/sessions/</span></div>
+          <div class="kv-row"><span class="kv-label">Cache</span><span class="mono kv-val">~/.cache/harutal/</span></div>
+          <div class="kv-row"><span class="kv-label">License</span><span class="kv-val">MITNC-1.0</span></div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="tab-bar" role="tablist" style="padding:0 20px">${nav}</div>
+    <div class="settings-scroll"><div class="settings-col">${rows}</div></div>
+  `;
+}
+
+function renderEmptyAndRepair() {
+  const subs = [
+    ["no_workspace", "No workspace"],
+    ["no_provider", "No provider"],
+    ["repair", "Truncated log"],
+    ["fatal", "Corrupted log"],
+    ["loading", "Loading"],
+  ].map(([id, label]) => `<button class="tab-btn ${state.emptyVariant === id ? "active" : ""}" role="tab" data-evar="${id}">${label}</button>`).join("");
+
+  let content = "";
+  if (state.emptyVariant === "no_workspace") {
+    content = `
+      <div class="empty-box" style="text-align:center;align-items:center">
+        <svg viewBox="0 0 64 64" width="40" height="40" role="img" aria-label="Harutal logo">
+          <path fill="var(--qt-fg)" d="M8 8 H16 V16 L24 24 V40 L16 48 V56 H8 Z"/>
+          <path fill="var(--qt-fg)" d="M56 8 H48 V16 L40 24 V40 L48 48 V56 H56 Z"/>
+          <rect fill="var(--qt-accent)" x="28" y="24" width="8" height="16"/>
+        </svg>
+        <strong style="font-size:16px">Open a workspace</strong>
+        <div style="color:var(--qt-fg-muted)">Choose a project directory to start a session.</div>
+        <div style="display:flex;gap:8px;margin-top:4px">
+          <button class="btn btn-primary" data-select-screen="active">Open workspace…</button>
+          <button class="btn" data-select-screen="settings">Open Settings</button>
+        </div>
+      </div>`;
+  } else if (state.emptyVariant === "no_provider") {
+    content = `
+      <div class="empty-box">
+        <strong style="font-size:16px">Configure a provider</strong>
+        <div style="color:var(--qt-fg-muted)">Add an endpoint and model in Settings before sending messages.</div>
+        <div><button class="btn btn-primary" data-select-screen="settings">Configure provider</button></div>
+      </div>`;
+  } else if (state.emptyVariant === "repair") {
+    content = `
+      <div class="empty-box alert-warn">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="badge badge-warn">Truncated log</span>
+          <span class="mono" style="font-size:12px;color:var(--qt-fg-muted)">events.jsonl</span>
+        </div>
+        <div><strong class="num">2,961</strong> intact events followed by <strong class="num">142</strong> damaged trailing bytes.</div>
+        <div style="font-size:12.5px;color:var(--qt-fg-sec)">Repair backs up the damaged bytes to <code class="inline-code">events.jsonl.truncated</code> and removes only the tail.</div>
+        <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap">
+          <button class="btn btn-primary" data-select-screen="active">Repair truncated log</button>
+          <button class="btn">Open logs folder</button>
+        </div>
+      </div>`;
+  } else if (state.emptyVariant === "fatal") {
+    content = `
+      <div class="empty-box alert-danger">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="badge badge-danger">Corrupted log</span>
+          <span class="mono num" style="font-size:12px;color:var(--qt-fg-muted)">line 1,412</span>
+        </div>
+        <div>Expected <code class="inline-code">seq 1410</code>, found <code class="inline-code">seq 1412</code>.</div>
+        <div style="font-size:12.5px;color:var(--qt-fg-sec)">Automatic repair is disabled for mid-log gaps so session history is never altered.</div>
+        <div><button class="btn">Open logs folder</button></div>
+      </div>`;
+  } else {
+    /* Single layout-accurate loading skeleton matching the final timeline geometry */
+    content = `
+      <div class="timeline-col" style="padding-top:12px" aria-busy="true" aria-label="Loading session timeline">
+        <div class="skel-block" style="padding:14px 16px;display:flex;flex-direction:column;gap:8px">
+          <div class="skel-line" style="width:74%;background:var(--qt-border)"></div>
+          <div class="skel-line" style="width:48%;background:var(--qt-border)"></div>
+        </div>
+        <div class="skel-line" style="width:36%;height:14px"></div>
+        <div style="border:1px solid var(--qt-hairline);border-radius:var(--r);padding:12px;display:flex;justify-content:space-between;gap:12px">
+          <div class="skel-line" style="width:58%"></div>
+          <div class="skel-line" style="width:76px"></div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;padding:4px 2px">
+          <div class="skel-line" style="width:92%"></div>
+          <div class="skel-line" style="width:84%"></div>
+          <div class="skel-line" style="width:62%"></div>
+        </div>
+      </div>`;
+  }
+
+  return `<div class="tab-bar" role="tablist" style="padding:0 20px">${subs}</div><div class="timeline-scroll">${content}</div>`;
+}
+
+function renderInspector() {
+  const insp = document.getElementById("inspector");
+  const open = isInspectorOpen();
+  insp.classList.toggle("hidden", !open);
+  if (!open) return;
+
+  document.querySelectorAll("[data-insp]").forEach(t => t.classList.toggle("active", t.dataset.insp === state.inspectorTab));
+
+  const body = document.getElementById("insp-body");
+  if (state.inspectorTab === "changes") {
+    const files = Object.entries(CHANGED_FILES).map(([k, f]) => `
+      <button class="row-item insp-file-row ${state.selectedFile === k ? "selected" : ""}" data-insp-file="${k}">
+        <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${k}</span>
+        <span class="mono num" style="font-size:11.5px;flex-shrink:0"><span style="color:var(--qt-pos)">+${f.add}</span> <span style="color:var(--qt-danger)">-${f.del}</span></span>
+      </button>`).join("");
+    const cur = CHANGED_FILES[state.selectedFile];
+    const diff = renderDiffLines(cur.diff);
+    body.innerHTML = `
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px">
+        <span class="section-label">Modified files (3)</span>
+        <span class="mono num" style="font-size:11.5px"><span style="color:var(--qt-pos)">+270</span> <span style="color:var(--qt-danger)">-11</span></span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:2px">${files}</div>
+      <div style="border-top:1px solid var(--qt-hairline);padding-top:10px;min-width:0">
+        <div style="display:flex;justify-content:space-between;gap:8px;font-size:11.5px;margin-bottom:6px">
+          <span class="mono" style="color:var(--qt-fg-sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${cur.path}</span>
+          <span class="mono" style="color:var(--qt-fg-muted);flex-shrink:0">${cur.block}</span>
+        </div>
+        <div class="diff-well mono" style="border:1px solid var(--qt-hairline);border-radius:var(--r)">${diff}</div>
+      </div>
+    `;
+    body.querySelectorAll("[data-insp-file]").forEach(b => b.addEventListener("click", () => { state.selectedFile = b.dataset.inspFile; renderInspector(); }));
+  } else if (state.inspectorTab === "context") {
+    body.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:7px;padding-bottom:10px;border-bottom:1px solid var(--qt-hairline)">
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <span class="section-label">Provider usage</span>
+          <span class="mono num" style="font-weight:600;color:var(--qt-accent)">26.2%</span>
+        </div>
+        <div class="meter-bar" style="width:100%;height:6px" aria-hidden="true">
+          <div class="meter-fill" style="width:26.2%"></div>
+          <div class="meter-tick" style="left:40%"></div><div class="meter-tick" style="left:50%"></div>
+          <div class="meter-tick" style="left:60%"></div><div class="meter-tick" style="left:80%"></div>
+        </div>
+        <div class="kv-row"><span class="kv-label">Input / Budget E</span><span class="mono num kv-val">241,017 / 918,528</span></div>
+        <div class="kv-row"><span class="kv-label">Cached prefix</span><span class="mono num kv-val" style="color:var(--qt-pos)">219,325 (91.0%)</span></div>
+        <div class="kv-row"><span class="kv-label">Summaries</span><span class="mono num kv-val">1 (14.8k chars)</span></div>
+        <div class="kv-row"><span class="kv-label">Instructions</span><span class="mono kv-val ptip" data-tip="agents_md" style="padding:0 3px">AGENTS.md (4.1k chars)</span></div>
+        <button id="run-compact-btn" class="btn" ${state.running ? "disabled" : ""} style="margin-top:4px;width:100%">Run full compaction${state.running ? " (idle only)" : ""}</button>
+        ${state.feedback.key === "compact" ? `<span class="inline-feedback" role="status">${state.feedback.text}</span>` : ""}
+      </div>
+      <table class="block-table">
+        <thead><tr><th>Block</th><th class="num">Tokens</th><th class="num">Chars</th><th>Summary</th></tr></thead>
+        <tbody class="mono">
+          <tr><td colspan="4" style="color:var(--qt-accent);font-size:11px">summary 0–1408 (14.8k chars)</td></tr>
+          <tr><td colspan="4" class="ptip" data-tip="protected_boundary" style="color:var(--qt-warn);font-size:11px">Protected active turn boundary</td></tr>
+          <tr><td>1409–19</td><td class="num">4,812</td><td class="num">18.2k</td><td>11 probes</td></tr>
+          <tr><td style="color:var(--qt-pos)">1420</td><td class="num">2,190</td><td class="num">9.4k</td><td>edit +210</td></tr>
+          <tr><td>1421–23</td><td class="num">3,405</td><td class="num">14.1k</td><td>3 tests</td></tr>
+          <tr><td style="color:var(--qt-accent)">1424</td><td class="num">live</td><td class="num">—</td><td>shell.exec</td></tr>
+        </tbody>
+      </table>
+    `;
+    const cb = document.getElementById("run-compact-btn");
+    if (cb) cb.addEventListener("click", () => setFeedback("compact", "Full compaction queued."));
+  } else {
+    const filtered = RAW_EVENTS.filter(ev => state.rawFilter === "all" || ev.cat === state.rawFilter);
+    const pills = [["all","All"],["tools","Tools"],["compaction","Compaction"],["errors","Diagnostics"]].map(([k,l]) =>
+      `<button class="btn-quiet btn-sm ${state.rawFilter === k ? "active" : ""}" data-rfilt="${k}">${l}</button>`
+    ).join("");
+    const items = filtered.map(ev => `
+      <div class="raw-item">
+        <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:3px">
+          <span style="display:inline-flex;gap:8px"><span class="mono num" style="color:var(--qt-accent);font-weight:500">${ev.seq}</span><span class="mono" style="color:var(--qt-fg)">${ev.kind}</span></span>
+          <span class="mono num" style="color:var(--qt-fg-muted);font-size:11px">${ev.ts}</span>
+        </div>
+        <div class="mono" style="color:var(--qt-fg-muted);word-break:break-all;font-size:11px">${ev.body}</div>
+      </div>`).join("");
+    body.innerHTML = `
+      <div style="display:flex;align-items:baseline;justify-content:space-between">
+        <span class="mono" style="font-size:11.5px;color:var(--qt-fg-sec)">events.jsonl</span>
+        <span class="num" style="font-size:11.5px;color:var(--qt-fg-muted)">20,072 lines</span>
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap">${pills}</div>
+      <div>${items}</div>`;
+    body.querySelectorAll("[data-rfilt]").forEach(b => b.addEventListener("click", () => { state.rawFilter = b.dataset.rfilt; syncUrl(); renderInspector(); }));
+  }
+}
+
+function render() {
+  const win = document.getElementById("harutal-window");
+  win.setAttribute("data-qt-theme", state.theme);
+  win.style.width = state.viewport;
+  document.getElementById("stage").classList.toggle("framed", state.viewport !== "100%");
+  document.getElementById("theme-select").value = state.theme;
+  document.getElementById("screen-select-sm").value = state.screen;
+  document.getElementById("theme-select-sm").value = state.theme;
+  document.getElementById("vp-select-sm").value = state.viewport;
+  document.querySelectorAll("[data-screen]").forEach(b => b.classList.toggle("active", b.dataset.screen === state.screen));
+  document.querySelectorAll(".vp-btn").forEach(b => b.classList.toggle("active", b.dataset.vp === state.viewport));
+  document.getElementById("tip-mode-btn").textContent = state.tipMode === "dwell" ? "Lock: 450ms dwell" : "Lock: manual";
+  document.getElementById("tip-mode-btn-sm").textContent = state.tipMode === "dwell" ? "Dwell" : "Manual";
+
+  applyBreakpoints();
+  renderSidebar();
+  renderTopbar();
+
+  const isDanger = state.permissionMode === "danger-full-access";
+  document.getElementById("perm-select").value = state.permissionMode;
+  document.getElementById("perm-select").classList.toggle("danger", isDanger);
+
+  const showDock = isSessionScreen();
+  document.getElementById("bottom-dock").classList.toggle("hidden", !showDock);
+  document.getElementById("approval-gate").classList.toggle("hidden", state.screen !== "approval");
+  document.getElementById("staged-image-strip").classList.toggle("hidden", !state.stagedImage);
+
+  const input = document.getElementById("composer-input");
+  input.placeholder = (state.running || state.screen === "approval") ? "Draft next message…" : "Message Harutal…";
+
+  const sendStop = document.getElementById("send-stop-btn");
+  if (state.running || state.screen === "approval") {
+    sendStop.className = "btn btn-danger"; sendStop.textContent = "■ Stop";
+  } else {
+    sendStop.className = "btn btn-primary"; sendStop.textContent = "Send ↵";
+  }
+
+  const body = document.getElementById("central-body");
+  if (state.screen === "settings") {
+    body.innerHTML = renderSettings();
+    body.querySelectorAll("[data-stab]").forEach(b => b.addEventListener("click", () => {
+      state.settingsTab = b.dataset.stab; state.flashSetting = null; render();
+    }));
+    const selProto = document.getElementById("sel-proto");
+    if (selProto) selProto.addEventListener("change", (e) => {
+      state.pendingProtocol = e.target.value;
+      document.getElementById("confirm-modal").classList.remove("hidden");
+    });
+    const selResp = document.getElementById("sel-resp-state");
+    if (selResp) selResp.addEventListener("change", (e) => { state.responseState = e.target.value; });
+    const selPerm = document.getElementById("sel-perm-settings");
+    if (selPerm) selPerm.addEventListener("change", (e) => { state.permissionMode = e.target.value; render(); });
+    const saveKey = document.getElementById("save-key-btn");
+    if (saveKey) saveKey.addEventListener("click", () => setFeedback("key", "Saved to OS keychain."));
+    const resetRatios = document.getElementById("reset-ratios-btn");
+    if (resetRatios) resetRatios.addEventListener("click", () => setFeedback("ratios", "Defaults restored."));
+    const reloadTheme = document.getElementById("reload-theme-btn");
+    if (reloadTheme) reloadTheme.addEventListener("click", () => setFeedback("theme", "OS theme reloaded."));
+  } else if (state.screen === "empty") {
+    body.innerHTML = renderEmptyAndRepair();
+    body.querySelectorAll("[data-evar]").forEach(b => b.addEventListener("click", () => { state.emptyVariant = b.dataset.evar; render(); }));
+    body.querySelectorAll("[data-select-screen]").forEach(b => b.addEventListener("click", () => { state.screen = b.dataset.selectScreen; render(); }));
+  } else {
+    body.innerHTML = renderTimeline();
+    document.getElementById("toggle-explore-btn").addEventListener("click", () => { state.explorationExpanded = !state.explorationExpanded; render(); });
+    const showAllBtn = document.getElementById("show-all-probes-btn");
+    if (showAllBtn) showAllBtn.addEventListener("click", () => { state.explorationShowAll = !state.explorationShowAll; render(); });
+    document.getElementById("toggle-diff-btn").addEventListener("click", () => { state.editDiffExpanded = !state.editDiffExpanded; render(); });
+    document.getElementById("toggle-comp-btn").addEventListener("click", () => { state.compactionExpanded = !state.compactionExpanded; render(); });
+    document.getElementById("open-lightbox-btn").addEventListener("click", () => document.getElementById("lightbox-modal").classList.remove("hidden"));
+    body.querySelectorAll("[data-open-file]").forEach(b => b.addEventListener("click", () => {
+      state.inspectorPref = true; state.inspectorTab = "changes"; state.selectedFile = b.dataset.openFile;
+      render();
+    }));
+    body.querySelectorAll("[data-jump]").forEach(b => b.addEventListener("click", () => {
+      const target = document.getElementById(b.dataset.jump);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      body.querySelectorAll(".mm-tick").forEach(t => t.classList.toggle("active", t === b));
+    }));
+    body.querySelectorAll("[data-copy]").forEach(b => b.addEventListener("click", () => {
+      const orig = b.textContent; b.textContent = "Copied"; b.classList.add("copied");
+      setTimeout(() => { b.textContent = orig; b.classList.remove("copied"); }, 800);
+    }));
+  }
+
+  renderInspector();
+  applyBreakpoints();
+  syncUrl();
+}
+
+// ── Global Events & Keyboard Shortcuts ────────────────────────────────────
+document.querySelectorAll("[data-screen]").forEach(b => b.addEventListener("click", () => {
+  state.screen = b.dataset.screen; state.sidebarDrawerOpen = false; closeTipsFrom(0); render();
+}));
+document.getElementById("theme-select").addEventListener("change", (e) => { state.theme = e.target.value; closeTipsFrom(0); render(); });
+document.querySelectorAll(".vp-btn").forEach(b => b.addEventListener("click", () => { state.viewport = b.dataset.vp; render(); }));
+document.getElementById("tip-mode-btn").addEventListener("click", () => { state.tipMode = state.tipMode === "dwell" ? "manual" : "dwell"; closeTipsFrom(0); render(); });
+document.getElementById("screen-select-sm").addEventListener("change", (e) => { state.screen = e.target.value; state.sidebarDrawerOpen = false; closeTipsFrom(0); render(); });
+document.getElementById("theme-select-sm").addEventListener("change", (e) => { state.theme = e.target.value; closeTipsFrom(0); render(); });
+document.getElementById("vp-select-sm").addEventListener("change", (e) => { state.viewport = e.target.value; render(); });
+document.getElementById("tip-mode-btn-sm").addEventListener("click", () => { state.tipMode = state.tipMode === "dwell" ? "manual" : "dwell"; closeTipsFrom(0); render(); });
+document.getElementById("sidebar-settings-btn").addEventListener("click", () => {
+  state.screen = state.screen === "settings" ? "active" : "settings";
+  state.sidebarDrawerOpen = false;
+  render();
+});
+document.getElementById("close-sidebar-btn").addEventListener("click", () => { state.sidebarDrawerOpen = false; render(); });
+document.getElementById("close-inspector-btn").addEventListener("click", () => { state.inspectorPref = false; render(); });
+document.getElementById("drawer-scrim").addEventListener("click", () => {
+  state.sidebarDrawerOpen = false;
+  if (effectiveWinWidth() < 1320) state.inspectorPref = false;
+  render();
+});
+document.querySelectorAll("[data-insp]").forEach(b => b.addEventListener("click", () => { state.inspectorTab = b.dataset.insp; syncUrl(); renderInspector(); }));
+document.getElementById("perm-select").addEventListener("change", (e) => { state.permissionMode = e.target.value; render(); });
+document.getElementById("send-stop-btn").addEventListener("click", () => {
+  if (state.screen === "approval") { state.screen = "active"; state.running = false; }
+  else state.running = !state.running;
+  render();
+});
+document.getElementById("attach-img-btn").addEventListener("click", () => { state.stagedImage = !state.stagedImage; render(); });
+document.getElementById("remove-staged-btn").addEventListener("click", () => { state.stagedImage = false; render(); });
+document.querySelectorAll("[data-approve]").forEach(b => b.addEventListener("click", () => {
+  state.screen = "active"; state.running = b.dataset.approve !== "deny"; render();
+}));
+document.getElementById("close-lightbox-btn").addEventListener("click", () => document.getElementById("lightbox-modal").classList.add("hidden"));
+document.getElementById("cancel-confirm-btn").addEventListener("click", () => {
+  state.pendingProtocol = null;
+  document.getElementById("confirm-modal").classList.add("hidden");
+  render();
+});
+document.getElementById("apply-confirm-btn").addEventListener("click", () => {
+  if (state.pendingProtocol) state.protocol = state.pendingProtocol;
+  state.pendingProtocol = null;
+  document.getElementById("confirm-modal").classList.add("hidden");
+  render();
+});
+
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+    e.preventDefault(); state.screen = state.screen === "settings" ? "active" : "settings"; render(); return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "i" && isSessionScreen()) {
+    e.preventDefault(); state.inspectorPref = !isInspectorOpen(); render(); return;
+  }
+  if (e.key !== "Escape") return;
+  if (!document.getElementById("lightbox-modal").classList.contains("hidden")) {
+    document.getElementById("lightbox-modal").classList.add("hidden");
+  } else if (!document.getElementById("confirm-modal").classList.contains("hidden")) {
+    state.pendingProtocol = null; document.getElementById("confirm-modal").classList.add("hidden"); render();
+  } else if (tipStack.length > 0) {
+    closeTipsFrom(tipStack.length - 1);
+  } else if (state.sidebarDrawerOpen) {
+    state.sidebarDrawerOpen = false; render();
+  } else if (effectiveWinWidth() < 1320 && isInspectorOpen()) {
+    state.inspectorPref = false; render();
+  } else if (state.screen === "settings") {
+    state.screen = "active"; render();
+  }
+});
+
+// Observe real container width so resizing the window OR clicking width presets behaves identically
+let lastBucket = "";
+const ro = new ResizeObserver((entries) => {
+  for (const entry of entries) {
+    const w = Math.round(entry.contentRect.width);
+    if (w <= 0) continue;
+    state.winWidth = w;
+    const bucket = `${w < 1320}-${w < 880}-${w < 680}-${w < 560}`;
+    if (bucket !== lastBucket) { lastBucket = bucket; render(); }
+  }
+});
+ro.observe(document.getElementById("harutal-window"));
+
+render();
+
+// Optional URL hook (?openTip=context_meter) for deterministic tooltip inspection
+const openTipKey = params.get("openTip");
+if (openTipKey) {
+  requestAnimationFrame(() => {
+    const anchor = document.querySelector(`.ptip[data-tip="${openTipKey}"]`);
+    if (anchor) openTip(openTipKey, anchor, 0, true);
+  });
+}
+</script>
+</body>
+</html>

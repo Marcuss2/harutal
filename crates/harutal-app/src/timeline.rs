@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use egui::{Color32, Rect, RichText, ScrollArea, Ui};
+use egui::{Color32, CornerRadius, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use harutal_core::content::{AssistantPart, ImageRef, UserContentPart};
 use harutal_core::error::{
@@ -32,6 +32,8 @@ use harutal_store::projection::{
     UiProjection, UiTimelineItem, UiToolResult, block_footer, runtime_notice_text,
 };
 
+use crate::inspector::render_non_wrapping_diff;
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, READING_MAX_WIDTH};
 use crate::sidebar::sanitize_untrusted_text;
 use crate::view_model::{
     AppViewModel, BlockSummary, Notice, NoticeLevel, SessionLoadError, SessionViewModel,
@@ -75,9 +77,6 @@ const WARN_COLOR: Color32 = Color32::from_rgb(220, 170, 60);
 const ERROR_COLOR: Color32 = Color32::from_rgb(220, 80, 70);
 const OK_COLOR: Color32 = Color32::from_rgb(90, 180, 110);
 const INFO_COLOR: Color32 = Color32::from_rgb(86, 148, 230);
-const DIFF_ADDED_COLOR: Color32 = Color32::from_rgb(90, 180, 110);
-const DIFF_REMOVED_COLOR: Color32 = Color32::from_rgb(220, 100, 90);
-const DIFF_HUNK_COLOR: Color32 = Color32::from_rgb(110, 160, 220);
 
 /// Per-session timeline view state kept in egui temporary memory.
 #[derive(Debug, Clone)]
@@ -156,9 +155,47 @@ pub enum TimelineAction {
     OpenLogs,
     /// Explicitly repair a truncated trailing record, preserving its bytes first.
     RepairTruncatedLog,
+    /// Open the right Inspector drawer on the `Changes` tab selected to this file path.
+    OpenFileInInspector(String),
+    /// Open the full-resolution in-app image lightbox for this attachment.
+    OpenImageLightbox(ImageRef),
 }
 
-/// Renders the virtualized conversation timeline for the active session.
+/// Display options controlling inline chrome that moves into the Inspector in the full app shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineOptions {
+    /// Whether to show the inline raw-events toggle above the timeline.
+    pub show_raw_events_toggle: bool,
+    /// Whether to render the loaded `AGENTS.md` instructions card inline at the top of the timeline.
+    pub show_instructions_row: bool,
+    /// Whether to auto-group consecutive completed probe-only `run_code` steps into one row.
+    pub group_probes: bool,
+}
+
+impl TimelineOptions {
+    /// Blueprint app-shell defaults: raw events and `AGENTS.md` live in the right Inspector,
+    /// and consecutive read-only exploration runs auto-group cleanly.
+    #[must_use]
+    pub const fn blueprint() -> Self {
+        Self {
+            show_raw_events_toggle: false,
+            show_instructions_row: false,
+            group_probes: true,
+        }
+    }
+
+    /// Standalone defaults preserving inline raw-events toggle and instructions notice.
+    #[must_use]
+    pub const fn standalone() -> Self {
+        Self {
+            show_raw_events_toggle: true,
+            show_instructions_row: true,
+            group_probes: true,
+        }
+    }
+}
+
+/// Renders the virtualized conversation timeline for the active session with standalone defaults.
 ///
 /// `session_dir` is the session's own directory (the parent of `blobs/`) used only for bounded
 /// local image thumbnails; it is never fetched from the network. `raw_events` supplies verbatim
@@ -170,6 +207,23 @@ pub fn show_timeline(
     app: &AppViewModel,
     session_dir: Option<&Path>,
     raw_events: &[EventEnvelope],
+) -> Vec<TimelineAction> {
+    show_timeline_with_options(
+        ui,
+        app,
+        session_dir,
+        raw_events,
+        TimelineOptions::standalone(),
+    )
+}
+
+/// Renders the virtualized conversation timeline using explicit [`TimelineOptions`].
+pub fn show_timeline_with_options(
+    ui: &mut Ui,
+    app: &AppViewModel,
+    session_dir: Option<&Path>,
+    raw_events: &[EventEnvelope],
+    options: TimelineOptions,
 ) -> Vec<TimelineAction> {
     let mut actions = Vec::new();
     if let Some(error) = &app.session_load_error {
@@ -183,38 +237,50 @@ pub fn show_timeline(
         render_no_session(ui, app);
         return actions;
     };
-    let events = if raw_events.is_empty() {
-        session.raw_events()
-    } else {
-        raw_events
-    };
-    let raw_toggle_id = egui::Id::unique("harutal_raw_events_open");
-    let mut raw_open = ui
-        .ctx()
-        .data(|data| data.get_temp::<bool>(raw_toggle_id).unwrap_or(false));
-    ui.horizontal_wrapped(|ui| {
-        if events.is_empty() {
-            ui.label(RichText::new("Raw events unavailable (log not loaded)").small().weak());
-        } else if ui
-            .selectable_label(
-                raw_open,
-                format!("Raw events (read-only) · {}", events.len()),
-            )
-            .on_hover_text(
-                "Show original log events verbatim, including shadowed events and failed/unclosed compactions",
-            )
-            .clicked()
-        {
-            raw_open = !raw_open;
-            ui.ctx().data_mut(|data| data.insert_temp(raw_toggle_id, raw_open));
+    if options.show_raw_events_toggle {
+        let events = if raw_events.is_empty() {
+            session.raw_events()
+        } else {
+            raw_events
+        };
+        let raw_toggle_id = egui::Id::unique("harutal_raw_events_open");
+        let mut raw_open = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(raw_toggle_id).unwrap_or(false));
+        ui.horizontal_wrapped(|ui| {
+            if events.is_empty() {
+                ui.label(
+                    RichText::new("Raw events unavailable (log not loaded)")
+                        .small()
+                        .weak(),
+                );
+            } else if ui
+                .selectable_label(
+                    raw_open,
+                    format!("Raw events (read-only) · {}", events.len()),
+                )
+                .on_hover_text(
+                    "Show original log events verbatim, including shadowed events and failed/unclosed compactions",
+                )
+                .clicked()
+            {
+                raw_open = !raw_open;
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(raw_toggle_id, raw_open));
+            }
+        });
+        if raw_open && !events.is_empty() {
+            show_raw_events(ui, events, &session.projection);
+            ui.separator();
         }
-    });
-    if raw_open && !events.is_empty() {
-        show_raw_events(ui, events, &session.projection);
-        ui.separator();
     }
-    render_session_timeline(ui, app, session, session_dir);
+    render_session_timeline(ui, app, session, session_dir, options, &mut actions);
     actions
+}
+
+struct ProbeStep {
+    program: usize,
+    nested: Vec<usize>,
 }
 
 enum RowKind {
@@ -224,6 +290,9 @@ enum RowKind {
     ProgramGroup {
         program: usize,
         nested: Vec<usize>,
+    },
+    ProbeGroup {
+        steps: Vec<ProbeStep>,
     },
     Streaming,
     Interrupted,
@@ -306,6 +375,13 @@ fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<RowBlock> {
             UiTimelineItem::Program { block_id, .. } => block_id.map(RowBlock::Block),
             _ => None,
         },
+        RowKind::ProbeGroup { steps } => {
+            let last = steps.last()?;
+            match session.timeline().get(last.program)? {
+                UiTimelineItem::Program { block_id, .. } => block_id.map(RowBlock::Block),
+                _ => None,
+            }
+        }
         RowKind::FileEdits { block_id, .. } => block_id.map(RowBlock::Block),
         RowKind::AppNotice(_)
         | RowKind::Streaming
@@ -318,24 +394,21 @@ fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<RowBlock> {
 
 /// Paints the small hover badge naming the block a row belongs to.
 fn paint_row_block_badge(ui: &Ui, row_rect: Rect, block: RowBlock) -> Rect {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
     let label = block.label();
     let font = egui::FontId::monospace(11.0);
-    let text_color = ui.visuals().weak_text_color();
+    let text_color = theme.fg_muted;
     let galley = ui.painter().layout_no_wrap(label, font, text_color);
     let padding = egui::vec2(5.0, 2.0);
     let size = galley.size() + padding * 2.0;
     let pos = egui::pos2(row_rect.right() - size.x - 6.0, row_rect.top() + 3.0);
     let badge = Rect::from_min_size(pos, size);
     let painter = ui.painter();
-    painter.rect_filled(
-        badge,
-        4.0,
-        ui.visuals().extreme_bg_color.gamma_multiply(0.92),
-    );
+    painter.rect_filled(badge, f32::from(CORNER_RADIUS_PX), theme.code_bg);
     painter.rect_stroke(
         badge,
-        4.0,
-        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        f32::from(CORNER_RADIUS_PX),
+        Stroke::new(1.0, theme.border),
         egui::StrokeKind::Inside,
     );
     painter.galley(badge.min + padding, galley, text_color);
@@ -356,7 +429,7 @@ impl RowBlock {
     }
 }
 
-/// Added/removed line counts for one file edited by the tools in a program step.
+/// Added/removed line counts and latest diff for one file edited by the tools in a program step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileEditStat {
     /// File path as passed to the tool.
@@ -365,6 +438,8 @@ struct FileEditStat {
     added: u32,
     /// Removed lines counted from the recorded unified diff.
     removed: u32,
+    /// Latest unified diff recorded for this file in this step.
+    diff: String,
 }
 
 /// Counts added and removed lines in one unified diff, ignoring file headers.
@@ -386,7 +461,7 @@ fn diff_stats(diff: &str) -> (u32, u32) {
 
 /// Collects per-file edit statistics from the nested host tools of one program step.
 fn collect_file_edits(nested: &[usize], timeline: &[UiTimelineItem]) -> Vec<FileEditStat> {
-    let mut by_path: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut by_path: BTreeMap<String, (u32, u32, String)> = BTreeMap::new();
     for &index in nested {
         let Some(UiTimelineItem::HostTool { call, result, .. }) = timeline.get(index) else {
             continue;
@@ -412,28 +487,87 @@ fn collect_file_edits(nested: &[usize], timeline: &[UiTimelineItem]) -> Vec<File
             }
             _ => continue,
         };
-        let (added, removed) = diff.as_deref().map(diff_stats).unwrap_or((0, 0));
-        let entry = by_path.entry(path).or_insert((0, 0));
+        let diff_str = diff.unwrap_or_default();
+        let (added, removed) = diff_stats(&diff_str);
+        let entry = by_path.entry(path).or_insert((0, 0, String::new()));
         entry.0 = entry.0.saturating_add(added);
         entry.1 = entry.1.saturating_add(removed);
+        if !diff_str.is_empty() {
+            entry.2 = diff_str;
+        }
     }
     by_path
         .into_iter()
-        .map(|(path, (added, removed))| FileEditStat {
+        .map(|(path, (added, removed, diff))| FileEditStat {
             path,
             added,
             removed,
+            diff,
         })
         .collect()
 }
 
+fn is_probe_only_program(program: usize, nested: &[usize], timeline: &[UiTimelineItem]) -> bool {
+    let Some(UiTimelineItem::Program { outcome, .. }) = timeline.get(program) else {
+        return false;
+    };
+    if !matches!(outcome, Some(ProgramOutcome::Ok { .. })) {
+        return false;
+    }
+    for &idx in nested {
+        let Some(UiTimelineItem::HostTool { call, result, .. }) = timeline.get(idx) else {
+            return false;
+        };
+        let Some(res) = result else {
+            return false;
+        };
+        if matches!(res.outcome, ToolOutcome::Err(_)) {
+            return false;
+        }
+        let is_probe = match call {
+            HostToolCall::FsRead(_)
+            | HostToolCall::FsList(_)
+            | HostToolCall::FsGlob(_)
+            | HostToolCall::FsGrep(_)
+            | HostToolCall::ContextStats(_)
+            | HostToolCall::ContextRecall(_) => true,
+            HostToolCall::ShellExec(_) => matches!(
+                &res.outcome,
+                ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::ShellExec(
+                    ShellExecOutput {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        ..
+                    }
+                )))
+            ),
+            HostToolCall::FsWrite(_)
+            | HostToolCall::FsEdit(_)
+            | HostToolCall::ContextCompact(_) => false,
+        };
+        if !is_probe {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
 fn build_rows(app: &AppViewModel, session: &SessionViewModel) -> Vec<RowKind> {
+    build_rows_with_options(app, session, TimelineOptions::standalone())
+}
+
+fn build_rows_with_options(
+    app: &AppViewModel,
+    session: &SessionViewModel,
+    options: TimelineOptions,
+) -> Vec<RowKind> {
     let mut rows = Vec::new();
     for notice in &app.notices {
         rows.push(RowKind::AppNotice(notice.clone()));
     }
     let timeline = session.timeline();
-    let has_instructions = session.instructions().is_some();
+    let has_instructions = options.show_instructions_row && session.instructions().is_some();
     let has_streaming =
         !session.streaming_text.is_empty() || !session.streaming_reasoning.is_empty();
     let has_session_content = !timeline.is_empty() || has_streaming;
@@ -459,6 +593,20 @@ fn build_rows(app: &AppViewModel, session: &SessionViewModel) -> Vec<RowKind> {
             attached.insert(index);
         }
     }
+    let mut pending_probes: Vec<ProbeStep> = Vec::new();
+    let flush_probes = |pending: &mut Vec<ProbeStep>, out: &mut Vec<RowKind>| {
+        if pending.len() >= 2 {
+            out.push(RowKind::ProbeGroup {
+                steps: std::mem::take(pending),
+            });
+        } else if let Some(single) = pending.pop() {
+            out.push(RowKind::ProgramGroup {
+                program: single.program,
+                nested: single.nested,
+            });
+        }
+    };
+
     let mut index = 0;
     while index < timeline.len() {
         if attached.contains(&index) {
@@ -470,6 +618,7 @@ fn build_rows(app: &AppViewModel, session: &SessionViewModel) -> Vec<RowKind> {
             ..
         } = &timeline[index]
         {
+            flush_probes(&mut pending_probes, &mut rows);
             let mut total = 0usize;
             let mut records = 0usize;
             let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
@@ -498,27 +647,40 @@ fn build_rows(app: &AppViewModel, session: &SessionViewModel) -> Vec<RowKind> {
         if let UiTimelineItem::Program { call_id, .. } = &timeline[index] {
             let nested = nested_by_program.remove(&index).unwrap_or_default();
             let edits = collect_file_edits(&nested, timeline);
-            let edit_id = call_id.to_string();
-            let edit_block = match &timeline[index] {
-                UiTimelineItem::Program { block_id, .. } => *block_id,
-                _ => None,
-            };
-            rows.push(RowKind::ProgramGroup {
-                program: index,
-                nested,
-            });
-            if !edits.is_empty() {
-                rows.push(RowKind::FileEdits {
-                    id: edit_id,
-                    files: edits,
-                    block_id: edit_block,
+            if options.group_probes
+                && edits.is_empty()
+                && is_probe_only_program(index, &nested, timeline)
+            {
+                pending_probes.push(ProbeStep {
+                    program: index,
+                    nested,
                 });
+            } else {
+                flush_probes(&mut pending_probes, &mut rows);
+                let edit_id = call_id.to_string();
+                let edit_block = match &timeline[index] {
+                    UiTimelineItem::Program { block_id, .. } => *block_id,
+                    _ => None,
+                };
+                rows.push(RowKind::ProgramGroup {
+                    program: index,
+                    nested,
+                });
+                if !edits.is_empty() {
+                    rows.push(RowKind::FileEdits {
+                        id: edit_id,
+                        files: edits,
+                        block_id: edit_block,
+                    });
+                }
             }
         } else {
+            flush_probes(&mut pending_probes, &mut rows);
             rows.push(RowKind::Item(index));
         }
         index += 1;
     }
+    flush_probes(&mut pending_probes, &mut rows);
     if has_streaming {
         rows.push(RowKind::Streaming);
     }
@@ -539,8 +701,10 @@ fn render_session_timeline(
     app: &AppViewModel,
     session: &SessionViewModel,
     session_dir: Option<&Path>,
+    options: TimelineOptions,
+    actions: &mut Vec<TimelineAction>,
 ) {
-    let rows = build_rows(app, session);
+    let rows = build_rows_with_options(app, session, options);
     if rows.is_empty() {
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("No messages yet. Type below and press Enter to send.").weak());
@@ -646,27 +810,38 @@ fn render_session_timeline(
 
     let mut rendered_heights: BTreeMap<usize, f32> = BTreeMap::new();
     let mut rendered_load_height: Option<f32> = None;
-    egui::Panel::left(egui::Id::unique((
-        "harutal_turn_minimap",
-        session.session_id,
-    )))
-    .resizable(false)
-    .exact_size(MINIMAP_WIDTH + 8.0)
-    .show_separator_line(false)
-    .frame(egui::Frame::NONE)
-    .show(ui, |ui| {
-        if let Some(jump) = draw_turn_minimap(
-            ui,
-            session,
-            &rows,
-            &row_tops,
-            total_all,
-            viewport_center_full,
-            &state,
-        ) {
-            state.jump = Some(jump);
-        }
-    });
+    let show_minimap = ui.available_width() >= 560.0;
+    if show_minimap {
+        egui::Panel::left(egui::Id::unique((
+            "harutal_turn_minimap",
+            session.session_id,
+        )))
+        .resizable(false)
+        .exact_size(MINIMAP_WIDTH + 8.0)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            if let Some(jump) = draw_turn_minimap(
+                ui,
+                session,
+                &rows,
+                &row_tops,
+                total_all,
+                viewport_center_full,
+                &state,
+            ) {
+                state.jump = Some(jump);
+            }
+        });
+    }
+    let avail_w = ui.available_width();
+    let side_pad = if avail_w > READING_MAX_WIDTH + 32.0 {
+        ((avail_w - READING_MAX_WIDTH) * 0.5).floor()
+    } else if avail_w < 560.0 {
+        8.0
+    } else {
+        16.0
+    };
     {
         let mut positions: Vec<Option<usize>> = Vec::with_capacity(loaded + 1);
         if window_start > 0 {
@@ -722,21 +897,33 @@ fn render_session_timeline(
                 };
                 ui.push_id(row_salt, |ui| {
                     ui.style_mut().interaction.selectable_labels = true;
-                    match position {
-                        Some(index) => {
-                            render_row(ui, &rows[*index], session, session_dir, &mut state);
-                        }
-                        None => {
-                            if ui
-                                .button(format!(
-                                    "Load earlier messages ({window_start} older rows)"
-                                ))
-                                .clicked()
-                            {
-                                state.load_requested = true;
+                    egui::Frame::NONE
+                        .inner_margin(Margin::symmetric(side_pad as i8, 0))
+                        .show(ui, |ui| {
+                            ui.set_max_width(READING_MAX_WIDTH);
+                            match position {
+                                Some(index) => {
+                                    render_row(
+                                        ui,
+                                        &rows[*index],
+                                        session,
+                                        session_dir,
+                                        &mut state,
+                                        actions,
+                                    );
+                                }
+                                None => {
+                                    if ui
+                                        .button(format!(
+                                            "Load earlier messages ({window_start} older rows)"
+                                        ))
+                                        .clicked()
+                                    {
+                                        state.load_requested = true;
+                                    }
+                                }
                             }
-                        }
-                    }
+                        });
                 });
                 let after = ui.cursor().top();
                 let consumed = (after - before).max(1.0);
@@ -1104,6 +1291,7 @@ fn render_row(
     session: &SessionViewModel,
     session_dir: Option<&Path>,
     state: &mut TimelineState,
+    actions: &mut Vec<TimelineAction>,
 ) {
     match row {
         RowKind::AppNotice(notice) | RowKind::SessionNotice(notice) => render_notice(ui, notice),
@@ -1114,7 +1302,7 @@ fn render_row(
         }
         RowKind::Item(index) => {
             if let Some(item) = session.timeline().get(*index) {
-                render_timeline_item(ui, item, session, session_dir, state);
+                render_timeline_item(ui, item, session, session_dir, state, actions);
             }
         }
         RowKind::ProgramGroup { program, nested } => {
@@ -1122,6 +1310,15 @@ fn render_row(
             if let Some(item) = timeline.get(*program) {
                 render_program_card(ui, item, nested, timeline, &session.block_summaries, state);
             }
+        }
+        RowKind::ProbeGroup { steps } => {
+            render_probe_group(
+                ui,
+                steps,
+                session.timeline(),
+                &session.block_summaries,
+                state,
+            );
         }
         RowKind::Streaming => {
             render_streaming_assistant(
@@ -1144,46 +1341,171 @@ fn render_row(
             records,
             reasons,
         } => render_provider_drop_summary(ui, *total, *records, reasons),
-        RowKind::FileEdits { id, files, .. } => render_file_edits(ui, id, files),
+        RowKind::FileEdits { id, files, .. } => render_file_edits(ui, id, files, actions),
     }
 }
 
-/// Renders the compact "Edited N files +added -removed" summary row for one program step.
-fn render_file_edits(ui: &mut Ui, id: &str, files: &[FileEditStat]) {
+/// Renders an auto-grouped exploration run of `>= 2` consecutive read-only probe steps.
+///
+/// Expands the first 4 steps initially with an explicit `"Show M more steps"` pagination control
+/// so long read-only exploration chains never drown the timeline.
+fn render_probe_group(
+    ui: &mut Ui,
+    steps: &[ProbeStep],
+    timeline: &[UiTimelineItem],
+    block_summaries: &BTreeMap<BlockId, BlockSummary>,
+    state: &mut TimelineState,
+) {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let mut first_block: Option<BlockId> = None;
+    let mut last_block: Option<BlockId> = None;
+    let mut total_duration = Duration::ZERO;
+    let mut first_call_id = String::new();
+    for step in steps {
+        if let Some(UiTimelineItem::Program {
+            call_id,
+            block_id,
+            duration,
+            ..
+        }) = timeline.get(step.program)
+        {
+            if first_call_id.is_empty() {
+                first_call_id = call_id.to_string();
+            }
+            if let Some(bid) = block_id {
+                if first_block.is_none() {
+                    first_block = Some(*bid);
+                }
+                last_block = Some(*bid);
+            }
+            if let Some(d) = duration {
+                total_duration = total_duration.saturating_add(*d);
+            }
+        }
+    }
+    let block_span = match (first_block, last_block) {
+        (Some(a), Some(b)) if a != b => format!("blocks {}–{}", a.as_u64(), b.as_u64()),
+        (Some(a), _) => a.to_string(),
+        _ => String::new(),
+    };
+    let duration_text = if total_duration > Duration::ZERO {
+        format_duration(total_duration)
+    } else {
+        String::new()
+    };
+    let label = format!("Explored {} steps", steps.len());
+    let mut details: Vec<(&str, Color32)> = Vec::new();
+    if !block_span.is_empty() {
+        details.push((&block_span, theme.fg_muted));
+    }
+    if !duration_text.is_empty() {
+        details.push((&duration_text, theme.fg_muted));
+    }
+
+    let show_all_id = egui::Id::unique(("harutal_probe_group_all", &first_call_id));
+    let mut show_all = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(show_all_id).unwrap_or(false));
+
+    compact_row(
+        ui,
+        ("probe-group", first_call_id),
+        row_atoms(&label, &details),
+        None,
+        |ui| {
+            let visible_count = if show_all {
+                steps.len()
+            } else {
+                steps.len().min(4)
+            };
+            for step in steps.iter().take(visible_count) {
+                if let Some(item) = timeline.get(step.program) {
+                    render_program_card(ui, item, &step.nested, timeline, block_summaries, state);
+                }
+            }
+            let remaining = steps.len().saturating_sub(visible_count);
+            if remaining > 0
+                && ui
+                    .add(theme.quiet_button(format!("Show {remaining} more steps"), false))
+                    .clicked()
+            {
+                show_all = true;
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(show_all_id, show_all));
+            }
+        },
+    );
+}
+
+/// Renders the Tier B mutation card (`Edited N files +added -removed`) with inline non-wrapping
+/// diffs and an `"Inspector ↗"` deep-link button (zero colored left borders).
+fn render_file_edits(
+    ui: &mut Ui,
+    id: &str,
+    files: &[FileEditStat],
+    actions: &mut Vec<TimelineAction>,
+) {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
     let added: u32 = files.iter().map(|file| file.added).sum();
     let removed: u32 = files.iter().map(|file| file.removed).sum();
-    let weak = ui.visuals().weak_text_color();
     let count = format!(
         "{} file{}",
         files.len(),
         if files.len() == 1 { "" } else { "s" }
     );
     let stats = format!("+{added} -{removed}");
-    card_frame(ui).show(ui, |ui| {
-        compact_row(
-            ui,
-            ("file-edits", id.to_owned()),
-            row_atoms("Edited", &[(&count, weak), (&stats, OK_COLOR)]),
-            None,
-            |ui| {
-                for file in files {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&file.path).monospace().small());
-                        ui.label(
-                            RichText::new(format!("+{}", file.added))
-                                .small()
-                                .color(OK_COLOR),
-                        );
-                        ui.label(
-                            RichText::new(format!("-{}", file.removed))
-                                .small()
-                                .color(ERROR_COLOR),
-                        );
-                    });
-                }
-            },
-        );
-    });
+    egui::Frame::new()
+        .fill(theme.view_bg)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            compact_row(
+                ui,
+                ("file-edits", id.to_owned()),
+                row_atoms("Edited", &[(&count, theme.fg_sec), (&stats, theme.pos)]),
+                None,
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for file in files {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(&file.path)
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg),
+                            );
+                            ui.label(
+                                RichText::new(format!("+{}", file.added))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.pos),
+                            );
+                            ui.label(
+                                RichText::new(format!("-{}", file.removed))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.danger),
+                            );
+                            if ui.add(theme.quiet_button("Inspector ↗", false)).clicked() {
+                                actions
+                                    .push(TimelineAction::OpenFileInInspector(file.path.clone()));
+                            }
+                        });
+                        if !file.diff.is_empty() {
+                            render_non_wrapping_diff(
+                                ui,
+                                ("file-edit-diff", id, &file.path),
+                                &file.diff,
+                                &theme,
+                                DIFF_MAX_HEIGHT,
+                            );
+                        }
+                    }
+                },
+            );
+        });
 }
 fn render_timeline_item(
     ui: &mut Ui,
@@ -1191,6 +1513,7 @@ fn render_timeline_item(
     session: &SessionViewModel,
     session_dir: Option<&Path>,
     state: &mut TimelineState,
+    actions: &mut Vec<TimelineAction>,
 ) {
     match item {
         UiTimelineItem::UserMessage {
@@ -1198,7 +1521,7 @@ fn render_timeline_item(
             shadowed,
             protected,
             ..
-        } => render_user_message(ui, content, *shadowed, *protected, session_dir),
+        } => render_user_message(ui, content, *shadowed, *protected, session_dir, actions),
         UiTimelineItem::AssistantMessage {
             seq,
             content,
@@ -1319,24 +1642,43 @@ fn render_user_message(
     shadowed: bool,
     protected: bool,
     session_dir: Option<&Path>,
+    actions: &mut Vec<TimelineAction>,
 ) {
-    card_frame(ui).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("User").small().strong());
-            if protected {
-                ui.label(RichText::new("current message").small().weak());
-            }
-            if shadowed {
-                ui.label(RichText::new("shadowed by compaction").small().weak());
+    let theme = HarutalTheme::from_ctx(ui.ctx());
+    egui::Frame::new()
+        .fill(theme.view_alt)
+        .stroke(Stroke::new(1.0, theme.hairline))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("User").small().strong().color(theme.fg_sec));
+                if protected {
+                    ui.label(
+                        RichText::new("current message")
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                }
+                if shadowed {
+                    ui.label(
+                        RichText::new("shadowed by compaction")
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                }
+            });
+            for part in content {
+                match part {
+                    UserContentPart::Text { text } => render_markdown(ui, text),
+                    UserContentPart::Image(image) => {
+                        render_image_attachment(ui, image, session_dir, actions);
+                    }
+                }
             }
         });
-        for part in content {
-            match part {
-                UserContentPart::Text { text } => render_markdown(ui, text),
-                UserContentPart::Image(image) => render_image_attachment(ui, image, session_dir),
-            }
-        }
-    });
 }
 
 fn render_markdown(ui: &mut Ui, text: &str) {
@@ -1462,36 +1804,52 @@ fn load_thumbnail(ctx: &egui::Context, session_dir: Option<&Path>, image: &Image
     ThumbState::Loaded(texture)
 }
 
-fn render_image_attachment(ui: &mut Ui, image: &ImageRef, session_dir: Option<&Path>) {
+fn render_image_attachment(
+    ui: &mut Ui,
+    image: &ImageRef,
+    session_dir: Option<&Path>,
+    actions: &mut Vec<TimelineAction>,
+) {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
     let caption = image_caption(image);
     match thumbnail_state(ui.ctx(), session_dir, image) {
         ThumbState::Loaded(texture) => {
             let size = thumbnail_display_size(image);
-            ui.add(egui::Image::new((texture.id(), size)));
+            let img_resp = ui
+                .add(egui::Image::new((texture.id(), size)).sense(Sense::click()))
+                .on_hover_text("Click to inspect full image");
+            if img_resp.clicked() {
+                actions.push(TimelineAction::OpenImageLightbox(image.clone()));
+            }
             ui.add(
-                egui::Label::new(RichText::new(&caption).small().weak())
+                egui::Label::new(RichText::new(&caption).small().color(theme.fg_muted))
                     .selectable(true)
                     .wrap(),
             );
         }
         ThumbState::Unavailable(reason) => {
-            ui.group(|ui| {
-                ui.label(
-                    RichText::new("Image unavailable")
-                        .strong()
-                        .color(WARN_COLOR),
-                );
-                ui.add(
-                    egui::Label::new(RichText::new(reason).small())
-                        .selectable(true)
-                        .wrap(),
-                );
-                ui.add(
-                    egui::Label::new(RichText::new(&caption).small().weak())
-                        .selectable(true)
-                        .wrap(),
-                );
-            });
+            egui::Frame::new()
+                .fill(theme.warn_soft)
+                .stroke(Stroke::new(1.0, theme.warn_border))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Image unavailable")
+                            .strong()
+                            .color(theme.warn),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(reason).small())
+                            .selectable(true)
+                            .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(&caption).small().color(theme.fg_muted))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                });
         }
     }
 }
@@ -1708,7 +2066,10 @@ fn render_program_card(
         ));
     }
     if *timeout > Duration::ZERO {
-        details.push((format!("timeout {}", format_duration(*timeout)), weak));
+        let near_timeout = duration.is_some_and(|d| d.mul_f32(1.33) >= *timeout);
+        if matches!(outcome, Some(ProgramOutcome::Timeout)) || near_timeout {
+            details.push((format!("timeout {}", format_duration(*timeout)), weak));
+        }
     }
     if let Some(footer) = truncated_footer(result.as_ref(), *block_id) {
         details.push((footer, ui.visuals().strong_text_color()));
@@ -1799,7 +2160,12 @@ fn block_tool_counts(
         .map(|(name, count)| format!("{name} ×{count}"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("{total} tool calls ({breakdown})")
+    let noun = if total == 1 {
+        "tool call"
+    } else {
+        "tool calls"
+    };
+    format!("{total} {noun} ({breakdown})")
 }
 
 fn render_program_output(ui: &mut Ui, output: &[UiProgramOutput]) {
@@ -1847,13 +2213,15 @@ fn render_program_outcome(
             ui.label(RichText::new("Program has not ended yet.").small().weak());
         }
         Some(ProgramOutcome::Ok { value }) => {
-            ui.label(RichText::new("Result").small().weak());
-            scroll_code(
-                ui,
-                "program-result-value",
-                &pretty_json(value),
-                CODE_BLOCK_MAX_HEIGHT,
-            );
+            if let Some(value) = value {
+                ui.label(RichText::new("Result").small().weak());
+                scroll_code(
+                    ui,
+                    "program-result-value",
+                    &pretty_json(value),
+                    CODE_BLOCK_MAX_HEIGHT,
+                );
+            }
         }
         Some(ProgramOutcome::Error { message }) => {
             render_program_failure(ui, "error", message, output);
@@ -2273,43 +2641,22 @@ fn render_shell_output(ui: &mut Ui, call: &HostToolCall, output: &ShellExecOutpu
 }
 
 fn render_diff(ui: &mut Ui, diff: &str) {
-    ui.label(RichText::new("Diff").small().weak());
+    let theme = HarutalTheme::from_ctx(ui.ctx());
+    ui.label(RichText::new("Diff").small().color(theme.fg_muted));
     if diff.is_empty() {
-        ui.label(RichText::new("(empty diff)").weak());
+        ui.label(RichText::new("(empty diff)").small().color(theme.fg_muted));
         return;
     }
-    ScrollArea::vertical()
-        .id_salt("tool-diff")
-        .max_height(DIFF_MAX_HEIGHT)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for line in diff.lines() {
-                let color = if line.starts_with("+++") || line.starts_with("---") {
-                    DIFF_HUNK_COLOR
-                } else if line.starts_with('+') {
-                    DIFF_ADDED_COLOR
-                } else if line.starts_with('-') {
-                    DIFF_REMOVED_COLOR
-                } else if line.starts_with("@@") {
-                    DIFF_HUNK_COLOR
-                } else {
-                    ui.visuals().text_color()
-                };
-                ui.add(
-                    egui::Label::new(RichText::new(line).monospace().color(color))
-                        .selectable(true)
-                        .wrap(),
-                );
-            }
-        });
+    render_non_wrapping_diff(ui, "tool-diff", diff, &theme, DIFF_MAX_HEIGHT);
 }
 
 fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
+    let theme = HarutalTheme::from_ctx(ui.ctx());
     let (status_short, status_color) = match &card.status {
-        UiCompactionStatus::Committed => ("committed", OK_COLOR),
-        UiCompactionStatus::Failed { .. } => ("failed", ERROR_COLOR),
-        UiCompactionStatus::Cancelled => ("cancelled", WARN_COLOR),
-        UiCompactionStatus::Unclosed => ("unclosed (interrupted)", ERROR_COLOR),
+        UiCompactionStatus::Committed => ("committed", theme.pos),
+        UiCompactionStatus::Failed { .. } => ("failed", theme.danger),
+        UiCompactionStatus::Cancelled => ("cancelled", theme.warn),
+        UiCompactionStatus::Unclosed => ("unclosed (interrupted)", theme.danger),
     };
     let trigger = match card.trigger {
         CompactionTrigger::ModelBlocks => "model blocks",
@@ -2321,60 +2668,69 @@ fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
         Some(end) => format!("seq {}–{}", card.start_seq, end),
         None => format!("seq {}–?", card.start_seq),
     };
-    ui.group(|ui| {
-        let response = egui::CollapsingHeader::new(
-            RichText::new(format!("Compaction · {trigger} · {status_short} · {range}")).strong(),
-        )
-        .default_open(false)
-        .id_salt(("compaction", card.compaction_id.to_string()))
+    egui::Frame::new()
+        .fill(theme.view_alt)
+        .stroke(Stroke::new(1.0, theme.hairline))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(format!("Status: {status_short}"))
+            ui.set_min_width(ui.available_width());
+            let response = egui::CollapsingHeader::new(
+                RichText::new(format!("Compaction · {trigger} · {status_short} · {range}"))
+                    .small()
                     .strong()
-                    .color(status_color),
-            );
-            if !card.prunes.is_empty() {
+                    .color(theme.fg_sec),
+            )
+            .default_open(false)
+            .id_salt(("compaction", card.compaction_id.to_string()))
+            .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("Prune actions ({})", card.prunes.len())).strong(),
+                    RichText::new(format!("Status: {status_short}"))
+                        .strong()
+                        .color(status_color),
                 );
-                for prune in &card.prunes {
-                    render_prune(ui, prune);
-                }
-            }
-            if !card.summaries.is_empty() {
-                ui.label(
-                    RichText::new(format!("Summaries ({})", card.summaries.len())).strong(),
-                );
-                for summary in &card.summaries {
-                    render_compaction_summary(ui, summary);
-                }
-            }
-            match &card.status {
-                UiCompactionStatus::Failed { error } => {
-                    ui.label(RichText::new(format!("Failure: {error}")).color(ERROR_COLOR));
-                }
-                UiCompactionStatus::Unclosed => {
+                if !card.prunes.is_empty() {
                     ui.label(
-                        RichText::new(
-                            "No compaction/end was recorded; recovery treats this transaction as interrupted and it does not alter the transcript.",
-                        )
-                        .color(ERROR_COLOR),
+                        RichText::new(format!("Prune actions ({})", card.prunes.len())).strong(),
                     );
+                    for prune in &card.prunes {
+                        render_prune(ui, prune);
+                    }
                 }
-                UiCompactionStatus::Committed | UiCompactionStatus::Cancelled => {}
+                if !card.summaries.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Summaries ({})", card.summaries.len())).strong(),
+                    );
+                    for summary in &card.summaries {
+                        render_compaction_summary(ui, summary);
+                    }
+                }
+                match &card.status {
+                    UiCompactionStatus::Failed { error } => {
+                        ui.label(RichText::new(format!("Failure: {error}")).color(theme.danger));
+                    }
+                    UiCompactionStatus::Unclosed => {
+                        ui.label(
+                            RichText::new(
+                                "No compaction/end was recorded; recovery treats this transaction as interrupted and it does not alter the transcript.",
+                            )
+                            .color(theme.danger),
+                        );
+                    }
+                    UiCompactionStatus::Committed | UiCompactionStatus::Cancelled => {}
+                }
+                ui.label(
+                    RichText::new(
+                        "Read-only originals for this transaction are visible in the Inspector Log tab.",
+                    )
+                    .small()
+                    .color(theme.fg_muted),
+                );
+            });
+            if response.header_response.clicked() {
+                mark_collapse_toggle(ui);
             }
-            ui.label(
-                RichText::new(
-                    "Read-only originals for this transaction are visible in the Raw events view.",
-                )
-                .small()
-                .weak(),
-            );
         });
-        if response.header_response.clicked() {
-            mark_collapse_toggle(ui);
-        }
-    });
 }
 
 fn render_prune(ui: &mut Ui, prune: &harutal_store::projection::UiCompactionPrune) {
@@ -2791,51 +3147,104 @@ fn render_provider_drop_summary(
 }
 
 fn render_load_error(ui: &mut Ui, error: &SessionLoadError, actions: &mut Vec<TimelineAction>) {
-    ui.group(|ui| {
-        ui.label(
-            RichText::new("Session could not be loaded")
-                .strong()
-                .color(ERROR_COLOR),
-        );
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!(
-                    "Log: {}",
-                    sanitize_untrusted_text(&error.filename, MAX_NAME_CHARS)
-                ))
-                .small()
-                .monospace(),
-            )
-            .selectable(true)
-            .wrap(),
-        );
-        ui.add(
-            egui::Label::new(RichText::new(&error.diagnostic))
-                .selectable(true)
-                .wrap(),
-        );
-        if error.repairable {
-            ui.label(
-                RichText::new(
-                    "The log was not modified. Repair preserves the unreadable trailing bytes in events.jsonl.truncated and truncates only those trailing bytes.",
-                )
-                .small()
-                .weak(),
-            );
-            if ui.button("Repair truncated log").clicked() {
-                actions.push(TimelineAction::RepairTruncatedLog);
-            }
-        } else {
-            ui.label(
-                RichText::new("The log was not modified. Open the logs folder for diagnostics.")
-                    .small()
-                    .weak(),
-            );
-        }
-        if ui.button("Open logs").clicked() {
-            actions.push(TimelineAction::OpenLogs);
-        }
-    });
+    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let border_color = if error.repairable {
+        theme.warn
+    } else {
+        theme.danger
+    };
+    let avail = ui.available_width();
+    let pad = if avail > 560.0 {
+        ((avail - 520.0) * 0.5).floor()
+    } else {
+        12.0
+    };
+    ui.add_space(32.0);
+    egui::Frame::NONE
+        .inner_margin(Margin::symmetric(pad as i8, 0))
+        .show(ui, |ui| {
+            ui.set_max_width(520.0);
+            egui::Frame::new()
+                .fill(theme.view_bg)
+                .stroke(Stroke::new(2.0, border_color))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.label(
+                        RichText::new("Session could not be loaded")
+                            .size(15.0)
+                            .strong()
+                            .color(border_color),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Log: {}",
+                                sanitize_untrusted_text(&error.filename, MAX_NAME_CHARS)
+                            ))
+                            .small()
+                            .monospace()
+                            .color(theme.fg_sec),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    egui::Frame::new()
+                        .fill(theme.code_bg)
+                        .stroke(Stroke::new(1.0, theme.hairline))
+                        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&error.diagnostic)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        });
+                    if error.repairable {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "The log was not modified. Repair preserves the unreadable trailing bytes in events.jsonl.truncated and truncates only those trailing bytes.",
+                                )
+                                .small()
+                                .color(theme.fg_muted),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "The log was not modified. Open the logs folder for diagnostics.",
+                                )
+                                .small()
+                                .color(theme.fg_muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if error.repairable
+                            && ui
+                                .add(theme.primary_button("Repair truncated log"))
+                                .clicked()
+                        {
+                            actions.push(TimelineAction::RepairTruncatedLog);
+                        }
+                        if ui.button("Open logs").clicked() {
+                            actions.push(TimelineAction::OpenLogs);
+                        }
+                    });
+                });
+        });
 }
 
 fn render_no_session(ui: &mut Ui, app: &AppViewModel) {
@@ -3006,16 +3415,24 @@ fn format_retry_delay(delay: Duration) -> String {
 }
 
 fn scroll_code(ui: &mut Ui, id_salt: impl egui::AsIdSalt, text: &str, max_height: f32) {
-    ScrollArea::vertical()
-        .id_salt(id_salt)
-        .max_height(max_height)
-        .auto_shrink([false, true])
+    let theme = HarutalTheme::from_ctx(ui.ctx());
+    egui::Frame::new()
+        .fill(theme.code_bg)
+        .stroke(Stroke::new(1.0, theme.hairline))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).monospace())
-                    .selectable(true)
-                    .wrap(),
-            );
+            ScrollArea::both()
+                .id_salt(id_salt)
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(text).monospace().small().color(theme.fg))
+                            .selectable(true)
+                            .extend(),
+                    );
+                });
         });
 }
 
@@ -4700,5 +5117,162 @@ mod tests {
         let text = render_text(&app, Some(dir.path()), &events);
         assert!(text.contains("Image:"), "{text}");
         assert!(text.contains("is missing"), "{text}");
+    }
+
+    #[test]
+    fn consecutive_read_only_probe_steps_group_with_pagination_and_hide_null_result() {
+        let mut events = Vec::new();
+        let mut seq = 0u64;
+        for step in 0..6u64 {
+            let outer = call_id(&format!("prog-{step}"));
+            let nested = call_id(&format!("read-{step}"));
+            let code = format!("await tools.fs.read(path=\"file_{step}.rs\")");
+            events.push(env(
+                seq,
+                SessionEvent::ToolCall {
+                    turn_id: turn_id(),
+                    step_id: step_id(),
+                    call_id: outer.clone(),
+                    payload: ToolCallPayload::RunCode(RunCodeArgs {
+                        code: code.clone(),
+                        timeout: None,
+                    }),
+                },
+            ));
+            seq += 1;
+            events.push(env(
+                seq,
+                SessionEvent::ProgramStart {
+                    call_id: outer.clone(),
+                    code,
+                    timeout: Duration::from_secs(300),
+                },
+            ));
+            seq += 1;
+            events.push(env(
+                seq,
+                SessionEvent::ToolCall {
+                    turn_id: turn_id(),
+                    step_id: step_id(),
+                    call_id: nested.clone(),
+                    payload: ToolCallPayload::HostTool {
+                        parent_call_id: outer.clone(),
+                        call: HostToolCall::FsRead(harutal_core::tools::FsReadArgs {
+                            path: format!("file_{step}.rs"),
+                            offset: None,
+                            limit: None,
+                        }),
+                    },
+                },
+            ));
+            seq += 1;
+            events.push(env(
+                seq,
+                SessionEvent::ToolResult {
+                    call_id: nested,
+                    outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsRead(
+                        FsReadOutput {
+                            content: "fn main() {}\n".to_owned(),
+                            start_line: 1,
+                            end_line: 1,
+                            total_lines: 1,
+                            truncated: false,
+                            sha256: Sha256Digest::from_bytes(b"fn main() {}\n"),
+                        },
+                    ))),
+                    duration: Duration::from_millis(8),
+                },
+            ));
+            seq += 1;
+            events.push(env(
+                seq,
+                SessionEvent::ProgramEnd {
+                    call_id: outer.clone(),
+                    outcome: ProgramOutcome::Ok { value: None },
+                    duration: Duration::from_millis(12),
+                },
+            ));
+            seq += 1;
+            events.push(env(
+                seq,
+                SessionEvent::ToolResult {
+                    call_id: outer,
+                    outcome: ToolOutcome::Ok(ToolResultPayload::RunCode {
+                        text: format!("[block {step}]"),
+                    }),
+                    duration: Duration::from_millis(12),
+                },
+            ));
+            seq += 1;
+            let mut tools = BTreeMap::new();
+            tools.insert(tool_name("fs.read"), 1);
+            events.push(env(
+                seq,
+                SessionEvent::BlockCompleted {
+                    block_id: BlockId::new(step),
+                    first_seq: Seq(seq - 6),
+                    last_seq: Seq(seq),
+                    chars: 80,
+                    tool_results: 1,
+                    tools,
+                    preview: format!("fs.read file_{step}.rs"),
+                },
+            ));
+            seq += 1;
+        }
+
+        let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        let app = app_with(session);
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(vec2(1000.0, 800.0))
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                let _ = show_timeline_with_options(
+                    ui,
+                    &app,
+                    None,
+                    &events,
+                    TimelineOptions::blueprint(),
+                );
+            });
+        harness.run();
+        let collapsed = collect_shape_text(&harness.output().shapes);
+        assert!(
+            collapsed.contains("Explored 6 steps"),
+            "6 consecutive probe steps collapse into one exploration row: {collapsed}"
+        );
+        assert!(
+            collapsed.contains("blocks 0–5"),
+            "grouped header reports block span: {collapsed}"
+        );
+        assert!(
+            !collapsed.contains("Show 2 more steps"),
+            "pagination button hidden while collapsed: {collapsed}"
+        );
+
+        harness.get_by_label_contains("Explored 6 steps").click();
+        harness.run();
+        let expanded_four = collect_shape_text(&harness.output().shapes);
+        assert!(
+            expanded_four.contains("Show 2 more steps"),
+            "expanding 6 steps initially reveals 4 + pagination control: {expanded_four}"
+        );
+        assert!(
+            expanded_four.contains("1 tool call (fs.read ×1)"),
+            "singular tool call grammar fixed: {expanded_four}"
+        );
+        assert!(
+            !expanded_four.contains("timeout 300.0 s"),
+            "default timeout noise suppressed for fast steps: {expanded_four}"
+        );
+
+        harness.get_by_label("Show 2 more steps").click();
+        harness.run();
+        let expanded_all = collect_shape_text(&harness.output().shapes);
+        assert!(
+            expanded_all.contains("block 5"),
+            "clicking pagination reveals remaining steps: {expanded_all}"
+        );
     }
 }
