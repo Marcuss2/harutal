@@ -39,7 +39,7 @@ use harutal_core::llm::{
 use harutal_core::policy::{ApprovalDecision, SessionGrantKey};
 use harutal_core::tools::{HostToolCall, OuterRunCodeCall};
 
-use crate::fs::StoreError;
+use crate::fs::{SessionDir, StoreError};
 use crate::jsonl::JsonlLog;
 
 /// Maximum model-visible byte size of one outer `run_code` tool result (64 KiB).
@@ -2516,6 +2516,8 @@ pub struct SessionSummary {
     pub last_seq: Option<Seq>,
     /// The last user or assistant message, if any.
     pub last_message: Option<SessionSummaryMessage>,
+    /// The latest user-supplied session title, when one is set.
+    pub title: Option<String>,
     /// Whether the log has an open turn without `turn/end`.
     pub running: bool,
 }
@@ -2536,6 +2538,13 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
     let mut last_seq: Option<Seq> = None;
     let mut last_message: Option<SessionSummaryMessage> = None;
     let mut turn_state: Option<bool> = None;
+    let title_cache =
+        SessionDir::new(log.path().parent().unwrap_or_else(|| Path::new("."))).read_title()?;
+    let has_title_cache = title_cache.is_some();
+    let mut title = title_cache.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
     for env in &tail_events {
         updated_at = env.ts;
         last_seq = Some(env.seq);
@@ -2558,6 +2567,10 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
             }
             SessionEvent::TurnStart { .. } => turn_state = Some(true),
             SessionEvent::TurnEnd { .. } => turn_state = Some(false),
+            SessionEvent::SessionRenamed { title: event_title } if !has_title_cache => {
+                let trimmed = event_title.trim();
+                title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
             _ => {}
         }
     }
@@ -2589,6 +2602,10 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
                 SessionEvent::TurnEnd { .. } => {
                     turn_state = Some(false);
                 }
+                SessionEvent::SessionRenamed { title: event_title } if !has_title_cache => {
+                    let trimmed = event_title.trim();
+                    title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                }
                 _ => {}
             }
         }
@@ -2605,6 +2622,7 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
         updated_at,
         last_seq,
         last_message,
+        title,
         running: turn_state.unwrap_or(false),
     })
 }
@@ -4540,6 +4558,33 @@ mod tests {
         let summary = read_session_summary(&log).unwrap();
         assert!(!summary.running);
         assert_eq!(summary.last_seq, Some(Seq(3)));
+    }
+
+    #[test]
+    fn sidebar_summary_reads_renamed_title_event_and_title_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::new(temp.path());
+        let log = JsonlLog::for_session(&dir);
+        let header = SessionHeader::new(session_id(), ts(), PathBuf::from("/workspace"), "0.0.0");
+        log.create(&header).unwrap();
+        let mut events = LogBuilder::new();
+        events.push(SessionEvent::SessionRenamed {
+            title: "First name".to_owned(),
+        });
+        events.push(SessionEvent::SessionRenamed {
+            title: "Second name".to_owned(),
+        });
+        log.append_batch(&events.envelopes()).unwrap();
+        let summary = read_session_summary(&log).unwrap();
+        assert_eq!(summary.title.as_deref(), Some("Second name"));
+
+        dir.write_title("Cached name").unwrap();
+        let summary = read_session_summary(&log).unwrap();
+        assert_eq!(summary.title.as_deref(), Some("Cached name"));
+
+        dir.write_title("").unwrap();
+        let summary = read_session_summary(&log).unwrap();
+        assert_eq!(summary.title, None);
     }
 
     #[test]

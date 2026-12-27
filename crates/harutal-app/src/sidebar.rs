@@ -36,6 +36,8 @@ pub enum SidebarAction {
     NewSession,
     /// The user selected one session from the list.
     SelectSession(SessionId),
+    /// The user committed a new session title (an empty string clears the custom name).
+    RenameSession(SessionId, String),
     /// The user held the row's delete button until it filled; delete the session.
     DeleteSession(SessionId),
     /// The user asked to toggle the Settings panel.
@@ -71,6 +73,9 @@ pub struct SessionTopBarOptions {
 /// Maximum characters kept in one-line session previews and untrusted captions.
 const MAX_PREVIEW_CHARS: usize = 120;
 
+/// Maximum characters kept in a user-supplied session title.
+pub const MAX_SESSION_TITLE_CHARS: usize = 120;
+
 /// How long a session row's delete button must be held before it fills and deletes.
 const DELETE_HOLD_DURATION: Duration = Duration::from_millis(800);
 
@@ -79,6 +84,14 @@ const DELETE_HOLD_DURATION: Duration = Duration::from_millis(800);
 struct DeleteHoldState {
     started_at: Option<f64>,
     completed: bool,
+}
+
+/// Inline rename editor state for one session row.
+#[derive(Debug, Clone, Default)]
+struct RenameEditState {
+    active: bool,
+    draft: String,
+    focus_pending: bool,
 }
 
 /// Opens the native folder picker for choosing the single v1 workspace root.
@@ -545,6 +558,27 @@ fn render_session_row(
         }
     });
 
+    let custom_title = item.title.as_deref().and_then(|raw| {
+        let one_line = sanitize_untrusted_text(raw, MAX_SESSION_TITLE_CHARS);
+        if one_line.is_empty() {
+            None
+        } else {
+            Some(one_line)
+        }
+    });
+    let current_title = custom_title
+        .as_deref()
+        .unwrap_or_else(|| preview_line.as_deref().unwrap_or(&ws_name));
+    let rename_id = ui.make_persistent_id(("sidebar_session_rename", item.session_id));
+    let mut rename = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<RenameEditState>(rename_id))
+        .unwrap_or_default();
+    let editing_now = rename.active;
+    let mut title_rect: Option<Rect> = None;
+    let mut commit_rename = false;
+    let mut cancel_rename = false;
+
     let delete_size = (theme.body_px() * 1.65).clamp(20.0, 30.0);
     let row_id = ui.scope_id().with(("sidebar_session_row", item.session_id));
     let mut prepared = egui::Frame::new()
@@ -561,18 +595,40 @@ fn render_session_row(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 paint_status_square(ui, 6.0, dot_color);
-                let title = preview_line.as_deref().unwrap_or(&ws_name);
                 egui::Sides::new().shrink_left().show(
                     ui,
                     |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(title).color(if selected {
-                                theme.fg
-                            } else {
-                                theme.fg_sec
-                            }))
-                            .truncate(),
-                        );
+                        if rename.active {
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut rename.draft)
+                                    .id_salt(("sidebar_session_rename_input", item.session_id))
+                                    .hint_text("Session name")
+                                    .desired_width(ui.available_width().max(48.0))
+                                    .margin(Margin::symmetric(4, 2)),
+                            );
+                            if rename.focus_pending {
+                                response.request_focus();
+                                rename.focus_pending = false;
+                            }
+                            let escape = ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            });
+                            if escape {
+                                cancel_rename = true;
+                            } else if response.lost_focus() {
+                                commit_rename = true;
+                            }
+                        } else {
+                            let label = ui.add(
+                                egui::Label::new(RichText::new(current_title).color(if selected {
+                                    theme.fg
+                                } else {
+                                    theme.fg_sec
+                                }))
+                                .truncate(),
+                            );
+                            title_rect = Some(label.rect);
+                        }
                     },
                     |ui| {
                         ui.add_space(delete_size + 2.0);
@@ -615,10 +671,15 @@ fn render_session_row(
         });
     }
     let row_rect = prepared.allocate_space(ui).rect;
-    let click_resp = ui
-        .interact(row_rect, row_id, Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if click_resp.is_pointer_button_down_on() {
+    let click_resp = if editing_now {
+        ui.interact(row_rect, row_id, Sense::hover())
+    } else {
+        ui.interact(row_rect, row_id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    if editing_now {
+        // Keep the row visually stable while the inline name editor owns pointer input.
+    } else if click_resp.is_pointer_button_down_on() {
         prepared.frame.fill = theme.accent_soft;
         prepared.frame.stroke = Stroke::new(1.0, theme.accent);
     } else if click_resp.hovered() {
@@ -691,7 +752,56 @@ fn render_session_row(
     paint_session_delete_button(ui, theme, delete_rect, &delete_resp, progress);
     let _ignored = delete_resp.clone().on_hover_text("Hold to delete session");
 
-    if click_resp.clicked() && !delete_resp.hovered() && !pointer_on_button {
+    let on_title = title_rect.is_some_and(|rect| {
+        click_resp
+            .interact_pointer_pos()
+            .is_some_and(|pos| rect.contains(pos))
+    });
+    let start_rename = !editing_now && click_resp.double_clicked() && on_title;
+    if cancel_rename {
+        rename = RenameEditState::default();
+    } else if commit_rename {
+        let normalized = sanitize_untrusted_text(&rename.draft, MAX_SESSION_TITLE_CHARS);
+        let new_title = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+        let unchanged = match (&item.title, new_title.as_deref()) {
+            (Some(current), Some(next)) => current == next,
+            (None, Some(next)) => next == current_title,
+            (None, None) => true,
+            (Some(_), None) => false,
+        };
+        if !unchanged {
+            actions.push(SidebarAction::RenameSession(
+                item.session_id,
+                new_title.unwrap_or_default(),
+            ));
+        }
+        rename = RenameEditState::default();
+    } else if start_rename {
+        rename.active = true;
+        rename.draft = custom_title
+            .clone()
+            .unwrap_or_else(|| current_title.to_owned());
+        rename.focus_pending = true;
+        ui.ctx().request_repaint();
+    }
+    if rename.active {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(rename_id, rename));
+    } else {
+        ui.ctx()
+            .data_mut(|data| data.remove::<RenameEditState>(rename_id));
+    }
+
+    if click_resp.clicked()
+        && !delete_resp.hovered()
+        && !pointer_on_button
+        && !start_rename
+        && !editing_now
+    {
         actions.push(SidebarAction::SelectSession(item.session_id));
     }
 }
@@ -1288,6 +1398,7 @@ mod tests {
             updated_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
             preview: Some("preview one".to_owned()),
             preview_role: Some(PreviewRole::User),
+            title: None,
             running: false,
         }];
         assert_eq!(
@@ -1313,6 +1424,7 @@ mod tests {
             updated_at,
             preview: Some("hello\nworld\u{202E}evil".to_owned()),
             preview_role: Some(PreviewRole::User),
+            title: None,
             running: true,
         }];
         let text = render_ui_text(|ui| {
@@ -1341,6 +1453,162 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_prefers_custom_title_over_preview() {
+        let mut app = AppViewModel::new();
+        app.workspace = Some(PathBuf::from("/workspace/demo"));
+        app.sessions = vec![SessionListItem {
+            session_id: session_id(13),
+            workspace: PathBuf::from("/workspace/demo"),
+            created_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            updated_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            preview: Some("preview text".to_owned()),
+            preview_role: Some(PreviewRole::User),
+            title: Some("Release checklist".to_owned()),
+            running: false,
+        }];
+        let text = render_ui_text(|ui| {
+            let _ = show_sidebar(ui, &app, false);
+        });
+        assert!(text.contains("Release checklist"), "{text}");
+        assert!(!text.contains("You: preview text"), "{text}");
+    }
+
+    #[test]
+    fn sidebar_double_click_title_edits_and_emits_rename() {
+        let mut app = AppViewModel::new();
+        app.workspace = Some(PathBuf::from("/workspace/demo"));
+        let id = session_id(14);
+        app.sessions = vec![SessionListItem {
+            session_id: id,
+            workspace: PathBuf::from("/workspace/demo"),
+            created_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            updated_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            preview: Some("Original name".to_owned()),
+            preview_role: Some(PreviewRole::User),
+            title: None,
+            running: false,
+        }];
+        let mut harness = Harness::builder()
+            .with_step_dt(0.05)
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, actions: &mut Vec<SidebarAction>| {
+                    actions.extend(show_sidebar(ui, &app, false));
+                },
+                Vec::new(),
+            );
+        harness.run();
+        let center = harness
+            .query_by_label_contains("You: Original name")
+            .expect("session title renders")
+            .rect()
+            .center();
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(center));
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                harness.input_mut().events.push(egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        harness.step();
+        harness.step();
+        let editor = harness
+            .query_by_role(egui::accesskit::Role::TextInput)
+            .expect("double-click opens an inline title editor");
+        assert!(editor.is_focused(), "inline title editor takes focus");
+        editor.set_text_value_accesskit("Release checklist");
+        harness.step();
+        harness.key_press(egui::Key::Enter);
+        harness.step();
+        harness.step();
+        assert!(
+            harness
+                .state()
+                .iter()
+                .any(|action| matches!(action, SidebarAction::RenameSession(session, title) if *session == id && title == "Release checklist")),
+            "{:?}",
+            harness.state()
+        );
+    }
+
+    #[test]
+    fn sidebar_escape_cancels_title_editing_without_rename() {
+        let mut app = AppViewModel::new();
+        app.workspace = Some(PathBuf::from("/workspace/demo"));
+        let id = session_id(15);
+        app.sessions = vec![SessionListItem {
+            session_id: id,
+            workspace: PathBuf::from("/workspace/demo"),
+            created_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            updated_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            preview: Some("Keep me".to_owned()),
+            preview_role: Some(PreviewRole::User),
+            title: None,
+            running: false,
+        }];
+        let mut harness = Harness::builder()
+            .with_step_dt(0.05)
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, actions: &mut Vec<SidebarAction>| {
+                    actions.extend(show_sidebar(ui, &app, false));
+                },
+                Vec::new(),
+            );
+        harness.run();
+        let center = harness
+            .query_by_label_contains("You: Keep me")
+            .expect("session title renders")
+            .rect()
+            .center();
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(center));
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                harness.input_mut().events.push(egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        harness.step();
+        harness.step();
+        let editor = harness
+            .query_by_role(egui::accesskit::Role::TextInput)
+            .expect("double-click opens an inline title editor");
+        editor.set_text_value_accesskit("Discarded");
+        harness.step();
+        harness.key_press(egui::Key::Escape);
+        harness.step();
+        harness.step();
+        assert!(
+            harness
+                .state()
+                .iter()
+                .all(|action| !matches!(action, SidebarAction::RenameSession(..))),
+            "{:?}",
+            harness.state()
+        );
+        assert!(
+            harness.query_by_label_contains("You: Keep me").is_some(),
+            "cancelled editing restores the original title"
+        );
+    }
+
+    #[test]
     fn sidebar_delete_button_requires_a_full_hold_and_cancels_on_early_release() {
         let mut app = AppViewModel::new();
         app.workspace = Some(PathBuf::from("/workspace/demo"));
@@ -1352,6 +1620,7 @@ mod tests {
             updated_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
             preview: Some("Delete me".to_owned()),
             preview_role: Some(PreviewRole::User),
+            title: None,
             running: false,
         }];
         let mut harness = Harness::builder()

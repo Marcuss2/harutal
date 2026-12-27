@@ -10,6 +10,7 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 ├── segments/        # immutable compressed sealed segments after compaction splits
 │   └── <first>-<last>-<sha256>.jsonl.zst
 ├── session.lock     # advisory single-writer lock (pid + host)
+├── title            # derived cache of the latest `session/renamed` event (optional)
 └── blobs/
     └── <sha256>     # immutable image bytes, one file per content hash
 ```
@@ -20,7 +21,7 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 - **Segment split:** after a committed compaction, when the active segment has reached 20,000 top-level events, the active file is compressed with zstd into `segments/<first>-<last>-<sha256>.jsonl.zst` and replaced atomically by a format-2 active file. The new header references the sealed segment and the first active event is a `context/checkpoint` carrying the live events needed to reconstruct the current context. Sealed segments are immutable and verified by compressed and uncompressed SHA-256, event count, and sequence range when read.
 - Only one writer may own a session at a time. A second app instance opens it read-only or refuses writes until the lock is released.
 - **User-initiated deletion:** the GUI's hold-to-confirm delete control closes the session's actor/runtime, acquires `session.lock`, and removes the entire session directory (active log, sealed segments, blobs, and lock file). A lock held by another process refuses deletion with a notice and keeps the session listed. Deleting the active session selects the next session, or starts a fresh empty one when none remain.
-- No metadata file is authoritative; the sidebar derives workspace/updated/last-message from the header and log.
+- No metadata file is authoritative; the sidebar derives workspace/updated/last-message from the header and log. The optional `title` file only caches the latest `session/renamed` event for fast sidebar summaries; the log event remains the source of truth.
 - **Image blobs:** user image attachments are stored as immutable content-addressed files at `blobs/<sha256>` (SHA-256 of raw bytes), never inside `events.jsonl`. Before appending a `user/message` that references an image, the host validates the file (PNG/JPEG/WebP magic bytes, dimensions, size/count limits), writes a temp file in `blobs/`, fsyncs, and renames it to `blobs/<sha256>`. Duplicate images in the session reuse the blob. Events carry only metadata (`sha256`, media type, byte count, width, height, optional display name), never base64. Missing or corrupt blobs are reported as typed attachment errors and shown as placeholders; they are never silently dropped. Blobs are local unencrypted files; v1 has no blob GC or cross-session deduplication.
 
 ### Header
@@ -97,6 +98,7 @@ Data fields are illustrative but names are stable once implemented. Event payloa
 | `instructions/snapshot` | `{ sha256: Sha256Digest, files: [PathBuf], text: String }` — appended at session start (and before `block 0` exists if needed) and refreshed whenever a committed compaction replaces the first compactable unit (`block 0` or leading `[summary block 0–N]`) and the on-disk `AGENTS.md` chain changed; empty `files`/`text` if all files were removed; only the newest snapshot is projected right after system+tools |
 | `turn/start` | `{ turn_id: TurnId }` |
 | `turn/end` | `{ turn_id: TurnId, reason: TurnEndReason }` (`complete` \| `cancelled` \| `limit` \| `error` \| `interrupted`) |
+| `session/renamed` | `{ title: String }` — user-supplied session title; an empty string clears the custom name and restores the derived preview/workspace title; the newest event wins |
 | `user/message` | `{ turn_id: TurnId, content: Vec<UserContentPart> }` |
 | `assistant/message` | `{ turn_id: TurnId, step_id: StepId, content: Vec<AssistantPart>, provider_items: Vec<ProviderItem>, finish_reason?: FinishReason }` — completed assistant text/reasoning; provider items are opaque, non-tool-call, and origin-tagged |
 | `context/checkpoint` | `{ source_seq: Seq, events: Vec<EventEnvelope> }` — first event of a segmented active file; embedded live events retain their original sequence numbers and are not top-level records. Carries the latest system prompt, instructions snapshot, live non-shadowed history, and compaction transactions needed to reconstruct current context without loading older segments. |

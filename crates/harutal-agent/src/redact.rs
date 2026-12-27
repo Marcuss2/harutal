@@ -97,6 +97,7 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
     }
     match event {
         SessionEvent::SystemMessage { text, .. }
+        | SessionEvent::SessionRenamed { title: text }
         | SessionEvent::ProgramStart { code: text, .. }
         | SessionEvent::ProgramOutput { text, .. }
         | SessionEvent::BlockCompleted { preview: text, .. }

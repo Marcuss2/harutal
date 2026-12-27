@@ -515,6 +515,7 @@ fn seed_sidebar_triage_sessions(harness: &mut Harness<'_, HarutalApp>, active_id
         updated_at: now,
         preview: Some("Audit native Qt theme loader & spacing".to_owned()),
         preview_role: Some(PreviewRole::User),
+        title: None,
         running: false,
     };
     let running_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 101, 0));
@@ -526,6 +527,7 @@ fn seed_sidebar_triage_sessions(harness: &mut Harness<'_, HarutalApp>, active_id
         updated_at: jiff::Timestamp::from_second(now.as_second() - 120).unwrap(),
         preview: Some("Run workspace clippy & compaction tests".to_owned()),
         preview_role: Some(PreviewRole::Assistant),
+        title: None,
         running: true,
     };
     let recent_item = SessionListItem {
@@ -535,6 +537,7 @@ fn seed_sidebar_triage_sessions(harness: &mut Harness<'_, HarutalApp>, active_id
         updated_at: jiff::Timestamp::from_second(now.as_second() - 3_600).unwrap(),
         preview: Some("Investigate JSONL compaction log growth".to_owned()),
         preview_role: Some(PreviewRole::User),
+        title: None,
         running: false,
     };
     harness
@@ -918,6 +921,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
                 updated_at: now,
                 preview: Some("Run workspace verification checks".to_owned()),
                 preview_role: Some(PreviewRole::User),
+                title: None,
                 running: true,
             },
         );
@@ -1361,6 +1365,7 @@ fn visual_parity_kde_dark_accent_many_files_and_danger_footer() {
                     .to_owned(),
             ),
             preview_role: Some(PreviewRole::Assistant),
+            title: None,
             running: false,
         }]);
         app.select_session(session_id);
@@ -1894,6 +1899,85 @@ fn visual_delete_hold_fills_from_bottom_and_cancels_on_release() {
             .iter()
             .any(|item| item.session_id == session_id),
         "early release must not delete the session"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn visual_double_click_session_title_opens_inline_editor_and_renames() {
+    let env = TestEnv::new();
+    let session_id = build_rich_session(&env);
+    let mut harness = env.harness(true);
+    let dark = HarutalTheme::breeze_dark();
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    apply_theme(&mut harness, dark);
+    seed_sidebar_triage_sessions(&mut harness, session_id);
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.step();
+
+    let center = harness
+        .query_by_label_contains("You: Audit native")
+        .expect("active session title renders")
+        .rect()
+        .center();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(center));
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    }
+    harness.step();
+    harness.step();
+    let editor_rect = harness
+        .query_by_role(egui::accesskit::Role::TextInput)
+        .expect("double-clicking the session title opens the inline editor")
+        .rect();
+    assert!(
+        editor_rect.left() >= 0.0 && editor_rect.right() <= 240.0,
+        "inline title editor stays inside the sidebar: {editor_rect:?}"
+    );
+    let img = harness.render().expect("wgpu render inline session rename");
+    save_if_requested("21-session-rename-inline-1440", &img);
+
+    let editor = harness
+        .query_by_role(egui::accesskit::Role::TextInput)
+        .expect("inline editor remains mounted");
+    editor.set_text_value_accesskit("Release checklist");
+    harness.step();
+    harness.key_press(egui::Key::Enter);
+    harness.step();
+    harness.step();
+    assert!(
+        harness
+            .query_all_by_label_contains("Release checklist")
+            .next()
+            .is_some(),
+        "committed rename replaces the sidebar title"
+    );
+    assert_eq!(
+        harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .find(|item| item.session_id == session_id)
+            .and_then(|item| item.title.as_deref()),
+        Some("Release checklist")
+    );
+    assert!(
+        harness
+            .query_by_role(egui::accesskit::Role::TextInput)
+            .is_none(),
+        "inline editor closes after commit"
     );
     harness.state_mut().shutdown();
 }

@@ -20,6 +20,7 @@ use harutal_config::store::ConfigStore;
 use harutal_config::xdg::XdgRoots;
 use harutal_core::SecretString;
 use harutal_core::content::ImageRef;
+use harutal_core::events::{EventEnvelope, SessionEvent, SessionHeader};
 use harutal_core::ids::{ModelId, ProviderId, SessionId};
 use harutal_core::llm::{
     DiscoveredModel, ModelCapabilities, ModelDiscoveryRequest, ProviderError, ProviderErrorKind,
@@ -28,7 +29,7 @@ use harutal_core::policy::{ApprovalDecision, PermissionMode};
 use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::{HttpLlmClient, ModelDiscovery, ProviderResolver};
 use harutal_store::fs::SessionDir;
-use harutal_store::jsonl::{JsonlLog, LogCursor};
+use harutal_store::jsonl::{JsonlLog, JsonlWriter, LogCursor};
 use harutal_store::lock::SessionLock;
 use harutal_store::projection::read_session_summary;
 use thiserror::Error;
@@ -60,9 +61,9 @@ use crate::settings::{
     CommitOutcome, ModelRefreshJob, ModelRefreshStatus, SettingsAction, SettingsState, SettingsTab,
 };
 use crate::sidebar::{
-    SessionTopBarOptions, SidebarAction, TopBarAction, pick_workspace_folder,
-    sanitize_untrusted_text, show_session_top_bar, show_sidebar_with_options, show_utility_top_bar,
-    workspace_display_name,
+    MAX_SESSION_TITLE_CHARS, SessionTopBarOptions, SidebarAction, TopBarAction,
+    pick_workspace_folder, sanitize_untrusted_text, show_session_top_bar,
+    show_sidebar_with_options, show_utility_top_bar, workspace_display_name,
 };
 use crate::timeline::{TimelineAction, TimelineOptions, show_timeline_with_options};
 use crate::view_model::{
@@ -505,6 +506,7 @@ impl HarutalApp {
             updated_at: now,
             preview: None,
             preview_role: None,
+            title: None,
             running: false,
         };
         self.in_memory_sessions.insert(session_id, item.clone());
@@ -799,6 +801,95 @@ impl HarutalApp {
                 self.new_session();
             }
         }
+    }
+
+    /// Renames one session by appending a `session/renamed` event.
+    ///
+    /// An empty title clears the custom name. An open actor serializes the append under its
+    /// writer lock; otherwise the GUI takes the writer lock and appends directly, creating the
+    /// log first for an in-memory session that has never been sent a message.
+    fn rename_session(&mut self, session_id: SessionId, raw_title: &str) {
+        let title = sanitize_untrusted_text(raw_title, MAX_SESSION_TITLE_CHARS);
+        let title_option = if title.is_empty() {
+            None
+        } else {
+            Some(title.clone())
+        };
+        let current = self
+            .view
+            .sessions
+            .iter()
+            .find(|item| item.session_id == session_id)
+            .and_then(|item| item.title.clone());
+        if current == title_option {
+            return;
+        }
+        if self.bridges.contains_key(&session_id) {
+            let failed = self.bridges.get(&session_id).is_none_or(|bridge| {
+                bridge
+                    .send(SessionCommand::RenameSession {
+                        title: title.clone(),
+                    })
+                    .is_err()
+            });
+            if failed {
+                self.push_session_notice(
+                    session_id,
+                    Notice::error("The session actor stopped before the title could be saved."),
+                );
+            } else {
+                self.view.set_session_title(session_id, title_option);
+            }
+            return;
+        }
+        match self.append_session_rename_direct(session_id, &title) {
+            Ok(()) => {
+                self.view.set_session_title(session_id, title_option);
+                self.refresh_session_list();
+            }
+            Err(error) => {
+                self.push_session_notice(
+                    session_id,
+                    Notice::error(format!("Could not rename the session: {error}")),
+                );
+            }
+        }
+    }
+
+    fn append_session_rename_direct(
+        &self,
+        session_id: SessionId,
+        title: &str,
+    ) -> Result<(), String> {
+        let Some(workspace) = self.view.workspace.clone() else {
+            return Err("no workspace is open".to_owned());
+        };
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+        dir.ensure_layout().map_err(|error| error.to_string())?;
+        let _writer_lock = SessionLock::acquire_writer(&dir).map_err(|error| error.to_string())?;
+        let log = JsonlLog::for_session(&dir);
+        if !log.path().exists() {
+            log.create(&SessionHeader::new(
+                session_id,
+                jiff::Timestamp::now(),
+                workspace,
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .map_err(|error| error.to_string())?;
+        }
+        let mut writer = JsonlWriter::open(log).map_err(|error| error.to_string())?;
+        let envelope = EventEnvelope::new(
+            writer.next_seq(),
+            jiff::Timestamp::now(),
+            SessionEvent::SessionRenamed {
+                title: title.to_owned(),
+            },
+        );
+        writer
+            .append_batch(&[envelope])
+            .map_err(|error| error.to_string())?;
+        dir.write_title(title).map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     fn close_session(&mut self, session_id: SessionId) {
@@ -1340,10 +1431,10 @@ impl HarutalApp {
                 }
             }
             UiEvent::EventAppended(session_event) => {
-                let ends_turn = matches!(
-                    session_event,
-                    harutal_core::events::SessionEvent::TurnEnd { .. }
-                );
+                if matches!(session_event, SessionEvent::SessionRenamed { .. }) {
+                    *refresh_list = true;
+                }
+                let ends_turn = matches!(session_event, SessionEvent::TurnEnd { .. });
                 durable
                     .entry(session_id)
                     .and_modify(|force| *force |= ends_turn)
@@ -1438,6 +1529,9 @@ impl HarutalApp {
                 self.settings_open = false;
                 self.select_session(*session_id);
             }
+            SidebarAction::RenameSession(session_id, title) => {
+                self.rename_session(*session_id, title);
+            }
             SidebarAction::DeleteSession(session_id) => {
                 self.delete_session(*session_id);
             }
@@ -1495,11 +1589,18 @@ impl HarutalApp {
                 .sessions
                 .iter()
                 .find(|entry| entry.session_id == active_id)
-            && let Some(preview) = item.preview.as_deref()
         {
-            let cleaned = clean_session_title(preview);
-            if !cleaned.is_empty() {
-                return cleaned;
+            if let Some(title) = item.title.as_deref() {
+                let cleaned = sanitize_untrusted_text(title, 72);
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
+            }
+            if let Some(preview) = item.preview.as_deref() {
+                let cleaned = clean_session_title(preview);
+                if !cleaned.is_empty() {
+                    return cleaned;
+                }
             }
         }
         self.view
@@ -3850,6 +3951,118 @@ mod tests {
             "{:?}",
             session.notices
         );
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn renaming_a_session_appends_event_updates_title_and_survives_refresh() {
+        let env = TestEnv::new();
+        let id = write_turn_session(&env, 7);
+        let mut harness = env.harness(true);
+        harness.run();
+        harness.state_mut().refresh_session_list();
+        harness.state_mut().select_session(id);
+        harness.step();
+        harness
+            .state_mut()
+            .handle_sidebar_action(&SidebarAction::RenameSession(
+                id,
+                "Release checklist".to_owned(),
+            ));
+        let item = harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .find(|item| item.session_id == id)
+            .expect("renamed session stays listed");
+        assert_eq!(item.title.as_deref(), Some("Release checklist"));
+        assert!(
+            env.log_events(id).iter().any(|envelope| matches!(
+                &envelope.event,
+                SessionEvent::SessionRenamed { title } if title == "Release checklist"
+            )),
+            "rename is appended to the session log"
+        );
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &id);
+        let summary = read_session_summary(&JsonlLog::for_session(&dir)).unwrap();
+        assert_eq!(summary.title.as_deref(), Some("Release checklist"));
+
+        harness
+            .state_mut()
+            .handle_sidebar_action(&SidebarAction::RenameSession(id, String::new()));
+        let item = harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .find(|item| item.session_id == id)
+            .expect("session stays listed after clearing title");
+        assert_eq!(item.title, None);
+        let summary = read_session_summary(&JsonlLog::for_session(&dir)).unwrap();
+        assert_eq!(summary.title, None);
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn renaming_an_in_memory_session_persists_header_and_rename_event() {
+        let env = TestEnv::new();
+        let mut harness = env.harness(true);
+        harness.run();
+        let id = harness
+            .state()
+            .view
+            .active_session_id
+            .expect("fresh workspace opens an in-memory session");
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &id);
+        assert!(!dir.root().exists());
+        harness
+            .state_mut()
+            .handle_sidebar_action(&SidebarAction::RenameSession(id, "Fresh name".to_owned()));
+        assert!(dir.events_path().is_file());
+        assert!(env.log_events(id).iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::SessionRenamed { title } if title == "Fresh name"
+        )));
+        let summary = read_session_summary(&JsonlLog::for_session(&dir)).unwrap();
+        assert_eq!(summary.title.as_deref(), Some("Fresh name"));
+        let item = harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .find(|item| item.session_id == id)
+            .expect("renamed in-memory session becomes a listed session");
+        assert_eq!(item.title.as_deref(), Some("Fresh name"));
+        harness.state_mut().shutdown();
+    }
+
+    #[test]
+    fn renaming_an_open_bridge_session_appends_through_the_actor() {
+        let env = TestEnv::new();
+        let id = write_turn_session(&env, 8);
+        let mut harness = env.harness(true);
+        harness.run();
+        harness.state_mut().refresh_session_list();
+        harness.state_mut().select_session(id);
+        harness.state_mut().ensure_bridge(id).unwrap();
+        harness
+            .state_mut()
+            .handle_sidebar_action(&SidebarAction::RenameSession(id, "Actor title".to_owned()));
+        pump_until(&mut harness, Duration::from_secs(5), |app| {
+            app.view
+                .sessions
+                .iter()
+                .find(|item| item.session_id == id)
+                .and_then(|item| item.title.as_deref())
+                == Some("Actor title")
+        });
+        assert!(env.log_events(id).iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::SessionRenamed { title } if title == "Actor title"
+        )));
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &id);
+        assert_eq!(dir.read_title().unwrap().as_deref(), Some("Actor title"));
         harness.state_mut().shutdown();
     }
 

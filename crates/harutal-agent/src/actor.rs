@@ -663,6 +663,24 @@ impl SessionActor {
                 out.extend(started);
                 Ok(out)
             }
+            SessionCommand::RenameSession { title } => {
+                self.ensure_open()?;
+                let event =
+                    redact_event(&self.deps.redactor, &SessionEvent::SessionRenamed { title });
+                let redacted_title = match &event {
+                    SessionEvent::SessionRenamed { title } => title.clone(),
+                    _ => String::new(),
+                };
+                self.sink.append_batch(std::slice::from_ref(&event))?;
+                let dir = SessionDir::new(
+                    self.log
+                        .path()
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new(".")),
+                );
+                dir.write_title(&redacted_title)?;
+                Ok(vec![UiEvent::EventAppended(event)])
+            }
             SessionCommand::UpdateSettings(config) => self.apply_settings(&config),
             SessionCommand::Close => self.close_command().await,
         }

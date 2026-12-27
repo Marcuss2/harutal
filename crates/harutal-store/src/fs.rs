@@ -229,6 +229,12 @@ impl SessionDir {
         self.root.join("blobs")
     }
 
+    /// Returns the cached session-title file path.
+    #[must_use]
+    pub fn title_path(&self) -> PathBuf {
+        self.root.join("title")
+    }
+
     /// Returns the content-addressed `blobs/<64-hex>` path for `digest`.
     #[must_use]
     pub fn blob_path(&self, digest: &Sha256Digest) -> PathBuf {
@@ -244,6 +250,32 @@ impl SessionDir {
         create_dir_all(&self.root)?;
         create_dir_all(&self.blobs_dir())?;
         Ok(())
+    }
+
+    /// Writes the derived session-title cache atomically.
+    ///
+    /// The authoritative history is the `session/renamed` event in `events.jsonl`; this small
+    /// cache lets sidebar summaries read the current title without scanning a long log. An empty
+    /// title records that the custom name was cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] when the cache cannot be written or fsynced.
+    pub fn write_title(&self, title: &str) -> Result<(), StoreError> {
+        write_atomic(&self.root, &self.title_path(), title.as_bytes())
+    }
+
+    /// Reads the derived session-title cache, returning `None` when no cache file exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] when the cache file exists but cannot be read.
+    pub fn read_title(&self) -> Result<Option<String>, StoreError> {
+        match fs::read_to_string(self.title_path()) {
+            Ok(contents) => Ok(Some(contents)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_error(&self.title_path(), error)),
+        }
     }
 
     /// Permanently removes this session directory, including its log, lock file, and blobs.

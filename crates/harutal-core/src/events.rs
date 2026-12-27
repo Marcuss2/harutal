@@ -792,6 +792,13 @@ pub enum SessionEvent {
         /// Why the turn ended.
         reason: TurnEndReason,
     },
+    /// The user renamed the session (`session/renamed`).
+    ///
+    /// An empty title clears the custom name and restores the derived preview/workspace title.
+    SessionRenamed {
+        /// The user-supplied session title.
+        title: String,
+    },
     /// A user message was appended (`user/message`).
     UserMessage {
         /// The turn that owns this message.
@@ -1117,6 +1124,7 @@ impl SessionEvent {
             Self::InstructionsSnapshot { .. } => "instructions/snapshot",
             Self::TurnStart { .. } => "turn/start",
             Self::TurnEnd { .. } => "turn/end",
+            Self::SessionRenamed { .. } => "session/renamed",
             Self::UserMessage { .. } => "user/message",
             Self::AssistantMessage { .. } => "assistant/message",
             Self::RequestHeader { .. } => "request/header",
@@ -1164,6 +1172,7 @@ impl SessionEvent {
             Self::TurnEnd { turn_id, reason } => {
                 payload_map!("turn_id" => turn_id, "reason" => reason)
             }
+            Self::SessionRenamed { title } => payload_map!("title" => title),
             Self::UserMessage { turn_id, content } => {
                 payload_map!("turn_id" => turn_id, "content" => content)
             }
@@ -1511,6 +1520,12 @@ impl SessionEvent {
                 Self::TurnEnd {
                     turn_id: payload.turn_id,
                     reason: payload.reason,
+                }
+            }
+            "session/renamed" => {
+                let payload: payload::SessionRenamed = decode_payload(&data)?;
+                Self::SessionRenamed {
+                    title: payload.title,
                 }
             }
             "user/message" => {
@@ -1871,6 +1886,11 @@ mod payload {
     pub(super) struct TurnEnd {
         pub(super) turn_id: TurnId,
         pub(super) reason: TurnEndReason,
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct SessionRenamed {
+        pub(super) title: String,
     }
 
     #[derive(Deserialize)]
@@ -3637,6 +3657,18 @@ mod tests {
         for (name, record, expected) in cases {
             assert_roundtrip(name, &record, &expected);
         }
+    }
+
+    #[test]
+    fn session_renamed_event_golden_json_roundtrips() {
+        let record = event_record(
+            55,
+            SessionEvent::SessionRenamed {
+                title: "Release checklist".to_owned(),
+            },
+        );
+        let expected = event_json(55, "session/renamed", json!({"title": "Release checklist"}));
+        assert_roundtrip("session/renamed", &record, &expected);
     }
 
     #[test]

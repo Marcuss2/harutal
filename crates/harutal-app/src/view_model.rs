@@ -438,6 +438,8 @@ pub struct SessionListItem {
     pub preview: Option<String>,
     /// Participant that produced the preview.
     pub preview_role: Option<PreviewRole>,
+    /// User-supplied session title, when set.
+    pub title: Option<String>,
     /// Whether the log has an open turn.
     pub running: bool,
 }
@@ -455,6 +457,7 @@ impl From<&SessionSummary> for SessionListItem {
                 SummaryMessageRole::User => PreviewRole::User,
                 SummaryMessageRole::Assistant => PreviewRole::Assistant,
             }),
+            title: summary.title.clone(),
             running: summary.running,
         }
     }
@@ -1381,6 +1384,18 @@ impl AppViewModel {
             .sort_by_key(|left| std::cmp::Reverse(left.updated_at));
     }
 
+    /// Updates the user-supplied title shown for one sidebar session.
+    pub fn set_session_title(&mut self, session_id: SessionId, title: Option<String>) {
+        if let Some(entry) = self
+            .sessions
+            .iter_mut()
+            .find(|entry| entry.session_id == session_id)
+        {
+            entry.title = title;
+        }
+        self.refresh_top_bar();
+    }
+
     /// Updates the sidebar running marker for one session.
     pub fn set_session_running(&mut self, session_id: SessionId, running: bool) {
         if let Some(entry) = self
@@ -1890,6 +1905,7 @@ mod tests {
             updated_at: Timestamp::from_second(updated_seconds).unwrap(),
             preview: None,
             preview_role: None,
+            title: None,
             running: false,
         }
     }
@@ -2655,11 +2671,13 @@ mod tests {
                 role: SummaryMessageRole::Assistant,
                 preview: "answer".to_owned(),
             }),
+            title: Some("Custom title".to_owned()),
             running: true,
         };
         let item = SessionListItem::from(&summary);
         assert_eq!(item.preview.as_deref(), Some("answer"));
         assert_eq!(item.preview_role, Some(PreviewRole::Assistant));
+        assert_eq!(item.title.as_deref(), Some("Custom title"));
         assert!(item.running);
 
         let mut app = AppViewModel::new();

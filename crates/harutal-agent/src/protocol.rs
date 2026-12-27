@@ -45,6 +45,11 @@ pub enum SessionCommand {
     },
     /// Run host complete compaction, including while idle.
     FullCompaction,
+    /// Rename the session by appending a `session/renamed` event.
+    RenameSession {
+        /// The user-supplied title; an empty title clears the custom name.
+        title: String,
+    },
     /// Replace settings for the next request; the in-flight request keeps its snapshot.
     UpdateSettings(Box<ConfigV1>),
     /// Close the actor and release its session resources.
