@@ -1,6 +1,11 @@
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+  # Upstream accesskit_unix (eframe 0.38.1), atspi-*, and ashpd/rfd still require zbus ^5.
+  # Remove once upstream crates migrate to zbus 6.
+  { id = "RUSTSEC-2026-0724", reason = "Upstream eframe/accesskit_unix/rfd/ashpd still pin zbus ^5; Harutal is a local desktop client." },
+]
 
 [licenses]
 version = 2
