@@ -486,18 +486,16 @@ fn render_context_tab(
 
     if let Some(model) = meter {
         let pct_label = percent_text(&model.stats);
-        let pct_ratio = match model.stats.last_input_tokens {
-            Some(tokens) if model.stats.effective_input_tokens > 0 => {
-                (tokens as f64 / model.stats.effective_input_tokens as f64).clamp(0.0, 1.0) as f32
-            }
-            _ => 0.0,
+        let w = model.stats.context_window.get();
+        let e = model.stats.effective_input_tokens;
+        let bar_data = ContextBarData {
+            context_window: w,
+            effective_input_tokens: e,
+            last_input_tokens: model.stats.last_input_tokens,
+            last_cached_input_tokens: model.stats.last_cached_input_tokens,
         };
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Provider usage")
-                    .small()
-                    .color(theme.fg_muted),
-            );
+            ui.label(RichText::new("Context usage").small().color(theme.fg_muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(&pct_label)
@@ -508,11 +506,11 @@ fn render_context_tab(
             });
         });
 
-        paint_threshold_bar(
+        paint_context_bar(
             ui,
             ui.available_width(),
             6.0,
-            pct_ratio,
+            bar_data,
             &model.policy,
             theme,
         );
@@ -520,16 +518,32 @@ fn render_context_tab(
         kv_row(
             ui,
             theme,
-            "Input / Budget E",
+            "Input / Window W",
             &format!(
                 "{} / {}",
                 model
                     .stats
                     .last_input_tokens
                     .map_or_else(|| "—".to_owned(), format_count),
-                format_count(model.stats.effective_input_tokens)
+                format_count(w)
             ),
             theme.fg,
+        );
+
+        let live_avail = match model.stats.last_input_tokens {
+            Some(inp) => format!(
+                "{} / {}",
+                format_count(e.saturating_sub(inp)),
+                format_count(e)
+            ),
+            None => format_count(e),
+        };
+        kv_row(
+            ui,
+            theme,
+            "Live context available",
+            &live_avail,
+            theme.fg_sec,
         );
 
         let cached_val = match (
@@ -1005,7 +1019,130 @@ pub fn render_non_wrapping_diff(
         });
 }
 
-/// Paints the calibrated compaction threshold bar (`40% / 50% / 60% / 80%` tick marks).
+/// Exact token measurements painted onto a native-window (`W`) context bar.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextBarData {
+    /// Total model native context window `W`.
+    pub context_window: u64,
+    /// Live available input budget `E = max(0, W - O - B)`.
+    pub effective_input_tokens: u64,
+    /// Exact provider-reported input tokens, if measured.
+    pub last_input_tokens: Option<u64>,
+    /// Exact provider-reported cached input tokens, if measured.
+    pub last_cached_input_tokens: Option<u64>,
+}
+
+/// Paints the calibrated native-window (`W`) context bar with exact cached (green), uncached
+/// (accent/warn/danger), output+margin reserve `(O + B)` band, and compaction threshold ticks.
+pub fn paint_context_bar(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    bar: ContextBarData,
+    policy: &harutal_core::compaction::CompactionPolicy,
+    theme: &HarutalTheme,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(32.0), height), Sense::hover());
+    paint_context_bar_in_rect(ui.painter(), rect, bar, policy, theme);
+    response
+}
+
+/// Paints the calibrated native-window (`W`) context bar directly into `rect`.
+pub fn paint_context_bar_in_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    bar: ContextBarData,
+    policy: &harutal_core::compaction::CompactionPolicy,
+    theme: &HarutalTheme,
+) {
+    let radius = (rect.height() * 0.35).clamp(1.0, 3.0);
+    painter.rect_filled(rect, radius, theme.code_bg);
+
+    let window = bar.context_window.max(1);
+    let e = bar.effective_input_tokens.min(window);
+    let thresholds = policy.thresholds.tier_thresholds(window, e);
+
+    // Subtle right-end reserve band for output limit O + safety margin B (`E .. W`).
+    if e < window {
+        let e_frac = (e as f64 / window as f64).clamp(0.0, 1.0) as f32;
+        let reserve_left = rect.left() + rect.width() * e_frac;
+        let reserve_rect = Rect::from_min_max(Pos2::new(reserve_left, rect.top()), rect.max);
+        let reserve_fill =
+            Color32::from_rgba_unmultiplied(theme.fg.r(), theme.fg.g(), theme.fg.b(), 28);
+        painter.rect_filled(reserve_rect, radius, reserve_fill);
+        let reserve_edge =
+            Color32::from_rgba_unmultiplied(theme.fg.r(), theme.fg.g(), theme.fg.b(), 72);
+        painter.line_segment(
+            [
+                Pos2::new(reserve_left, rect.top()),
+                Pos2::new(reserve_left, rect.bottom()),
+            ],
+            Stroke::new(1.0, reserve_edge),
+        );
+    }
+
+    if let Some(tokens) = bar.last_input_tokens
+        && tokens > 0
+    {
+        let total_frac = (tokens as f64 / window as f64).clamp(0.0, 1.0) as f32;
+        let total_w = (rect.width() * total_frac).max(0.0);
+        let uncached_color = if tokens >= thresholds.complete {
+            theme.danger
+        } else if tokens >= thresholds.hard_push {
+            theme.warn
+        } else {
+            theme.accent
+        };
+
+        let cached = bar.last_cached_input_tokens.unwrap_or(0).min(tokens);
+        if cached > 0 {
+            let cached_frac = (cached as f64 / window as f64).clamp(0.0, 1.0) as f32;
+            let cached_w = (rect.width() * cached_frac).min(total_w);
+            if cached_w > 0.5 {
+                painter.rect_filled(
+                    Rect::from_min_size(rect.min, egui::vec2(cached_w, rect.height())),
+                    radius,
+                    theme.pos,
+                );
+            }
+            let uncached_w = (total_w - cached_w).max(0.0);
+            if uncached_w > 0.5 {
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(rect.left() + cached_w, rect.top()),
+                        egui::vec2(uncached_w, rect.height()),
+                    ),
+                    radius,
+                    uncached_color,
+                );
+            }
+        } else if total_w > 0.5 {
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, egui::vec2(total_w, rect.height())),
+                radius,
+                uncached_color,
+            );
+        }
+    }
+
+    let tick_color = Color32::from_rgba_unmultiplied(theme.fg.r(), theme.fg.g(), theme.fg.b(), 95);
+    for tier in [
+        thresholds.reminder,
+        thresholds.hard_push,
+        thresholds.enforce,
+        thresholds.complete,
+    ] {
+        let frac = (tier as f64 / window as f64).clamp(0.0, 1.0) as f32;
+        let x = rect.left() + rect.width() * frac;
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0, tick_color),
+        );
+    }
+}
+
+/// Paints the calibrated compaction threshold bar against a 1M preview window (legacy helper).
 pub fn paint_threshold_bar(
     ui: &mut Ui,
     width: f32,
@@ -1014,39 +1151,25 @@ pub fn paint_threshold_bar(
     policy: &harutal_core::compaction::CompactionPolicy,
     theme: &HarutalTheme,
 ) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width.max(32.0), height), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 1.0, theme.code_bg);
-    let fill_w = (rect.width() * fill_fraction.clamp(0.0, 1.0)).max(0.0);
-    if fill_w > 0.5 {
-        let fill_color = if fill_fraction >= policy.thresholds.complete.get() as f32 {
-            theme.danger
-        } else if fill_fraction >= policy.thresholds.hard_push.get() as f32 {
-            theme.warn
-        } else {
-            theme.accent
-        };
-        painter.rect_filled(
-            Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height())),
-            1.0,
-            fill_color,
-        );
-    }
-    let tick_color = Color32::from_rgba_unmultiplied(theme.fg.r(), theme.fg.g(), theme.fg.b(), 90);
-    for ratio in [
-        policy.thresholds.reminder.get(),
-        policy.thresholds.hard_push.get(),
-        policy.thresholds.enforce.get(),
-        policy.thresholds.complete.get(),
-    ] {
-        let x = rect.left() + rect.width() * (ratio as f32).clamp(0.0, 1.0);
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            Stroke::new(1.0, tick_color),
-        );
-    }
-    response
+    let window = harutal_core::compaction::CONTEXT_WINDOW_BASELINE;
+    let tokens = if fill_fraction > 0.0 {
+        Some((f64::from(fill_fraction.clamp(0.0, 1.0)) * window as f64).round() as u64)
+    } else {
+        None
+    };
+    paint_context_bar(
+        ui,
+        width,
+        height,
+        ContextBarData {
+            context_window: window,
+            effective_input_tokens: window,
+            last_input_tokens: tokens,
+            last_cached_input_tokens: None,
+        },
+        policy,
+        theme,
+    )
 }
 
 fn kv_row(ui: &mut Ui, theme: &HarutalTheme, label: &str, value: &str, val_color: Color32) {

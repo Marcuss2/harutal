@@ -553,6 +553,7 @@ fn fail_stateful_probe(
 struct StepConfig {
     origin: OriginIdentity,
     policy: CompactionPolicy,
+    context_window: u64,
     effective_input_tokens: u64,
     stateful: bool,
     output_limit: NonZeroU64,
@@ -939,6 +940,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
         let mut step_config = StepConfig {
             origin: origin.clone(),
             policy,
+            context_window: capabilities.context_window.value.get(),
             effective_input_tokens,
             stateful: is_stateful(&base_protocol),
             output_limit,
@@ -1137,6 +1139,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                     evaluate_request_reminder(
                         &projected,
                         &step_config.policy,
+                        step_config.context_window,
                         step_config.effective_input_tokens,
                         stateful,
                         &mut state,
@@ -1842,6 +1845,7 @@ fn evaluate_after_step_decision(
             AfterStepContext {
                 projected: &projected,
                 policy: &step_config.policy,
+                context_window: step_config.context_window,
                 effective_input_tokens: step_config.effective_input_tokens,
                 stateful: step_config.stateful,
                 step_id,

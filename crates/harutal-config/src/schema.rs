@@ -11,9 +11,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
 use harutal_core::compaction::{
-    CONTEXT_WINDOW_BASELINE, CompactionPolicy, CompactionThresholds, CompactionWarning,
-    DEFAULT_MAX_SUMMARY_CHARS, DEFAULT_OUTPUT_LIMIT_TOKENS, DEFAULT_REMINDER_INTERVAL_TOKENS,
-    DEFAULT_SAFETY_MARGIN_TOKENS, Ratio,
+    CONTEXT_WINDOW_BASELINE, CompactionPolicy, CompactionThreshold, CompactionThresholds,
+    CompactionWarning, DEFAULT_MAX_SUMMARY_CHARS, DEFAULT_OUTPUT_LIMIT_TOKENS,
+    DEFAULT_REMINDER_INTERVAL_TOKENS, DEFAULT_SAFETY_MARGIN_TOKENS, Ratio,
 };
 use harutal_core::ids::{ApiProtocol, BaseUrl, ModelId, ProviderId, ReasoningLevel};
 use harutal_core::llm::{
@@ -298,20 +298,20 @@ fn default_max_steps_per_turn() -> NonZeroU32 {
     NonZeroU32::new(DEFAULT_MAX_STEPS_PER_TURN).unwrap_or(NonZeroU32::MIN)
 }
 
-fn default_reminder_ratio() -> Ratio {
-    ratio(0.40)
+fn default_reminder_ratio() -> CompactionThreshold {
+    CompactionThreshold::Ratio(ratio(0.40))
 }
 
-fn default_hard_push_ratio() -> Ratio {
-    ratio(0.50)
+fn default_hard_push_ratio() -> CompactionThreshold {
+    CompactionThreshold::Ratio(ratio(0.50))
 }
 
-fn default_enforce_ratio() -> Ratio {
-    ratio(0.60)
+fn default_enforce_ratio() -> CompactionThreshold {
+    CompactionThreshold::Ratio(ratio(0.60))
 }
 
-fn default_complete_ratio() -> Ratio {
-    ratio(0.80)
+fn default_complete_ratio() -> CompactionThreshold {
+    CompactionThreshold::Ratio(ratio(0.80))
 }
 
 fn default_retain_ratio() -> Ratio {
@@ -485,18 +485,18 @@ pub struct CompactionConfig {
     /// Whether automatic reminders and complete compaction are enabled.
     #[serde(default = "default_true")]
     pub auto: bool,
-    /// Soft reminder ratio of effective input `E` (default 0.40).
+    /// Soft reminder threshold: ratio of native window `W` (default 0.40) or exact token count.
     #[serde(default = "default_reminder_ratio")]
-    pub reminder_ratio: Ratio,
-    /// Hard-push reminder ratio of `E` (default 0.50).
+    pub reminder_ratio: CompactionThreshold,
+    /// Hard-push reminder threshold: ratio of `W` (default 0.50) or exact token count.
     #[serde(default = "default_hard_push_ratio")]
-    pub hard_push_ratio: Ratio,
-    /// Enforcement ratio of `E` (default 0.60).
+    pub hard_push_ratio: CompactionThreshold,
+    /// Enforcement threshold: ratio of `W` (default 0.60) or exact token count.
     #[serde(default = "default_enforce_ratio")]
-    pub enforce_ratio: Ratio,
-    /// Complete-compaction ratio of `E` (default 0.80).
+    pub enforce_ratio: CompactionThreshold,
+    /// Complete-compaction threshold: ratio of `W` (default 0.80) or exact token count.
     #[serde(default = "default_complete_ratio")]
-    pub complete_ratio: Ratio,
+    pub complete_ratio: CompactionThreshold,
     /// Retained-tail ratio of projected characters (default 0.20).
     #[serde(default = "default_retain_ratio")]
     pub retain_ratio: Ratio,
@@ -778,7 +778,17 @@ impl ConfigV1 {
         }
 
         match self.compaction.thresholds() {
-            Ok(_) => {}
+            Ok(thresholds) => {
+                let active_window = self
+                    .providers
+                    .get(&self.agent.provider)
+                    .and_then(|provider| provider.models.get(&self.agent.model))
+                    .and_then(|model| model.context_window)
+                    .unwrap_or_else(|| nonzero(CONTEXT_WINDOW_BASELINE));
+                if let Err(error) = thresholds.validate_for_window(active_window) {
+                    issues.push(ConfigIssue::new("compaction", error.to_string()));
+                }
+            }
             Err(ConfigError::Validation {
                 issues: threshold_issues,
             }) => issues.extend(threshold_issues),
@@ -1194,6 +1204,8 @@ pub enum SettingType {
     Boolean,
     /// Finite ratio strictly between 0 and 1.
     Ratio,
+    /// Compaction threshold accepting either a percentage/ratio of `W` or an exact token integer.
+    Threshold,
     /// One value from a fixed enumeration.
     Enum(&'static [&'static str]),
     /// HTTP(S) URL.
@@ -1338,7 +1350,7 @@ const PERMISSION_MODE_VALUES: &[&str] = &["read-only", "workspace-write", "dange
 const API_PROTOCOL_VALUES: &[&str] = &["responses", "chat_completions"];
 const RESPONSE_STATE_VALUES: &[&str] = &["autodetect", "stateless", "stateful"];
 const ORDERED_RATIOS: &[&str] = &[
-    "ratios must satisfy 0 < reminder_ratio < hard_push_ratio < enforce_ratio < complete_ratio < 1",
+    "thresholds accept % (or 0..1 ratio) of native context W or an exact token count, and must satisfy reminder < hard_push < enforce < complete",
 ];
 const STATEFUL_ONLY_RESPONSES: &[&str] =
     &["stateful is accepted only when api = \"responses\"; Chat Completions is always stateless"];
@@ -1502,10 +1514,10 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         path: "compaction.reminder_ratio",
         section: SettingSection::Compaction,
         key: "reminder_ratio",
-        label: "Reminder ratio",
-        value_type: SettingType::Ratio,
+        label: "Reminder threshold",
+        value_type: SettingType::Threshold,
         default: SettingDefault::Float(0.40),
-        help: "Soft reminder threshold as a ratio of effective input E.",
+        help: "Soft reminder threshold: percentage of model context W (e.g. 40% or 0.40) or exact token count (e.g. 400000).",
         validation: SettingValidation {
             min: None,
             max: None,
@@ -1518,10 +1530,10 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         path: "compaction.hard_push_ratio",
         section: SettingSection::Compaction,
         key: "hard_push_ratio",
-        label: "Hard-push ratio",
-        value_type: SettingType::Ratio,
+        label: "Hard-push threshold",
+        value_type: SettingType::Threshold,
         default: SettingDefault::Float(0.50),
-        help: "Harsher reminder threshold as a ratio of effective input E.",
+        help: "Harsher reminder threshold: percentage of model context W or exact token count.",
         validation: SettingValidation {
             min: None,
             max: None,
@@ -1534,10 +1546,10 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         path: "compaction.enforce_ratio",
         section: SettingSection::Compaction,
         key: "enforce_ratio",
-        label: "Enforcement ratio",
-        value_type: SettingType::Ratio,
+        label: "Enforcement threshold",
+        value_type: SettingType::Threshold,
         default: SettingDefault::Float(0.60),
-        help: "Enforcement tier threshold where a valid context.compact is required in the step.",
+        help: "Enforcement tier threshold requiring a committed context.compact: percentage of W or exact token count.",
         validation: SettingValidation {
             min: None,
             max: None,
@@ -1550,10 +1562,10 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         path: "compaction.complete_ratio",
         section: SettingSection::Compaction,
         key: "complete_ratio",
-        label: "Complete ratio",
-        value_type: SettingType::Ratio,
+        label: "Complete threshold",
+        value_type: SettingType::Threshold,
         default: SettingDefault::Float(0.80),
-        help: "Threshold that triggers host complete compaction.",
+        help: "Host complete compaction threshold: percentage of model context W or exact token count.",
         validation: SettingValidation {
             min: None,
             max: None,
@@ -1846,10 +1858,10 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         path: "providers.<name>.credential",
         section: SettingSection::Provider,
         key: "credential",
-        label: "Credential reference",
+        label: "API key",
         value_type: SettingType::CredentialReference,
         default: SettingDefault::Required,
-        help: "credential:<name> resolved from the OS keychain or 0600 fallback file, or explicit env:<VAR>; secrets never live in config.",
+        help: "API key stored in the OS keychain (or 0600 fallback file), or read from the provider's derived environment variable; secrets never live in config.",
         validation: SettingValidation::CREDENTIAL,
         restart: SettingRestart::Live,
         user_editable: true,
@@ -2117,10 +2129,22 @@ mod tests {
         assert_eq!(config.agent.output_limit_tokens.get(), 128_000);
         assert_eq!(config.agent.max_steps_per_turn.get(), 100);
         assert_eq!(config.permissions.mode, PermissionMode::WorkspaceWrite);
-        assert_eq!(config.compaction.reminder_ratio.get(), 0.40);
-        assert_eq!(config.compaction.hard_push_ratio.get(), 0.50);
-        assert_eq!(config.compaction.enforce_ratio.get(), 0.60);
-        assert_eq!(config.compaction.complete_ratio.get(), 0.80);
+        assert_eq!(
+            config.compaction.reminder_ratio,
+            CompactionThreshold::ratio(0.40).unwrap()
+        );
+        assert_eq!(
+            config.compaction.hard_push_ratio,
+            CompactionThreshold::ratio(0.50).unwrap()
+        );
+        assert_eq!(
+            config.compaction.enforce_ratio,
+            CompactionThreshold::ratio(0.60).unwrap()
+        );
+        assert_eq!(
+            config.compaction.complete_ratio,
+            CompactionThreshold::ratio(0.80).unwrap()
+        );
         assert_eq!(config.compaction.retain_ratio.get(), 0.20);
         assert_eq!(config.compaction.safety_margin_tokens, 2_048);
         assert_eq!(config.compaction.max_summary_chars.get(), 128_000);
@@ -2173,7 +2197,7 @@ mod tests {
     #[test]
     fn invalid_ratio_ordering_is_rejected() {
         let mut config = ConfigV1::default();
-        config.compaction.reminder_ratio = Ratio::try_new(0.70).unwrap();
+        config.compaction.reminder_ratio = CompactionThreshold::ratio(0.70).unwrap();
         let error = config.validate().unwrap_err();
         match error {
             ConfigError::Validation { issues } => {
@@ -2185,10 +2209,61 @@ mod tests {
 
     #[test]
     fn ratios_outside_open_unit_interval_fail_deserialization() {
-        for bad in ["0.0", "1.0", "1.5", "-0.1"] {
+        for bad in ["0.0", "1.0", "1.5", "-0.1", "0", "-5"] {
             let text = format!("version = 1\n[compaction]\nreminder_ratio = {bad}\n");
-            assert!(toml::from_str::<ConfigV1>(&text).is_err(), "ratio {bad}");
+            assert!(
+                toml::from_str::<ConfigV1>(&text).is_err(),
+                "threshold {bad}"
+            );
         }
+    }
+
+    #[test]
+    fn exact_token_thresholds_round_trip_and_validate_mixed_ordering() {
+        let toml_text = r#"
+version = 1
+
+[compaction]
+reminder_ratio = 350000
+hard_push_ratio = 0.50
+enforce_ratio = 650000
+complete_ratio = 0.80
+"#;
+        let config: ConfigV1 = toml::from_str(toml_text).unwrap();
+        assert_eq!(
+            config.compaction.reminder_ratio,
+            CompactionThreshold::Tokens(nonzero(350_000))
+        );
+        assert_eq!(
+            config.compaction.hard_push_ratio,
+            CompactionThreshold::ratio(0.50).unwrap()
+        );
+        assert_eq!(
+            config.compaction.enforce_ratio,
+            CompactionThreshold::Tokens(nonzero(650_000))
+        );
+        assert_eq!(
+            config.compaction.complete_ratio,
+            CompactionThreshold::ratio(0.80).unwrap()
+        );
+        config.validate().unwrap();
+
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(serialized.contains("reminder_ratio = 350000"));
+        assert!(serialized.contains("enforce_ratio = 650000"));
+        let reparsed: ConfigV1 = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, config);
+
+        // Mixed ordering violation on default 1M window: 550,000 >= 0.50 (500,000).
+        let bad_mixed = r#"
+version = 1
+
+[compaction]
+reminder_ratio = 550000
+hard_push_ratio = 0.50
+"#;
+        let bad_cfg: ConfigV1 = toml::from_str(bad_mixed).unwrap();
+        assert!(bad_cfg.validate().is_err());
     }
 
     #[test]

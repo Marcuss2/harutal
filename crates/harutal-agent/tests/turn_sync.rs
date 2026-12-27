@@ -988,8 +988,8 @@ async fn stop_during_complete_compaction_settles_cancelled() -> HarnessResult<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_in_turn_complete_compaction_cancels_the_turn() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
-    // Two tool steps; the second reports exact provider usage above `complete_ratio`
-    // (0.80 of E = 869,952), so the after-step evaluation runs a threshold complete compaction
+    // Two tool steps; the second reports exact provider usage at `complete_ratio`
+    // (0.80 of W = 1,000,000), so the after-step evaluation runs a threshold complete compaction
     // before the next step. Block 0 is eligible because the newest block is retained.
     environment.server().push(
         "/v1/responses",
@@ -1008,7 +1008,7 @@ async fn stop_during_in_turn_complete_compaction_cancels_the_turn() -> HarnessRe
             "call_b",
             "fc_b",
             "return \"b\"",
-            700_000,
+            800_000,
         )),
     );
     let mut slow_summary = MockResponse::sse(&final_text_sse("resp_summary", "S"));
@@ -1223,8 +1223,8 @@ async fn cancelled_full_compaction_returns_to_idle_and_keeps_the_history() -> Ha
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn threshold_complete_compaction_with_a_single_block_continues_the_turn() -> HarnessResult<()>
 {
-    // A 200k window with the default 128k output reserve gives E = 69,952, so a step reporting
-    // 60,000 input tokens crosses `complete_ratio` (0.80) after the very first block.
+    // A 200k window with the default 128k output reserve gives E = 69,952, so `complete_ratio`
+    // (0.80 * 200k = 160k) caps cleanly to E = 69,952; reporting 70,000 crosses it on step 1.
     let options = HarnessOptions {
         context_window: std::num::NonZeroU64::new(200_000).unwrap_or(std::num::NonZeroU64::MIN),
         ..HarnessOptions::default()
@@ -1237,7 +1237,7 @@ async fn threshold_complete_compaction_with_a_single_block_continues_the_turn() 
             "call_a",
             "fc_a",
             "return \"a\"",
-            60_000,
+            70_000,
         )),
     );
     environment.server().push(
@@ -1247,7 +1247,7 @@ async fn threshold_complete_compaction_with_a_single_block_continues_the_turn() 
             "call_b",
             "fc_b",
             "return \"b\"",
-            60_000,
+            70_000,
         )),
     );
     environment.server().push(

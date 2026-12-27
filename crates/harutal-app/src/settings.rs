@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText};
 use harutal_config::credentials::{
-    CredentialName, CredentialPreview, CredentialRef, CredentialSource, CredentialStore,
-    CredentialWarning, FallbackCleanup, SaveDestination,
+    CredentialPreview, CredentialRef, CredentialSource, CredentialStore, CredentialWarning,
+    FallbackCleanup, SaveDestination, derive_provider_credential_name, derive_provider_env_var,
 };
 use harutal_config::schema::{
     self, ConfigDiagnostic, ConfigError, ConfigV1, ModelConfig, ProviderConfig, ResponseState,
@@ -24,7 +24,8 @@ use harutal_config::store::{ConfigStore, LoadedConfig};
 use harutal_config::xdg::XdgRoots;
 use harutal_core::SecretString;
 use harutal_core::compaction::{
-    CONTEXT_WINDOW_BASELINE, CompactionWarning, DEFAULT_OUTPUT_LIMIT_TOKENS, Ratio,
+    CONTEXT_WINDOW_BASELINE, CompactionThreshold, CompactionWarning, DEFAULT_OUTPUT_LIMIT_TOKENS,
+    Ratio,
 };
 use harutal_core::ids::{ApiProtocol, BaseUrl, ModelId, ProviderId, ReasoningLevel};
 use harutal_core::llm::{
@@ -37,7 +38,8 @@ use harutal_llm::{ModelDiscovery, cached_resolved_response_state};
 use harutal_store::jsonl::JsonlLog;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
-use crate::inspector::paint_threshold_bar;
+use crate::context_meter::format_count;
+use crate::inspector::{ContextBarData, paint_context_bar};
 use crate::os_theme::{
     BREAKPOINT_STACK_SETTINGS, CORNER_RADIUS_PX, HarutalTheme, SETTINGS_MAX_WIDTH, centered_column,
 };
@@ -292,7 +294,8 @@ impl fmt::Debug for ModelRefreshJob {
 }
 
 /// Draft used to create a provider from the Settings UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Draft inputs for adding a new provider in Settings.
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewProviderDraft {
     /// Provider key in `[providers]`.
     pub id: String,
@@ -304,8 +307,28 @@ pub struct NewProviderDraft {
     pub api: String,
     /// `autodetect`, `stateless`, or `stateful` (Responses only).
     pub response_state: String,
-    /// `credential:<name>` or `env:<VAR>`; empty defaults to `credential:<id>`.
+    /// When `true`, read the API key from the derived `<PROVIDER_ID>_API_KEY` environment variable.
+    pub use_env_var: bool,
+    /// Optional write-only API key saved directly into the credential store when `use_env_var` is false.
+    pub api_key: String,
+    /// Optional explicit `credential:<name>` or `env:<VAR>` override for programmatic callers.
     pub credential: String,
+}
+
+impl fmt::Debug for NewProviderDraft {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NewProviderDraft")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("base_url", &self.base_url)
+            .field("api", &self.api)
+            .field("response_state", &self.response_state)
+            .field("use_env_var", &self.use_env_var)
+            .field("api_key", &"[REDACTED]")
+            .field("credential", &self.credential)
+            .finish()
+    }
 }
 
 impl Default for NewProviderDraft {
@@ -316,6 +339,8 @@ impl Default for NewProviderDraft {
             base_url: String::new(),
             api: "responses".to_owned(),
             response_state: "autodetect".to_owned(),
+            use_env_var: false,
+            api_key: String::new(),
             credential: String::new(),
         }
     }
@@ -395,6 +420,11 @@ pub enum RowControl {
     Float {
         /// Current value.
         value: f64,
+    },
+    /// Compaction threshold accepting either a percentage/ratio of `W` or an exact token count.
+    Threshold {
+        /// Current threshold value.
+        value: CompactionThreshold,
     },
     /// Single- or multi-line text field.
     Text {
@@ -503,6 +533,8 @@ pub struct CompactionPreview {
     pub complete_threshold: u64,
     /// Retain ratio.
     pub retain_ratio: f64,
+    /// Highest configured raw threshold exceeding live input budget `E` (capped to `E`), if any.
+    pub max_threshold_exceeding_live_budget: Option<u64>,
     /// Visible compaction warnings (sub-1M window, `O >= W - B`).
     pub warnings: Vec<CompactionWarning>,
 }
@@ -516,11 +548,15 @@ impl CompactionPreview {
             .unwrap_or_else(|_| ModelCapabilities::conservative_fallback());
         let policy = config.compaction_policy().unwrap_or_default();
         let output_limit = config.effective_output_limit(&capabilities);
+        let window = capabilities.context_window.value.get();
         let budget = policy.effective_input_budget(capabilities.context_window.value, output_limit);
-        let thresholds = policy.thresholds.tier_thresholds(budget);
+        let thresholds = policy.thresholds.tier_thresholds(window, budget);
+        let max_exceeding = policy
+            .thresholds
+            .max_threshold_exceeding_live_budget(window, budget);
         let warnings = policy.warnings(capabilities.context_window.value, output_limit);
         Self {
-            context_window: capabilities.context_window.value.get(),
+            context_window: window,
             max_output_tokens: capabilities.max_output_tokens.value.get(),
             output_limit: output_limit.get(),
             safety_margin_tokens: policy.safety_margin_tokens,
@@ -530,6 +566,7 @@ impl CompactionPreview {
             enforce_threshold: thresholds.enforce,
             complete_threshold: thresholds.complete,
             retain_ratio: policy.thresholds.retain.get(),
+            max_threshold_exceeding_live_budget: max_exceeding,
             warnings,
         }
     }
@@ -1514,6 +1551,19 @@ impl SettingsState {
             let message = self.record_config_error(&path, &error);
             return CommitOutcome::Rejected(message);
         }
+        if spec.value_type == SettingType::Threshold {
+            let discovered_agent =
+                self.discovered_for(&proposed.agent.provider, &proposed.agent.model);
+            let capabilities = proposed
+                .resolve_agent_capabilities(discovered_agent)
+                .unwrap_or_else(|_| ModelCapabilities::conservative_fallback());
+            if let Ok(thresholds) = proposed.compaction.thresholds()
+                && let Err(error) =
+                    thresholds.validate_for_window(capabilities.context_window.value)
+            {
+                return self.reject_at(&path, &error.to_string());
+            }
+        }
         if spec.path == "agent.reasoning" && proposed.agent.reasoning.is_some() {
             let discovered = self
                 .discovered_for(&proposed.agent.provider, &proposed.agent.model)
@@ -1622,6 +1672,19 @@ impl SettingsState {
             let message = self.record_config_error(&path, &error);
             return CommitOutcome::Rejected(message);
         }
+        if spec.value_type == SettingType::Threshold {
+            let discovered_agent =
+                self.discovered_for(&proposed.agent.provider, &proposed.agent.model);
+            let capabilities = proposed
+                .resolve_agent_capabilities(discovered_agent)
+                .unwrap_or_else(|_| ModelCapabilities::conservative_fallback());
+            if let Ok(thresholds) = proposed.compaction.thresholds()
+                && let Err(error) =
+                    thresholds.validate_for_window(capabilities.context_window.value)
+            {
+                return self.reject_at(&path, &error.to_string());
+            }
+        }
         let reasons = mid_session_reasons(self.config(), &proposed);
         if self.mid_session && !reasons.is_empty() {
             self.pending = Some(PendingConfirmation {
@@ -1673,21 +1736,27 @@ impl SettingsState {
                 "stateful is accepted only when api = \"responses\"; Chat Completions is always stateless",
             );
         }
-        let credential_raw = if draft.credential.trim().is_empty() {
-            format!("credential:{id_raw}")
+        let credential = if !draft.credential.trim().is_empty() {
+            match CredentialRef::parse(draft.credential.trim()) {
+                Ok(credential) => credential,
+                Err(error) => return self.reject_at(&target, &error.to_string()),
+            }
+        } else if draft.use_env_var {
+            CredentialRef::EnvVar(derive_provider_env_var(id_raw))
         } else {
-            draft.credential.trim().to_owned()
+            CredentialRef::KeychainOrFallback(derive_provider_credential_name(id_raw))
         };
-        let credential = match CredentialRef::parse(&credential_raw) {
-            Ok(credential) => credential,
-            Err(error) => return self.reject_at(&target, &error.to_string()),
+        let initial_api_key = if !draft.use_env_var && !draft.api_key.is_empty() {
+            Some(draft.api_key.clone())
+        } else {
+            None
         };
         let provider = ProviderConfig {
             display_name: draft.display_name.trim().to_owned(),
             base_url,
             api,
             response_state,
-            credential,
+            credential: credential.clone(),
             timeout_ms: schema::DEFAULT_PROVIDER_TIMEOUT_MS,
             max_retries: schema::DEFAULT_MAX_RETRIES,
             prompt_cache_key: false,
@@ -1719,6 +1788,27 @@ impl SettingsState {
         let outcome =
             self.commit_edits(&target, &edits, ProviderRefresh::Full(provider_id.clone()));
         if outcome == CommitOutcome::Applied {
+            if let (Some(secret_text), CredentialRef::KeychainOrFallback(name)) =
+                (initial_api_key, credential)
+            {
+                let secret = SecretString::from(secret_text);
+                match self.credentials.save(&name, &secret) {
+                    Ok(save_outcome) => {
+                        self.credential_save_status.insert(
+                            provider_id.clone(),
+                            CredentialSaveStatus {
+                                destination: save_outcome.destination,
+                                fallback_cleanup: save_outcome.fallback_cleanup,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.field_errors
+                            .insert(format!("providers.{id_raw}.credential"), error.to_string());
+                    }
+                }
+                self.refresh_credential_preview(&provider_id);
+            }
             self.selected_provider = Some(provider_id);
             self.selected_model = None;
             self.credential_input.clear();
@@ -2763,10 +2853,10 @@ impl SettingsState {
                 None,
                 None,
             ),
-            "reminder_ratio" => float_row(compaction.reminder_ratio.get()),
-            "hard_push_ratio" => float_row(compaction.hard_push_ratio.get()),
-            "enforce_ratio" => float_row(compaction.enforce_ratio.get()),
-            "complete_ratio" => float_row(compaction.complete_ratio.get()),
+            "reminder_ratio" => threshold_row(compaction.reminder_ratio),
+            "hard_push_ratio" => threshold_row(compaction.hard_push_ratio),
+            "enforce_ratio" => threshold_row(compaction.enforce_ratio),
+            "complete_ratio" => threshold_row(compaction.complete_ratio),
             "retain_ratio" => float_row(compaction.retain_ratio.get()),
             "safety_margin_tokens" => {
                 let value = compaction.safety_margin_tokens;
@@ -3179,13 +3269,33 @@ impl SettingsState {
                         self.new_provider.response_state = "stateless".to_owned();
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Credential reference");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_provider.credential)
-                            .hint_text("credential:<name> or env:<VAR>"),
+                let derived_env = if self.new_provider.id.trim().is_empty() {
+                    "<PROVIDER_ID>_API_KEY".to_owned()
+                } else {
+                    derive_provider_env_var(self.new_provider.id.trim()).to_string()
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.new_provider.use_env_var,
+                        "Use environment variable",
+                    );
+                    ui.label(
+                        RichText::new(&derived_env)
+                            .monospace()
+                            .small()
+                            .color(theme.accent),
                     );
                 });
+                if !self.new_provider.use_env_var {
+                    ui.horizontal(|ui| {
+                        ui.label("API key");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_provider.api_key)
+                                .password(true)
+                                .hint_text("Optional — save now or later"),
+                        );
+                    });
+                }
                 ui.horizontal(|ui| {
                     if ui.add(theme.primary_button("Create provider")).clicked() {
                         actions.push(UiAction::AddProvider);
@@ -3229,25 +3339,30 @@ impl SettingsState {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.label(
-                    RichText::new("Recomputed thresholds")
+                    RichText::new("Resolved thresholds")
                         .strong()
                         .color(theme.fg),
                 );
-                paint_threshold_bar(
+                paint_context_bar(
                     ui,
                     ui.available_width().min(540.0),
                     7.0,
-                    0.0,
+                    ContextBarData {
+                        context_window: preview.context_window,
+                        effective_input_tokens: preview.effective_input_budget,
+                        last_input_tokens: None,
+                        last_cached_input_tokens: None,
+                    },
                     &policy,
                     theme,
                 );
                 ui.label(
                     RichText::new(format!(
-                        "W = {} · O = {} · B = {} · E = {}",
-                        preview.context_window,
-                        preview.output_limit,
-                        preview.safety_margin_tokens,
-                        preview.effective_input_budget
+                        "Window W = {} · Reserve O = {} · Margin B = {} · Live budget E = {}",
+                        format_count(preview.context_window),
+                        format_count(preview.output_limit),
+                        format_count(preview.safety_margin_tokens),
+                        format_count(preview.effective_input_budget)
                     ))
                     .monospace()
                     .small()
@@ -3256,16 +3371,26 @@ impl SettingsState {
                 ui.label(
                     RichText::new(format!(
                         "Reminder {} · Hard push {} · Enforce {} · Complete {} · Retain {:.2}",
-                        preview.reminder_threshold,
-                        preview.hard_push_threshold,
-                        preview.enforce_threshold,
-                        preview.complete_threshold,
+                        format_count(preview.reminder_threshold),
+                        format_count(preview.hard_push_threshold),
+                        format_count(preview.enforce_threshold),
+                        format_count(preview.complete_threshold),
                         preview.retain_ratio
                     ))
                     .monospace()
                     .small()
                     .color(theme.fg_muted),
                 );
+                if let Some(max_raw) = preview.max_threshold_exceeding_live_budget {
+                    ui.colored_label(
+                        theme.warn,
+                        format!(
+                            "Threshold(s) up to {} exceed live input budget E = {} and are capped to E.",
+                            format_count(max_raw),
+                            format_count(preview.effective_input_budget),
+                        ),
+                    );
+                }
                 for warning in &preview.warnings {
                     ui.colored_label(theme.warn, compaction_warning_text(warning));
                 }
@@ -3539,6 +3664,32 @@ impl SettingsState {
                     .color(theme.fg_muted),
                 );
             }
+            RowControl::Threshold { value } => {
+                self.render_threshold_control(ui, theme, row, *value, actions);
+                let preview = self.compaction_preview();
+                let raw_tokens = value.resolve_raw(preview.context_window);
+                let resolved_tokens = raw_tokens.min(preview.effective_input_budget);
+                let resolved_note = if raw_tokens > preview.effective_input_budget
+                    && preview.effective_input_budget > 0
+                {
+                    format!(
+                        "{} tokens (capped to E = {})",
+                        format_count(resolved_tokens),
+                        format_count(preview.effective_input_budget)
+                    )
+                } else {
+                    format!("{} tokens", format_count(resolved_tokens))
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "Effective: {} ({resolved_note}) · Default: {}",
+                        row.effective, row.default_text
+                    ))
+                    .monospace()
+                    .small()
+                    .color(theme.fg_muted),
+                );
+            }
             RowControl::Text { value, multiline } => {
                 self.render_text_control(ui, theme, row, value, *multiline, actions);
                 ui.label(
@@ -3712,10 +3863,7 @@ impl SettingsState {
         }
         if matches!(
             row.control,
-            RowControl::Group
-                | RowControl::ReadOnly
-                | RowControl::Bool { .. }
-                | RowControl::CredentialReference { .. }
+            RowControl::Group | RowControl::ReadOnly | RowControl::Bool { .. }
         ) {
             ui.label(
                 RichText::new(format!("Default: {}", row.default_text))
@@ -3796,6 +3944,78 @@ impl SettingsState {
         }
     }
 
+    fn render_threshold_control(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        row: &SettingRow,
+        initial: CompactionThreshold,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let path = row.path.clone();
+        let initial_text = initial.display_label();
+        let mut commit = false;
+        let mut focused_rect: Option<egui::Rect> = None;
+        ui.horizontal_wrapped(|ui| {
+            {
+                let draft = self
+                    .drafts
+                    .entry(path.clone())
+                    .or_insert_with(|| initial_text.clone());
+                let field_w = (ui.available_width() - if row.can_reset { 224.0 } else { 84.0 })
+                    .clamp(128.0, 260.0);
+                let response = ui.add_enabled(
+                    row.editable,
+                    egui::TextEdit::singleline(draft)
+                        .desired_width(field_w)
+                        .hint_text("e.g. 40% or 400000"),
+                );
+                if response.has_focus() {
+                    focused_rect = Some(response.rect);
+                }
+                if response.changed() {
+                    self.dirty_drafts.insert(path.clone());
+                }
+                if response.lost_focus() && self.dirty_drafts.contains(&path) {
+                    self.dirty_drafts.remove(&path);
+                    commit = true;
+                }
+            }
+            if row.editable && ui.add(theme.secondary_button("Apply")).clicked() {
+                commit = true;
+            }
+            if row.can_reset
+                && ui
+                    .add(theme.quiet_button("Reset to default", false))
+                    .clicked()
+            {
+                actions.push(UiAction::ResetField {
+                    segments: row.segments.clone(),
+                });
+            }
+        });
+        if let Some(input_rect) = focused_rect {
+            let draft_text = self.drafts.get(&path).cloned().unwrap_or(initial_text);
+            let preview = self.compaction_preview();
+            render_threshold_typing_tooltip(
+                ui.ctx(),
+                theme,
+                &path,
+                input_rect,
+                &draft_text,
+                preview.context_window,
+                preview.effective_input_budget,
+            );
+        }
+        if commit {
+            let raw = self.drafts.get(&path).cloned().unwrap_or_default();
+            actions.push(UiAction::SetFieldText {
+                segments: row.segments.clone(),
+                raw,
+            });
+        }
+    }
+
     fn render_credential_control(
         &mut self,
         ui: &mut egui::Ui,
@@ -3804,26 +4024,146 @@ impl SettingsState {
         display: &CredentialDisplay,
         actions: &mut Vec<UiAction>,
     ) {
-        self.render_text_control(ui, theme, row, &display.reference, false, actions);
-        ui.label(
-            RichText::new(format!("Effective: {}", credential_effective(display)))
-                .monospace()
-                .small()
-                .color(theme.fg_sec),
-        );
-        if let Some(error) = &display.preview_error {
-            ui.colored_label(theme.danger, format!("Credential preview error: {error}"));
+        let provider = row.segments.get(1).cloned().unwrap_or_default();
+        let derived_env = derive_provider_env_var(&provider);
+        let derived_cred = derive_provider_credential_name(&provider);
+        let active_env_var = display.reference.strip_prefix("env:");
+        let mut use_env = active_env_var.is_some();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let checkbox = ui.add_enabled(
+                row.editable,
+                egui::Checkbox::new(&mut use_env, "Use environment variable"),
+            );
+            ui.label(
+                RichText::new(derived_env.as_str())
+                    .monospace()
+                    .small()
+                    .color(theme.accent),
+            );
+            if checkbox.changed() {
+                let next_ref = if use_env {
+                    format!("env:{derived_env}")
+                } else {
+                    format!("credential:{derived_cred}")
+                };
+                actions.push(UiAction::SetFieldText {
+                    segments: row.segments.clone(),
+                    raw: next_ref,
+                });
+            }
+        });
+
+        if use_env {
+            let var_name = active_env_var.unwrap_or(derived_env.as_str());
+            if let Some(error) = &display.preview_error {
+                ui.colored_label(theme.danger, format!("Credential error: {error}"));
+            } else if display.configured {
+                ui.label(
+                    RichText::new(format!(
+                        "Reading {var_name} from environment · {}",
+                        display.masked
+                    ))
+                    .monospace()
+                    .small()
+                    .color(theme.pos),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("{var_name} is not set in the current environment."))
+                        .small()
+                        .color(theme.fg_muted),
+                );
+            }
+            if var_name != derived_env.as_str() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Custom env var `{var_name}` from config.toml."))
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                    if row.editable
+                        && ui
+                            .add(theme.quiet_button(format!("Use {derived_env}"), false))
+                            .clicked()
+                    {
+                        actions.push(UiAction::SetFieldText {
+                            segments: row.segments.clone(),
+                            raw: format!("env:{derived_env}"),
+                        });
+                    }
+                });
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    row.editable,
+                    egui::TextEdit::singleline(&mut self.credential_input)
+                        .password(true)
+                        .desired_width(190.0)
+                        .hint_text("Enter API key…"),
+                );
+                if ui
+                    .add_enabled(row.editable, theme.primary_button("Save key"))
+                    .clicked()
+                {
+                    actions.push(UiAction::SaveCredential {
+                        provider: provider.clone(),
+                    });
+                }
+                if ui
+                    .add_enabled(
+                        row.editable && display.configured,
+                        theme
+                            .danger_outline_button("Clear")
+                            .with_accessible_label("Clear stored key"),
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::ClearCredential { provider });
+                }
+            });
+            if let Some(error) = &display.preview_error {
+                ui.colored_label(theme.danger, format!("Credential error: {error}"));
+            } else if display.configured {
+                let store_label = match display.source {
+                    Some(CredentialSource::Keychain) => "OS keychain",
+                    Some(CredentialSource::File) => "fallback file",
+                    Some(CredentialSource::Env) => "environment",
+                    None => "credential store",
+                };
+                ui.label(
+                    RichText::new(format!("Saved in {store_label} · {}", display.masked))
+                        .monospace()
+                        .small()
+                        .color(theme.fg_sec),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "No API key saved yet. Keys stay in the OS keychain (or 0600 fallback file), never in config.toml.",
+                    )
+                    .small()
+                    .color(theme.fg_muted),
+                );
+            }
         }
+
         for warning in &display.warnings {
             ui.colored_label(theme.warn, credential_warning_text(warning));
         }
         if let Some(cleanup) = &display.stale_cleanup {
             match cleanup {
                 FallbackCleanup::Removed { path } => {
-                    ui.label(format!(
-                        "Stale fallback credential entry removed: {}",
-                        path.display()
-                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "Stale fallback credential entry removed: {}",
+                            path.display()
+                        ))
+                        .small()
+                        .color(theme.fg_muted),
+                    );
                 }
                 FallbackCleanup::Failed { path, error } => {
                     ui.colored_label(
@@ -3834,9 +4174,7 @@ impl SettingsState {
                         ),
                     );
                 }
-                FallbackCleanup::NothingToRemove => {
-                    ui.label("No stale fallback credential entry to remove.");
-                }
+                FallbackCleanup::NothingToRemove => {}
             }
         }
         if display.save_destination == Some(SaveDestination::FallbackFile)
@@ -3848,39 +4186,6 @@ impl SettingsState {
                     "Saved to the unencrypted fallback credentials file {}.",
                     path.display()
                 ),
-            );
-        }
-        let provider = row.segments.get(1).cloned().unwrap_or_default();
-        if let Some(name) = credential_reference_name(&display.reference) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("New API key (write-only)");
-                ui.add(egui::TextEdit::singleline(&mut self.credential_input).password(true));
-                if ui.add(theme.primary_button("Save key")).clicked() {
-                    actions.push(UiAction::SaveCredential {
-                        provider: provider.clone(),
-                    });
-                }
-                if ui
-                    .add(theme.danger_outline_button("Clear stored key"))
-                    .clicked()
-                {
-                    actions.push(UiAction::ClearCredential { provider });
-                }
-            });
-            ui.label(
-                RichText::new(format!(
-                    "Stored key for credential:{name}; the value is never read back into the UI."
-                ))
-                .small()
-                .color(theme.fg_muted),
-            );
-        } else if display.reference.starts_with("env:") {
-            ui.label(
-                RichText::new(
-                    "Explicit env:<VAR> reference resolved only at use time; change the reference to credential:<name> to store a key.",
-                )
-                .small()
-                .color(theme.fg_muted),
             );
         }
     }
@@ -4186,35 +4491,35 @@ fn apply_compaction_input(
             });
         }
         "reminder_ratio" => {
-            let value = ratio_value(input)?;
+            let value = threshold_value(input)?;
             config.compaction.reminder_ratio = value;
             edits.push(DocEdit::SetValue {
                 segments,
-                value: Value::from(value.get()),
+                value: threshold_toml_value(value)?,
             });
         }
         "hard_push_ratio" => {
-            let value = ratio_value(input)?;
+            let value = threshold_value(input)?;
             config.compaction.hard_push_ratio = value;
             edits.push(DocEdit::SetValue {
                 segments,
-                value: Value::from(value.get()),
+                value: threshold_toml_value(value)?,
             });
         }
         "enforce_ratio" => {
-            let value = ratio_value(input)?;
+            let value = threshold_value(input)?;
             config.compaction.enforce_ratio = value;
             edits.push(DocEdit::SetValue {
                 segments,
-                value: Value::from(value.get()),
+                value: threshold_toml_value(value)?,
             });
         }
         "complete_ratio" => {
-            let value = ratio_value(input)?;
+            let value = threshold_value(input)?;
             config.compaction.complete_ratio = value;
             edits.push(DocEdit::SetValue {
                 segments,
-                value: Value::from(value.get()),
+                value: threshold_toml_value(value)?,
             });
         }
         "retain_ratio" => {
@@ -4823,6 +5128,158 @@ fn ratio_value(input: SettingInput) -> Result<Ratio, String> {
     Ratio::try_new(value).map_err(|_error| "must be finite and strictly between 0 and 1".to_owned())
 }
 
+fn threshold_value(input: SettingInput) -> Result<CompactionThreshold, String> {
+    match input {
+        SettingInput::Float(value) => CompactionThreshold::ratio(value)
+            .map_err(|_error| "ratio must be finite and strictly between 0 and 1".to_owned()),
+        SettingInput::Integer(value) => NonZeroU64::new(value)
+            .map(CompactionThreshold::Tokens)
+            .ok_or_else(|| "token threshold must be greater than 0".to_owned()),
+        SettingInput::Text(raw) => CompactionThreshold::parse(&raw),
+        other => {
+            drop(other);
+            Err(
+                "enter a percentage like 40% (or 0.40), or an exact token count like 400000"
+                    .to_owned(),
+            )
+        }
+    }
+}
+
+fn threshold_toml_value(value: CompactionThreshold) -> Result<Value, String> {
+    match value {
+        CompactionThreshold::Ratio(ratio) => Ok(Value::from(ratio.get())),
+        CompactionThreshold::Tokens(tokens) => integer_value(tokens.get()),
+    }
+}
+
+fn render_threshold_typing_tooltip(
+    ctx: &egui::Context,
+    theme: &HarutalTheme,
+    path: &str,
+    input_rect: egui::Rect,
+    draft: &str,
+    context_window: u64,
+    effective_input_budget: u64,
+) {
+    let screen = ctx.content_rect();
+    let tip_w = 340.0_f32.min((screen.width() - 24.0).max(220.0));
+    let height_key = egui::Id::unique(("harutal_threshold_tip_h", path));
+    let prev_h = ctx.data(|d| d.get_temp::<f32>(height_key).unwrap_or(84.0));
+    let left = input_rect
+        .left()
+        .min((screen.right() - tip_w - 12.0).max(screen.left() + 12.0))
+        .max(screen.left() + 12.0);
+    // Position directly ABOVE the focused threshold input (fall below only if clipped at top).
+    let above_top = input_rect.top() - prev_h - 6.0;
+    let top = if above_top >= screen.top() + 8.0 {
+        above_top
+    } else {
+        (input_rect.bottom() + 6.0).min((screen.bottom() - prev_h - 8.0).max(screen.top() + 8.0))
+    };
+
+    let area_resp = egui::Area::new(egui::Id::unique(("harutal_threshold_tip", path)))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(egui::pos2(left, top))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.tip_bg)
+                .stroke(egui::Stroke::new(1.0, theme.accent))
+                .corner_radius(egui::CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(tip_w - 20.0);
+                    ui.set_max_width(tip_w - 20.0);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Enter % (or 0.xx) for a fraction of model context W, or a regular number for exact input tokens.",
+                            )
+                            .small()
+                            .color(theme.tip_fg),
+                        )
+                        .wrap(),
+                    );
+                    ui.label(
+                        RichText::new("Examples: 40% · 0.40 · 400000")
+                            .monospace()
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                    match CompactionThreshold::parse(draft) {
+                        Ok(CompactionThreshold::Ratio(ratio)) => {
+                            let raw_tokens =
+                                CompactionThreshold::Ratio(ratio).resolve_raw(context_window);
+                            let cap_suffix = if effective_input_budget > 0
+                                && raw_tokens > effective_input_budget
+                            {
+                                format!(
+                                    " (capped to live budget E = {})",
+                                    format_count(effective_input_budget)
+                                )
+                            } else {
+                                String::new()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "→ {} of {} = {} tokens{cap_suffix}",
+                                        CompactionThreshold::Ratio(ratio).display_label(),
+                                        format_count(context_window),
+                                        format_count(raw_tokens),
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.accent),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        Ok(CompactionThreshold::Tokens(tokens)) => {
+                            let n = tokens.get();
+                            let pct = n as f64 / context_window.max(1) as f64 * 100.0;
+                            let cap_suffix =
+                                if effective_input_budget > 0 && n > effective_input_budget {
+                                    format!(
+                                        " (capped to live budget E = {})",
+                                        format_count(effective_input_budget)
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "→ {} tokens ({pct:.1}% of {}){cap_suffix}",
+                                        format_count(n),
+                                        format_count(context_window),
+                                    ))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.accent),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        Err(err) => {
+                            ui.add(
+                                egui::Label::new(RichText::new(err).small().color(theme.danger))
+                                    .wrap(),
+                            );
+                        }
+                    }
+                });
+        });
+
+    let measured_h = area_resp.response.rect.height();
+    if (measured_h - prev_h).abs() > 1.0 && measured_h > 10.0 {
+        ctx.data_mut(|d| d.insert_temp(height_key, measured_h));
+        ctx.request_discard("threshold typing tooltip height");
+    }
+}
+
 fn integer_value(value: u64) -> Result<Value, String> {
     i64::try_from(value)
         .map(Value::from)
@@ -5173,6 +5630,12 @@ fn format_default(spec: &SettingSpec) -> String {
         SettingDefault::Optional => "not set".to_owned(),
         SettingDefault::Bool(value) => value.to_string(),
         SettingDefault::Integer(value) => value.to_string(),
+        SettingDefault::Float(value) if spec.value_type == SettingType::Threshold => {
+            CompactionThreshold::ratio(value).map_or_else(
+                |_| format!("{value:.2}"),
+                CompactionThreshold::display_label,
+            )
+        }
         SettingDefault::Float(value) => format!("{value:.2}"),
         SettingDefault::String(value) | SettingDefault::Enum(value) => value.to_owned(),
         SettingDefault::Version(value) => value.to_string(),
@@ -5184,6 +5647,18 @@ fn float_row(value: f64) -> (RowControl, String, bool, Option<String>, Option<St
     (
         RowControl::Float { value },
         format!("{value:.2}"),
+        true,
+        None,
+        None,
+    )
+}
+
+fn threshold_row(
+    value: CompactionThreshold,
+) -> (RowControl, String, bool, Option<String>, Option<String>) {
+    (
+        RowControl::Threshold { value },
+        value.display_label(),
         true,
         None,
         None,
@@ -5249,11 +5724,6 @@ fn credential_warning_text(warning: &CredentialWarning) -> String {
     }
 }
 
-fn credential_reference_name(reference: &str) -> Option<CredentialName> {
-    let name = reference.strip_prefix("credential:")?;
-    CredentialName::parse(name).ok()
-}
-
 fn compaction_warning_text(warning: &CompactionWarning) -> String {
     match warning {
         CompactionWarning::ContextWindowBelowBaseline { context_window, .. } => format!(
@@ -5279,7 +5749,9 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::{Arc, Mutex};
 
-    use harutal_config::credentials::{EnvSource, EnvVarName, KeychainBackend, KeychainError};
+    use harutal_config::credentials::{
+        CredentialName, EnvSource, EnvVarName, KeychainBackend, KeychainError,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -5514,6 +5986,7 @@ credential = "credential:openai"
                         SettingType::Float | SettingType::Ratio,
                         RowControl::Float { .. }
                     )
+                    | (SettingType::Threshold, RowControl::Threshold { .. })
                     | (SettingType::Enum(_), RowControl::Enum { .. })
                     | (SettingType::StringList, RowControl::StringList { .. })
                     | (SettingType::Url, RowControl::Url { .. })
@@ -6230,7 +6703,7 @@ credential = "env:OPENAI_API_KEY"
             base_url: "https://other.example.com/v1".to_owned(),
             api: "responses".to_owned(),
             response_state: "stateless".to_owned(),
-            credential: String::new(),
+            ..NewProviderDraft::default()
         };
         assert_eq!(state.add_provider(&other), CommitOutcome::Applied);
         let outcome = state.set_field(
@@ -6315,8 +6788,8 @@ credential = "env:OPENAI_API_KEY"
         assert_eq!(preview.output_limit, 128_000);
         assert_eq!(preview.safety_margin_tokens, 2_048);
         assert_eq!(preview.effective_input_budget, 869_952);
-        let expected =
-            harutal_core::compaction::CompactionThresholds::default().tier_thresholds(869_952);
+        let expected = harutal_core::compaction::CompactionThresholds::default()
+            .tier_thresholds(1_000_000, 869_952);
         assert_eq!(preview.reminder_threshold, expected.reminder);
         assert_eq!(preview.hard_push_threshold, expected.hard_push);
         assert_eq!(preview.enforce_threshold, expected.enforce);
@@ -6333,7 +6806,7 @@ credential = "env:OPENAI_API_KEY"
         assert_eq!(preview.context_window, 500_000);
         assert_eq!(preview.effective_input_budget, 500_000 - 128_000 - 2_048);
         let expected = harutal_core::compaction::CompactionThresholds::default()
-            .tier_thresholds(preview.effective_input_budget);
+            .tier_thresholds(preview.context_window, preview.effective_input_budget);
         assert_eq!(preview.reminder_threshold, expected.reminder);
         assert!(preview.warnings.iter().any(|warning| matches!(
             warning,
@@ -6372,7 +6845,7 @@ credential = "env:OPENAI_API_KEY"
         assert_eq!(
             preview.reminder_threshold,
             thresholds
-                .tier_thresholds(preview.effective_input_budget)
+                .tier_thresholds(preview.context_window, preview.effective_input_budget)
                 .reminder
         );
     }
@@ -6426,7 +6899,7 @@ credential = "env:OPENAI_API_KEY"
             base_url: "https://api.example.com/v1/".to_owned(),
             api: "responses".to_owned(),
             response_state: "stateful".to_owned(),
-            credential: String::new(),
+            ..NewProviderDraft::default()
         };
         assert_eq!(state.add_provider(&draft), CommitOutcome::Applied);
         let saved = env.config_text();
@@ -6790,5 +7263,142 @@ credential = "env:OPENAI_API_KEY"
             state.ui(ui);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn exact_token_threshold_inputs_and_typing_tooltip_render_above_field() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        let env = TestEnv::new(BASE_CONFIG);
+        let mut state = env.open();
+
+        // Exact token count via text field persists as TOML integer.
+        assert_eq!(
+            state.set_text_field(&["compaction", "reminder_ratio"], "350000"),
+            CommitOutcome::Applied
+        );
+        assert!(env.config_text().contains("reminder_ratio = 350000"));
+        // Percentage string persists as TOML float ratio.
+        assert_eq!(
+            state.set_text_field(&["compaction", "hard_push_ratio"], "55%"),
+            CommitOutcome::Applied
+        );
+        assert!(env.config_text().contains("hard_push_ratio = 0.55"));
+        let preview = state.compaction_preview();
+        assert_eq!(preview.reminder_threshold, 350_000);
+        assert_eq!(preview.hard_push_threshold, 550_000);
+
+        // Focusing a threshold field displays the syntax + live meaning tooltip strictly above it.
+        state.select_tab(SettingsTab::Compaction);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1024.0, 760.0))
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                let theme = HarutalTheme::breeze_dark();
+                crate::os_theme::install_fonts_for_theme(ctx, &theme);
+                theme.apply_to_ctx(ctx);
+            })
+            .build_ui_state(
+                |ui, settings: &mut SettingsState| {
+                    settings.ui(ui);
+                },
+                state,
+            );
+        harness.step();
+        let input_node = harness
+            .query_all_by_role(egui::accesskit::Role::TextInput)
+            .next()
+            .expect("reminder threshold input");
+        let input_rect = input_node.rect();
+        input_node.click();
+        harness.step();
+        harness.step();
+        let tip_label = harness
+            .query_by_label_contains("Enter % (or 0.xx)")
+            .expect("typing tooltip must appear while threshold input is focused");
+        assert!(
+            tip_label.rect().bottom() <= input_rect.top(),
+            "threshold typing tooltip {:?} must render above the focused input {:?}",
+            tip_label.rect(),
+            input_rect
+        );
+        assert!(
+            harness
+                .query_by_label_contains("350,000 tokens (35.0% of 1,000,000)")
+                .is_some(),
+            "typing tooltip should preview live resolved meaning"
+        );
+    }
+
+    #[test]
+    fn provider_api_key_ui_hides_raw_env_syntax_and_toggles_derived_env_var() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        let env = TestEnv::new("version = 1\n");
+        let mut state = env.open();
+        let draft = NewProviderDraft {
+            id: "fireworks-nexus".to_owned(),
+            display_name: "Fireworks Nexus".to_owned(),
+            base_url: "https://api.fireworks.ai/inference/v1".to_owned(),
+            api: "responses".to_owned(),
+            response_state: "autodetect".to_owned(),
+            use_env_var: false,
+            api_key: "sk-fireworks-test-9999".to_owned(),
+            credential: String::new(),
+        };
+        assert_eq!(state.add_provider(&draft), CommitOutcome::Applied);
+        assert!(!env.config_text().contains("sk-fireworks-test-9999"));
+        assert!(
+            env.config_text()
+                .contains("credential = \"credential:fireworks-nexus\"")
+        );
+        let display = state.credential_display("fireworks-nexus").unwrap();
+        assert!(display.configured);
+        assert!(display.masked.contains("9999"));
+
+        state.select_tab(SettingsTab::ProviderModel);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1024.0, 760.0))
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                let theme = HarutalTheme::breeze_dark();
+                crate::os_theme::install_fonts_for_theme(ctx, &theme);
+                theme.apply_to_ctx(ctx);
+            })
+            .build_ui_state(
+                |ui, settings: &mut SettingsState| {
+                    settings.ui(ui);
+                },
+                state,
+            );
+        harness.step();
+        assert!(
+            harness.query_by_label("FIREWORKS_NEXUS_API_KEY").is_some(),
+            "Settings must display derived env var name FIREWORKS_NEXUS_API_KEY"
+        );
+        assert!(
+            harness
+                .query_by_label_contains("credential:fireworks-nexus")
+                .is_none(),
+            "Settings GUI must not show raw credential: reference syntax"
+        );
+        harness.get_by_label("Use environment variable").click();
+        harness.step();
+        harness.step();
+        assert!(
+            env.config_text()
+                .contains("credential = \"env:FIREWORKS_NEXUS_API_KEY\""),
+            "checking Use environment variable must persist env:FIREWORKS_NEXUS_API_KEY"
+        );
+        harness.get_by_label("Use environment variable").click();
+        harness.step();
+        harness.step();
+        assert!(
+            env.config_text()
+                .contains("credential = \"credential:fireworks-nexus\""),
+            "unchecking Use environment variable must return to stored API key"
+        );
     }
 }

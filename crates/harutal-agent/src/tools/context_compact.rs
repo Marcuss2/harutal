@@ -91,6 +91,7 @@ impl ContextCompactHandler {
             .budget
             .policy
             .effective_input_budget(self.budget.context_window, self.budget.output_limit_tokens);
+        let w = self.budget.context_window.get();
         ContextStats {
             last_input_tokens: history.last_input_tokens,
             last_cached_input_tokens: history.last_cached_input_tokens,
@@ -98,10 +99,16 @@ impl ContextCompactHandler {
             context_window: self.budget.context_window,
             output_limit_tokens: self.budget.output_limit_tokens,
             effective_input_tokens,
-            reminder_ratio: self.budget.policy.thresholds.reminder,
-            hard_push_ratio: self.budget.policy.thresholds.hard_push,
-            enforce_ratio: self.budget.policy.thresholds.enforce,
-            complete_ratio: self.budget.policy.thresholds.complete,
+            reminder_ratio: self.budget.policy.thresholds.reminder.as_ratio_of(w),
+            hard_push_ratio: self.budget.policy.thresholds.hard_push.as_ratio_of(w),
+            enforce_ratio: self.budget.policy.thresholds.enforce.as_ratio_of(w),
+            complete_ratio: self.budget.policy.thresholds.complete.as_ratio_of(w),
+            tier_thresholds: Some(
+                self.budget
+                    .policy
+                    .thresholds
+                    .tier_thresholds(w, effective_input_tokens),
+            ),
             images: history.images,
             compactable: history.compactable_aggregate(),
             summaries: history.summary_aggregate(),

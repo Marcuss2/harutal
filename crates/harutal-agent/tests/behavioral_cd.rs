@@ -2699,9 +2699,9 @@ async fn threshold_retains_newest_block_over_budget_and_folds_summary_whole() ->
     let mut environment = HarnessEnvironment::new(small_window_options()).await?;
     configure_window(&mut environment, 1_000, 1_000)?;
     let policy = environment.config.compaction.policy()?;
-    let thresholds = policy.thresholds.tier_thresholds(8_000);
-    assert_eq!(thresholds.enforce, 4_800);
-    assert_eq!(thresholds.complete, 6_401);
+    let thresholds = policy.thresholds.tier_thresholds(10_000, 8_000);
+    assert_eq!(thresholds.enforce, 6_000);
+    assert_eq!(thresholds.complete, 8_000);
     let huge = "Z".repeat(4_000);
     let huge_code = format!(r#"return "{huge}""#);
     environment.server().push(
@@ -2733,7 +2733,7 @@ return "compact-done""#;
     environment.server().push(
         "/v1/responses",
         MockResponse::sse(&tool_call_sse(
-            "resp_4", "call_4", "fc_4", &huge_code, 6_401,
+            "resp_4", "call_4", "fc_4", &huge_code, 8_000,
         )),
     );
     environment.server().push(
@@ -2825,7 +2825,7 @@ return "compact-done""#;
         !new_row.shadowed_seqs.contains(&user_seqs[0]),
         "protected current prompt is not shadowed"
     );
-    assert_eq!(usage_inputs(&events), vec![1000, 1000, 1000, 6401, 1000]);
+    assert_eq!(usage_inputs(&events), vec![1000, 1000, 1000, 8000, 1000]);
     let bodies = harness.request_json()?;
     assert_eq!(bodies.len(), 6, "four steps, summarizer, final step");
     assert!(bodies[4].get("tools").is_none(), "summarizer has no tools");
@@ -2908,7 +2908,7 @@ return "compact-done""#;
             "call_4",
             "fc_4",
             r#"return "b3-output""#,
-            6_401,
+            8_000,
         )),
     );
     environment.server().push(
@@ -2980,7 +2980,7 @@ return "compact-done""#;
     assert_block_unshadowed(BlockId::new(3), &new_row.shadowed_seqs, &blocks);
     let user_seqs = user_message_seqs(&events);
     assert!(!new_row.shadowed_seqs.contains(&user_seqs[0]));
-    assert_eq!(usage_inputs(&events), vec![1000, 1000, 1000, 6401, 1000]);
+    assert_eq!(usage_inputs(&events), vec![1000, 1000, 1000, 8000, 1000]);
     let bodies = harness.request_json()?;
     assert_eq!(bodies.len(), 6, "four steps, summarizer, final step");
     let summary_body = bodies[4].to_string();
@@ -3255,9 +3255,9 @@ async fn option_a_escalation_keeps_output_and_triggers_complete_after_two_failur
     let mut environment = HarnessEnvironment::new(small_window_options()).await?;
     configure_window(&mut environment, 1_000, 1_000)?;
     let policy = environment.config.compaction.policy()?;
-    let thresholds = policy.thresholds.tier_thresholds(8_000);
-    assert_eq!(thresholds.enforce, 4_800);
-    assert_eq!(thresholds.complete, 6_401);
+    let thresholds = policy.thresholds.tier_thresholds(10_000, 8_000);
+    assert_eq!(thresholds.enforce, 6_000);
+    assert_eq!(thresholds.complete, 8_000);
     let oversized_summary = "X".repeat(400);
     let invalid_compact = format!(
         r#"caught = ""
@@ -3274,7 +3274,7 @@ return "second-output:" + caught"#
             "call_0",
             "fc_0",
             r#"return "first-output""#,
-            4_800,
+            6_000,
         )),
     );
     environment.server().push(
@@ -3343,7 +3343,7 @@ return "second-output:" + caught"#
             _ => None,
         })
         .collect();
-    assert_eq!(reminders, vec![(ReminderTier::Enforced, 4_800, 8_000)]);
+    assert_eq!(reminders, vec![(ReminderTier::Enforced, 6_000, 8_000)]);
     assert_eq!(reminder_tiers(&events), vec![ReminderTier::Enforced]);
     assert_eq!(
         violation_reasons(&events),
@@ -3392,7 +3392,7 @@ return "second-output:" + caught"#
         retained_output.contains("SUMMARY_NOT_SMALLER"),
         "caught tool error is retained in the output"
     );
-    assert_eq!(usage_inputs(&events), vec![4_800, 1_000, 1_000, 1_000]);
+    assert_eq!(usage_inputs(&events), vec![6_000, 1_000, 1_000, 1_000]);
     let bodies = harness.request_json()?;
     assert_eq!(bodies.len(), 5, "three steps, summarizer, final step");
     assert!(

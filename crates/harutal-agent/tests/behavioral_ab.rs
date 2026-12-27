@@ -1846,7 +1846,7 @@ async fn a7_stateless_reminder_repeats_only_after_the_token_interval() -> Harnes
     harness.assert_gap_free()?;
     let bodies = assert_strict_success(&harness, 3)?;
     let events = harness.events()?;
-    let needle = "Context usage is 400000 of 869952 effective input tokens";
+    let needle = "Context usage is 400000 of 1000000 context tokens";
     let reminders = reminder_records(&events);
     assert_eq!(
         reminders.len(),
@@ -2000,8 +2000,8 @@ async fn a8_stateful_reminders_transition_only() -> HarnessResult<()> {
     harness.assert_gap_free()?;
     let bodies = assert_strict_success(&harness, 4)?;
     let events = harness.events()?;
-    let soft_needle = "Context usage is 400000 of 869952 effective input tokens";
-    let hard_needle = "Context usage is 500000 of 869952 effective input tokens";
+    let soft_needle = "Context usage is 400000 of 1000000 context tokens";
+    let hard_needle = "Context usage is 500000 of 1000000 context tokens";
     let reminders = reminder_records(&events);
     assert_eq!(
         reminders.len(),

@@ -1059,7 +1059,7 @@ mod tests {
             // Even when permissions do not deny (root), a failed validation still preserves data.
             let mut invalid = ConfigV1::default();
             invalid.compaction.reminder_ratio =
-                harutal_core::compaction::Ratio::try_new(0.99).unwrap();
+                harutal_core::compaction::CompactionThreshold::ratio(0.99).unwrap();
             let before = fs::read_to_string(store.path()).unwrap();
             assert!(store.save(&invalid).is_err());
             assert_eq!(fs::read_to_string(store.path()).unwrap(), before);

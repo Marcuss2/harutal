@@ -1592,9 +1592,9 @@ pub fn show_with_footer(
                     let wide_perm = footer.as_ref().is_some_and(|controls| {
                         controls.permission_mode == PermissionMode::DangerFullAccess
                     });
-                    // Switch cleanly to 2 rows whenever left controls (especially `danger-full-access`
-                    // + `100% cached`) would crowd the right-aligned Send/Stop button.
-                    let two_row_footer = footer_w < 700.0 || (wide_perm && footer_w < 820.0);
+                    // Switch cleanly to 2 rows whenever left controls (especially
+                    // `danger-full-access`) would crowd the right-aligned Send/Stop button.
+                    let two_row_footer = footer_w < 580.0 || (wide_perm && footer_w < 680.0);
 
                     if two_row_footer {
                         ui.spacing_mut().item_spacing.y = 6.0;

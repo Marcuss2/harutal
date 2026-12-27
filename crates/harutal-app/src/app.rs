@@ -1918,6 +1918,17 @@ impl eframe::App for HarutalApp {
                     self.request_full_compaction(&ctx);
                 }
                 ContextMeterAction::StopCompaction => self.request_stop(&ctx),
+                ContextMeterAction::ToggleInspectorContext => {
+                    self.tooltips.close_all();
+                    let currently_open_on_context =
+                        inspector_open && self.inspector.tab == InspectorTab::Context;
+                    if currently_open_on_context {
+                        self.inspector_pref = Some(false);
+                    } else {
+                        self.inspector.tab = InspectorTab::Context;
+                        self.inspector_pref = Some(true);
+                    }
+                }
             }
         }
         if let Some(mode) = composer_output.permission_change {
@@ -2738,21 +2749,15 @@ mod tests {
             "timeline shows the image caption"
         );
 
-        // Open the Inspector Context tab via the Paradox tooltip (no duplicate click popup) and run full compaction.
+        // Clicking the borderless composer context meter toggles the Inspector Context tab directly.
         click_button_contains(&mut harness, "Context ");
         harness.step();
-        assert!(
-            harness.state().tooltips.is_open(),
-            "clicking Context meter should lock the Paradox tooltip"
-        );
-        click_button(&mut harness, "Open Context tab");
         assert_eq!(
             harness.state().inspector_pref,
             Some(true),
-            "clicking Open Context tab should open Inspector (tooltips_open={})",
-            harness.state().tooltips.is_open()
+            "clicking composer context meter should open Inspector on Context tab"
         );
-        harness.step();
+        assert_eq!(harness.state().inspector.tab, InspectorTab::Context);
         harness.step();
         click_button(&mut harness, "Run full compaction");
         pump_until(&mut harness, Duration::from_secs(10), |app| {

@@ -147,6 +147,88 @@ impl EnvVarName {
     }
 }
 
+/// Derives the canonical environment variable name for a provider id (ADR 0021).
+///
+/// Uppercases ASCII letters, replaces non-alphanumeric separators (such as `-`, `.`, `/`) with
+/// `_`, collapses consecutive underscores, prepends `_` if the name starts with a digit, and
+/// appends `_API_KEY` (for example, `fireworks-nexus` -> `FIREWORKS_NEXUS_API_KEY`).
+#[must_use]
+#[expect(
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "derived env var name is constructed strictly to satisfy EnvVarName grammar"
+)]
+pub fn derive_provider_env_var(provider_id: &str) -> EnvVarName {
+    const SUFFIX: &str = "_API_KEY";
+    let max_prefix = MAX_ENV_VAR_NAME_LEN - SUFFIX.len();
+    let mut prefix = String::with_capacity(provider_id.len().min(max_prefix));
+    let mut last_was_underscore = false;
+    for byte in provider_id.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            prefix.push((byte as char).to_ascii_uppercase());
+            last_was_underscore = false;
+        } else if !prefix.is_empty() && !last_was_underscore {
+            prefix.push('_');
+            last_was_underscore = true;
+        }
+    }
+    while prefix.ends_with('_') {
+        prefix.pop();
+    }
+    if prefix.is_empty() {
+        prefix.push_str("PROVIDER");
+    }
+    if prefix.as_bytes()[0].is_ascii_digit() {
+        prefix.insert(0, '_');
+    }
+    if prefix.len() > max_prefix {
+        prefix.truncate(max_prefix);
+        while prefix.ends_with('_') {
+            prefix.pop();
+        }
+        if prefix.is_empty() {
+            prefix.push_str("PROVIDER");
+        }
+    }
+    let name = format!("{prefix}{SUFFIX}");
+    EnvVarName::parse(&name).expect("derived provider env var is always valid")
+}
+
+/// Derives a valid [`CredentialName`] for storing a provider's API key under `credential:<name>`.
+#[must_use]
+#[expect(
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    reason = "derived credential name is constructed strictly to satisfy CredentialName grammar"
+)]
+pub fn derive_provider_credential_name(provider_id: &str) -> CredentialName {
+    let mut name = String::with_capacity(provider_id.len().min(MAX_CREDENTIAL_NAME_LEN));
+    let mut last_sep = false;
+    for byte in provider_id.bytes() {
+        let lower = byte.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            name.push(lower as char);
+            last_sep = false;
+        } else if (lower == b'-' || lower == b'_') && !name.is_empty() && !last_sep {
+            name.push(lower as char);
+            last_sep = true;
+        } else if !name.is_empty() && !last_sep {
+            name.push('-');
+            last_sep = true;
+        }
+        if name.len() >= MAX_CREDENTIAL_NAME_LEN {
+            break;
+        }
+    }
+    while name.ends_with('-') || name.ends_with('_') {
+        name.pop();
+    }
+    if name.is_empty() {
+        name.push_str("provider");
+    }
+    CredentialName::parse(&name).expect("derived provider credential name is always valid")
+}
+
 impl fmt::Display for EnvVarName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
@@ -2509,6 +2591,31 @@ mod tests {
         assert!(
             !insecure.to_string().contains(canary) && !format!("{insecure:?}").contains(canary),
             "insecure file error is secret-free"
+        );
+    }
+
+    #[test]
+    fn derive_provider_env_var_and_credential_name_are_deterministic() {
+        assert_eq!(
+            derive_provider_env_var("fireworks-nexus").as_str(),
+            "FIREWORKS_NEXUS_API_KEY"
+        );
+        assert_eq!(derive_provider_env_var("openai").as_str(), "OPENAI_API_KEY");
+        assert_eq!(
+            derive_provider_env_var("my.local/vllm").as_str(),
+            "MY_LOCAL_VLLM_API_KEY"
+        );
+        assert_eq!(
+            derive_provider_env_var("123-api").as_str(),
+            "_123_API_API_KEY"
+        );
+        assert_eq!(
+            derive_provider_credential_name("fireworks-nexus").as_str(),
+            "fireworks-nexus"
+        );
+        assert_eq!(
+            derive_provider_credential_name("My.Local/API").as_str(),
+            "my-local-api"
         );
     }
 

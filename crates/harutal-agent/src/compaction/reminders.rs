@@ -102,7 +102,9 @@ pub struct AfterStepContext<'a> {
     pub projected: &'a ProjectedHistory,
     /// Validated compaction policy, thresholds, and automatic flag.
     pub policy: &'a CompactionPolicy,
-    /// Effective input budget `E = max(0, W - O - B)`.
+    /// Total model native context window `W`.
+    pub context_window: u64,
+    /// Effective live input budget `E = max(0, W - O - B)`.
     pub effective_input_tokens: u64,
     /// Whether the active provider uses stateful Responses chaining.
     pub stateful: bool,
@@ -182,6 +184,7 @@ pub fn evaluate_after_step(
 pub fn evaluate_request_reminder(
     projected: &ProjectedHistory,
     policy: &CompactionPolicy,
+    context_window: u64,
     effective_input_tokens: u64,
     stateful: bool,
     state: &mut ReminderState,
@@ -189,6 +192,7 @@ pub fn evaluate_request_reminder(
     let context = AfterStepContext {
         projected,
         policy,
+        context_window,
         effective_input_tokens,
         stateful,
         step_id: StepId::nil(),
@@ -210,10 +214,11 @@ fn reminder_decision(
     let Some(input_tokens) = context.projected.last_input_tokens else {
         return ReminderDecision::empty();
     };
-    let Some(tier) = context
-        .policy
-        .tier_for(Some(input_tokens), context.effective_input_tokens)
-    else {
+    let Some(tier) = context.policy.tier_for(
+        Some(input_tokens),
+        context.context_window,
+        context.effective_input_tokens,
+    ) else {
         return ReminderDecision::empty();
     };
     match tier {
@@ -247,6 +252,7 @@ fn reminder_decision(
             let message = reminder_message(
                 reminder_tier,
                 input_tokens,
+                context.context_window,
                 context.effective_input_tokens,
                 context.projected,
             );
@@ -354,13 +360,15 @@ const fn reminder_rank(tier: ReminderTier) -> u8 {
 fn reminder_message(
     tier: ReminderTier,
     input_tokens: u64,
+    context_window: u64,
     effective_input_tokens: u64,
     projected: &ProjectedHistory,
 ) -> String {
     let percent = input_tokens
         .saturating_mul(100)
-        .checked_div(effective_input_tokens)
+        .checked_div(context_window)
         .unwrap_or(100);
+    let remaining_live = effective_input_tokens.saturating_sub(input_tokens);
     let compactable = projected.compactable_aggregate();
     let blocks = match (compactable.from(), compactable.to()) {
         (Some(from), Some(to)) => format!(
@@ -380,13 +388,13 @@ fn reminder_message(
     let images = projected.images;
     let header = match tier {
         ReminderTier::Soft => format!(
-            "Context usage is {input_tokens} of {effective_input_tokens} effective input tokens ({percent}%). You may compact closed work with tools.context.compact(...) when the rubric allows."
+            "Context usage is {input_tokens} of {context_window} context tokens ({percent}%; live input budget {effective_input_tokens}, {remaining_live} remaining). You may compact closed work with tools.context.compact(...) when the rubric allows."
         ),
         ReminderTier::Hard => format!(
-            "Context usage is {input_tokens} of {effective_input_tokens} effective input tokens ({percent}%). Hard push: compact closed work now with tools.context.compact(...) before the window tightens further."
+            "Context usage is {input_tokens} of {context_window} context tokens ({percent}%; live input budget {effective_input_tokens}, {remaining_live} remaining). Hard push: compact closed work now with tools.context.compact(...) before the window tightens further."
         ),
         ReminderTier::Enforced => format!(
-            "Context usage is {input_tokens} of {effective_input_tokens} effective input tokens ({percent}%). Compaction enforcement is active for the next step: you must commit a valid, effective tools.context.compact(...) in that step. Rejected or no-op calls do not count. If the step ends without a committed compaction, a compaction violation is logged and complete compaction will run automatically after one more failing step."
+            "Context usage is {input_tokens} of {context_window} context tokens ({percent}%; live input budget {effective_input_tokens}, {remaining_live} remaining). Compaction enforcement is active for the next step: you must commit a valid, effective tools.context.compact(...) in that step. Rejected or no-op calls do not count. If the step ends without a committed compaction, a compaction violation is logged and complete compaction will run automatically after one more failing step."
         ),
     };
     let cache = match projected.last_cached_input_tokens {
@@ -421,11 +429,12 @@ mod tests {
     use crate::actor::SessionEventSink;
     use crate::tools::pipeline::EventSink as _;
 
+    const W: u64 = 1_000_000;
     const E: u64 = 869_952;
-    const SOFT: u64 = 347_981;
-    const HARD: u64 = 434_976;
-    const ENFORCED: u64 = 521_972;
-    const COMPLETE: u64 = 695_962;
+    const SOFT: u64 = 400_000;
+    const HARD: u64 = 500_000;
+    const ENFORCED: u64 = 600_000;
+    const COMPLETE: u64 = 800_000;
 
     fn session_id() -> SessionId {
         SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0))
@@ -536,6 +545,7 @@ mod tests {
         AfterStepContext {
             projected,
             policy,
+            context_window: W,
             effective_input_tokens: E,
             stateful,
             step_id: step_id(1),
@@ -613,7 +623,8 @@ mod tests {
         assert!(text.contains("tools.context.compact"));
         assert!(text.contains("tools.context.stats"));
         assert!(text.contains("tools.context.recall"));
-        assert!(text.contains("347981 of 869952"));
+        assert!(text.contains("400000 of 1000000 context tokens"));
+        assert!(text.contains("live input budget 869952"));
         assert!(first.complete.is_none());
         let SessionEvent::CompactionReminder {
             input_tokens,
@@ -1150,7 +1161,7 @@ mod tests {
         assert!(final_text.complete.is_none());
         assert!(!state.is_enforcement_pending());
         assert_eq!(state.delivered_tier(), None);
-        let request = evaluate_request_reminder(&projected, &policy, E, false, &mut state);
+        let request = evaluate_request_reminder(&projected, &policy, W, E, false, &mut state);
         assert_eq!(
             reminder_tiers(&request.events),
             vec![ReminderTier::Enforced]
@@ -1200,7 +1211,7 @@ mod tests {
         );
         assert!(first_violation.complete.is_none());
         assert_eq!(state.consecutive_failures(), 1);
-        let request = evaluate_request_reminder(&projected, &policy, E, true, &mut state);
+        let request = evaluate_request_reminder(&projected, &policy, W, E, true, &mut state);
         assert_eq!(
             reminder_tiers(&request.events),
             vec![ReminderTier::Enforced]

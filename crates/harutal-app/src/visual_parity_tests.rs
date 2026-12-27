@@ -731,10 +731,10 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         .push(egui::Event::PointerMoved(Pos2::new(1436.0, 4.0)));
     harness.step();
 
-    // 4. Paradox locked nested tooltip stack (Layer 0 ContextMeter + Layer 1 EffectiveBudget).
+    // 4. Paradox nested tooltip stack (Layer 0 ContextMeter + Layer 1 CacheHit + Layer 2 CompactionTiers).
     harness.state_mut().tooltips.open_locked(
         TipId::ContextMeter,
-        Rect::from_min_size(Pos2::new(420.0, 845.0), Vec2::new(90.0, 24.0)),
+        Rect::from_min_size(Pos2::new(120.0, 845.0), Vec2::new(90.0, 24.0)),
         0,
     );
     harness.step();
@@ -744,9 +744,20 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         .layer_rect(0)
         .map_or(620.0, |r| r.top() + 56.0);
     harness.state_mut().tooltips.open_locked(
-        TipId::EffectiveBudget,
-        Rect::from_min_size(Pos2::new(580.0, layer0_top), Vec2::new(120.0, 20.0)),
+        TipId::CacheHit,
+        Rect::from_min_size(Pos2::new(280.0, layer0_top), Vec2::new(120.0, 20.0)),
         1,
+    );
+    harness.step();
+    let layer1_top = harness
+        .state()
+        .tooltips
+        .layer_rect(1)
+        .map_or(620.0, |r| r.top() + 92.0);
+    harness.state_mut().tooltips.open_locked(
+        TipId::CompactionTiers,
+        Rect::from_min_size(Pos2::new(660.0, layer1_top), Vec2::new(120.0, 20.0)),
+        2,
     );
     harness.step();
     harness.step();
@@ -760,9 +771,14 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         .tooltips
         .layer_rect(1)
         .expect("Paradox tooltip layer 1 rect");
+    let tip2 = harness
+        .state()
+        .tooltips
+        .layer_rect(2)
+        .expect("Paradox tooltip layer 2 rect");
     assert!(
-        !tip0.intersects(tip1),
-        "Paradox tooltip layer 1 {tip1:?} must dock beside layer 0 {tip0:?} without overlapping"
+        !tip0.intersects(tip1) && !tip1.intersects(tip2),
+        "Paradox tooltip layers {tip0:?}, {tip1:?}, {tip2:?} must dock beside each other without overlapping"
     );
     let img_tip = harness.render().expect("wgpu render tooltip 1440");
     save_if_requested("04-paradox-tooltip-1440", &img_tip);
@@ -774,18 +790,27 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.state_mut().tooltips.close_all();
     harness.step();
 
-    // 4b. Clicking Context meter must NEVER open a duplicate legacy "Context details" popup.
-    click_button(&mut harness, "Context 30.4%");
+    // 4b. Clicking Context meter directly toggles Inspector Context tab and never opens legacy popup.
+    harness.state_mut().inspector_pref = Some(false);
     harness.step();
-    assert!(
-        harness.state().tooltips.is_open(),
-        "clicking Context meter locks the single Paradox tooltip"
+    let ctx_meter_btn = harness
+        .query_by_label_contains("Context ")
+        .expect("composer context meter button");
+    ctx_meter_btn.click();
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness.state().inspector_pref,
+        Some(true),
+        "clicking composer Context meter opens Inspector on Context tab"
     );
+    assert_eq!(harness.state().inspector.tab, crate::inspector::InspectorTab::Context);
     assert!(
         harness.query_by_label("Context details").is_none(),
         "clicking Context meter must not open a second legacy Context details popup"
     );
-    harness.state_mut().tooltips.close_all();
+    harness.state_mut().inspector.tab = crate::inspector::InspectorTab::Changes;
+    harness.step();
 
     // 4c. Long provider/model names in TipId::ResponseState must never overlap in header.
     {
@@ -964,7 +989,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     let img_composer = harness.render().expect("wgpu render composer images 1280");
     save_if_requested("06-composer-images-1280", &img_composer);
 
-    // 7. Settings — Compaction tab & Data & About tab (1280x800).
+    // 7. Settings — Compaction tab, typing tooltip, Provider API key tab, & Data & About tab (1280x800).
     harness.state_mut().settings_open = true;
     harness
         .state_mut()
@@ -973,7 +998,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.step();
     harness.step();
     let complete_row = harness
-        .query_by_label("Complete ratio")
+        .query_by_label("Complete threshold")
         .expect("Settings Compaction renders all rows unclipped");
     assert!(
         complete_row.rect().bottom() < 790.0,
@@ -982,6 +1007,45 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     let img_settings_comp = harness.render().expect("wgpu render settings compaction");
     save_if_requested("07-settings-compaction-1280", &img_settings_comp);
+
+    // 7b. Focus a threshold input to capture the live typing tooltip above the field.
+    let first_input_center = harness
+        .query_all_by_role(egui::accesskit::Role::TextInput)
+        .next()
+        .map(|node| node.rect().center());
+    if let Some(pt) = first_input_center {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(pt));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: pt,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: pt,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        harness.step();
+        let img_tip_above = harness.render().expect("wgpu render threshold typing tooltip");
+        save_if_requested("18-settings-threshold-tooltip-1280", &img_tip_above);
+    }
+
+    // 7c. Provider & model tab: API key input + derived env var checkbox (no raw env: text input).
+    harness
+        .state_mut()
+        .settings
+        .select_tab(SettingsTab::ProviderModel);
+    harness.step();
+    harness.step();
+    let img_settings_provider = harness.render().expect("wgpu render settings provider");
+    save_if_requested("17-settings-provider-apikey-1280", &img_settings_provider);
+
     assert_hover_changes_widget_pixels(&mut harness, "Permissions", None);
 
     harness
@@ -1018,7 +1082,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         "portrait 480px Send button clipped outside viewport: {:?}",
         portrait_send.rect()
     );
-    if let Some(ctx_btn) = harness.query_by_label_contains("Context 30.4%") {
+    if let Some(ctx_btn) = harness.query_by_label_contains("Context ") {
         assert!(
             ctx_btn.rect().height() <= 32.0,
             "portrait 480px Context meter button must stay single-line without vertical text wrapping: {:?}",

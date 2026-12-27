@@ -49,7 +49,7 @@ use serde_json::{Value, json};
 const CHAT_PATH: &str = "/v1/chat/completions";
 const RESPONSES_PATH: &str = "/v1/responses";
 const SOFT_INPUT: u64 = 400_000;
-const REMINDER_NEEDLE: &str = "Context usage is 400000 of 869952 effective input tokens";
+const REMINDER_NEEDLE: &str = "Context usage is 400000 of 1000000 context tokens";
 
 const E3_DROP_PROGRAM: &str = r#"res = await tools.context.compact(ranges=[{"from": "block 0", "to": "block 0", "drop_tool_results": True}])
 return res"#;

@@ -44,9 +44,9 @@ const RESPONSES_PATH: &str = "/v1/responses";
 /// Effective input budget for the default 1,000,000 window, 128,000 output reserve, 2,048 margin.
 const EFFECTIVE_INPUT_TOKENS: u64 = 869_952;
 const SOFT_INPUT: u64 = 400_000;
-const HARD_INPUT: u64 = 450_000;
-const ENFORCED_INPUT: u64 = 530_000;
-const COMPLETE_INPUT: u64 = 700_000;
+const HARD_INPUT: u64 = 510_000;
+const ENFORCED_INPUT: u64 = 610_000;
+const COMPLETE_INPUT: u64 = 810_000;
 const LOW_INPUT: u64 = 2_000;
 const SUMMARY_USAGE: u64 = 10;
 

@@ -2180,6 +2180,7 @@ mod tests {
                     hard_push_ratio: harutal_core::compaction::Ratio::try_new(0.5).unwrap(),
                     enforce_ratio: harutal_core::compaction::Ratio::try_new(0.6).unwrap(),
                     complete_ratio: harutal_core::compaction::Ratio::try_new(0.8).unwrap(),
+                    tier_thresholds: None,
                     images: harutal_core::compaction::ImageAggregate::default(),
                     compactable: harutal_core::compaction::CompactableAggregate::default(),
                     summaries: harutal_core::compaction::SummaryAggregate::default(),

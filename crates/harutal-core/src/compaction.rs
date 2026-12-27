@@ -4,9 +4,11 @@
 //! token usage and exact Unicode character counts. There is no approximate token estimator.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::num::NonZeroU64;
 
 use nutype::nutype;
+use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::CoreError;
@@ -59,10 +61,30 @@ fn ratio_parts(ratio: Ratio) -> (u64, u32) {
     }
 }
 
+/// If `ratio` matches a decimal rational `k / 1_000_000` within IEEE-754 rounding tolerance,
+/// returns `Some((k, 1_000_000))` so `0.40 * 1_000_000` evaluates to exact `400_000` rather than
+/// `400_001` from binary64's `0.4000000000000000222...` representation.
+fn exact_decimal_parts(ratio: Ratio) -> Option<(u64, u64)> {
+    const SCALE: u64 = 1_000_000;
+    let raw = ratio.get();
+    let scaled = (raw * SCALE as f64).round();
+    if scaled >= 1.0 && scaled < SCALE as f64 {
+        let num = scaled as u64;
+        if (raw - (num as f64 / SCALE as f64)).abs() <= 1e-15 {
+            return Some((num, SCALE));
+        }
+    }
+    None
+}
+
 /// Computes `ceil(value * ratio)` exactly for a ratio in `(0, 1)`.
 fn mul_ratio_ceil(value: u64, ratio: Ratio) -> u64 {
     if value == 0 {
         return 0;
+    }
+    if let Some((num, den)) = exact_decimal_parts(ratio) {
+        let quotient = (u128::from(value) * u128::from(num)).div_ceil(u128::from(den));
+        return u64::try_from(quotient).unwrap_or(u64::MAX);
     }
     let (significand, denominator_exponent) = ratio_parts(ratio);
     if denominator_exponent >= 128 {
@@ -80,6 +102,10 @@ fn mul_ratio_floor(value: u64, ratio: Ratio) -> u64 {
     if value == 0 {
         return 0;
     }
+    if let Some((num, den)) = exact_decimal_parts(ratio) {
+        let quotient = (u128::from(value) * u128::from(num)) / u128::from(den);
+        return u64::try_from(quotient).unwrap_or(u64::MAX);
+    }
     let (significand, denominator_exponent) = ratio_parts(ratio);
     if denominator_exponent >= 128 {
         return 0;
@@ -89,65 +115,385 @@ fn mul_ratio_floor(value: u64, ratio: Ratio) -> u64 {
     u64::try_from(numerator / denominator).unwrap_or(u64::MAX)
 }
 
-/// Validated compaction ratios. The four escalation ratios are strictly ascending.
+/// One compaction escalation threshold, configured either as a fraction of the model's total
+/// native context window `W` (e.g. `0.40` / `40%`) or as an exact provider-reported input token
+/// count (e.g. `400_000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionThreshold {
+    /// Open-interval fraction `(0, 1)` of the total model native context window `W`.
+    Ratio(Ratio),
+    /// Exact provider-reported input token count (`>= 1`).
+    Tokens(NonZeroU64),
+}
+
+impl CompactionThreshold {
+    /// Constructs a ratio threshold strictly inside `(0, 1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RatioError`] when `value` is non-finite or outside `(0, 1)`.
+    pub fn ratio(value: f64) -> Result<Self, RatioError> {
+        Ratio::try_new(value).map(Self::Ratio)
+    }
+
+    /// Constructs an exact positive token threshold.
+    #[must_use]
+    pub const fn tokens(value: NonZeroU64) -> Self {
+        Self::Tokens(value)
+    }
+
+    /// Parses a user-entered threshold:
+    /// - `"40%"` or `"42.5%"` -> percentage of native context window `W` (`0 < p < 100`)
+    /// - `"0.40"` -> decimal ratio of native context window `W` (`0 < r < 1`)
+    /// - `"400000"`, `"400,000"`, `"400_000"` -> exact provider-reported input token count (`>= 1`)
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable validation message when the input cannot be parsed or is out of
+    /// bounds.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "enter a percentage like 40% (or 0.40), or an exact token count like 400000"
+                    .to_owned(),
+            );
+        }
+        if let Some(pct_raw) = trimmed.strip_suffix('%') {
+            let cleaned: String = pct_raw
+                .trim()
+                .chars()
+                .filter(|ch| *ch != ',' && *ch != '_')
+                .collect();
+            let pct = cleaned
+                .parse::<f64>()
+                .map_err(|_error| "percentage must be a number between 0% and 100%".to_owned())?;
+            if !pct.is_finite() || pct <= 0.0 || pct >= 100.0 {
+                return Err("percentage must be strictly between 0% and 100%".to_owned());
+            }
+            let ratio = Ratio::try_new(pct / 100.0)
+                .map_err(|_error| "percentage must be strictly between 0% and 100%".to_owned())?;
+            return Ok(Self::Ratio(ratio));
+        }
+        if trimmed.contains('.')
+            || trimmed.contains('e')
+            || trimmed.contains('E')
+            || trimmed.starts_with('-')
+        {
+            let value = trimmed.parse::<f64>().map_err(|_error| {
+                "must be a decimal in (0, 1), a %, or a positive token count".to_owned()
+            })?;
+            let ratio = Ratio::try_new(value)
+                .map_err(|_error| "ratio must be finite and strictly between 0 and 1".to_owned())?;
+            return Ok(Self::Ratio(ratio));
+        }
+        let cleaned: String = trimmed
+            .chars()
+            .filter(|ch| *ch != ',' && *ch != '_')
+            .collect();
+        let value = cleaned.parse::<u64>().map_err(|_error| {
+            "enter a percentage like 40% (or 0.40), or an exact token count like 400000".to_owned()
+        })?;
+        let nonzero = NonZeroU64::new(value)
+            .ok_or_else(|| "token threshold must be greater than 0".to_owned())?;
+        Ok(Self::Tokens(nonzero))
+    }
+
+    /// Resolves this threshold to an uncapped token count against total native context window `w`.
+    #[must_use]
+    pub fn resolve_raw(self, context_window: u64) -> u64 {
+        match self {
+            Self::Ratio(ratio) => mul_ratio_ceil(context_window, ratio),
+            Self::Tokens(tokens) => tokens.get(),
+        }
+    }
+
+    /// Returns this threshold as a `Ratio` of `context_window` (exact for `Ratio`, clamped to
+    /// `(0, 1)` for `Tokens`) for wire compatibility with `ContextStats` ratio fields.
+    #[must_use]
+    #[expect(
+        clippy::expect_used,
+        clippy::missing_panics_doc,
+        reason = "clamped fraction is guaranteed finite and strictly inside (0, 1)"
+    )]
+    pub fn as_ratio_of(self, context_window: u64) -> Ratio {
+        match self {
+            Self::Ratio(ratio) => ratio,
+            Self::Tokens(tokens) => {
+                let denom = context_window.max(1) as f64;
+                let clamped = (tokens.get() as f64 / denom).clamp(1e-9, 1.0 - 1e-9);
+                Ratio::try_new(clamped).expect("clamped ratio lies in (0, 1)")
+            }
+        }
+    }
+
+    /// Formats a concise human-facing label (`40%` for ratios, `400,000` for exact tokens).
+    #[must_use]
+    pub fn display_label(self) -> String {
+        match self {
+            Self::Ratio(ratio) => format_ratio_percent(ratio),
+            Self::Tokens(tokens) => format_grouped_u64(tokens.get()),
+        }
+    }
+
+    /// Formats a compact label (`40%` for ratios, `400k` or `350,500` for exact tokens).
+    #[must_use]
+    pub fn short_label(self) -> String {
+        match self {
+            Self::Ratio(ratio) => format_ratio_percent(ratio),
+            Self::Tokens(tokens) => {
+                let n = tokens.get();
+                if n >= 1_000_000 && n.is_multiple_of(1_000_000) {
+                    format!("{}M", n / 1_000_000)
+                } else if n >= 1_000 && n.is_multiple_of(1_000) {
+                    format!("{}k", n / 1_000)
+                } else {
+                    format_grouped_u64(n)
+                }
+            }
+        }
+    }
+}
+
+fn format_ratio_percent(ratio: Ratio) -> String {
+    let pct = ratio.get() * 100.0;
+    let rounded = pct.round();
+    if (pct - rounded).abs() < 1e-6 {
+        format!("{}%", rounded as u64)
+    } else {
+        let formatted = format!("{pct:.2}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}%")
+    }
+}
+
+fn format_grouped_u64(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+impl From<Ratio> for CompactionThreshold {
+    fn from(ratio: Ratio) -> Self {
+        Self::Ratio(ratio)
+    }
+}
+
+impl fmt::Display for CompactionThreshold {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ratio(ratio) => formatter.write_str(&format_ratio_percent(*ratio)),
+            Self::Tokens(tokens) => write!(formatter, "{}", tokens.get()),
+        }
+    }
+}
+
+impl Serialize for CompactionThreshold {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Ratio(ratio) => serializer.serialize_f64(ratio.get()),
+            Self::Tokens(tokens) => serializer.serialize_u64(tokens.get()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionThreshold {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ThresholdVisitor;
+
+        impl Visitor<'_> for ThresholdVisitor {
+            type Value = CompactionThreshold;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "a ratio strictly between 0 and 1, a positive integer token count, or a threshold string like \"40%\" or \"400000\"",
+                )
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ratio::try_new(value)
+                    .map(CompactionThreshold::Ratio)
+                    .map_err(E::custom)
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                NonZeroU64::new(value)
+                    .map(CompactionThreshold::Tokens)
+                    .ok_or_else(|| E::custom("token threshold must be greater than 0"))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                if value <= 0 {
+                    return Err(E::custom("token threshold must be greater than 0"));
+                }
+                NonZeroU64::new(value as u64)
+                    .map(CompactionThreshold::Tokens)
+                    .ok_or_else(|| E::custom("token threshold must be greater than 0"))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                CompactionThreshold::parse(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(ThresholdVisitor)
+    }
+}
+
+/// Validated compaction thresholds. The four escalation thresholds are strictly ascending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionThresholds {
-    /// Soft reminder ratio of the effective input budget `E` (default 0.40).
-    pub reminder: Ratio,
-    /// Hard-push reminder ratio of `E` (default 0.50).
-    pub hard_push: Ratio,
-    /// Enforcement ratio of `E` (default 0.60).
-    pub enforce: Ratio,
-    /// Complete-compaction ratio of `E` (default 0.80).
-    pub complete: Ratio,
+    /// Soft reminder threshold (default 40% of native context window `W`, or exact tokens).
+    pub reminder: CompactionThreshold,
+    /// Hard-push reminder threshold (default 50% of `W`, or exact tokens).
+    pub hard_push: CompactionThreshold,
+    /// Enforcement threshold (default 60% of `W`, or exact tokens).
+    pub enforce: CompactionThreshold,
+    /// Complete-compaction threshold (default 80% of `W`, or exact tokens).
+    pub complete: CompactionThreshold,
     /// Retained-tail ratio of current projected characters (default 0.20).
     pub retain: Ratio,
 }
 
 impl CompactionThresholds {
-    /// Creates thresholds, enforcing `0 < reminder < hard_push < enforce < complete < 1`.
+    /// Creates thresholds, enforcing strict ascending order across all same-unit escalation
+    /// thresholds (ratios strictly in `0 < r1 < r2 < 1`, exact token counts strictly ascending).
+    ///
+    /// When mixing ratios and exact tokens, call [`Self::validate_for_window`] against the active
+    /// model's native context window `W` to verify the resolved ordering as well.
     ///
     /// `retain` is validated independently by `Ratio` to lie in `(0, 1)`.
     ///
     /// # Errors
     ///
-    /// Returns `CoreError::InvalidCompactionThresholds` when the escalation ratios are not
+    /// Returns `CoreError::InvalidCompactionThresholds` when the escalation thresholds are not
     /// strictly ascending.
     pub fn new(
-        reminder: Ratio,
-        hard_push: Ratio,
-        enforce: Ratio,
-        complete: Ratio,
+        reminder: impl Into<CompactionThreshold>,
+        hard_push: impl Into<CompactionThreshold>,
+        enforce: impl Into<CompactionThreshold>,
+        complete: impl Into<CompactionThreshold>,
         retain: Ratio,
     ) -> Result<Self, CoreError> {
-        if reminder.get() < hard_push.get()
-            && hard_push.get() < enforce.get()
-            && enforce.get() < complete.get()
-        {
-            Ok(Self {
+        let reminder = reminder.into();
+        let hard_push = hard_push.into();
+        let enforce = enforce.into();
+        let complete = complete.into();
+        let ordered = [reminder, hard_push, enforce, complete];
+        for i in 0..ordered.len() {
+            for j in (i + 1)..ordered.len() {
+                match (ordered[i], ordered[j]) {
+                    (CompactionThreshold::Ratio(a), CompactionThreshold::Ratio(b))
+                        if a.get() >= b.get() =>
+                    {
+                        return Err(CoreError::InvalidCompactionThresholds {
+                            reason: "compaction thresholds must satisfy reminder < hard_push < enforce < complete"
+                                .to_owned(),
+                        });
+                    }
+                    (CompactionThreshold::Tokens(a), CompactionThreshold::Tokens(b))
+                        if a.get() >= b.get() =>
+                    {
+                        return Err(CoreError::InvalidCompactionThresholds {
+                            reason: "compaction thresholds must satisfy reminder < hard_push < enforce < complete"
+                                .to_owned(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self {
+            reminder,
+            hard_push,
+            enforce,
+            complete,
+            retain,
+        })
+    }
+
+    /// Validates that the resolved token thresholds against `context_window` (`W`) are strictly
+    /// ascending (`reminder < hard_push < enforce < complete`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `CoreError::InvalidCompactionThresholds` when any earlier tier resolves to at least
+    /// a later tier for `context_window`.
+    pub fn validate_for_window(
+        &self,
+        context_window: NonZeroU64,
+    ) -> Result<TierThresholds, CoreError> {
+        let w = context_window.get();
+        let reminder = self.reminder.resolve_raw(w);
+        let hard_push = self.hard_push.resolve_raw(w);
+        let enforce = self.enforce.resolve_raw(w);
+        let complete = self.complete.resolve_raw(w);
+        if reminder < hard_push && hard_push < enforce && enforce < complete {
+            Ok(TierThresholds {
                 reminder,
                 hard_push,
                 enforce,
                 complete,
-                retain,
             })
         } else {
             Err(CoreError::InvalidCompactionThresholds {
-                reason: "compaction ratios must satisfy 0 < reminder < hard_push < enforce < complete < 1"
-                    .to_owned(),
+                reason: format!(
+                    "resolved thresholds for context window {} must satisfy reminder ({reminder}) < hard_push ({hard_push}) < enforce ({enforce}) < complete ({complete})",
+                    format_grouped_u64(w)
+                ),
             })
         }
     }
 
-    /// Computes exact integer tier thresholds for an effective input budget `e`.
+    /// Computes exact integer tier thresholds against total model native context `context_window`
+    /// (`W`), capped monotonically against live available input budget `effective_input_budget`
+    /// (`E = max(0, W - O - B)`) so compaction always triggers before exhausting `E`.
     #[must_use]
-    pub fn tier_thresholds(&self, e: u64) -> TierThresholds {
+    pub fn tier_thresholds(
+        &self,
+        context_window: u64,
+        effective_input_budget: u64,
+    ) -> TierThresholds {
+        let raw_reminder = self.reminder.resolve_raw(context_window);
+        let raw_hard_push = self.hard_push.resolve_raw(context_window);
+        let raw_enforce = self.enforce.resolve_raw(context_window);
+        let raw_complete = self.complete.resolve_raw(context_window);
+
+        let complete = raw_complete.min(effective_input_budget);
+        let enforce = raw_enforce.min(complete);
+        let hard_push = raw_hard_push.min(enforce);
+        let reminder = raw_reminder.min(hard_push);
+
         TierThresholds {
-            reminder: mul_ratio_ceil(e, self.reminder),
-            hard_push: mul_ratio_ceil(e, self.hard_push),
-            enforce: mul_ratio_ceil(e, self.enforce),
-            complete: mul_ratio_ceil(e, self.complete),
+            reminder,
+            hard_push,
+            enforce,
+            complete,
         }
+    }
+
+    /// Returns the highest raw configured threshold that exceeds live input budget `E`, if any
+    /// (excluding the `E == 0` case already covered by `OutputLimitExceedsInputBudget`).
+    #[must_use]
+    pub fn max_threshold_exceeding_live_budget(
+        &self,
+        context_window: u64,
+        effective_input_budget: u64,
+    ) -> Option<u64> {
+        if effective_input_budget == 0 {
+            return None;
+        }
+        [self.reminder, self.hard_push, self.enforce, self.complete]
+            .into_iter()
+            .map(|t| t.resolve_raw(context_window))
+            .filter(|&raw| raw > effective_input_budget)
+            .max()
     }
 
     /// Computes the retained-character budget `floor(current_chars * retain)`.
@@ -161,10 +507,18 @@ impl Default for CompactionThresholds {
     #[expect(clippy::expect_used, reason = "the default ratio constants are valid")]
     fn default() -> Self {
         Self {
-            reminder: Ratio::try_new(0.40).expect("0.40 is a valid ratio"),
-            hard_push: Ratio::try_new(0.50).expect("0.50 is a valid ratio"),
-            enforce: Ratio::try_new(0.60).expect("0.60 is a valid ratio"),
-            complete: Ratio::try_new(0.80).expect("0.80 is a valid ratio"),
+            reminder: CompactionThreshold::Ratio(
+                Ratio::try_new(0.40).expect("0.40 is a valid ratio"),
+            ),
+            hard_push: CompactionThreshold::Ratio(
+                Ratio::try_new(0.50).expect("0.50 is a valid ratio"),
+            ),
+            enforce: CompactionThreshold::Ratio(
+                Ratio::try_new(0.60).expect("0.60 is a valid ratio"),
+            ),
+            complete: CompactionThreshold::Ratio(
+                Ratio::try_new(0.80).expect("0.80 is a valid ratio"),
+            ),
             retain: Ratio::try_new(0.20).expect("0.20 is a valid ratio"),
         }
     }
@@ -264,14 +618,23 @@ impl CompactionPolicy {
             .saturating_sub(self.safety_margin_tokens)
     }
 
-    /// Selects the highest escalation tier reached by exact provider-reported input tokens.
+    /// Selects the highest escalation tier reached by exact provider-reported input tokens
+    /// against total native context window `context_window` (`W`) and live available input budget
+    /// `effective_input_budget` (`E = max(0, W - O - B)`).
     ///
     /// Returns `None` when no provider usage is available or the tokens are below the soft
     /// reminder threshold.
     #[must_use]
-    pub fn tier_for(&self, last_input_tokens: Option<u64>, e: u64) -> Option<CompactionTier> {
+    pub fn tier_for(
+        &self,
+        last_input_tokens: Option<u64>,
+        context_window: u64,
+        effective_input_budget: u64,
+    ) -> Option<CompactionTier> {
         let tokens = last_input_tokens?;
-        let thresholds = self.thresholds.tier_thresholds(e);
+        let thresholds = self
+            .thresholds
+            .tier_thresholds(context_window, effective_input_budget);
         if tokens >= thresholds.complete {
             Some(CompactionTier::Complete)
         } else if tokens >= thresholds.enforce {
@@ -562,14 +925,19 @@ pub struct ContextStats {
     pub output_limit_tokens: NonZeroU64,
     /// Effective input budget `E = max(0, W - O - B)`.
     pub effective_input_tokens: u64,
-    /// Soft reminder ratio.
+    /// Soft reminder ratio (exact when configured as a ratio; effective fraction of `W` when
+    /// configured as an exact token count).
     pub reminder_ratio: Ratio,
-    /// Hard-push ratio.
+    /// Hard-push ratio (exact when configured as a ratio; effective fraction of `W` otherwise).
     pub hard_push_ratio: Ratio,
-    /// Enforcement ratio.
+    /// Enforcement ratio (exact when configured as a ratio; effective fraction of `W` otherwise).
     pub enforce_ratio: Ratio,
-    /// Complete-compaction ratio.
+    /// Complete-compaction ratio (exact when configured as a ratio; effective fraction of `W`
+    /// otherwise).
     pub complete_ratio: Ratio,
+    /// Exact resolved token thresholds for the active model context window `W` and live budget `E`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_thresholds: Option<TierThresholds>,
     /// Projected image aggregate.
     pub images: ImageAggregate,
     /// Live compactable block aggregate.
@@ -664,56 +1032,54 @@ mod tests {
     #[test]
     fn one_million_budget_and_tier_thresholds_are_exact() {
         let policy = CompactionPolicy::default();
-        let e = policy.effective_input_budget(nonzero(1_000_000), nonzero(128_000));
+        let w = 1_000_000;
+        let e = policy.effective_input_budget(nonzero(w), nonzero(128_000));
         assert_eq!(e, 869_952);
 
-        let thresholds = policy.thresholds.tier_thresholds(e);
-        assert_eq!(thresholds.reminder, 347_981);
-        assert_eq!(thresholds.hard_push, 434_976);
-        assert_eq!(thresholds.enforce, 521_972);
-        assert_eq!(thresholds.complete, 695_962);
-        assert_eq!(thresholds.reminder, (0.40 * 869_952f64).ceil() as u64);
-        assert_eq!(thresholds.hard_push, (0.50 * 869_952f64).ceil() as u64);
-        assert_eq!(thresholds.enforce, (0.60 * 869_952f64).ceil() as u64);
-        assert_eq!(thresholds.complete, (0.80 * 869_952f64).ceil() as u64);
+        let thresholds = policy.thresholds.tier_thresholds(w, e);
+        assert_eq!(thresholds.reminder, 400_000);
+        assert_eq!(thresholds.hard_push, 500_000);
+        assert_eq!(thresholds.enforce, 600_000);
+        assert_eq!(thresholds.complete, 800_000);
     }
 
     #[test]
     fn tier_boundaries_use_exact_provider_tokens() {
         let policy = CompactionPolicy::default();
+        let w = 1_000_000;
         let e = 869_952;
-        assert_eq!(policy.tier_for(None, e), None);
-        assert_eq!(policy.tier_for(Some(347_980), e), None);
+        assert_eq!(policy.tier_for(None, w, e), None);
+        assert_eq!(policy.tier_for(Some(399_999), w, e), None);
         assert_eq!(
-            policy.tier_for(Some(347_981), e),
+            policy.tier_for(Some(400_000), w, e),
             Some(CompactionTier::Soft)
         );
         assert_eq!(
-            policy.tier_for(Some(434_975), e),
+            policy.tier_for(Some(499_999), w, e),
             Some(CompactionTier::Soft)
         );
         assert_eq!(
-            policy.tier_for(Some(434_976), e),
+            policy.tier_for(Some(500_000), w, e),
             Some(CompactionTier::Hard)
         );
         assert_eq!(
-            policy.tier_for(Some(521_971), e),
+            policy.tier_for(Some(599_999), w, e),
             Some(CompactionTier::Hard)
         );
         assert_eq!(
-            policy.tier_for(Some(521_972), e),
+            policy.tier_for(Some(600_000), w, e),
             Some(CompactionTier::Enforced)
         );
         assert_eq!(
-            policy.tier_for(Some(695_961), e),
+            policy.tier_for(Some(799_999), w, e),
             Some(CompactionTier::Enforced)
         );
         assert_eq!(
-            policy.tier_for(Some(695_962), e),
+            policy.tier_for(Some(800_000), w, e),
             Some(CompactionTier::Complete)
         );
         assert_eq!(
-            policy.tier_for(Some(u64::MAX), e),
+            policy.tier_for(Some(u64::MAX), w, e),
             Some(CompactionTier::Complete)
         );
     }
@@ -726,11 +1092,18 @@ mod tests {
         let e = policy.effective_input_budget(w, o);
         assert_eq!(e, 93_952);
 
-        let thresholds = policy.thresholds.tier_thresholds(e);
-        assert_eq!(thresholds.reminder, 37_581);
-        assert_eq!(thresholds.hard_push, 46_976);
-        assert_eq!(thresholds.enforce, 56_372);
-        assert_eq!(thresholds.complete, 75_162);
+        // 40/50/60% of 128,000 fit below E=93,952; 80% (102,400) caps cleanly to E=93,952.
+        let thresholds = policy.thresholds.tier_thresholds(w.get(), e);
+        assert_eq!(thresholds.reminder, 51_200);
+        assert_eq!(thresholds.hard_push, 64_000);
+        assert_eq!(thresholds.enforce, 76_800);
+        assert_eq!(thresholds.complete, 93_952);
+        assert_eq!(
+            policy
+                .thresholds
+                .max_threshold_exceeding_live_budget(w.get(), e),
+            Some(102_400)
+        );
 
         let warnings = policy.warnings(w, o);
         assert_eq!(
@@ -740,6 +1113,56 @@ mod tests {
                 baseline: nonzero(1_000_000),
             }]
         );
+    }
+
+    #[test]
+    fn exact_token_and_mixed_thresholds_parse_serialize_and_trigger() {
+        assert_eq!(
+            CompactionThreshold::parse("40%").unwrap(),
+            CompactionThreshold::Ratio(ratio(0.40))
+        );
+        assert_eq!(
+            CompactionThreshold::parse("0.40").unwrap(),
+            CompactionThreshold::Ratio(ratio(0.40))
+        );
+        assert_eq!(
+            CompactionThreshold::parse("350000").unwrap(),
+            CompactionThreshold::Tokens(nonzero(350_000))
+        );
+        assert_eq!(
+            CompactionThreshold::parse("350,000").unwrap(),
+            CompactionThreshold::Tokens(nonzero(350_000))
+        );
+        assert_eq!(
+            CompactionThreshold::parse("350_000").unwrap(),
+            CompactionThreshold::Tokens(nonzero(350_000))
+        );
+        assert!(CompactionThreshold::parse("0").is_err());
+        assert!(CompactionThreshold::parse("0%").is_err());
+        assert!(CompactionThreshold::parse("100%").is_err());
+        assert!(CompactionThreshold::parse("1.5").is_err());
+
+        let mixed = CompactionThresholds::new(
+            CompactionThreshold::Tokens(nonzero(350_000)),
+            ratio(0.50),
+            CompactionThreshold::Tokens(nonzero(650_000)),
+            ratio(0.80),
+            ratio(0.20),
+        )
+        .unwrap();
+        assert!(mixed.validate_for_window(nonzero(1_000_000)).is_ok());
+        // On a 500k window, 350,000 >= 50% (250,000) must fail validation.
+        assert!(mixed.validate_for_window(nonzero(500_000)).is_err());
+
+        let resolved = mixed.tier_thresholds(1_000_000, 869_952);
+        assert_eq!(resolved.reminder, 350_000);
+        assert_eq!(resolved.hard_push, 500_000);
+        assert_eq!(resolved.enforce, 650_000);
+        assert_eq!(resolved.complete, 800_000);
+
+        let json = serde_json::to_string(&mixed).unwrap();
+        let decoded: CompactionThresholds = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, mixed);
     }
 
     #[test]
@@ -782,8 +1205,11 @@ mod tests {
     #[test]
     fn zero_effective_budget_selects_complete_for_any_reported_usage() {
         let policy = CompactionPolicy::default();
-        assert_eq!(policy.tier_for(Some(1), 0), Some(CompactionTier::Complete));
-        assert_eq!(policy.tier_for(None, 0), None);
+        assert_eq!(
+            policy.tier_for(Some(1), 1_000_000, 0),
+            Some(CompactionTier::Complete)
+        );
+        assert_eq!(policy.tier_for(None, 1_000_000, 0), None);
     }
 
     #[test]
@@ -884,17 +1310,19 @@ mod tests {
         let policy = CompactionPolicy::default();
         let w = nonzero(1_000_000);
         let o = nonzero(128_000);
+        let e = policy.effective_input_budget(w, o);
         let stats = ContextStats {
             last_input_tokens: Some(412_800),
             last_cached_input_tokens: Some(400_000),
             protected_user_seq: Some(Seq(5)),
             context_window: w,
             output_limit_tokens: o,
-            effective_input_tokens: policy.effective_input_budget(w, o),
-            reminder_ratio: policy.thresholds.reminder,
-            hard_push_ratio: policy.thresholds.hard_push,
-            enforce_ratio: policy.thresholds.enforce,
-            complete_ratio: policy.thresholds.complete,
+            effective_input_tokens: e,
+            reminder_ratio: policy.thresholds.reminder.as_ratio_of(w.get()),
+            hard_push_ratio: policy.thresholds.hard_push.as_ratio_of(w.get()),
+            enforce_ratio: policy.thresholds.enforce.as_ratio_of(w.get()),
+            complete_ratio: policy.thresholds.complete.as_ratio_of(w.get()),
+            tier_thresholds: Some(policy.thresholds.tier_thresholds(w.get(), e)),
             images: ImageAggregate {
                 count: 3,
                 bytes: 1_830_412,
@@ -994,10 +1422,11 @@ mod tests {
             context_window: nonzero(1_000_000),
             output_limit_tokens: nonzero(128_000),
             effective_input_tokens: 869_952,
-            reminder_ratio: policy.thresholds.reminder,
-            hard_push_ratio: policy.thresholds.hard_push,
-            enforce_ratio: policy.thresholds.enforce,
-            complete_ratio: policy.thresholds.complete,
+            reminder_ratio: policy.thresholds.reminder.as_ratio_of(1_000_000),
+            hard_push_ratio: policy.thresholds.hard_push.as_ratio_of(1_000_000),
+            enforce_ratio: policy.thresholds.enforce.as_ratio_of(1_000_000),
+            complete_ratio: policy.thresholds.complete.as_ratio_of(1_000_000),
+            tier_thresholds: Some(policy.thresholds.tier_thresholds(1_000_000, 869_952)),
             images: ImageAggregate::default(),
             compactable: CompactableAggregate::default(),
             summaries: SummaryAggregate::default(),

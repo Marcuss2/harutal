@@ -818,18 +818,20 @@ impl SessionViewModel {
     #[must_use]
     pub fn context_stats(&self, budget: &ContextBudget) -> ContextStats {
         let policy = budget.policy;
+        let w = budget.context_window.get();
+        let e = policy.effective_input_budget(budget.context_window, budget.output_limit_tokens);
         ContextStats {
             last_input_tokens: self.projection.context.last_input_tokens,
             last_cached_input_tokens: self.projection.context.last_cached_input_tokens,
             protected_user_seq: self.projection.context.protected_user_seq,
             context_window: budget.context_window,
             output_limit_tokens: budget.output_limit_tokens,
-            effective_input_tokens: policy
-                .effective_input_budget(budget.context_window, budget.output_limit_tokens),
-            reminder_ratio: policy.thresholds.reminder,
-            hard_push_ratio: policy.thresholds.hard_push,
-            enforce_ratio: policy.thresholds.enforce,
-            complete_ratio: policy.thresholds.complete,
+            effective_input_tokens: e,
+            reminder_ratio: policy.thresholds.reminder.as_ratio_of(w),
+            hard_push_ratio: policy.thresholds.hard_push.as_ratio_of(w),
+            enforce_ratio: policy.thresholds.enforce.as_ratio_of(w),
+            complete_ratio: policy.thresholds.complete.as_ratio_of(w),
+            tier_thresholds: Some(policy.thresholds.tier_thresholds(w, e)),
             images: self.projection.context.images,
             compactable: self.projection.context.compactable,
             summaries: self.projection.context.summaries,
@@ -1578,9 +1580,10 @@ impl AppViewModel {
                 ),
                 None => (None, None, SessionUiStatus::Idle, None),
             };
+        let context_window = budget.context_window.get();
         let context_percent = match last_input_tokens {
-            Some(tokens) if effective_input_tokens > 0 => {
-                let percent = tokens as f64 / effective_input_tokens as f64 * 100.0;
+            Some(tokens) if context_window > 0 => {
+                let percent = tokens as f64 / context_window as f64 * 100.0;
                 Some(percent as f32)
             }
             _ => None,
@@ -2748,7 +2751,7 @@ mod tests {
         assert_eq!(app.top_bar.active_reminder_tier, Some(ReminderTier::Soft));
         let percent = app.top_bar.context_percent.unwrap();
         assert!(
-            (percent - 40.23_f32).abs() < 0.05,
+            (percent - 35.0_f32).abs() < 0.05,
             "unexpected context percent {percent}"
         );
         assert_eq!(app.top_bar.status, SessionUiStatus::Idle);

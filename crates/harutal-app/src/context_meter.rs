@@ -4,14 +4,14 @@
 //! exact effective input budget `E` from [`ContextStats`]; it never invents a token estimate.
 //! Warnings and thresholds come from the core-owned [`CompactionPolicy`].
 
-use egui::{RichText, Sense, Ui};
+use egui::{CornerRadius, Pos2, Rect, RichText, Sense, Ui};
 use harutal_agent::protocol::AgentError;
 use harutal_core::compaction::{CompactionPolicy, CompactionWarning, ContextStats};
 use harutal_core::error::{CompactionError, ToolError};
 use harutal_core::events::{CompactionStatus, ReminderTier};
 
-use crate::inspector::paint_threshold_bar;
-use crate::os_theme::HarutalTheme;
+use crate::inspector::{ContextBarData, paint_context_bar, paint_context_bar_in_rect};
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme};
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 
 /// Em-dash placeholder shown when exact provider usage is unavailable.
@@ -177,6 +177,8 @@ pub enum ContextMeterAction {
     RequestFullCompaction,
     /// Cancel the in-progress compaction with Stop.
     StopCompaction,
+    /// Toggle or open the right Inspector drawer on the Context tab.
+    ToggleInspectorContext,
 }
 
 /// Persistent popover state for the context meter.
@@ -215,28 +217,27 @@ pub fn last_input_tokens_text(stats: &ContextStats) -> String {
         .map_or_else(|| UNMEASURED.to_owned(), format_count)
 }
 
-/// Returns the exact `last_input_tokens / E` ratio text, using [`UNMEASURED`] for the numerator.
+/// Returns the exact `last_input_tokens / W` ratio text against total model native context `W`,
+/// using [`UNMEASURED`] for the numerator when unavailable.
 #[must_use]
 pub fn ratio_text(stats: &ContextStats) -> String {
     format!(
         "{} / {}",
         last_input_tokens_text(stats),
-        format_count(stats.effective_input_tokens)
+        format_count(stats.context_window.get())
     )
 }
 
-/// Returns the exact usage percentage with one decimal place, or [`UNMEASURED`].
+/// Returns the exact usage percentage of total model native context `W` with one decimal place,
+/// or [`UNMEASURED`] when unavailable.
 #[must_use]
 pub fn percent_text(stats: &ContextStats) -> String {
     let Some(tokens) = stats.last_input_tokens else {
         return UNMEASURED.to_owned();
     };
-    let effective = stats.effective_input_tokens;
-    if effective == 0 {
-        return UNMEASURED.to_owned();
-    }
-    let effective = u128::from(effective);
-    let tenths = (u128::from(tokens) * 1_000 + effective / 2) / effective;
+    let window = stats.context_window.get();
+    let window = u128::from(window);
+    let tenths = (u128::from(tokens) * 1_000 + window / 2) / window;
     let whole = tenths / 10;
     let fraction = tenths % 10;
     format!("{whole}.{fraction}%")
@@ -267,24 +268,30 @@ pub fn meter_bar_text(model: &ContextMeterModel) -> String {
     text
 }
 
-/// Returns the configured compaction ratios.
+/// Returns the configured compaction thresholds summary.
 #[must_use]
 pub fn ratios_summary(policy: &CompactionPolicy) -> String {
     let thresholds = policy.thresholds;
-    let reminder = thresholds.reminder.get();
-    let hard_push = thresholds.hard_push.get();
-    let enforce = thresholds.enforce.get();
-    let complete = thresholds.complete.get();
+    let reminder = thresholds.reminder.display_label();
+    let hard_push = thresholds.hard_push.display_label();
+    let enforce = thresholds.enforce.display_label();
+    let complete = thresholds.complete.display_label();
     let retain = thresholds.retain.get();
     format!(
-        "Ratios: reminder {reminder:.2} | hard push {hard_push:.2} | enforce {enforce:.2} | complete {complete:.2} | retain {retain:.2}"
+        "Thresholds: reminder {reminder} | hard push {hard_push} | enforce {enforce} | complete {complete} | retain {retain:.2}"
     )
 }
 
-/// Returns the exact recomputed tier thresholds for the effective input budget.
+/// Returns the exact resolved tier thresholds (tokens) for native window `W` and live budget `E`.
 #[must_use]
-pub fn thresholds_summary(policy: &CompactionPolicy, effective_input_tokens: u64) -> String {
-    let thresholds = policy.thresholds.tier_thresholds(effective_input_tokens);
+pub fn thresholds_summary(
+    policy: &CompactionPolicy,
+    context_window: u64,
+    effective_input_tokens: u64,
+) -> String {
+    let thresholds = policy
+        .thresholds
+        .tier_thresholds(context_window, effective_input_tokens);
     let reminder = format_count(thresholds.reminder);
     let hard_push = format_count(thresholds.hard_push);
     let enforce = format_count(thresholds.enforce);
@@ -329,63 +336,83 @@ pub fn show_context_meter(
 
 /// Renders the compact calibrated context meter inside the unified composer footer.
 ///
-/// Displays the `68×5 px` threshold bar (`40/50/60/80%` ticks), exact percentage readout wired
-/// strictly to the Paradox `ContextMeter` hover tooltip (never opening a duplicate click popup),
-/// and an optional green cache-hit readout when cached input tokens are present.
+/// Displays ONE borderless interactive `[68×5 segmented bar] 27.7%` readout scaled against the
+/// model's total native context window `W` (cached green + uncached accent + right-end reserve
+/// band + threshold ticks). Hover opens the Paradox Context card; left-click directly toggles
+/// the Inspector `Context` tab.
 pub fn show_compact_context_meter(
     ui: &mut Ui,
     _state: &mut ContextMeterState,
     model: &ContextMeterModel,
-    mut tooltips: Option<&mut ParadoxTooltipState>,
+    tooltips: Option<&mut ParadoxTooltipState>,
 ) -> Option<ContextMeterAction> {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
-    let fill_fraction = match model.stats.last_input_tokens {
-        Some(tokens) if model.stats.effective_input_tokens > 0 => {
-            (tokens as f64 / model.stats.effective_input_tokens as f64).clamp(0.0, 1.0) as f32
-        }
-        _ => 0.0,
-    };
-
-    let bar_resp = paint_threshold_bar(ui, 68.0, 5.0, fill_fraction, &model.policy, &theme);
-    if let Some(tips) = tooltips.as_deref_mut() {
-        tips.register_trigger(&bar_resp, TipId::ContextMeter);
-    }
-
-    let mut label = format!("Context {}", percent_text(&model.stats));
+    let pct_str = percent_text(&model.stats);
+    let mut visible_text = pct_str.clone();
     if let Some(tier) = model.active_tier {
-        label.push_str(" · ");
-        label.push_str(tier_text(tier));
+        visible_text.push_str(" · ");
+        visible_text.push_str(tier_text(tier));
     }
-    let meter_response = ui.add(theme.quiet_button(label, false));
-    if let Some(tips) = tooltips.as_deref_mut() {
-        if meter_response.clicked() {
-            tips.open_locked(TipId::ContextMeter, meter_response.rect, 0);
-        } else {
-            tips.register_trigger(&meter_response, TipId::ContextMeter);
-        }
-    }
+    let accessible = format!("Context {visible_text}");
 
-    if let (Some(inp), Some(cached)) = (
-        model.stats.last_input_tokens,
-        model.stats.last_cached_input_tokens,
-    ) && inp > 0
-        && cached > 0
-    {
-        let cache_pct = (cached as f64 / inp as f64 * 100.0).clamp(0.0, 100.0);
-        let cache_resp = ui.add(
-            egui::Label::new(
-                RichText::new(format!("{cache_pct:.0}% cached"))
-                    .monospace()
-                    .small()
-                    .color(theme.pos),
-            )
-            .sense(Sense::hover()),
+    let font = egui::FontId::monospace(theme.meta_px());
+    let text_color = match model.active_tier {
+        Some(ReminderTier::Enforced) => theme.danger,
+        Some(ReminderTier::Hard) => theme.warn,
+        _ => theme.fg_sec,
+    };
+    let galley = ui.painter().layout_no_wrap(visible_text, font, text_color);
+
+    let bar_w = 68.0_f32;
+    let bar_h = 5.0_f32;
+    let gap = 7.0_f32;
+    let pad_x = 5.0_f32;
+    let pad_y = 3.0_f32;
+    let total_w = pad_x * 2.0 + bar_w + gap + galley.size().x;
+    let total_h = (galley.size().y + pad_y * 2.0).max(22.0);
+
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(total_w, total_h), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() || response.has_focus() {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(CORNER_RADIUS_PX),
+                theme.hover_surface,
+            );
+        }
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(rect.left() + pad_x, rect.center().y - bar_h * 0.5),
+            egui::vec2(bar_w, bar_h),
         );
-        if let Some(tips) = tooltips {
-            tips.register_trigger(&cache_resp, TipId::CacheHit);
-        }
+        paint_context_bar_in_rect(
+            painter,
+            bar_rect,
+            ContextBarData {
+                context_window: model.stats.context_window.get(),
+                effective_input_tokens: model.stats.effective_input_tokens,
+                last_input_tokens: model.stats.last_input_tokens,
+                last_cached_input_tokens: model.stats.last_cached_input_tokens,
+            },
+            &model.policy,
+            &theme,
+        );
+        let text_pos = Pos2::new(
+            bar_rect.right() + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, text_color);
     }
 
+    if response.clicked() {
+        return Some(ContextMeterAction::ToggleInspectorContext);
+    }
+    if let Some(tips) = tooltips {
+        tips.register_trigger(&response, TipId::ContextMeter);
+    }
     None
 }
 
@@ -409,14 +436,19 @@ fn show_context_popover(
                     .size(14.0)
                     .color(theme.fg),
             );
-            let fill_fraction = match model.stats.last_input_tokens {
-                Some(tokens) if model.stats.effective_input_tokens > 0 => {
-                    (tokens as f64 / model.stats.effective_input_tokens as f64).clamp(0.0, 1.0)
-                        as f32
-                }
-                _ => 0.0,
-            };
-            paint_threshold_bar(ui, 320.0, 6.0, fill_fraction, &model.policy, theme);
+            paint_context_bar(
+                ui,
+                320.0,
+                6.0,
+                ContextBarData {
+                    context_window: model.stats.context_window.get(),
+                    effective_input_tokens: model.stats.effective_input_tokens,
+                    last_input_tokens: model.stats.last_input_tokens,
+                    last_cached_input_tokens: model.stats.last_cached_input_tokens,
+                },
+                &model.policy,
+                theme,
+            );
             ui.label(format!(
                 "Context window W: {} tokens",
                 format_count(model.stats.context_window.get())
@@ -450,6 +482,7 @@ fn show_context_popover(
             ui.label(ratios_summary(&model.policy));
             ui.label(thresholds_summary(
                 &model.policy,
+                model.stats.context_window.get(),
                 model.stats.effective_input_tokens,
             ));
             ui.label(format!(
@@ -523,17 +556,20 @@ mod tests {
         let policy = CompactionPolicy::default();
         let window = NonZeroU64::new(window).unwrap();
         let output = NonZeroU64::new(output).unwrap();
+        let e = policy.effective_input_budget(window, output);
+        let w = window.get();
         ContextStats {
             last_input_tokens: last,
             last_cached_input_tokens: None,
             protected_user_seq: None,
             context_window: window,
             output_limit_tokens: output,
-            effective_input_tokens: policy.effective_input_budget(window, output),
-            reminder_ratio: policy.thresholds.reminder,
-            hard_push_ratio: policy.thresholds.hard_push,
-            enforce_ratio: policy.thresholds.enforce,
-            complete_ratio: policy.thresholds.complete,
+            effective_input_tokens: e,
+            reminder_ratio: policy.thresholds.reminder.as_ratio_of(w),
+            hard_push_ratio: policy.thresholds.hard_push.as_ratio_of(w),
+            enforce_ratio: policy.thresholds.enforce.as_ratio_of(w),
+            complete_ratio: policy.thresholds.complete.as_ratio_of(w),
+            tier_thresholds: Some(policy.thresholds.tier_thresholds(w, e)),
             images: ImageAggregate::default(),
             compactable: CompactableAggregate::default(),
             summaries: SummaryAggregate::default(),
@@ -600,17 +636,17 @@ mod tests {
         let measured = stats(Some(412_800), 1_000_000, 128_000);
         assert_eq!(measured.effective_input_tokens, 869_952);
         assert_eq!(last_input_tokens_text(&measured), "412,800");
-        assert_eq!(ratio_text(&measured), "412,800 / 869,952");
-        assert_eq!(percent_text(&measured), "47.5%");
+        assert_eq!(ratio_text(&measured), "412,800 / 1,000,000");
+        assert_eq!(percent_text(&measured), "41.3%");
 
-        let full = stats(Some(869_952), 1_000_000, 128_000);
+        let full = stats(Some(1_000_000), 1_000_000, 128_000);
         assert_eq!(percent_text(&full), "100.0%");
         let zero = stats(Some(0), 1_000_000, 128_000);
         assert_eq!(percent_text(&zero), "0.0%");
 
         let unmeasured = stats(None, 1_000_000, 128_000);
         assert_eq!(last_input_tokens_text(&unmeasured), UNMEASURED);
-        assert_eq!(ratio_text(&unmeasured), "— / 869,952");
+        assert_eq!(ratio_text(&unmeasured), "— / 1,000,000");
         assert_eq!(percent_text(&unmeasured), UNMEASURED);
     }
 
@@ -624,8 +660,8 @@ mod tests {
             FullCompactionState::Idle,
         );
         let text = meter_bar_text(&model);
-        assert!(text.contains("412,800 / 869,952"));
-        assert!(text.contains("47.5%"));
+        assert!(text.contains("412,800 / 1,000,000"));
+        assert!(text.contains("41.3%"));
         assert!(text.contains("tier: hard"));
 
         assert_eq!(tier_text(ReminderTier::Soft), "soft");
@@ -635,7 +671,7 @@ mod tests {
         let unmeasured = stats(None, 1_000_000, 128_000);
         let model = model_with(unmeasured, None, true, FullCompactionState::Idle);
         let text = meter_bar_text(&model);
-        assert!(text.contains("— / 869,952"));
+        assert!(text.contains("— / 1,000,000"));
         assert!(!text.contains("tier:"));
     }
 
@@ -652,7 +688,7 @@ mod tests {
         assert!(warnings[0].contains("below the 1,000,000 baseline"));
         assert!(warnings[0].contains("thresholds were recomputed"));
         let bar = meter_bar_text(&model);
-        assert!(bar.contains("— / 93,952"));
+        assert!(bar.contains("— / 128,000"));
 
         let mut harness = meter_harness(model);
         harness.run();
@@ -671,7 +707,7 @@ mod tests {
         assert!(
             harness
                 .query_by_label_contains(
-                    "reminder 37,581 | hard push 46,976 | enforce 56,372 | complete 75,162"
+                    "reminder 51,200 | hard push 64,000 | enforce 76,800 | complete 93,952"
                 )
                 .is_some()
         );
@@ -690,7 +726,7 @@ mod tests {
         assert!(warnings[0].contains("Output limit O = 997,952 >= W - B = 997,952"));
         assert!(warnings[0].contains("no effective input budget remains"));
         let bar = meter_bar_text(&model);
-        assert!(bar.contains("— / 0"));
+        assert!(bar.contains("— / 1,000,000"));
 
         let mut harness = meter_harness(model);
         harness.run();
@@ -777,13 +813,13 @@ mod tests {
         assert!(
             harness
                 .query_by_label_contains(
-                    "reminder 347,981 | hard push 434,976 | enforce 521,972 | complete 695,962"
+                    "reminder 400,000 | hard push 500,000 | enforce 600,000 | complete 800,000"
                 )
                 .is_some()
         );
         assert!(
             harness
-                .query_by_label_contains("Ratios: reminder 0.40 | hard push 0.50 | enforce 0.60 | complete 0.80 | retain 0.20")
+                .query_by_label_contains("Thresholds: reminder 40% | hard push 50% | enforce 60% | complete 80% | retain 0.20")
                 .is_some()
         );
 
