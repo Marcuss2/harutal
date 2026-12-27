@@ -1,6 +1,6 @@
 # Design specifications
 
-Concrete behavior and schemas. If a behavior is not specified here (or in an accepted ADR), it is not ready to implement. [ADR 0017](../adr/0017-v1-bootstrap-scope.md) controls what is v1; files marked **Post-v1** are target designs, not v1 deliverables.
+Concrete behavior and schemas. If a behavior is not specified here (or in an accepted ADR), it is not ready to implement. [ADR 0017](../adr/0017-v1-bootstrap-scope.md) records the completed v1 baseline; files marked **Post-v1** are target designs for post-v1 work.
 
 ## V1 specifications
 

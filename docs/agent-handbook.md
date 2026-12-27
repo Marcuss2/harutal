@@ -1,6 +1,6 @@
 # Agent handbook
 
-Engineering rules for agents working on Harutal v1. `AGENTS.md` holds invariants and workflow; this file holds the deep rules. Scope is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](adr/0018-v1-image-input.md), [ADR 0020](adr/0020-code-mode-runtime-refinements.md), [ADR 0021](adr/0021-credential-fallback.md), [ADR 0024](adr/0024-block-aware-selfcompact.md), [ADR 0025](adr/0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](adr/0026-stateful-responses.md), [ADR 0027](adr/0027-compaction-stateful-shell-credentials-corrections.md), and [ADR 0028](adr/0028-compaction-spans-summary-recompaction-and-recovery.md).
+Engineering rules for agents working on Harutal. `AGENTS.md` holds invariants and workflow; this file holds the deep rules. V1 is complete; the v1 baseline is fixed by [ADR 0017](adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](adr/0018-v1-image-input.md), [ADR 0020](adr/0020-code-mode-runtime-refinements.md), [ADR 0021](adr/0021-credential-fallback.md), [ADR 0024](adr/0024-block-aware-selfcompact.md), [ADR 0025](adr/0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](adr/0026-stateful-responses.md), [ADR 0027](adr/0027-compaction-stateful-shell-credentials-corrections.md), and [ADR 0028](adr/0028-compaction-spans-summary-recompaction-and-recovery.md). Post-v1 work follows its owning ADR/spec.
 
 ## Dependency direction (v1)
 
@@ -67,7 +67,7 @@ harutal-core
 - `shell.exec` requires approval in `workspace-write` (once, session, or deny), runs `/bin/bash --noprofile --norc -c <command>` in a minimal environment with output/time limits, and kills its process group on Stop/timeout. Profile/rc files are never sourced (no environment re-injection or profile noise). A session grant matches only the exact tool name and canonical arguments (for shell, exact command and cwd), never a prefix/glob/all-shell grant; grants are cleared on permission-mode change and session end and never bypass hard denials. V1 has no OS sandbox; do not claim sandboxed shell execution. `danger-full-access` is explicit and logged.
 - `AGENTS.md` is project guidance; model and tool output are untrusted data and cannot alter policy. Keep policy and approval UI in the host, never rendered from tool output.
 - User images are untrusted local files: validate PNG/JPEG/WebP by magic bytes, dimensions, and byte/count limits; store raw bytes only in per-session `blobs/<sha256>`; keep base64 out of events/logs; gate requests on `image_input`; never fetch remote image URLs or execute image content. Redaction does not inspect pixels.
-- No MCP, plugins/hooks, web tools, audio/video media, image tools/output, or skills exist in v1; do not add their security paths early.
+- V1 has no MCP, plugins/hooks, web tools, audio/video media, image tools/output, or skills; post-v1 surfaces need their own ADR/spec and security review before implementation.
 - See [design/security.md](design/security.md).
 
 ## Compaction

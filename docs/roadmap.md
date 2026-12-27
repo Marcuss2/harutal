@@ -1,6 +1,6 @@
 # Roadmap
 
-V1 is a single-agent Linux desktop coding harness with text and user-attached image input (see [ADR 0017](adr/0017-v1-bootstrap-scope.md) and [ADR 0018](adr/0018-v1-image-input.md)). Orchestrator-ready multi-agent implementation plans for Milestones 1–6 live in [docs/plans/README.md](plans/README.md). Every v1 milestone ends with tests that pass on recorded fixtures or a fake provider; no test requires a live API key. The v1 scope is the only implementation work until all six milestones are complete.
+V1 is a single-agent Linux desktop coding harness with text and user-attached image input (see [ADR 0017](adr/0017-v1-bootstrap-scope.md) and [ADR 0018](adr/0018-v1-image-input.md)). All six milestones are complete; implementation plans are retained in [docs/plans/README.md](plans/README.md). Every v1 milestone ends with tests that pass on recorded fixtures or a fake provider; no test requires a live API key. Post-v1 work now follows the backlog below and the owning ADRs/design specs.
 
 ## Milestone 1 — Core, store, config, instructions
 
@@ -72,7 +72,7 @@ V1 is a single-agent Linux desktop coding harness with text and user-attached im
 
 **Exit criteria:** in a real session, Harutal modifies a Rust source file, runs `cargo test`, observes failures, iterates, uses an attached screenshot/image to inspect UI state, and finishes a task within the configured context budget using compaction; Stop cancels any active wait and leaves the session replayable.
 
-## Post-v1 backlog (do not start before v1 exit)
+## Post-v1 backlog
 
 - MCP servers over stdio and HTTPS with OAuth 2.1 and CIMD (pre-registered clients supported; no DCR); first surface includes tools, resources, prompts, subscriptions, caching, MRTR, and elicitation. Tasks, Server Cards, and Skills over MCP are deferred; stdio fails closed without an OS sandbox.
 - Skills (`.agents` format), suggestions/authoring, skill browser, bundled skills.

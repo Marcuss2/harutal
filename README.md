@@ -2,7 +2,7 @@
 
 Harutal is a local-first desktop AI-agent harness written in Rust. Models work in **code mode**: they write Python (via Pydantic Monty) against a generated host-tool SDK instead of emitting native JSON tool calls.
 
-> **Status: v1 scope defined; no runnable harness yet.** The v1 deliverable is a minimal self-hosting coding agent defined in [ADR 0017](docs/adr/0017-v1-bootstrap-scope.md), amended by [ADR 0024](docs/adr/0024-block-aware-selfcompact.md)/[ADR 0025](docs/adr/0025-block-scoped-reasoning-and-reminders.md)/[ADR 0026](docs/adr/0026-stateful-responses.md)/[ADR 0027](docs/adr/0027-compaction-stateful-shell-credentials-corrections.md)/[ADR 0028](docs/adr/0028-compaction-spans-summary-recompaction-and-recovery.md), and the [roadmap](docs/roadmap.md). Research notes and later ADRs remain in the repository as the post-v1 target.
+> **Status: v1 complete.** Harutal is a runnable single-agent Linux desktop coding harness; all six v1 milestones are complete (see the [roadmap](docs/roadmap.md) and [milestone 6 gate](docs/plans/milestone-6-dogfood-and-hardening.md)). Post-v1 work follows the [ADR index](docs/adr/README.md) and the [roadmap](docs/roadmap.md) backlog.
 
 ## V1 scope
 
@@ -16,7 +16,7 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness with text and us
 - **Configuration and instructions:** XDG roots, TOML config edited through the GUI with provenance, OS-keychain credentials with a user-only 0600 fallback file, or explicit `env:` credentials, and an `AGENTS.md` chain.
 - **Permissions:** `read-only`, `workspace-write` (default), and `danger-full-access`; workspace-confined file tools and approval-gated shell execution.
 
-## Deferred to post-v1
+## Post-v1 backlog
 
 - MCP servers (stdio, remote HTTPS, OAuth) and Agent MCP support
 - Skills (`.agents` format), skill suggestions/authoring, bundled skills
@@ -34,14 +34,14 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness with text and us
 - Anthropic APIs.
 - Native JSON tool-calling mode.
 
-## V1 design principles
+## Design principles
 
 1. **The session log is the source of truth.** Turns, messages, tool calls, programs, compactions, and errors are append-only events; the UI and model history are projections.
 2. **One execution surface.** Every host tool call is made from model-written Python and passes through the same host policy, approval, logging, and error pipeline.
 3. **The user owns the configuration.** Discovery only prefills fields; every v1 value can be overridden in the GUI with provenance.
 4. **Stop always works.** Stop cancels streams, retry waits, programs, shell processes, approvals, compaction, and discovery immediately.
 5. **Context is a budget.** The model is reminded to compact blocks with frozen ids/footers and can recall dropped content; enforcement and a host-owned complete-summary fallback prevent silent overflow.
-6. **Keep v1 small.** Post-v1 features must not leak into v1 before the dogfood milestone is met (ADR 0017).
+6. **Post-v1 work is governed.** New surfaces land only through their owning ADR/design spec; v1 remains the baseline.
 
 ## Repository layout
 
@@ -56,7 +56,7 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness with text and us
 │   ├── harutal-runtime/       Python/Monty code-mode runtime and generated SDK
 │   ├── harutal-agent/         Agent loop, tools, policy, approvals, compaction
 │   ├── harutal-app/           Minimal egui/eframe desktop GUI
-│   └── harutal-{skills,mcp,memory,web}/  Post-v1 scaffolds (excluded from the v1 workspace)
+│   └── harutal-{skills,mcp,memory,web}/  Post-v1 scaffolds (excluded from the workspace)
 ├── docs/
 │   ├── adr/                   Architecture Decision Records (0017 controls v1 scope)
 │   ├── design/                v1 specs; post-v1 specs are marked
