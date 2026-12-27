@@ -855,6 +855,10 @@ impl HarutalApp {
         ctx.request_repaint();
     }
 
+    /// Stops the work owned by the active session (and any running model discovery).
+    ///
+    /// Sessions run concurrently and each has its own Stop, so stopping one session never
+    /// cancels another session's turn.
     fn request_stop(&mut self, ctx: &egui::Context) {
         let mut stopped_any = false;
         if matches!(
@@ -863,16 +867,16 @@ impl HarutalApp {
         ) {
             stopped_any |= self.settings.cancel_model_refresh();
         }
-        for (session_id, bridge) in &self.bridges {
+        if let Some(session_id) = self.view.active_session_id {
             let active = self
                 .view
-                .session(*session_id)
+                .session(session_id)
                 .is_some_and(|view| view.is_active())
                 || self
                     .full_compaction
-                    .get(session_id)
+                    .get(&session_id)
                     .is_some_and(|track| track.state.is_in_progress());
-            if active {
+            if active && let Some(bridge) = self.bridges.get(&session_id) {
                 let _ignored = bridge.stop();
                 stopped_any = true;
             }
@@ -966,22 +970,11 @@ impl HarutalApp {
         {
             work = active_work;
         }
-        if work == WorkState::Idle {
-            for item in &self.view.sessions {
-                let Some(view) = self.view.session(item.session_id) else {
-                    continue;
-                };
-                if let Some(item_work) = status_to_work(&view.status) {
-                    work = item_work;
-                    break;
-                }
-            }
-        }
         if work == WorkState::Idle
             && self
                 .full_compaction
-                .values()
-                .any(|track| track.state.is_in_progress())
+                .get(&session_id)
+                .is_some_and(|track| track.state.is_in_progress())
         {
             work = WorkState::Compacting;
         }
@@ -3477,11 +3470,14 @@ mod tests {
     }
 
     #[test]
-    fn stop_covers_work_in_other_sessions() {
+    fn sessions_run_concurrently_and_stop_only_settles_the_active_session() {
         let env = TestEnv::new();
-        let mut slow = MockResponse::sse(&slow_stream_sse("resp_cross_session", 400));
-        slow.chunk_delay = Duration::from_millis(200);
-        env.server.push("/v1/responses", slow);
+        let mut slow_first = MockResponse::sse(&slow_stream_sse("resp_first", 400));
+        slow_first.chunk_delay = Duration::from_millis(700);
+        env.server.push("/v1/responses", slow_first);
+        let mut slow_second = MockResponse::sse(&slow_stream_sse("resp_second", 400));
+        slow_second.chunk_delay = Duration::from_millis(700);
+        env.server.push("/v1/responses", slow_second);
         let mut harness = env.harness(true);
         harness.step();
         let first = harness.state().view.active_session_id.unwrap();
@@ -3492,17 +3488,65 @@ mod tests {
         pump_until(&mut harness, Duration::from_secs(5), |app| {
             app.view.session(first).is_some_and(|view| view.is_active())
         });
+
         harness.state_mut().new_session();
+        harness.step();
+        harness.step();
         let second = harness.state().view.active_session_id.unwrap();
         assert_ne!(first, second);
-        assert!(
-            matches!(
-                harness.state().composer_environment(second).work,
-                WorkState::Streaming | WorkState::ProgramRunning
-            ),
-            "the second session exposes Stop while the first is active"
+        assert_eq!(
+            harness.state().composer_environment(second).work,
+            WorkState::Idle,
+            "an idle session keeps its Send composer while another session runs"
         );
+        assert!(
+            harness.query_by_label("Stop").is_none(),
+            "the idle session shows Send, not Stop, while another session runs"
+        );
+        assert!(
+            harness.query_by_label("Send").is_some(),
+            "the idle session offers Send while another session runs"
+        );
+
+        // The second session runs concurrently with the first one.
+        let composer = harness.state_mut().composers.get_mut(&second).unwrap();
+        composer.set_draft("second session work");
+        harness.step();
+        click_button(&mut harness, "Send");
+        pump_until(&mut harness, Duration::from_secs(5), |app| {
+            app.view
+                .session(second)
+                .is_some_and(|view| view.is_active())
+        });
+        assert!(
+            harness
+                .state()
+                .view
+                .session(first)
+                .is_some_and(|view| view.is_active()),
+            "both sessions run at the same time"
+        );
+
+        // Stop in the second session settles only that session.
         let context = harness.state().ctx.clone();
+        harness.state_mut().request_stop(&context);
+        pump_until(&mut harness, Duration::from_secs(5), |app| {
+            app.view
+                .session(second)
+                .is_some_and(|view| view.status == SessionUiStatus::Idle)
+        });
+        assert!(
+            harness
+                .state()
+                .view
+                .session(first)
+                .is_some_and(|view| view.is_active()),
+            "stopping the second session leaves the first session running"
+        );
+
+        // Switching back and stopping the first session settles it too.
+        harness.state_mut().select_session(first);
+        harness.step();
         harness.state_mut().request_stop(&context);
         pump_until(&mut harness, Duration::from_secs(5), |app| {
             app.view
