@@ -24,6 +24,8 @@ pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_DISCOVERY_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of discovered models retained (5,000).
 pub const MAX_DISCOVERED_MODELS: usize = 5_000;
+/// Maximum number of `has_more` pages followed for one discovery refresh.
+pub const MAX_DISCOVERY_PAGES: usize = 50;
 /// Rebuildable cache file name inside the supplied Harutal cache directory.
 pub const MODELS_CACHE_FILE: &str = "models.json";
 
@@ -92,7 +94,6 @@ impl ModelDiscovery {
         if cancel.is_cancelled() {
             return Err(crate::error::cancelled());
         }
-        let endpoint = models_endpoint(&request.base_url);
         let secret = credential.expose_secret();
         let secrets = [secret];
         let result = tokio::select! {
@@ -100,7 +101,7 @@ impl ModelDiscovery {
             () = cancel.cancelled() => return Err(crate::error::cancelled()),
             result = tokio::time::timeout(
                 self.timeout,
-                self.fetch_inner(&endpoint, secret, &secrets),
+                self.fetch_inner(&request.base_url, secret, &secrets),
             ) => result,
         };
         let models = if let Ok(inner) = result {
@@ -153,10 +154,61 @@ impl ModelDiscovery {
 
     async fn fetch_inner(
         &self,
-        endpoint: &str,
+        base_url: &BaseUrl,
         secret: &str,
         secrets: &[&str],
     ) -> Result<Vec<DiscoveredModel>, ProviderError> {
+        let mut models = Vec::new();
+        let mut seen = HashSet::new();
+        let mut seen_cursors = HashSet::new();
+        let mut after: Option<String> = None;
+        let mut remaining_bytes = self.max_body_bytes;
+        for page_index in 0..MAX_DISCOVERY_PAGES {
+            let endpoint = models_endpoint(base_url, after.as_deref());
+            let page = self
+                .fetch_page(&endpoint, secret, secrets, &mut remaining_bytes)
+                .await?;
+            for model in page.models {
+                if seen.insert(model.id.clone()) {
+                    if models.len() >= self.max_models {
+                        break;
+                    }
+                    models.push(model);
+                }
+            }
+            if models.len() >= self.max_models {
+                tracing::warn!(
+                    max = self.max_models,
+                    "model discovery reached the model cap; truncating"
+                );
+                break;
+            }
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            if !seen_cursors.insert(cursor.clone()) {
+                tracing::warn!("model discovery returned a repeated pagination cursor; stopping");
+                break;
+            }
+            if page_index + 1 == MAX_DISCOVERY_PAGES {
+                tracing::warn!(
+                    pages = MAX_DISCOVERY_PAGES,
+                    "model discovery reached the pagination page cap; truncating"
+                );
+                break;
+            }
+            after = Some(cursor);
+        }
+        Ok(models)
+    }
+
+    async fn fetch_page(
+        &self,
+        endpoint: &str,
+        secret: &str,
+        secrets: &[&str],
+        remaining_bytes: &mut usize,
+    ) -> Result<ModelsPage, ProviderError> {
         let mut response = self
             .http
             .get(endpoint)
@@ -170,7 +222,7 @@ impl ModelDiscovery {
             let retry_after = header_string(&response, "retry-after");
             let provider_request_id = header_string(&response, "x-request-id");
             let body = self
-                .read_bounded_body(&mut response, secrets)
+                .read_bounded_body(&mut response, secrets, remaining_bytes)
                 .await
                 .unwrap_or_default();
             return Err(crate::error::normalize_http_error(
@@ -182,7 +234,7 @@ impl ModelDiscovery {
             ));
         }
         if let Some(length) = response.content_length()
-            && length > u64::try_from(self.max_body_bytes).unwrap_or(u64::MAX)
+            && length > u64::try_from(*remaining_bytes).unwrap_or(u64::MAX)
         {
             let message = format!(
                 "model discovery response exceeds the {} byte cap",
@@ -190,14 +242,17 @@ impl ModelDiscovery {
             );
             return Err(crate::error::parse_error(&message, secrets));
         }
-        let body = self.read_bounded_body(&mut response, secrets).await?;
-        parse_models_response(body.as_bytes(), self.max_models)
+        let body = self
+            .read_bounded_body(&mut response, secrets, remaining_bytes)
+            .await?;
+        parse_models_page(body.as_bytes(), self.max_models)
     }
 
     async fn read_bounded_body(
         &self,
         response: &mut reqwest::Response,
         secrets: &[&str],
+        remaining_bytes: &mut usize,
     ) -> Result<String, ProviderError> {
         let mut bytes = Vec::new();
         loop {
@@ -208,7 +263,7 @@ impl ModelDiscovery {
             let Some(chunk) = chunk else {
                 break;
             };
-            if bytes.len().saturating_add(chunk.len()) > self.max_body_bytes {
+            if bytes.len().saturating_add(chunk.len()) > *remaining_bytes {
                 let message = format!(
                     "model discovery response exceeds the {} byte cap",
                     self.max_body_bytes
@@ -217,6 +272,7 @@ impl ModelDiscovery {
             }
             bytes.extend_from_slice(&chunk);
         }
+        *remaining_bytes = remaining_bytes.saturating_sub(bytes.len());
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -332,13 +388,32 @@ fn map_transport_error(error: &reqwest::Error, secrets: &[&str]) -> ProviderErro
     crate::error::network_error(&format!("model discovery request {detail}"), secrets)
 }
 
-fn models_endpoint(base_url: &BaseUrl) -> String {
+fn models_endpoint(base_url: &BaseUrl, after: Option<&str>) -> String {
     let mut url = base_url.as_url().clone();
     let path = format!("{}/models", url.path().trim_end_matches('/'));
     url.set_path(&path);
     url.set_query(None);
     url.set_fragment(None);
-    format!("{}{}", url.origin().ascii_serialization(), url.path())
+    if let Some(cursor) = after {
+        url.query_pairs_mut().append_pair("after", cursor);
+    }
+    let query = url
+        .query()
+        .map_or_else(String::new, |value| format!("?{value}"));
+    format!(
+        "{}{}{query}",
+        url.origin().ascii_serialization(),
+        url.path()
+    )
+}
+
+/// One parsed `GET /models` page plus the next cursor when the provider paginates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsPage {
+    /// Models parsed from this page, deduplicated and capped at `max_models`.
+    pub models: Vec<DiscoveredModel>,
+    /// Opaque `after` cursor for the next page when the response reported `has_more: true`.
+    pub next_cursor: Option<String>,
 }
 
 /// Parses a models response body tolerantly, retaining at most `max_models` unique models.
@@ -353,6 +428,20 @@ pub fn parse_models_response(
     body: &[u8],
     max_models: usize,
 ) -> Result<Vec<DiscoveredModel>, ProviderError> {
+    parse_models_page(body, max_models).map(|page| page.models)
+}
+
+/// Parses one models response page, retaining the standard `has_more`/`last_id` cursor.
+///
+/// Pagination is followed only when the provider explicitly reports `has_more: true`; a page
+/// without that flag is terminal. `last_id` is preferred, falling back to the last parsed model
+/// id when the provider omits it. A page with `has_more: true` but no usable cursor ends
+/// pagination rather than looping.
+///
+/// # Errors
+///
+/// Returns `ProviderErrorKind::Parse` when the body is not JSON or has no model list.
+pub fn parse_models_page(body: &[u8], max_models: usize) -> Result<ModelsPage, ProviderError> {
     let value: Value = serde_json::from_slice(body).map_err(|error| {
         let message = format!("model discovery response is not valid JSON: {error}");
         crate::error::parse_error(&message, &[])
@@ -382,7 +471,22 @@ pub fn parse_models_response(
             "model discovery response exceeded the model cap; truncating"
         );
     }
-    Ok(models)
+    let has_more = value.get("has_more").and_then(Value::as_bool) == Some(true);
+    let next_cursor = if has_more {
+        value
+            .get("last_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_owned)
+            .or_else(|| models.last().map(|model| model.id.to_string()))
+    } else {
+        None
+    };
+    Ok(ModelsPage {
+        models,
+        next_cursor,
+    })
 }
 
 fn model_entries(value: &Value) -> Option<Vec<(Option<&str>, &Value)>> {
@@ -906,6 +1010,148 @@ mod tests {
         assert_eq!(models.len(), 5_000);
         assert_eq!(models[0].id.as_ref(), "model-0");
         assert_eq!(models[4_999].id.as_ref(), "model-4999");
+    }
+
+    #[test]
+    fn parse_models_page_reports_cursor_only_for_explicit_has_more() {
+        let page = parse_models_page(
+            br#"{"object":"list","data":[{"id":"m1"},{"id":"m2"}],"has_more":false,"last_id":"m2"}"#,
+            MAX_DISCOVERED_MODELS,
+        )
+        .unwrap();
+        assert_eq!(page.models.len(), 2);
+        assert_eq!(page.next_cursor, None);
+
+        let page = parse_models_page(
+            br#"{"object":"list","data":[{"id":"m1"},{"id":"m2"}],"has_more":true,"last_id":"m2"}"#,
+            MAX_DISCOVERED_MODELS,
+        )
+        .unwrap();
+        assert_eq!(page.next_cursor.as_deref(), Some("m2"));
+
+        let page = parse_models_page(
+            br#"{"data":[{"id":"m1"},{"id":"m2"}],"has_more":true}"#,
+            MAX_DISCOVERED_MODELS,
+        )
+        .unwrap();
+        assert_eq!(
+            page.next_cursor.as_deref(),
+            Some("m2"),
+            "missing last_id falls back to the last parsed model id"
+        );
+
+        let page =
+            parse_models_page(br#"{"data":[],"has_more":true}"#, MAX_DISCOVERED_MODELS).unwrap();
+        assert_eq!(page.next_cursor, None, "an empty page has no next cursor");
+    }
+
+    #[tokio::test]
+    async fn discovery_follows_has_more_pagination_with_after_cursor() {
+        let server = MockOpenAiServer::start(true).await.unwrap();
+        server.push(
+            "/v1/models",
+            MockResponse::json(
+                200,
+                json!({
+                    "object": "list",
+                    "data": [{"id": "model-a"}, {"id": "model-b"}],
+                    "first_id": "model-a",
+                    "last_id": "model-b",
+                    "has_more": true
+                }),
+            ),
+        );
+        server.push(
+            "/v1/models?after=model-b",
+            MockResponse::json(
+                200,
+                json!({
+                    "object": "list",
+                    "data": [{"id": "model-c", "context_length": 1000000}],
+                    "first_id": "model-c",
+                    "last_id": "model-c",
+                    "has_more": false
+                }),
+            ),
+        );
+        let temp = TempDir::new("pagination");
+        let discovery = ModelDiscovery::new(temp.path());
+        let request = request_for(&server);
+        let models = discovery
+            .fetch(&request, &secret(), CancelToken::new())
+            .await
+            .unwrap();
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_ref()).collect();
+        assert_eq!(ids, ["model-a", "model-b", "model-c"]);
+        let captured = server.captured_requests();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].path, "/v1/models");
+        assert_eq!(captured[1].path, "/v1/models?after=model-b");
+        assert_eq!(
+            discovery.cached(&request).unwrap(),
+            models,
+            "all followed pages are cached together"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_stops_when_a_provider_repeats_the_pagination_cursor() {
+        let server = MockOpenAiServer::start(true).await.unwrap();
+        let repeated = || {
+            MockResponse::json(
+                200,
+                json!({
+                    "object": "list",
+                    "data": [{"id": "model-a"}],
+                    "last_id": "model-a",
+                    "has_more": true
+                }),
+            )
+        };
+        server.push("/v1/models", repeated());
+        server.push("/v1/models?after=model-a", repeated());
+        let temp = TempDir::new("repeat-cursor");
+        let discovery = ModelDiscovery::new(temp.path());
+        let models = discovery
+            .fetch(&request_for(&server), &secret(), CancelToken::new())
+            .await
+            .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id.as_ref(), "model-a");
+        assert_eq!(
+            server.captured_requests().len(),
+            2,
+            "a repeated cursor stops pagination instead of looping"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_page_budget_is_shared_across_pages() {
+        let server = MockOpenAiServer::start(true).await.unwrap();
+        server.push(
+            "/v1/models",
+            MockResponse::json(
+                200,
+                json!({
+                    "data": [{"id": "model-a"}],
+                    "last_id": "model-a",
+                    "has_more": true
+                }),
+            ),
+        );
+        let padding = "x".repeat(MAX_DISCOVERY_BODY_BYTES);
+        server.push(
+            "/v1/models?after=model-a",
+            MockResponse::json(200, json!({"data": [], "padding": padding})),
+        );
+        let temp = TempDir::new("page-budget");
+        let discovery = ModelDiscovery::new(temp.path());
+        let error = discovery
+            .fetch(&request_for(&server), &secret(), CancelToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::Parse);
+        assert!(error.message.contains("cap") || error.message.contains('4'));
     }
 
     #[tokio::test]

@@ -807,7 +807,10 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         Some(true),
         "clicking composer Context meter opens Inspector on Context tab"
     );
-    assert_eq!(harness.state().inspector.tab, crate::inspector::InspectorTab::Context);
+    assert_eq!(
+        harness.state().inspector.tab,
+        crate::inspector::InspectorTab::Context
+    );
     assert!(
         harness.query_by_label("Context details").is_none(),
         "clicking Context meter must not open a second legacy Context details popup"
@@ -1028,7 +1031,9 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         });
         harness.step();
         harness.step();
-        let img_tip_above = harness.render().expect("wgpu render threshold typing tooltip");
+        let img_tip_above = harness
+            .render()
+            .expect("wgpu render threshold typing tooltip");
         save_if_requested("18-settings-threshold-tooltip-1280", &img_tip_above);
     }
 
@@ -1041,6 +1046,107 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.step();
     let img_settings_provider = harness.render().expect("wgpu render settings provider");
     save_if_requested("17-settings-provider-apikey-1280", &img_settings_provider);
+    for label in [
+        "Model parameters",
+        "Context window",
+        "Max output tokens",
+        "Input types",
+        "Reasoning levels",
+        "Capabilities",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "Provider & model tab renders the per-model parameter editor ({label})"
+        );
+    }
+
+    // 7d. Refresh models opens the searchable model picker modal; picking a model adds it and
+    // shows its parameter editor.
+    env.server.push(
+        "/v1/models",
+        MockResponse::json(
+            200,
+            json!({
+                "object": "list",
+                "data": [
+                    {
+                        "id": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+                        "context_length": 1_048_576,
+                        "max_output_tokens": 131_072,
+                        "modalities": ["text", "image"],
+                        "reasoning": {
+                            "supported": true,
+                            "levels": ["low", "high", "max"],
+                            "default": "low"
+                        }
+                    },
+                    {
+                        "id": "gpt-5.2",
+                        "context_length": 1_000_000,
+                        "max_output_tokens": 128_000
+                    },
+                    {
+                        "id": "o3-mini",
+                        "context_length": 200_000,
+                        "max_output_tokens": 64_000,
+                        "supports_images": false
+                    }
+                ]
+            }),
+        ),
+    );
+    click_button(&mut harness, "Refresh models");
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        matches!(
+            app.settings.model_refresh_status(),
+            ModelRefreshStatus::Succeeded { count: 3, .. }
+        )
+    });
+    harness.step();
+    harness.step();
+    let picker_title = harness
+        .query_by_label("Add models")
+        .expect("model picker modal title");
+    let picker_search = harness
+        .query_by_label("Search")
+        .expect("model picker search label");
+    assert!(
+        picker_title.rect().bottom() < picker_search.rect().top(),
+        "model picker title and search bar must not overlap"
+    );
+    assert!(
+        harness
+            .query_by_label("accounts/fireworks/models/deepseek-v4p1-flash-1214")
+            .is_some(),
+        "model picker lists discovered models with checkboxes"
+    );
+    let picker_cancel = harness
+        .query_by_label("Cancel")
+        .expect("model picker Cancel button");
+    assert!(
+        picker_title.rect().top() > 0.0
+            && picker_cancel.rect().bottom() < 800.0
+            && picker_cancel.rect().right() < 1280.0,
+        "model picker modal must stay inside the 1280x800 viewport: title={:?} cancel={:?}",
+        picker_title.rect(),
+        picker_cancel.rect()
+    );
+    let img_picker = harness.render().expect("wgpu render model picker 1280");
+    save_if_requested("22-model-picker-1280", &img_picker);
+
+    harness.get_by_label("o3-mini").click_accesskit();
+    harness.step();
+    harness.step();
+    click_button(&mut harness, "Add selected (1)");
+    harness.step();
+    harness.step();
+    assert!(!harness.state().settings.model_picker_open());
+    assert!(
+        harness.query_by_label("Add level").is_some(),
+        "added model shows its DSH-style parameter editor with Add level"
+    );
+    let img_model_params = harness.render().expect("wgpu render model parameters 1280");
+    save_if_requested("23-settings-model-parameters-1280", &img_model_params);
 
     assert_hover_changes_widget_pixels(&mut harness, "Permissions", None);
 
@@ -1818,7 +1924,6 @@ fn visual_minimap_hover_preview_and_4k_scaling() {
     );
     harness.state_mut().shutdown();
 }
-
 
 #[test]
 fn visual_delete_hold_fills_from_bottom_and_cancels_on_release() {

@@ -372,6 +372,33 @@ pub struct ModelSummary {
     pub is_agent_model: bool,
 }
 
+/// One row of the model-picker dialog: a discovered model plus whether it is already added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPickerEntry {
+    /// Wire model id.
+    pub id: ModelId,
+    /// Whether the model already has a configured entry (added).
+    pub added: bool,
+    /// Whether the model is currently checked for adding.
+    pub selected: bool,
+    /// Discovered context window, when reported.
+    pub context_window: Option<u64>,
+    /// Discovered maximum output tokens, when reported.
+    pub max_output_tokens: Option<u64>,
+    /// Discovered image-input capability, when reported.
+    pub image_input: Option<bool>,
+    /// Whether discovered metadata reports supported reasoning levels.
+    pub reasoning: bool,
+}
+
+/// Open state of the searchable model-picker dialog opened by Refresh models.
+#[derive(Debug, Clone)]
+struct ModelPicker {
+    provider: ProviderId,
+    query: String,
+    selected: BTreeSet<ModelId>,
+}
+
 /// Host-generated write-only credential display state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialDisplay {
@@ -740,6 +767,10 @@ enum UiAction {
         segments: Vec<String>,
         value: String,
     },
+    SetFieldList {
+        segments: Vec<String>,
+        values: Vec<String>,
+    },
     ResetField {
         segments: Vec<String>,
     },
@@ -752,6 +783,11 @@ enum UiAction {
     RefreshModels {
         provider: String,
     },
+    TogglePickerModel {
+        model: String,
+    },
+    ConfirmModelPicker,
+    CloseModelPicker,
     CancelRefresh,
     ToggleAddProvider,
     AddProvider,
@@ -808,6 +844,7 @@ pub struct SettingsState {
     new_provider: NewProviderDraft,
     add_provider_open: bool,
     new_model: String,
+    model_picker: Option<ModelPicker>,
 }
 
 impl fmt::Debug for SettingsState {
@@ -862,6 +899,7 @@ impl SettingsState {
             new_provider: NewProviderDraft::default(),
             add_provider_open: false,
             new_model: String::new(),
+            model_picker: None,
         };
         state.reload();
         state
@@ -882,6 +920,7 @@ impl SettingsState {
         self.field_errors.clear();
         self.drafts.clear();
         self.dirty_drafts.clear();
+        self.model_picker = None;
         match self.store.load() {
             Ok(loaded) => {
                 self.diagnostics = loaded.diagnostics().to_vec();
@@ -932,6 +971,9 @@ impl SettingsState {
 
     /// Selects the visible tab.
     pub fn select_tab(&mut self, tab: SettingsTab) {
+        if tab != SettingsTab::ProviderModel {
+            self.model_picker = None;
+        }
         self.tab = tab;
     }
 
@@ -1002,6 +1044,7 @@ impl SettingsState {
         }
         if self.selected_provider.as_ref() != Some(&provider_id) {
             self.credential_input.clear();
+            self.model_picker = None;
         }
         self.selected_provider = Some(provider_id);
         self.selected_model = None;
@@ -1039,7 +1082,7 @@ impl SettingsState {
             .collect()
     }
 
-    /// Returns the model list for a provider (overrides, discovered, and selected agent model).
+    /// Returns the configured model list for a provider (added models and the selected agent model).
     #[must_use]
     pub fn models_for_provider(&self, provider: &str) -> Vec<ModelSummary> {
         let Ok(provider_id) = ProviderId::try_new(provider.to_owned()) else {
@@ -1464,9 +1507,6 @@ impl SettingsState {
         if let Some(provider) = config.providers.get(provider_id) {
             ids.extend(provider.models.keys().cloned());
         }
-        if let Some(models) = self.discovered.get(provider_id) {
-            ids.extend(models.iter().map(|model| model.id.clone()));
-        }
         if config.agent.provider == *provider_id {
             ids.insert(config.agent.model.clone());
         }
@@ -1862,6 +1902,7 @@ impl SettingsState {
         {
             self.selected_provider = None;
             self.selected_model = None;
+            self.model_picker = None;
             self.refresh_selected();
         }
         outcome
@@ -1914,6 +1955,180 @@ impl SettingsState {
             self.selected_provider = Some(provider_id);
             self.selected_model = Some(model_id);
             self.new_model.clear();
+        }
+        outcome
+    }
+
+    /// Adds one or more models as configured model entries under a provider.
+    ///
+    /// Entries are created empty so discovered metadata keeps provenance `discovered` until the
+    /// user overrides a field. Existing entries are left untouched.
+    pub fn add_models(&mut self, provider: &str, models: &[ModelId]) -> CommitOutcome {
+        let target = format!("providers.{provider}.models");
+        if let Some(reason) = self.writes_blocked_reason() {
+            return CommitOutcome::Rejected(reason);
+        }
+        let Ok(provider_id) = ProviderId::try_new(provider.to_owned()) else {
+            return self.reject_at(&target, "provider id must not be empty");
+        };
+        let mut proposed = self.config().clone();
+        let Some(provider_config) = proposed.providers.get_mut(&provider_id) else {
+            return self.reject_at(&target, &format!("provider `{provider}` is not configured"));
+        };
+        let mut new_models = Vec::new();
+        for model_id in models {
+            if provider_config.models.contains_key(model_id) {
+                continue;
+            }
+            provider_config
+                .models
+                .insert(model_id.clone(), ModelConfig::default());
+            new_models.push(model_id.clone());
+        }
+        if new_models.is_empty() {
+            return CommitOutcome::Unchanged;
+        }
+        if let Err(error) = proposed.validate() {
+            let message = self.record_config_error(&target, &error);
+            return CommitOutcome::Rejected(message);
+        }
+        let edits: Vec<DocEdit> = new_models
+            .iter()
+            .map(|model_id| DocEdit::SetTable {
+                segments: vec![
+                    "providers".to_owned(),
+                    provider.to_owned(),
+                    "models".to_owned(),
+                    model_id.to_string(),
+                ],
+                table: Table::new(),
+            })
+            .collect();
+        let outcome = self.commit_edits(&target, &edits, ProviderRefresh::None);
+        if outcome == CommitOutcome::Applied {
+            self.selected_provider = Some(provider_id);
+            self.selected_model = new_models.first().cloned();
+            self.model_picker = None;
+        }
+        outcome
+    }
+
+    /// Returns whether the searchable model-picker dialog is open.
+    #[must_use]
+    pub fn model_picker_open(&self) -> bool {
+        self.model_picker.is_some()
+    }
+
+    /// Opens the searchable model-picker dialog for a provider (Refresh models).
+    pub fn open_model_picker(&mut self, provider: &str) {
+        let Ok(provider_id) = ProviderId::try_new(provider.to_owned()) else {
+            return;
+        };
+        if !self.config().providers.contains_key(&provider_id) {
+            return;
+        }
+        self.model_picker = Some(ModelPicker {
+            provider: provider_id,
+            query: String::new(),
+            selected: BTreeSet::new(),
+        });
+    }
+
+    /// Closes the model-picker dialog without adding models.
+    pub fn close_model_picker(&mut self) {
+        self.model_picker = None;
+    }
+
+    /// Returns the provider of the open model picker, if any.
+    #[must_use]
+    pub fn model_picker_provider(&self) -> Option<&ProviderId> {
+        self.model_picker.as_ref().map(|picker| &picker.provider)
+    }
+
+    /// Returns the current model-picker search query.
+    #[must_use]
+    pub fn model_picker_query(&self) -> &str {
+        self.model_picker
+            .as_ref()
+            .map_or("", |picker| picker.query.as_str())
+    }
+
+    /// Sets the model-picker search query.
+    pub fn set_model_picker_query(&mut self, query: &str) {
+        if let Some(picker) = self.model_picker.as_mut() {
+            picker.query = query.to_owned();
+        }
+    }
+
+    /// Returns discovered models shown in the picker, filtered by the search query.
+    #[must_use]
+    pub fn model_picker_entries(&self) -> Vec<ModelPickerEntry> {
+        let Some(picker) = self.model_picker.as_ref() else {
+            return Vec::new();
+        };
+        let needle = picker.query.trim().to_lowercase();
+        let provider_models = self
+            .config()
+            .providers
+            .get(&picker.provider)
+            .map(|provider| &provider.models);
+        let mut entries: Vec<ModelPickerEntry> = self
+            .discovered
+            .get(&picker.provider)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|model| needle.is_empty() || model.id.as_ref().to_lowercase().contains(&needle))
+            .map(|model| ModelPickerEntry {
+                id: model.id.clone(),
+                added: provider_models.is_some_and(|models| models.contains_key(&model.id)),
+                selected: picker.selected.contains(&model.id),
+                context_window: model.context_window.map(NonZeroU64::get),
+                max_output_tokens: model.max_output_tokens.map(NonZeroU64::get),
+                image_input: model.image_input,
+                reasoning: model.reasoning.as_ref().is_some_and(|reasoning| {
+                    matches!(reasoning, ReasoningCapability::Supported { .. })
+                }),
+            })
+            .collect();
+        entries.sort_by(|left, right| left.id.as_ref().cmp(right.id.as_ref()));
+        entries
+    }
+
+    /// Returns the number of models checked in the open picker.
+    #[must_use]
+    pub fn model_picker_selection_count(&self) -> usize {
+        self.model_picker
+            .as_ref()
+            .map_or(0, |picker| picker.selected.len())
+    }
+
+    /// Toggles one model's selection in the open picker.
+    pub fn toggle_model_picker_selection(&mut self, model: &str) -> bool {
+        let Ok(model_id) = ModelId::try_new(model.to_owned()) else {
+            return false;
+        };
+        let Some(picker) = self.model_picker.as_mut() else {
+            return false;
+        };
+        if !picker.selected.remove(&model_id) {
+            picker.selected.insert(model_id);
+        }
+        true
+    }
+
+    /// Adds the checked models as configured entries and closes the picker.
+    pub fn confirm_model_picker(&mut self) -> CommitOutcome {
+        let Some(picker) = self.model_picker.clone() else {
+            return CommitOutcome::Unchanged;
+        };
+        let models: Vec<ModelId> = picker.selected.iter().cloned().collect();
+        if models.is_empty() {
+            return CommitOutcome::Unchanged;
+        }
+        let outcome = self.add_models(picker.provider.as_ref(), &models);
+        if outcome == CommitOutcome::Applied {
+            self.model_picker = None;
         }
         outcome
     }
@@ -3052,6 +3267,7 @@ impl SettingsState {
                 });
             });
         self.render_confirmation(ui.ctx(), &theme, &mut actions);
+        self.render_model_picker(ui.ctx(), &theme, &mut actions);
         for action in actions {
             self.apply_ui_action(action);
         }
@@ -3187,19 +3403,491 @@ impl SettingsState {
                 .color(theme.fg_muted),
         );
         if let Some(model) = selected_model {
-            if ui
-                .add(theme.quiet_button("Remove model override", false))
-                .clicked()
-            {
+            self.render_model_editor(ui, theme, provider.as_ref(), model.as_ref(), actions);
+        } else {
+            ui.label(
+                RichText::new(
+                    "No models added yet. Use Refresh models to pick models from the provider, or enter a model id.",
+                )
+                .small()
+                .color(theme.fg_muted),
+            );
+        }
+    }
+
+    fn render_model_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        provider: &str,
+        model: &str,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let rows = self.model_rows(provider, model);
+        let find = |key: &str| -> Option<&SettingRow> {
+            let suffix = format!(".{key}");
+            rows.iter().find(|row| row.schema_path.ends_with(&suffix))
+        };
+        let configured = ProviderId::try_new(provider.to_owned())
+            .ok()
+            .zip(ModelId::try_new(model.to_owned()).ok())
+            .is_some_and(|(provider_id, model_id)| {
+                self.config()
+                    .providers
+                    .get(&provider_id)
+                    .is_some_and(|provider_config| provider_config.models.contains_key(&model_id))
+            });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new("Model parameters").strong().color(theme.fg));
+            ui.label(
+                RichText::new(model)
+                    .monospace()
+                    .small()
+                    .color(theme.fg_muted),
+            );
+            if configured && ui.add(theme.quiet_button("Remove model", false)).clicked() {
                 actions.push(UiAction::RemoveModel {
-                    provider: provider.to_string(),
-                    model: model.to_string(),
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
                 });
             }
-            let rows = self.model_rows(provider.as_ref(), model.as_ref());
-            for row in &rows {
-                self.render_row(ui, theme, row, actions);
+        });
+
+        render_model_group_header(ui, theme, "Context & output");
+        if let Some(row) = find("context_window").cloned() {
+            self.render_row(ui, theme, &row, actions);
+        }
+        if let Some(row) = find("max_output_tokens").cloned() {
+            self.render_row(ui, theme, &row, actions);
+        }
+
+        render_model_group_header(ui, theme, "Input types");
+        if let Some(row) = find("image_input").cloned() {
+            Self::render_input_types_row(ui, theme, &row, actions);
+        }
+
+        render_model_group_header(ui, theme, "Reasoning levels");
+        if let Some(row) = find("reasoning.supported").cloned() {
+            self.render_row(ui, theme, &row, actions);
+        }
+        let levels_row = find("reasoning.levels").cloned();
+        let levels: Vec<String> = levels_row
+            .as_ref()
+            .and_then(|row| match &row.control {
+                RowControl::StringList { values } => Some(values.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if let Some(row) = &levels_row {
+            self.render_reasoning_levels_editor(ui, theme, row, actions);
+        }
+        if let Some(row) = find("reasoning.default").cloned() {
+            Self::render_reasoning_default_row(ui, theme, &row, &levels, actions);
+        }
+
+        render_model_group_header(ui, theme, "Capabilities");
+        if let Some(row) = find("tool_calling").cloned() {
+            self.render_row(ui, theme, &row, actions);
+        }
+        if let Some(row) = find("reasoning_replay").cloned() {
+            self.render_row(ui, theme, &row, actions);
+        }
+    }
+
+    fn render_input_types_row(
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        row: &SettingRow,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let RowControl::Bool { value } = row.control else {
+            return;
+        };
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let mut text = true;
+            ui.add_enabled(false, egui::Checkbox::new(&mut text, "Text"));
+            let mut image = value;
+            if ui
+                .add_enabled(row.editable, egui::Checkbox::new(&mut image, "Image"))
+                .changed()
+            {
+                actions.push(UiAction::SetFieldBool {
+                    segments: row.segments.clone(),
+                    value: image,
+                });
             }
+            render_provenance_pill(ui, theme, row.provenance);
+            if row.can_reset
+                && ui
+                    .add(theme.quiet_button("Reset to default", false))
+                    .clicked()
+            {
+                actions.push(UiAction::ResetField {
+                    segments: row.segments.clone(),
+                });
+            }
+        });
+        ui.label(RichText::new(row.help).small().color(theme.fg_muted));
+        render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
+        if let Some(error) = &row.validation_error {
+            ui.colored_label(theme.danger, error);
+        }
+        if let Some(warning) = &row.warning {
+            ui.colored_label(theme.warn, warning);
+        }
+        paint_settings_hairline(ui, theme.hairline);
+    }
+
+    fn render_reasoning_levels_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        row: &SettingRow,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let levels: Vec<String> = match &row.control {
+            RowControl::StringList { values } => values.clone(),
+            _ => Vec::new(),
+        };
+        let path = row.path.clone();
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new("Levels").strong().color(theme.fg));
+            render_provenance_pill(ui, theme, row.provenance);
+            if row.can_reset
+                && ui
+                    .add(theme.quiet_button("Reset to default", false))
+                    .clicked()
+            {
+                actions.push(UiAction::ResetField {
+                    segments: row.segments.clone(),
+                });
+            }
+        });
+        ui.label(RichText::new(row.help).small().color(theme.fg_muted));
+        if levels.is_empty() {
+            ui.label(
+                RichText::new("No reasoning levels yet. Add a level to enable reasoning.")
+                    .small()
+                    .color(theme.fg_muted),
+            );
+        }
+        for (index, level) in levels.iter().enumerate() {
+            let draft_key = format!("{path}#level-{index}");
+            let mut commit = false;
+            let mut removed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if !self.dirty_drafts.contains(&draft_key) {
+                    self.drafts.insert(draft_key.clone(), level.clone());
+                }
+                let draft = self
+                    .drafts
+                    .entry(draft_key.clone())
+                    .or_insert_with(|| level.clone());
+                let response = ui.add_enabled(
+                    row.editable,
+                    egui::TextEdit::singleline(draft).desired_width(160.0),
+                );
+                if response.changed() {
+                    self.dirty_drafts.insert(draft_key.clone());
+                }
+                if response.lost_focus() && self.dirty_drafts.contains(&draft_key) {
+                    commit = true;
+                }
+                if ui
+                    .add_enabled(row.editable, theme.quiet_button("Remove", false))
+                    .clicked()
+                {
+                    removed = true;
+                    let mut values = levels.clone();
+                    values.remove(index);
+                    actions.push(UiAction::SetFieldList {
+                        segments: row.segments.clone(),
+                        values,
+                    });
+                }
+            });
+            if commit && !removed {
+                let edited = self.drafts.get(&draft_key).cloned().unwrap_or_default();
+                let mut values = levels.clone();
+                if let Some(slot) = values.get_mut(index) {
+                    *slot = edited.trim().to_owned();
+                }
+                values.retain(|value| !value.is_empty());
+                if values != levels {
+                    actions.push(UiAction::SetFieldList {
+                        segments: row.segments.clone(),
+                        values,
+                    });
+                } else {
+                    self.dirty_drafts.remove(&draft_key);
+                }
+            }
+        }
+        let new_key = format!("{path}#new");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let draft = self.drafts.entry(new_key.clone()).or_default();
+            ui.add_enabled(
+                row.editable,
+                egui::TextEdit::singleline(draft)
+                    .hint_text("New level")
+                    .desired_width(160.0),
+            );
+            let value = draft.trim().to_owned();
+            if ui
+                .add_enabled(row.editable, theme.secondary_button("Add level"))
+                .clicked()
+                && !value.is_empty()
+            {
+                let mut values = levels.clone();
+                values.push(value);
+                actions.push(UiAction::SetFieldList {
+                    segments: row.segments.clone(),
+                    values,
+                });
+            }
+        });
+        render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
+        if let Some(error) = &row.validation_error {
+            ui.colored_label(theme.danger, error);
+        }
+        if let Some(warning) = &row.warning {
+            ui.colored_label(theme.warn, warning);
+        }
+        paint_settings_hairline(ui, theme.hairline);
+    }
+
+    fn render_reasoning_default_row(
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        row: &SettingRow,
+        levels: &[String],
+        actions: &mut Vec<UiAction>,
+    ) {
+        let selected = match &row.control {
+            RowControl::Text { value, .. } => value.clone(),
+            _ => String::new(),
+        };
+        let mut current = selected.clone();
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new("Default level").strong().color(theme.fg));
+            render_provenance_pill(ui, theme, row.provenance);
+            ui.add_enabled_ui(row.editable, |ui| {
+                egui::ComboBox::from_id_salt(row.path.as_str())
+                    .selected_text(if current.is_empty() {
+                        "(model default)".to_owned()
+                    } else {
+                        current.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(current.is_empty(), "(model default)")
+                            .clicked()
+                        {
+                            current.clear();
+                        }
+                        for option in levels {
+                            if ui.selectable_label(&current == option, option).clicked() {
+                                current = option.clone();
+                            }
+                        }
+                    });
+            });
+            if row.can_reset
+                && ui
+                    .add(theme.quiet_button("Reset to default", false))
+                    .clicked()
+            {
+                actions.push(UiAction::ResetField {
+                    segments: row.segments.clone(),
+                });
+            }
+        });
+        ui.label(RichText::new(row.help).small().color(theme.fg_muted));
+        render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
+        if let Some(error) = &row.validation_error {
+            ui.colored_label(theme.danger, error);
+        }
+        if let Some(warning) = &row.warning {
+            ui.colored_label(theme.warn, warning);
+        }
+        if current != selected {
+            actions.push(UiAction::SetFieldText {
+                segments: row.segments.clone(),
+                raw: current,
+            });
+        }
+        paint_settings_hairline(ui, theme.hairline);
+    }
+
+    fn render_model_picker(
+        &mut self,
+        ctx: &egui::Context,
+        theme: &HarutalTheme,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let Some(picker) = self.model_picker.as_ref() else {
+            return;
+        };
+        let provider = picker.provider.clone();
+        let provider_name = self
+            .config()
+            .providers
+            .get(&provider)
+            .map(|config| config.effective_display_name(&provider).to_owned())
+            .unwrap_or_else(|| provider.to_string());
+        let status_text = self.refresh_status_text();
+        let error_text = self
+            .field_errors
+            .get(&format!("providers.{provider}"))
+            .cloned();
+        let entries = self.model_picker_entries();
+        let selection_count = self.model_picker_selection_count();
+        let running = matches!(self.refresh, RefreshState::Running { .. });
+        let editable = self.writes_blocked_reason().is_none();
+        let mut next_query = self.model_picker_query().to_owned();
+        let mut query_changed = false;
+        let screen_width = ctx.content_rect().width();
+        egui::Modal::new(egui::Id::unique("harutal-model-picker")).show(ctx, |ui| {
+            ui.set_min_width((screen_width - 64.0).clamp(300.0, 520.0));
+            ui.set_max_width((screen_width - 32.0).clamp(320.0, 620.0));
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(
+                RichText::new("Add models")
+                    .strong()
+                    .size(15.0)
+                    .color(theme.fg),
+            );
+            ui.label(
+                RichText::new(format!("Provider: {provider_name}"))
+                    .small()
+                    .color(theme.fg_muted),
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Search").color(theme.fg_sec));
+                let search_width = (ui.available_width() - 24.0).clamp(120.0, 340.0);
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut next_query)
+                        .hint_text("Search models")
+                        .desired_width(search_width),
+                );
+                if response.changed() {
+                    query_changed = true;
+                }
+            });
+            ui.label(RichText::new(&status_text).small().color(theme.fg_muted));
+            if let Some(error) = &error_text {
+                ui.colored_label(theme.danger, error);
+            }
+            if running && ui.add(theme.danger_button("Cancel refresh")).clicked() {
+                actions.push(UiAction::CancelRefresh);
+            }
+            if entries.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No discovered models match the search. Use Refresh models to fetch the provider's list.",
+                    )
+                    .small()
+                    .color(theme.fg_muted),
+                );
+            } else {
+                let row_height = ui.spacing().interact_size.y + 6.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("harutal_model_picker_list")
+                    .max_height(300.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_height, entries.len(), |ui, range| {
+                        for index in range {
+                            let entry = &entries[index];
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), row_height),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    if entry.added {
+                                        ui.label(
+                                            RichText::new("Added")
+                                                .small()
+                                                .color(theme.fg_muted),
+                                        );
+                                        ui.label(
+                                            RichText::new(entry.id.as_ref())
+                                                .monospace()
+                                                .color(theme.fg_sec),
+                                        );
+                                    } else {
+                                        let mut checked = entry.selected;
+                                        if ui
+                                            .add_enabled(
+                                                editable,
+                                                egui::Checkbox::new(
+                                                    &mut checked,
+                                                    entry.id.as_ref(),
+                                                ),
+                                            )
+                                            .changed()
+                                        {
+                                            actions.push(UiAction::TogglePickerModel {
+                                                model: entry.id.to_string(),
+                                            });
+                                        }
+                                    }
+                                    let mut meta = Vec::new();
+                                    if let Some(context) = entry.context_window {
+                                        meta.push(format!("context {}", format_count(context)));
+                                    }
+                                    if let Some(output) = entry.max_output_tokens {
+                                        meta.push(format!("output {}", format_count(output)));
+                                    }
+                                    if entry.image_input == Some(true) {
+                                        meta.push("image".to_owned());
+                                    }
+                                    if entry.reasoning {
+                                        meta.push("reasoning".to_owned());
+                                    }
+                                    if !meta.is_empty() {
+                                        ui.label(
+                                            RichText::new(meta.join("  "))
+                                                .small()
+                                                .color(theme.fg_muted),
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                    });
+            }
+            ui.horizontal(|ui| {
+                let label = if selection_count == 0 {
+                    "Add selected".to_owned()
+                } else {
+                    format!("Add selected ({selection_count})")
+                };
+                if ui
+                    .add_enabled(
+                        selection_count > 0 && editable,
+                        theme.primary_button(&label),
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::ConfirmModelPicker);
+                }
+                if ui.add(theme.secondary_button("Cancel")).clicked() {
+                    actions.push(UiAction::CloseModelPicker);
+                }
+            });
+        });
+        if query_changed {
+            self.set_model_picker_query(&next_query);
         }
     }
 
@@ -4235,6 +4923,16 @@ impl SettingsState {
                 let refs = segment_refs(&segments);
                 let _ = self.set_field(&refs, SettingInput::Text(value));
             }
+            UiAction::SetFieldList { segments, values } => {
+                let refs = segment_refs(&segments);
+                let outcome = self.set_field(&refs, SettingInput::List(values));
+                if outcome == CommitOutcome::Applied {
+                    let path = segments.join(".");
+                    let prefix = format!("{path}#");
+                    self.drafts.retain(|key, _| !key.starts_with(&prefix));
+                    self.dirty_drafts.retain(|key| !key.starts_with(&prefix));
+                }
+            }
             UiAction::ResetField { segments } => {
                 let refs = segment_refs(&segments);
                 let _ = self.reset_field(&refs);
@@ -4246,11 +4944,21 @@ impl SettingsState {
                 let _ = self.clear_credential(&provider);
             }
             UiAction::RefreshModels { provider } => {
-                if let Err(error) = self.start_refresh(&provider) {
+                self.open_model_picker(&provider);
+                if let Err(error) = self.start_refresh(&provider)
+                    && !matches!(error, RefreshError::AlreadyRunning)
+                {
                     self.field_errors
                         .insert(format!("providers.{provider}"), error.to_string());
                 }
             }
+            UiAction::TogglePickerModel { model } => {
+                let _ = self.toggle_model_picker_selection(&model);
+            }
+            UiAction::ConfirmModelPicker => {
+                let _ = self.confirm_model_picker();
+            }
+            UiAction::CloseModelPicker => self.close_model_picker(),
             UiAction::CancelRefresh => {
                 let _ = self.cancel_model_refresh();
             }
@@ -4282,6 +4990,11 @@ impl SettingsState {
             }
         }
     }
+}
+
+fn render_model_group_header(ui: &mut egui::Ui, theme: &HarutalTheme, title: &str) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(title).small().strong().color(theme.fg_sec));
 }
 
 fn render_provenance_pill(ui: &mut egui::Ui, theme: &HarutalTheme, provenance: Provenance) {
@@ -7263,6 +7976,249 @@ credential = "env:OPENAI_API_KEY"
             state.model_refresh_status(),
             ModelRefreshStatus::Cancelled { .. }
         ));
+    }
+
+    #[test]
+    fn model_picker_filters_and_adds_selected_models() {
+        let env = TestEnv::new(BASE_CONFIG);
+        env.keychain.insert_raw("openai", "sk-test-1234");
+        let mut state = env.open();
+        state.open_model_picker("openai");
+        assert!(state.model_picker_open());
+        let job = state.prepare_model_refresh("openai").unwrap();
+        let mut o3 = discovered_gpt52(500_000);
+        o3.id = ModelId::try_new("o3-mini".to_owned()).unwrap();
+        let mut gpt53 = discovered_gpt52(2_000_000);
+        gpt53.id = ModelId::try_new("gpt-5.3".to_owned()).unwrap();
+        assert!(state.finish_model_refresh(
+            job.generation(),
+            Ok(vec![discovered_gpt52(1_000_000), o3, gpt53]),
+        ));
+        assert_eq!(state.model_picker_entries().len(), 3);
+        let configured: Vec<String> = state
+            .models_for_provider("openai")
+            .into_iter()
+            .map(|model| model.id.to_string())
+            .collect();
+        assert_eq!(
+            configured,
+            vec!["gpt-5.2".to_owned()],
+            "discovered-only models stay out of the model selector until added"
+        );
+        state.set_model_picker_query("O3");
+        let entries = state.model_picker_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id.as_ref(), "o3-mini");
+        assert!(!entries[0].added);
+        assert!(state.toggle_model_picker_selection("o3-mini"));
+        assert_eq!(state.model_picker_selection_count(), 1);
+        state.set_model_picker_query("");
+        assert_eq!(state.confirm_model_picker(), CommitOutcome::Applied);
+        assert!(!state.model_picker_open());
+        let provider_id = ProviderId::try_new("openai".to_owned()).unwrap();
+        let model_id = ModelId::try_new("o3-mini".to_owned()).unwrap();
+        let saved = env.store.load().unwrap();
+        assert!(
+            saved.config().providers[&provider_id]
+                .models
+                .contains_key(&model_id),
+            "picked model is written as a configured entry"
+        );
+        let configured: Vec<String> = state
+            .models_for_provider("openai")
+            .into_iter()
+            .map(|model| model.id.to_string())
+            .collect();
+        assert_eq!(configured, vec!["gpt-5.2".to_owned(), "o3-mini".to_owned()]);
+        let summary = state
+            .models_for_provider("openai")
+            .into_iter()
+            .find(|model| model.id.as_ref() == "o3-mini")
+            .unwrap();
+        assert!(summary.has_override && summary.discovered);
+        assert_eq!(
+            state.selected_model().map(ToString::to_string).as_deref(),
+            Some("o3-mini")
+        );
+        state.open_model_picker("openai");
+        let entries = state.model_picker_entries();
+        let added = entries
+            .iter()
+            .find(|entry| entry.id.as_ref() == "o3-mini")
+            .unwrap();
+        assert!(added.added);
+        assert_eq!(state.confirm_model_picker(), CommitOutcome::Unchanged);
+        assert!(state.model_picker_open());
+        state.close_model_picker();
+        assert!(!state.model_picker_open());
+    }
+
+    #[test]
+    fn model_picker_dialog_filters_and_adds_from_ui() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        let env = TestEnv::new(BASE_CONFIG);
+        env.keychain.insert_raw("openai", "sk-test-1234");
+        let mut state = env.open();
+        state.open_model_picker("openai");
+        let job = state.prepare_model_refresh("openai").unwrap();
+        let mut o3 = discovered_gpt52(500_000);
+        o3.id = ModelId::try_new("o3-mini".to_owned()).unwrap();
+        let mut gpt53 = discovered_gpt52(2_000_000);
+        gpt53.id = ModelId::try_new("gpt-5.3".to_owned()).unwrap();
+        assert!(state.finish_model_refresh(
+            job.generation(),
+            Ok(vec![discovered_gpt52(1_000_000), o3, gpt53]),
+        ));
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1024.0, 760.0))
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                let theme = HarutalTheme::breeze_dark();
+                crate::os_theme::install_fonts_for_theme(ctx, &theme);
+                theme.apply_to_ctx(ctx);
+            })
+            .build_ui_state(
+                |ui, settings: &mut SettingsState| {
+                    settings.ui(ui);
+                },
+                state,
+            );
+        harness.step();
+        assert!(harness.query_by_label("Add models").is_some());
+        assert!(harness.query_by_label("Search").is_some());
+        assert!(harness.query_by_label("gpt-5.3").is_some());
+        assert!(harness.query_by_label("o3-mini").is_some());
+        harness.state_mut().set_model_picker_query("o3");
+        harness.step();
+        assert!(
+            harness.query_by_label("gpt-5.3").is_none(),
+            "search filters discovered models"
+        );
+        assert!(harness.query_by_label("o3-mini").is_some());
+        harness.get_by_label("o3-mini").click_accesskit();
+        harness.step();
+        harness.step();
+        harness.get_by_label("Add selected (1)").click_accesskit();
+        harness.step();
+        assert!(!harness.state().model_picker_open());
+        let provider_id = ProviderId::try_new("openai".to_owned()).unwrap();
+        let saved = env.store.load().unwrap();
+        assert!(
+            saved.config().providers[&provider_id]
+                .models
+                .contains_key(&ModelId::try_new("o3-mini".to_owned()).unwrap())
+        );
+    }
+
+    #[test]
+    fn model_parameter_editor_renders_groups_and_updates_capabilities() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        let env = TestEnv::new(BASE_CONFIG);
+        let mut state = env.open();
+        assert_eq!(state.add_model("openai", "gpt-5.2"), CommitOutcome::Applied);
+        assert_eq!(
+            state.set_field(
+                &[
+                    "providers",
+                    "openai",
+                    "models",
+                    "gpt-5.2",
+                    "reasoning",
+                    "levels"
+                ],
+                SettingInput::List(vec!["low".to_owned(), "high".to_owned()])
+            ),
+            CommitOutcome::Applied
+        );
+        assert_eq!(
+            state.set_field(
+                &[
+                    "providers",
+                    "openai",
+                    "models",
+                    "gpt-5.2",
+                    "reasoning",
+                    "default"
+                ],
+                SettingInput::Text("low".to_owned())
+            ),
+            CommitOutcome::Applied
+        );
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1024.0, 900.0))
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                let theme = HarutalTheme::breeze_dark();
+                crate::os_theme::install_fonts_for_theme(ctx, &theme);
+                theme.apply_to_ctx(ctx);
+            })
+            .build_ui_state(
+                |ui, settings: &mut SettingsState| {
+                    settings.ui(ui);
+                },
+                state,
+            );
+        harness.step();
+        for label in [
+            "Model parameters",
+            "Context window",
+            "Max output tokens",
+            "Input types",
+            "Text",
+            "Image",
+            "Reasoning levels",
+            "Reasoning supported",
+            "Levels",
+            "Add level",
+            "Default level",
+            "Capabilities",
+            "Tool calling",
+            "Reasoning replay",
+        ] {
+            assert!(
+                harness.query_by_label(label).is_some(),
+                "model parameter editor must render {label}"
+            );
+        }
+        assert!(
+            harness.query_by_label("Context & output").is_some(),
+            "model parameter editor renders its Context & output group heading"
+        );
+        harness.get_by_label("Image").click_accesskit();
+        harness.step();
+        assert!(
+            env.config_text().contains("image_input = true"),
+            "Image checkbox writes the image_input override"
+        );
+        let levels_path = "providers.openai.models.gpt-5.2.reasoning.levels";
+        harness
+            .state_mut()
+            .drafts
+            .insert(format!("{levels_path}#new"), "max".to_owned());
+        harness.get_by_label("Add level").click_accesskit();
+        harness.step();
+        let rows = harness.state().model_rows("openai", "gpt-5.2");
+        let levels = rows
+            .iter()
+            .find(|row| row.schema_path.ends_with(".reasoning.levels"))
+            .unwrap();
+        assert_eq!(levels.effective, "low, high, max");
+        harness
+            .get_all_by_label("Remove")
+            .next()
+            .unwrap()
+            .click_accesskit();
+        harness.step();
+        let rows = harness.state().model_rows("openai", "gpt-5.2");
+        let levels = rows
+            .iter()
+            .find(|row| row.schema_path.ends_with(".reasoning.levels"))
+            .unwrap();
+        assert_eq!(levels.effective, "high, max");
     }
 
     #[test]

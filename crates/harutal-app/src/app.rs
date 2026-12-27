@@ -2142,13 +2142,21 @@ impl eframe::App for HarutalApp {
             ctx.request_repaint();
         }
 
-        // Global Escape hierarchy (Lightbox -> Settings confirmation -> Paradox tooltip ->
-        // Overlay drawer -> Active model refresh -> Close Settings).
+        // Global Escape hierarchy (Lightbox -> Settings confirmation -> Model picker ->
+        // Paradox tooltip -> Overlay drawer -> Active model refresh -> Close Settings).
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.lightbox_image.is_some() {
                 self.lightbox_image = None;
             } else if self.settings_open && self.settings.pending_confirmation().is_some() {
                 self.settings.cancel_pending();
+            } else if self.settings.model_picker_open() {
+                self.settings.close_model_picker();
+                if matches!(
+                    self.settings.model_refresh_status(),
+                    ModelRefreshStatus::Running { .. }
+                ) {
+                    let _ignored = self.settings.cancel_model_refresh();
+                }
             } else if self.tooltips.pop_layer() {
                 // Popped one tooltip layer.
             } else if self.sidebar_drawer_open {
@@ -2167,6 +2175,9 @@ impl eframe::App for HarutalApp {
             }
         }
 
+        if !self.settings_open {
+            self.settings.close_model_picker();
+        }
         self.process_settings_effects(&ctx);
         if self.approval_state.is_active() && self.active_approval_data().is_none() {
             self.approval_state.release(&ctx);
@@ -3175,6 +3186,30 @@ mod tests {
                 .iter()
                 .any(|request| { request.path == "/v1/models" })
         );
+        harness.step();
+        harness.step();
+        assert!(
+            harness.state().settings.model_picker_open(),
+            "Refresh models opens the searchable model picker"
+        );
+        assert!(harness.query_by_label("Add models").is_some());
+        assert!(harness.query_by_label("Search").is_some());
+        // mock-model is already configured; extra-model is selectable.
+        assert!(harness.query_by_label("Added").is_some());
+        harness.get_by_label("extra-model").click_accesskit();
+        harness.step();
+        harness.step();
+        click_button(&mut harness, "Add selected (1)");
+        harness.step();
+        assert!(!harness.state().settings.model_picker_open());
+        let saved = ConfigStore::from_roots(&env.xdg).load().unwrap();
+        let provider = &saved.config().providers[&ProviderId::try_new("mock".to_owned()).unwrap()];
+        assert!(
+            provider
+                .models
+                .contains_key(&ModelId::try_new("extra-model".to_owned()).unwrap()),
+            "picked model is added to config.toml"
+        );
 
         click_button(&mut harness, "Refresh models");
         pump_until(&mut harness, Duration::from_secs(10), |app| {
@@ -3189,6 +3224,10 @@ mod tests {
             harness.state().settings.model_refresh_status(),
             ModelRefreshStatus::Cancelled { .. }
         ));
+        assert!(
+            !harness.state().settings.model_picker_open(),
+            "Escape closes the picker and cancels the running refresh"
+        );
         harness.state_mut().shutdown();
     }
 
