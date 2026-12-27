@@ -61,11 +61,11 @@ The only function tool advertised to the LLM is `run_code`:
 ```json
 {
   "name": "run_code",
-  "description": "Execute Python that calls the generated tools SDK and returns a JSON result.",
+  "description": "Execute a Python 3 program that calls the generated tools SDK and returns a JSON result. The code argument must be Python source, never JavaScript.",
   "parameters": {
     "type": "object",
     "properties": {
-      "code": { "type": "string" },
+      "code": { "type": "string", "description": "Python 3 source code." },
       "timeout_ms": { "type": "integer", "minimum": 1 }
     },
     "required": ["code"],
@@ -74,7 +74,7 @@ The only function tool advertised to the LLM is `run_code`:
 }
 ```
 
-The program timeout defaults to 300,000 ms and is capped at 600,000 ms. The full generated SDK is a system-prompt section. No provider-hosted tools are ever advertised; all host tools are code-mode bindings subject to host policy.
+The program timeout defaults to 300,000 ms and is capped at 600,000 ms. `run_code` accepts Python 3 source only; there is no language switch, so the tool description and harness prompt both state explicitly that JavaScript and other languages are unsupported (ADR 0003). The full generated SDK is a system-prompt section. No provider-hosted tools are ever advertised; all host tools are code-mode bindings subject to host policy.
 
 ## Generated SDK
 

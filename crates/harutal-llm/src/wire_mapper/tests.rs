@@ -829,7 +829,9 @@ fn tools_honor_wire_tool_mode() {
     assert_eq!(chat[0]["function"]["name"], json!("run_code"));
     assert_eq!(
         chat[0]["function"]["description"],
-        json!("Execute Python that calls the generated tools SDK and returns a JSON result.")
+        json!(
+            "Execute a Python 3 program that calls the generated tools SDK and returns a JSON result. The code argument must be Python source, never JavaScript."
+        )
     );
     assert_eq!(chat[0]["function"]["parameters"], run_code_parameters());
     let responses = responses_tools(WireToolMode::CodeMode).unwrap();

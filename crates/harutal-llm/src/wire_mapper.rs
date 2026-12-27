@@ -17,8 +17,7 @@ use harutal_core::tools::{OuterRunCodeCall, RunCodeArgs};
 use harutal_core::traits::BlobReader;
 use serde_json::{Map, Value, json};
 
-const RUN_CODE_DESCRIPTION: &str =
-    "Execute Python that calls the generated tools SDK and returns a JSON result.";
+const RUN_CODE_DESCRIPTION: &str = "Execute a Python 3 program that calls the generated tools SDK and returns a JSON result. The code argument must be Python source, never JavaScript.";
 
 /// Keys that a replayed Chat provider-item payload must never overwrite on an assistant message.
 const CHAT_RESERVED_MESSAGE_KEYS: [&str; 7] = [
@@ -372,7 +371,7 @@ pub(crate) fn run_code_parameters() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "code": {"type": "string"},
+            "code": {"type": "string", "description": "Python 3 source code."},
             "timeout_ms": {"type": "integer", "minimum": 1},
         },
         "required": ["code"],

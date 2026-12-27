@@ -686,11 +686,11 @@ async fn responses_reasoning_tool_fixture_round_trip_replays_and_emits_exact_usa
         json!([{
             "type": "function",
             "name": "run_code",
-            "description": "Execute Python that calls the generated tools SDK and returns a JSON result.",
+            "description": "Execute a Python 3 program that calls the generated tools SDK and returns a JSON result. The code argument must be Python source, never JavaScript.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string"},
+                    "code": {"type": "string", "description": "Python 3 source code."},
                     "timeout_ms": {"type": "integer", "minimum": 1}
                 },
                 "required": ["code"],

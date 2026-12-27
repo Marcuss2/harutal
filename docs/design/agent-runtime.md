@@ -8,7 +8,7 @@ V1 has one default agent configured in `config.toml`: `provider`, `model`, optio
 
 The system prompt is assembled in a stable order:
 
-1. Harutal harness instructions: code mode, `run_code`, the generated SDK, block footer/summary tag syntax and ids for compaction, protected-prompt and head-absorption rules, and tool-use rules.
+1. Harutal harness instructions: Python-only code mode (explicitly not JavaScript or any other language), `run_code`, the generated SDK, block footer/summary tag syntax and ids for compaction, protected-prompt and head-absorption rules, and tool-use rules.
 2. The configured agent `system_prompt`.
 3. The generated Python SDK and runtime notes for the active tools (the sandbox rules: no `open()`/`subprocess`/`os.environ`, cwd `/`; the importable standard-library modules; the per-program 2048 host-tool-call limit and the 300 s default timeout), plus the coding SelfCompact rubric (below). `__import__(name)` is answered by the worker with a synchronous `ModuleNotFoundError` (Monty has no `__import__`; `import x` is resolved natively), so a `try: __import__(name)` feature probe fails as it would in CPython instead of reaching the host tool dispatcher.
 

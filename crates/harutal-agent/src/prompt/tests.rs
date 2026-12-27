@@ -126,6 +126,8 @@ fn prompt_sections_follow_fixed_order() {
 
     for needle in [
         "run_code",
+        "`run_code` executes Python 3 only",
+        "never JavaScript",
         "ModuleNotFoundError",
         "tools.parse_tool_error",
         "Importable standard-library modules",
