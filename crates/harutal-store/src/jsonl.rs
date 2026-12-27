@@ -74,6 +74,16 @@ impl LogPrefix {
     }
 }
 
+/// The longest valid prefix usable to continue a session, with sealed-history status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextPrefix {
+    /// The validated prefix. When sealed history is unavailable this is the active segment only
+    /// and starts with a `context/checkpoint` carrying the live context.
+    pub prefix: LogPrefix,
+    /// A description of the sealed-history failure when only the active segment could be read.
+    pub sealed_history_error: Option<String>,
+}
+
 /// A validated read position at the end of a session log prefix.
 ///
 /// A cursor records where a previous read stopped (`valid_bytes`, the end of the last complete
@@ -363,6 +373,34 @@ impl JsonlLog {
             });
         }
         Ok(prefix)
+    }
+
+    /// Reads the longest valid prefix usable to continue the session.
+    ///
+    /// Tries the full segmented chain first. If a sealed segment is missing or corrupt, falls back
+    /// to the active segment only, which reconstructs live context from its `context/checkpoint`.
+    /// Other errors, including a repairable truncated active tail, are returned unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`JsonlLog::read_valid_prefix`] except that a
+    /// [`StoreError::CorruptSegment`] becomes a successful active-only read with
+    /// [`ContextPrefix::sealed_history_error`] set, unless the active segment itself fails.
+    pub fn read_context_prefix(&self) -> Result<ContextPrefix, StoreError> {
+        match self.read_valid_prefix() {
+            Ok(prefix) => Ok(ContextPrefix {
+                prefix,
+                sealed_history_error: None,
+            }),
+            Err(error @ StoreError::CorruptSegment { .. }) => {
+                let prefix = self.read_active_prefix()?;
+                Ok(ContextPrefix {
+                    prefix,
+                    sealed_history_error: Some(error.to_string()),
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn scan_active(&self) -> Result<LogPrefix, StoreError> {
@@ -2437,6 +2475,16 @@ mod tests {
             log.read_valid_prefix().unwrap_err(),
             StoreError::CorruptSegment { .. }
         ));
+        let context = log.read_context_prefix().unwrap();
+        assert!(context.sealed_history_error.is_some());
+        assert_eq!(context.prefix.events.len(), 1);
+        let context_projection =
+            ProjectionEngine::derive_model_history(&context.prefix.events, &origin, None);
+        assert_eq!(
+            context_projection.system_prompt,
+            full_two_projection.system_prompt
+        );
+        assert_eq!(context_projection.items, full_two_projection.items);
         let active_corrupt = log.read_active_prefix().unwrap();
         assert_eq!(active_corrupt.events.len(), 1);
         let corrupt_projection =

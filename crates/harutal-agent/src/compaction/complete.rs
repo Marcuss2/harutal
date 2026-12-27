@@ -27,7 +27,8 @@ use harutal_core::traits::{BlobReader, CancelToken, LlmClient};
 use harutal_store::jsonl::JsonlLog;
 use harutal_store::projection::{
     ActiveCompactionMap, ProjectedHistory, ProjectionEngine, append_block_footer,
-    runtime_notice_text, summary_tag, tool_error_content, truncate_tool_result,
+    expand_context_checkpoints, runtime_notice_text, summary_tag, tool_error_content,
+    truncate_tool_result,
 };
 
 use crate::compaction::apply::{CompactionPlan, apply_plan, next_compaction_id};
@@ -109,7 +110,8 @@ impl CompleteCompactionDriver {
                 "complete compaction does not accept the model_blocks trigger".to_owned(),
             ));
         }
-        let events = self.config.log.read_valid_prefix()?.events;
+        let events =
+            expand_context_checkpoints(&self.config.log.read_context_prefix()?.prefix.events);
         let history =
             ProjectionEngine::derive_model_history(&events, &self.config.origin, active_turn);
         let compaction = derive_active_compaction_map(&events);

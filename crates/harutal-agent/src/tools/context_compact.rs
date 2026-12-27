@@ -11,7 +11,7 @@ use harutal_core::policy::ToolContext;
 use harutal_core::tools::ContextCompactArgs;
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::JsonlLog;
-use harutal_store::projection::ProjectionEngine;
+use harutal_store::projection::{ProjectionEngine, expand_context_checkpoints};
 
 use crate::compaction::apply::{apply_plan, next_compaction_id};
 use crate::compaction::validate::{projection_origin, validate_compaction};
@@ -69,10 +69,13 @@ impl ContextCompactHandler {
     fn read_events(&self, session_id: SessionId) -> Result<Vec<EventEnvelope>, ToolError> {
         let dir = SessionDir::for_session(&self.sessions_root, &session_id);
         let log = JsonlLog::for_session(&dir);
-        let prefix = log.read_valid_prefix().map_err(|error| ToolError::Io {
-            message: format!("failed to read session log: {error}"),
-        })?;
-        Ok(prefix.events)
+        let prefix = log
+            .read_context_prefix()
+            .map_err(|error| ToolError::Io {
+                message: format!("failed to read session log: {error}"),
+            })?
+            .prefix;
+        Ok(expand_context_checkpoints(&prefix.events))
     }
 
     /// Exact projected character count of the current model-visible history.

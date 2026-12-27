@@ -30,7 +30,7 @@ use harutal_core::policy::{ApprovalPrompt, PermissionMode, SessionGrantKey};
 use harutal_core::tools::HostToolCall;
 use harutal_store::projection::{
     ChainTip, InstructionsData, ProjectionEngine, SessionSummary, SummaryMessageRole,
-    UiApprovalCard, UiProjection, UiStatus, UiTimelineItem,
+    UiApprovalCard, UiProjection, UiStatus, UiTimelineItem, expand_context_checkpoints,
 };
 use jiff::Timestamp;
 
@@ -1184,9 +1184,10 @@ fn retry_from_projection(projection: &UiProjection) -> Option<RetryView> {
 }
 
 fn derive_turn_state(events: &[EventEnvelope]) -> (Option<TurnEndReason>, bool) {
+    let events = expand_context_checkpoints(events);
     let mut last_turn_end = None;
     let mut interrupted = false;
-    for envelope in events {
+    for envelope in &events {
         match &envelope.event {
             SessionEvent::TurnStart { .. } => interrupted = false,
             SessionEvent::TurnEnd { reason, .. } => {
@@ -1200,8 +1201,9 @@ fn derive_turn_state(events: &[EventEnvelope]) -> (Option<TurnEndReason>, bool) 
 }
 
 fn derive_enforcement_violation(events: &[EventEnvelope]) -> Option<ViolationReason> {
+    let events = expand_context_checkpoints(events);
     let mut violation = None;
-    for envelope in events {
+    for envelope in &events {
         match &envelope.event {
             SessionEvent::CompactionViolation { reason, .. } => violation = Some(*reason),
             SessionEvent::CompactionEnd {
@@ -1215,8 +1217,9 @@ fn derive_enforcement_violation(events: &[EventEnvelope]) -> Option<ViolationRea
 }
 
 fn collect_block_summaries(events: &[EventEnvelope]) -> BTreeMap<BlockId, BlockSummary> {
+    let events = expand_context_checkpoints(events);
     let mut summaries = BTreeMap::new();
-    for envelope in events {
+    for envelope in &events {
         if let SessionEvent::BlockCompleted {
             block_id,
             first_seq,

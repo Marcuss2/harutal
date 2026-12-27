@@ -24,7 +24,7 @@ use harutal_store::blobs::{BlobLimits, BlobStore};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::{JsonlLog, JsonlWriter, SPLIT_EVENT_THRESHOLD};
 use harutal_store::lock::SessionLock;
-use harutal_store::projection::ProjectionEngine;
+use harutal_store::projection::{ProjectionEngine, expand_context_checkpoints};
 use harutal_store::recovery::recover_writer;
 use jiff::Timestamp;
 use secrecy::ExposeSecret as _;
@@ -394,7 +394,7 @@ impl SessionActor {
             let session = lock(&session);
             Arc::clone(&session.prompt)
         };
-        let prefix = log.read_valid_prefix()?;
+        let prefix = log.read_context_prefix()?.prefix;
         if prefix.events.is_empty() {
             let mut initial_events = lock(&prompt).initial_events();
             for warning in lock(&prompt).take_pending_warnings() {
@@ -769,7 +769,7 @@ impl SessionActor {
         let events = Arc::new(Mutex::new(Vec::new()));
         self.sink.set_ui(Some(Arc::clone(&events)));
         push_ui(&events, UiEvent::StatusChanged(SessionStatus::Compacting));
-        let log_events = self.log.read_valid_prefix()?.events;
+        let log_events = expand_context_checkpoints(&self.log.read_context_prefix()?.prefix.events);
         let projected = ProjectionEngine::derive_model_history(&log_events, &origin, None);
         let active_turn = projected.open_turn;
         let drops = projected.provider_item_drops.clone();

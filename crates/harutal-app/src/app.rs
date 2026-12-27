@@ -551,8 +551,14 @@ impl HarutalApp {
     fn load_session_from_log(&mut self, session_id: SessionId) {
         let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
         let log = JsonlLog::for_session(&dir);
-        match log.read_valid_prefix() {
-            Ok(prefix) => {
+        match log.read_context_prefix() {
+            Ok(context) => {
+                let prefix = context.prefix;
+                if let Some(error) = context.sealed_history_error {
+                    self.view.push_notice(Notice::warning(format!(
+                        "Sealed session history is unavailable; continuing from the active segment's checkpoint. {error}"
+                    )));
+                }
                 self.session_cursors
                     .insert(session_id, LogCursor::after_prefix(&prefix));
                 let workspace = self
@@ -562,6 +568,7 @@ impl HarutalApp {
                     .unwrap_or(prefix.header.workspace);
                 self.view
                     .apply_session_events(session_id, workspace, &prefix.events);
+                self.view.set_session_load_error(None);
             }
             Err(error) => {
                 let filename = format!("{session_id}/events.jsonl");
@@ -580,7 +587,8 @@ impl HarutalApp {
     /// The GUI reloads durable state on every batch of appended events, so re-reading and
     /// re-parsing the whole `events.jsonl` each time is quadratic in the session length. The
     /// cursor makes that read proportional to what was appended; anything the cursor cannot
-    /// describe (a repaired, rewritten, or damaged log) falls back to a full strict read.
+    /// describe (a repaired, rewritten, or damaged log) falls back to a context read, which uses
+    /// the full chain when intact and the active checkpoint when sealed history is unavailable.
     fn reload_session(&mut self, session_id: SessionId) {
         let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
         let log = JsonlLog::for_session(&dir);
@@ -597,8 +605,14 @@ impl HarutalApp {
             }
             return;
         }
-        match log.read_valid_prefix() {
-            Ok(prefix) => {
+        match log.read_context_prefix() {
+            Ok(context) => {
+                let prefix = context.prefix;
+                if let Some(error) = context.sealed_history_error {
+                    self.view.push_notice(Notice::warning(format!(
+                        "Sealed session history is unavailable; continuing from the active segment's checkpoint. {error}"
+                    )));
+                }
                 self.session_cursors
                     .insert(session_id, LogCursor::after_prefix(&prefix));
                 let workspace = self

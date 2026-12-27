@@ -105,7 +105,7 @@ impl EventCache {
             }
             return Ok(Arc::clone(&state.events));
         }
-        let prefix = log.read_valid_prefix()?;
+        let prefix = log.read_context_prefix()?.prefix;
         state.cursor = Some(LogCursor::after_prefix(&prefix));
         state.events = Arc::new(prefix.events);
         Ok(Arc::clone(&state.events))

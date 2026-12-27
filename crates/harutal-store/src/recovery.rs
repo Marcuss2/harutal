@@ -22,7 +22,7 @@ use jiff::Timestamp;
 
 use crate::fs::StoreError;
 use crate::jsonl::{JsonlLog, LogPrefix};
-use crate::projection::compute_block_chars;
+use crate::projection::{compute_block_chars, expand_context_checkpoints};
 
 /// Failure text recorded when recovery closes an unclosed compaction transaction.
 pub const COMPACTION_RECOVERY_ERROR: &str =
@@ -99,7 +99,8 @@ impl RecoveryScanner {
     /// `prefix`; the writer repairs the truncated tail before scanning.
     #[must_use]
     pub fn scan(prefix: &LogPrefix) -> RecoveryPlan {
-        let events = &prefix.events;
+        let expanded = expand_context_checkpoints(&prefix.events);
+        let events = &expanded;
         let base_seq = prefix.next_seq();
         let char_ts = events
             .last()
@@ -447,7 +448,7 @@ pub struct RecoveryOutcome {
 ///
 /// Returns a store error when the log is not intact or the append fails.
 pub fn recover_writer(log: &JsonlLog, now: Timestamp) -> Result<RecoveryOutcome, StoreError> {
-    let prefix = log.read_valid_prefix()?;
+    let prefix = log.read_context_prefix()?.prefix;
     let plan = RecoveryScanner::scan(&prefix);
     let appended = plan.apply_to_log(log, now)?;
     Ok(RecoveryOutcome { plan, appended })
@@ -1139,6 +1140,25 @@ mod tests {
         assert_eq!(appended, vec![Seq(2)]);
         assert!(plan.apply_to_log(&log, ts()).is_err());
         assert!(RecoveryScanner::scan(&log.read_valid_prefix().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn recovery_scan_expands_context_checkpoint_live_events() {
+        let live = vec![
+            EventEnvelope::new(Seq(0), ts(), SessionEvent::TurnStart { turn_id: turn_id() }),
+            EventEnvelope::new(Seq(1), ts(), user_message("open turn")),
+        ];
+        let checkpoint = EventEnvelope::new(
+            Seq(5),
+            ts(),
+            SessionEvent::ContextCheckpoint {
+                source_seq: Seq(4),
+                events: live,
+            },
+        );
+        let plan = RecoveryScanner::scan(&prefix_of(vec![checkpoint]));
+        assert_eq!(plan.base_seq, Seq(6));
+        assert_eq!(plan.unclosed_turn, Some(turn_id()));
     }
 
     #[test]
