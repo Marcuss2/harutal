@@ -14,7 +14,7 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 
 - Session ids are time-sortable UUIDv7 strings.
 - `events.jsonl` starts with a header record, then event records. Each line is one complete JSON object terminated by `\n`.
-- A record is appended with a single write and flushed at event boundaries. Crash recovery keeps the longest valid, gap-free prefix; a malformed line after a valid prefix is recoverable, while a malformed line before a later valid event is a hard error.
+- A record is appended with a single write and flushed at event boundaries. Crash recovery keeps the longest valid, gap-free prefix; a malformed line after a valid prefix is recoverable, while a malformed line before a later valid event is a hard error. New records carry a SHA-256 checksum over the record without the checksum field; legacy records without one remain readable, and any present checksum is verified.
 - Only one writer may own a session at a time. A second app instance opens it read-only or refuses writes until the lock is released.
 - No metadata file is authoritative; the sidebar derives workspace/updated/last-message from the header and log.
 - **Image blobs:** user image attachments are stored as immutable content-addressed files at `blobs/<sha256>` (SHA-256 of raw bytes), never inside `events.jsonl`. Before appending a `user/message` that references an image, the host validates the file (PNG/JPEG/WebP magic bytes, dimensions, size/count limits), writes a temp file in `blobs/`, fsyncs, and renames it to `blobs/<sha256>`. Duplicate images in the session reuse the blob. Events carry only metadata (`sha256`, media type, byte count, width, height, optional display name), never base64. Missing or corrupt blobs are reported as typed attachment errors and shown as placeholders; they are never silently dropped. Blobs are local unencrypted files; v1 has no blob GC or cross-session deduplication.
@@ -28,7 +28,8 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
   "session_id": "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11",
   "created_at": "2026-12-23T10:00:00Z",
   "workspace": "/home/user/project",
-  "app_version": "0.0.0"
+  "app_version": "0.0.0",
+  "checksum": "<64 lowercase hex characters>"
 }
 ```
 
@@ -40,13 +41,15 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
   "seq": 42,
   "ts": "2026-12-23T10:00:03.120Z",
   "type": "tool/result",
-  "data": { }
+  "data": { },
+  "checksum": "<64 lowercase hex characters>"
 }
 ```
 
 - `seq` is a 0-based per-session monotonic `u64` (`0, 1, 2, …`); gaps are invalid.
 - `ts` is UTC RFC 3339 with milliseconds.
 - Unknown event types and unknown fields are preserved and skipped by projections that do not understand them.
+- `checksum` is an additive storage field: lowercase SHA-256 hex over the canonical JSON of the record (including `kind` and all other fields) with `checksum` omitted. Current writers emit it for headers and events. Headers without it open as legacy sessions; a header checksum makes event checksums mandatory for that session, while legacy sessions still verify any event checksum that is present. A checksum mismatch on the final record is a repairable truncated tail; a mismatch before a later record is fatal `CorruptLog` and is never repaired.
 
 ### Schema versioning
 
@@ -158,6 +161,7 @@ Reading the whole `events.jsonl` and re-parsing it on every appended event is qu
 
 - `JsonlLog::read_suffix(LogCursor)` reads and validates only the events appended after a previously validated prefix (`LogCursor::after_prefix(&prefix)` records `valid_bytes` and the next expected `seq`). It re-checks that the file still contains the cursor and that the cursor sits on a line boundary; anything it cannot describe returns `StoreError::InvalidCursor`, and the caller falls back to a full strict read. A malformed or unterminated record at the very end of the file is reported as `LogSuffix::trailing` (the returned `valid_bytes` stops at the last complete valid line), and a sequence gap or mid-log corruption is still fatal.
 - `JsonlLog::read_header()` reads only line 1 with a buffered reader; it never loads the rest of the log.
+- `JsonlLog::scan()`, `JsonlLog::read_suffix()`, and explicit tail repair stream records through a buffered line reader instead of reading the whole file into memory. `scan()` still returns the parsed event vector, but the raw file bytes are never held in memory; repair reads only the damaged tail after the streaming scan.
 - The GUI keeps one cursor per session. A reload reads the suffix and applies only the appended events; a cursor that no longer matches (repaired, rewritten, or damaged log) falls back to a full replay and drops the cursor. Reloads are coalesced: a burst of appended events triggers one reload, and the next reload waits at least `max(120 ms, 4 × previous reload cost)` so a long session cannot spend the whole UI thread re-deriving its projection. A session that ends a turn or goes idle bypasses the wait so its final state is shown immediately. The UI projection itself is still derived from the full event list, so the reload remains linear in the session length; the cursor removes the re-read and re-parse, not the derivation.
 - The agent's turn context holds an `EventCache` that keeps the parsed events and continues from a cursor, so the several full-event reads each step performs (system-message check, projection, request history, after-step decision, block completion) cost one file-length check instead of one full parse each. A cursor that no longer matches falls back to `read_valid_prefix`, so callers see exactly the errors a direct read would return. `context.stats`, `context.recall`, `context.compact`, and complete compaction still read the whole log per tool call.
 

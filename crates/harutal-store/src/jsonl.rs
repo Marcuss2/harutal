@@ -10,11 +10,11 @@
 //! sibling `<events>.truncated` crash artifact (no-clobber), then truncates the active log.
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{BufRead, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use harutal_core::events::{EventEnvelope, LogRecord, SessionHeader};
-use harutal_core::ids::Seq;
+use harutal_core::ids::{Seq, Sha256Digest};
 
 use crate::fs::{SessionDir, StoreError, io_error};
 
@@ -66,6 +66,7 @@ impl LogPrefix {
 pub struct LogCursor {
     valid_bytes: u64,
     next_seq: Seq,
+    require_checksum: bool,
 }
 
 impl LogCursor {
@@ -75,6 +76,7 @@ impl LogCursor {
         Self {
             valid_bytes: prefix.valid_bytes,
             next_seq: prefix.next_seq(),
+            require_checksum: prefix.header.checksum().is_some(),
         }
     }
 
@@ -178,6 +180,32 @@ pub struct RepairReport {
     pub preserved_bytes: u64,
 }
 
+/// Bytes accounted for by a streaming event-line parse.
+struct ParsedEventLines {
+    /// Bytes of complete valid records.
+    consumed: u64,
+    /// All bytes read, including a repairable trailing artifact.
+    total_read: u64,
+    /// Trailing corruption, if any.
+    trailing: Option<TrailingCorruption>,
+}
+
+/// Reads one newline-terminated record from `reader` and returns its byte length.
+fn read_line_bytes<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    path: &Path,
+) -> Result<u64, StoreError> {
+    let read = reader
+        .read_until(b'\n', line)
+        .map_err(|source| io_error(path, source))?;
+    u64::try_from(read).map_err(|error| StoreError::CorruptLog {
+        path: path.to_path_buf(),
+        line: 0,
+        reason: format!("record length does not fit in u64: {error}"),
+    })
+}
+
 /// An append-only `events.jsonl` log.
 ///
 /// The handle is stateless and path-based: every read and append re-validates the on-disk
@@ -278,24 +306,23 @@ impl JsonlLog {
     /// [`StoreError::UnsupportedFormat`], [`StoreError::CorruptLog`],
     /// [`StoreError::SequenceGap`], or [`StoreError::Io`].
     pub fn scan(&self) -> Result<LogPrefix, StoreError> {
-        let bytes = fs::read(&self.path).map_err(|source| io_error(&self.path, source))?;
-        self.scan_bytes(&bytes)
-    }
-
-    fn scan_bytes(&self, bytes: &[u8]) -> Result<LogPrefix, StoreError> {
-        let total_bytes = byte_len(bytes, &self.path)?;
-        if bytes.is_empty() {
+        let file = fs::File::open(&self.path).map_err(|source| io_error(&self.path, source))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let header_bytes = read_line_bytes(&mut reader, &mut line, &self.path)?;
+        if header_bytes == 0 {
             return Err(StoreError::EmptyLog {
                 path: self.path.clone(),
             });
         }
-        let Some(header_newline) = bytes.iter().position(|&byte| byte == b'\n') else {
+        if !line.ends_with(b"\n") {
             return Err(StoreError::InvalidHeader {
                 path: self.path.clone(),
                 reason: "header line is not newline-terminated".to_owned(),
             });
-        };
-        let header = parse_header_line(&bytes[..header_newline], &self.path)?;
+        }
+        line.pop();
+        let header = parse_header_line(&line, &self.path)?;
         if header.format != SessionHeader::CURRENT_FORMAT {
             return Err(StoreError::UnsupportedFormat {
                 path: self.path.clone(),
@@ -303,80 +330,106 @@ impl JsonlLog {
                 supported: SessionHeader::CURRENT_FORMAT,
             });
         }
+        let require_checksum = header.checksum().is_some();
         let mut events = Vec::new();
-        let (consumed, trailing) =
-            self.parse_event_lines(bytes, header_newline + 1, Seq(0), 2, &mut events)?;
+        let parsed =
+            self.parse_event_lines(&mut reader, Seq(0), 2, require_checksum, &mut events)?;
+        let valid_bytes = header_bytes.saturating_add(parsed.consumed);
+        let total_bytes = header_bytes.saturating_add(parsed.total_read);
         Ok(LogPrefix {
             header,
             events,
-            valid_bytes: byte_len(&bytes[..header_newline + 1 + consumed], &self.path)?,
+            valid_bytes,
             total_bytes,
-            trailing,
+            trailing: parsed.trailing,
         })
     }
 
-    /// Parses the newline-terminated event lines of `bytes` starting at `start`.
+    /// Parses newline-terminated event records from `reader` without buffering the whole log.
     ///
-    /// Returns the number of bytes consumed from `start` and any repairable trailing corruption.
-    /// A malformed or unterminated record at the very end of `bytes` is reported as
-    /// [`TrailingCorruption`]; anything earlier is a fatal [`StoreError::CorruptLog`], and a
-    /// sequence number that does not continue `first_seq` is a fatal [`StoreError::SequenceGap`].
-    fn parse_event_lines(
+    /// Returns the bytes consumed by valid records, all bytes read (including a repairable
+    /// trailing artifact), and the trailing corruption. A malformed or unterminated record at
+    /// the end of the file is reported as [`TrailingCorruption`]; anything earlier is a fatal
+    /// [`StoreError::CorruptLog`], and a sequence number that does not continue `first_seq` is a
+    /// fatal [`StoreError::SequenceGap`].
+    fn parse_event_lines<R: BufRead>(
         &self,
-        bytes: &[u8],
-        start: usize,
+        reader: &mut R,
         first_seq: Seq,
         first_line: usize,
+        require_checksum: bool,
         events: &mut Vec<EventEnvelope>,
-    ) -> Result<(usize, Option<TrailingCorruption>), StoreError> {
-        let mut offset = start;
+    ) -> Result<ParsedEventLines, StoreError> {
+        let mut line = Vec::new();
+        let mut consumed = 0u64;
+        let mut total_read = 0u64;
         let mut line_number = first_line;
         let mut trailing = None;
-        while offset < bytes.len() {
-            let remaining = &bytes[offset..];
-            if let Some(relative_end) = remaining.iter().position(|&byte| byte == b'\n') {
-                let line_end = offset + relative_end + 1;
-                let line = &bytes[offset..offset + relative_end];
-                match parse_event_line(line) {
-                    Ok(envelope) => {
-                        let expected = Seq(first_seq.0.saturating_add(events.len() as u64));
-                        if envelope.seq != expected {
-                            return Err(StoreError::SequenceGap {
-                                path: self.path.clone(),
-                                expected,
-                                found: envelope.seq,
-                                line: line_number,
-                            });
-                        }
-                        events.push(envelope);
-                        offset = line_end;
-                        line_number += 1;
-                    }
-                    Err(reason) => {
-                        if line_end == bytes.len() {
-                            trailing = Some(TrailingCorruption::MalformedLine {
-                                line: line_number,
-                                bytes: byte_len(&bytes[offset..line_end], &self.path)?,
-                                reason,
-                            });
-                        } else {
-                            return Err(StoreError::CorruptLog {
-                                path: self.path.clone(),
-                                line: line_number,
-                                reason,
-                            });
-                        }
-                        break;
-                    }
-                }
-            } else {
-                trailing = Some(TrailingCorruption::UnterminatedFragment {
-                    bytes: byte_len(&bytes[offset..], &self.path)?,
-                });
+        loop {
+            line.clear();
+            let read = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|source| io_error(&self.path, source))?;
+            if read == 0 {
                 break;
             }
+            let read_bytes = u64::try_from(read).map_err(|error| StoreError::CorruptLog {
+                path: self.path.clone(),
+                line: line_number,
+                reason: format!("record length does not fit in u64: {error}"),
+            })?;
+            total_read = total_read.saturating_add(read_bytes);
+            let terminated = line.ends_with(b"\n");
+            let record = if terminated {
+                &line[..line.len() - 1]
+            } else {
+                &line[..]
+            };
+            if !terminated {
+                trailing = Some(TrailingCorruption::UnterminatedFragment { bytes: read_bytes });
+                break;
+            }
+            match parse_event_line(record, require_checksum) {
+                Ok(envelope) => {
+                    let expected = Seq(first_seq.0.saturating_add(events.len() as u64));
+                    if envelope.seq != expected {
+                        return Err(StoreError::SequenceGap {
+                            path: self.path.clone(),
+                            expected,
+                            found: envelope.seq,
+                            line: line_number,
+                        });
+                    }
+                    events.push(envelope);
+                    consumed = consumed.saturating_add(read_bytes);
+                    line_number += 1;
+                }
+                Err(reason) => {
+                    let has_more = !reader
+                        .fill_buf()
+                        .map_err(|source| io_error(&self.path, source))?
+                        .is_empty();
+                    if has_more {
+                        return Err(StoreError::CorruptLog {
+                            path: self.path.clone(),
+                            line: line_number,
+                            reason,
+                        });
+                    }
+                    trailing = Some(TrailingCorruption::MalformedLine {
+                        line: line_number,
+                        bytes: read_bytes,
+                        reason,
+                    });
+                    break;
+                }
+            }
         }
-        Ok((offset - start, trailing))
+        Ok(ParsedEventLines {
+            consumed,
+            total_read,
+            trailing,
+        })
     }
 
     /// Reads only the events appended after `cursor` instead of the whole log.
@@ -437,31 +490,23 @@ impl JsonlLog {
                 ),
             });
         }
-        let tail_len = usize::try_from(total_bytes - cursor.valid_bytes).unwrap_or(0);
-        let mut bytes = vec![0u8; tail_len];
-        if let Err(source) = file.read_exact(&mut bytes) {
-            return Err(if source.kind() == std::io::ErrorKind::UnexpectedEof {
-                StoreError::InvalidCursor {
-                    path: self.path.clone(),
-                    reason: "the log shrank while it was being read".to_owned(),
-                }
-            } else {
-                io_error(&self.path, source)
-            });
-        }
+        let mut reader = BufReader::new(file);
         let mut events = Vec::new();
         let first_line = usize::try_from(cursor.next_seq.0)
             .unwrap_or(usize::MAX)
             .saturating_add(2);
-        let (consumed, trailing) =
-            self.parse_event_lines(&bytes, 0, cursor.next_seq, first_line, &mut events)?;
+        let parsed = self.parse_event_lines(
+            &mut reader,
+            cursor.next_seq,
+            first_line,
+            cursor.require_checksum,
+            &mut events,
+        )?;
         Ok(LogSuffix {
             events,
-            valid_bytes: cursor
-                .valid_bytes
-                .saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX)),
-            total_bytes,
-            trailing,
+            valid_bytes: cursor.valid_bytes.saturating_add(parsed.consumed),
+            total_bytes: cursor.valid_bytes.saturating_add(parsed.total_read),
+            trailing: parsed.trailing,
         })
     }
 
@@ -514,8 +559,7 @@ impl JsonlLog {
     /// crash artifact already exists with different bytes, or [`StoreError::Io`] when writing the
     /// artifact, truncating, or syncing fails.
     pub fn repair_truncated_tail(&self) -> Result<RepairReport, StoreError> {
-        let bytes = fs::read(&self.path).map_err(|source| io_error(&self.path, source))?;
-        let prefix = self.scan_bytes(&bytes)?;
+        let prefix = self.scan()?;
         let valid_events = prefix.events.len();
         if prefix.trailing.is_none() {
             return Ok(RepairReport {
@@ -527,21 +571,29 @@ impl JsonlLog {
                 preserved_bytes: 0,
             });
         }
-        let valid_prefix_len =
-            usize::try_from(prefix.valid_bytes).map_err(|error| StoreError::CorruptLog {
+        let preserved_bytes = prefix.total_bytes.saturating_sub(prefix.valid_bytes);
+        let tail_len =
+            usize::try_from(preserved_bytes).map_err(|error| StoreError::CorruptLog {
                 path: self.path.clone(),
                 line: 0,
-                reason: format!("valid prefix length does not fit in usize: {error}"),
+                reason: format!("damaged tail length does not fit in usize: {error}"),
             })?;
-        let tail = &bytes[valid_prefix_len..];
-        let preserved_bytes =
-            u64::try_from(tail.len()).map_err(|error| StoreError::CorruptLog {
-                path: self.path.clone(),
-                line: 0,
-                reason: format!("damaged tail length does not fit in u64: {error}"),
-            })?;
+        let mut tail = vec![0u8; tail_len];
+        let mut file = fs::File::open(&self.path).map_err(|source| io_error(&self.path, source))?;
+        file.seek(SeekFrom::Start(prefix.valid_bytes))
+            .map_err(|source| io_error(&self.path, source))?;
+        if let Err(source) = file.read_exact(&mut tail) {
+            return Err(if source.kind() == std::io::ErrorKind::UnexpectedEof {
+                StoreError::InvalidCursor {
+                    path: self.path.clone(),
+                    reason: "the log shrank while it was being repaired".to_owned(),
+                }
+            } else {
+                io_error(&self.path, source)
+            });
+        }
         let artifact_path = self.truncated_artifact_path();
-        self.ensure_preserved_artifact(&artifact_path, tail)?;
+        self.ensure_preserved_artifact(&artifact_path, &tail)?;
         let file = OpenOptions::new()
             .write(true)
             .open(&self.path)
@@ -752,17 +804,12 @@ impl JsonlWriter {
     }
 }
 
-fn byte_len(bytes: &[u8], path: &Path) -> Result<u64, StoreError> {
-    u64::try_from(bytes.len()).map_err(|error| StoreError::CorruptLog {
-        path: path.to_path_buf(),
-        line: 0,
-        reason: format!("file length does not fit in u64: {error}"),
-    })
-}
-
 fn parse_header_line(line: &[u8], path: &Path) -> Result<SessionHeader, StoreError> {
     match serde_json::from_slice::<LogRecord>(line) {
-        Ok(LogRecord::Header(header)) => Ok(header),
+        Ok(LogRecord::Header(header)) => {
+            verify_header_checksum(&header, line, path)?;
+            Ok(header)
+        }
         Ok(LogRecord::Event(_)) => Err(StoreError::InvalidHeader {
             path: path.to_path_buf(),
             reason: "first line is an event, not a session header".to_owned(),
@@ -774,16 +821,113 @@ fn parse_header_line(line: &[u8], path: &Path) -> Result<SessionHeader, StoreErr
     }
 }
 
-fn parse_event_line(line: &[u8]) -> Result<EventEnvelope, String> {
+fn verify_header_checksum(
+    header: &SessionHeader,
+    line: &[u8],
+    path: &Path,
+) -> Result<(), StoreError> {
+    let Some(expected) = header.checksum() else {
+        return Ok(());
+    };
+    let actual = if let Some(prefix) = checksummed_prefix(line) {
+        Sha256Digest::from_bytes(&[prefix, b"}"].concat())
+    } else {
+        let unsigned = header.clone().with_checksum(None);
+        let payload = serde_json::to_vec(&LogRecord::Header(unsigned)).map_err(|error| {
+            StoreError::InvalidHeader {
+                path: path.to_path_buf(),
+                reason: format!("cannot serialize header for checksum verification: {error}"),
+            }
+        })?;
+        Sha256Digest::from_bytes(&payload)
+    };
+    if actual != expected {
+        return Err(StoreError::InvalidHeader {
+            path: path.to_path_buf(),
+            reason: format!("header checksum mismatch: expected {expected}, found {actual}"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_event_line(
+    line: &[u8],
+    require_checksum: bool,
+) -> Result<EventEnvelope, String> {
     match serde_json::from_slice::<LogRecord>(line) {
-        Ok(LogRecord::Event(envelope)) => Ok(envelope),
+        Ok(LogRecord::Event(envelope)) => {
+            verify_event_checksum(&envelope, line, require_checksum)?;
+            Ok(envelope.with_checksum(None))
+        }
         Ok(LogRecord::Header(_)) => Err("unexpected session header record after line 1".to_owned()),
         Err(error) => Err(error.to_string()),
     }
 }
 
+fn checksummed_prefix(line: &[u8]) -> Option<&[u8]> {
+    const MARKER: &[u8] = b",\"checksum\":\"";
+    if !line.ends_with(b"}") {
+        return None;
+    }
+    let body = &line[..line.len() - 1];
+    if !body.ends_with(b"\"") || body.len() < MARKER.len() + 65 {
+        return None;
+    }
+    let hex_start = body.len() - 65;
+    if !body[hex_start..hex_start + 64]
+        .iter()
+        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let before = &body[..hex_start];
+    let prefix = before.strip_suffix(MARKER)?;
+    Some(prefix)
+}
+
+fn verify_event_checksum(
+    envelope: &EventEnvelope,
+    line: &[u8],
+    require_checksum: bool,
+) -> Result<(), String> {
+    let Some(expected) = envelope.checksum() else {
+        return if require_checksum {
+            Err("event record is missing its checksum".to_owned())
+        } else {
+            Ok(())
+        };
+    };
+    let actual = if let Some(prefix) = checksummed_prefix(line) {
+        Sha256Digest::from_bytes(&[prefix, b"}"].concat())
+    } else {
+        let unsigned = envelope.clone().with_checksum(None);
+        let payload = serde_json::to_vec(&LogRecord::Event(unsigned)).map_err(|error| {
+            format!("cannot serialize event for checksum verification: {error}")
+        })?;
+        Sha256Digest::from_bytes(&payload)
+    };
+    if actual != expected {
+        return Err(format!(
+            "event checksum mismatch: expected {expected}, found {actual}"
+        ));
+    }
+    Ok(())
+}
+
 fn serialize_record(record: &LogRecord) -> Result<Vec<u8>, StoreError> {
-    let mut bytes = serde_json::to_vec(record).map_err(|error| StoreError::Serialize {
+    let unsigned = match record {
+        LogRecord::Header(header) => LogRecord::Header(header.clone().with_checksum(None)),
+        LogRecord::Event(envelope) => LogRecord::Event(envelope.clone().with_checksum(None)),
+    };
+    let payload = serde_json::to_vec(&unsigned).map_err(|error| StoreError::Serialize {
+        reason: error.to_string(),
+    })?;
+    let checksum = Sha256Digest::from_bytes(&payload);
+    let signed = match unsigned {
+        LogRecord::Header(header) => LogRecord::Header(header.with_checksum(Some(checksum))),
+        LogRecord::Event(envelope) => LogRecord::Event(envelope.with_checksum(Some(checksum))),
+    };
+    let mut bytes = serde_json::to_vec(&signed).map_err(|error| StoreError::Serialize {
         reason: error.to_string(),
     })?;
     bytes.push(b'\n');
@@ -1600,5 +1744,157 @@ mod tests {
             writer.append_batch(&[turn_end(1)]).unwrap_err(),
             StoreError::Io { .. }
         ));
+    }
+
+    fn tamper_last_event_line(log: &JsonlLog, edit: impl FnOnce(&mut serde_json::Value)) {
+        let text = fs::read_to_string(log.path()).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let last = lines.last_mut().unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(last).unwrap();
+        edit(&mut value);
+        *last = serde_json::to_string(&value).unwrap();
+        fs::write(log.path(), format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
+    #[test]
+    fn new_records_carry_sha256_checksums() {
+        let (_temp, _dir, log) = new_log();
+        log.append_batch(&[turn_start(0), turn_end(1)]).unwrap();
+        let text = fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for line in lines {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            let checksum = value["checksum"].as_str().unwrap();
+            assert_eq!(checksum.len(), 64);
+            assert!(
+                checksum
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            );
+        }
+        let prefix = log.read_valid_prefix().unwrap();
+        assert!(prefix.header.checksum().is_some());
+        assert!(prefix.events.iter().all(|event| event.checksum().is_none()));
+    }
+
+    #[test]
+    fn checksum_mismatch_in_last_record_is_repairable_tail_corruption() {
+        let (_temp, _dir, log) = new_log();
+        log.append_batch(&[turn_start(0), turn_end(1)]).unwrap();
+        tamper_last_event_line(&log, |value| {
+            value["data"]["reason"] = serde_json::Value::String("error".to_owned());
+        });
+        let error = log.read_valid_prefix().unwrap_err();
+        assert!(
+            matches!(error, StoreError::TruncatedLog { .. }),
+            "{error:?}"
+        );
+        let scan = log.scan().unwrap();
+        assert_eq!(scan.events.len(), 1);
+        assert!(scan.trailing.is_some());
+        let artifact = log.truncated_artifact_path();
+        let report = log.repair_truncated_tail().unwrap();
+        assert!(report.repaired);
+        assert_eq!(report.valid_events, 1);
+        assert!(fs::read_to_string(artifact).unwrap().contains("checksum"));
+        assert_eq!(log.read_valid_prefix().unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn checksum_mismatch_before_last_record_is_fatal_corruption() {
+        let (_temp, _dir, log) = new_log();
+        log.append_batch(&[turn_end(0), turn_start(1)]).unwrap();
+        let text = fs::read_to_string(log.path()).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let mut first_event: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+        first_event["data"]["reason"] = serde_json::Value::String("error".to_owned());
+        lines[1] = serde_json::to_string(&first_event).unwrap();
+        fs::write(log.path(), format!("{}\n", lines.join("\n"))).unwrap();
+        let error = log.read_valid_prefix().unwrap_err();
+        assert!(matches!(error, StoreError::CorruptLog { .. }), "{error:?}");
+        assert!(!log.truncated_artifact_path().exists());
+        assert!(matches!(
+            log.repair_truncated_tail().unwrap_err(),
+            StoreError::CorruptLog { .. }
+        ));
+    }
+
+    #[test]
+    fn missing_event_checksum_is_rejected_for_checksummed_sessions() {
+        let (_temp, _dir, log) = new_log();
+        log.append_batch(&[turn_start(0)]).unwrap();
+        tamper_last_event_line(&log, |value| {
+            value.as_object_mut().unwrap().remove("checksum");
+        });
+        let error = log.read_valid_prefix().unwrap_err();
+        assert!(
+            matches!(error, StoreError::TruncatedLog { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn tampered_header_is_rejected() {
+        let (_temp, _dir, log) = new_log();
+        let text = fs::read_to_string(log.path()).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let mut header: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        header["workspace"] = serde_json::Value::String("/tampered".to_owned());
+        lines[0] = serde_json::to_string(&header).unwrap();
+        fs::write(log.path(), format!("{}\n", lines.join("\n"))).unwrap();
+        let error = log.read_header().unwrap_err();
+        assert!(
+            matches!(error, StoreError::InvalidHeader { .. }),
+            "{error:?}"
+        );
+        assert!(matches!(
+            log.read_valid_prefix().unwrap_err(),
+            StoreError::InvalidHeader { .. }
+        ));
+    }
+
+    #[test]
+    fn legacy_log_without_checksums_stays_readable_and_new_appends_are_verified() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::new(temp.path().join("session"));
+        dir.ensure_layout().unwrap();
+        let raw = format!("{}{}", header_line(&header()), event_line(&turn_start(0)));
+        let log = raw_log(&dir, raw.as_bytes());
+        let prefix = log.read_valid_prefix().unwrap();
+        assert_eq!(prefix.events.len(), 1);
+        assert!(prefix.header.checksum().is_none());
+        let cursor = LogCursor::after_prefix(&prefix);
+        log.append_batch(&[turn_end(1)]).unwrap();
+        let suffix = log.read_suffix(cursor).unwrap();
+        assert_eq!(suffix.events.len(), 1);
+        assert!(suffix.trailing.is_none());
+        let text = fs::read_to_string(log.path()).unwrap();
+        let last = text.lines().last().unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(last).unwrap()["checksum"].is_string());
+    }
+
+    #[test]
+    fn suffix_read_reports_a_tampered_checksummed_append() {
+        let (_temp, _dir, log) = new_log();
+        log.append_batch(&[turn_start(0)]).unwrap();
+        let cursor = LogCursor::after_prefix(&log.read_valid_prefix().unwrap());
+        log.append_batch(&[turn_end(1)]).unwrap();
+        tamper_last_event_line(&log, |value| {
+            value["data"]["reason"] = serde_json::Value::String("error".to_owned());
+        });
+        let suffix = log.read_suffix(cursor).unwrap();
+        assert!(suffix.trailing.is_some());
+        assert!(suffix.events.is_empty());
+    }
+
+    #[test]
+    fn streaming_scan_handles_many_records() {
+        let (_temp, _dir, log) = new_log();
+        let events: Vec<EventEnvelope> = (0..2048).map(turn_start).collect();
+        log.append_batch(&events).unwrap();
+        let prefix = log.read_valid_prefix().unwrap();
+        assert_eq!(prefix.events.len(), 2048);
+        assert!(prefix.is_intact());
     }
 }

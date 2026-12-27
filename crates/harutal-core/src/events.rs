@@ -13,8 +13,9 @@
 //! # Wire shapes
 //!
 //! - Header: `{"kind":"header","format":1,"session_id":...,"created_at":...,"workspace":...,` and
-//!   `"app_version":...}`.
-//! - Event: `{"kind":"event","seq":0,"ts":...,"type":"turn/start","data":{...}}`.
+//!   `"app_version":...}`; current writers append an optional `"checksum"` SHA-256 field.
+//! - Event: `{"kind":"event","seq":0,"ts":...,"type":"turn/start","data":{...}}`; current
+//!   writers append the optional storage checksum.
 //! - `compaction/end` flattens [`CompactionStatus`] into `data`, so the status reads as
 //!   `"status":"ok"`, `"status":"cancelled"`, or `"status":"failed"` with a sibling `"error"`.
 //! - Tool payload enums use external `snake_case` tagging; `ProgramOutcome` and `PruneAction` use
@@ -83,7 +84,7 @@ pub enum LogRecord {
 }
 
 /// The first line of `events.jsonl`, identifying the session and its log format version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SessionHeader {
     /// The event vocabulary format version; version 1 is written by this app.
     pub format: NonZeroU32,
@@ -96,6 +97,8 @@ pub struct SessionHeader {
     /// The app version that created the session.
     pub app_version: String,
     extra: BTreeMap<String, Value>,
+    /// Optional SHA-256 checksum of the canonical header record without this field.
+    checksum: Option<Sha256Digest>,
 }
 
 impl SessionHeader {
@@ -135,6 +138,7 @@ impl SessionHeader {
             workspace,
             app_version: app_version.into(),
             extra: BTreeMap::new(),
+            checksum: None,
         }
     }
 
@@ -143,7 +147,33 @@ impl SessionHeader {
     pub fn unknown_fields(&self) -> &BTreeMap<String, Value> {
         &self.extra
     }
+
+    /// Returns the optional storage checksum of this header record.
+    #[must_use]
+    pub const fn checksum(&self) -> Option<Sha256Digest> {
+        self.checksum
+    }
+
+    /// Sets or clears the storage checksum without changing session metadata.
+    #[must_use]
+    pub fn with_checksum(mut self, checksum: Option<Sha256Digest>) -> Self {
+        self.checksum = checksum;
+        self
+    }
 }
+
+impl PartialEq for SessionHeader {
+    fn eq(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.session_id == other.session_id
+            && self.created_at == other.created_at
+            && self.workspace == other.workspace
+            && self.app_version == other.app_version
+            && self.extra == other.extra
+    }
+}
+
+impl Eq for SessionHeader {}
 
 impl Serialize for SessionHeader {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -158,6 +188,9 @@ impl Serialize for SessionHeader {
         out.serialize_entry("app_version", &self.app_version)?;
         for (key, value) in &self.extra {
             out.serialize_entry(key, value)?;
+        }
+        if let Some(checksum) = &self.checksum {
+            out.serialize_entry("checksum", checksum)?;
         }
         out.end()
     }
@@ -187,6 +220,7 @@ impl<'de> Deserialize<'de> for SessionHeader {
                 let mut workspace = None;
                 let mut app_version = None;
                 let mut extra = BTreeMap::new();
+                let mut checksum = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "format" => {
@@ -223,6 +257,12 @@ impl<'de> Deserialize<'de> for SessionHeader {
                         "kind" => {
                             let _: IgnoredAny = map.next_value()?;
                         }
+                        "checksum" => {
+                            if checksum.is_some() {
+                                return Err(de::Error::duplicate_field("checksum"));
+                            }
+                            checksum = Some(map.next_value::<Sha256Digest>()?);
+                        }
                         _ => {
                             extra.insert(key, map.next_value::<Value>()?);
                         }
@@ -243,6 +283,7 @@ impl<'de> Deserialize<'de> for SessionHeader {
                     workspace,
                     app_version,
                     extra,
+                    checksum,
                 })
             }
         }
@@ -252,7 +293,7 @@ impl<'de> Deserialize<'de> for SessionHeader {
 }
 
 /// One sequenced session event with its UTC timestamp and preserved unknown fields.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct EventEnvelope {
     /// The 0-based gap-free session sequence number.
     pub seq: Seq,
@@ -262,6 +303,8 @@ pub struct EventEnvelope {
     pub event: SessionEvent,
     extra: BTreeMap<String, Value>,
     data_extra: BTreeMap<String, Value>,
+    /// Optional SHA-256 checksum of the canonical event record without this field.
+    checksum: Option<Sha256Digest>,
 }
 
 impl EventEnvelope {
@@ -274,6 +317,7 @@ impl EventEnvelope {
             event,
             extra: BTreeMap::new(),
             data_extra: BTreeMap::new(),
+            checksum: None,
         }
     }
 
@@ -287,6 +331,29 @@ impl EventEnvelope {
     #[must_use]
     pub fn unknown_data_fields(&self) -> &BTreeMap<String, Value> {
         &self.data_extra
+    }
+
+    /// Returns the optional storage checksum of this event record.
+    #[must_use]
+    pub const fn checksum(&self) -> Option<Sha256Digest> {
+        self.checksum
+    }
+
+    /// Sets or clears the storage checksum without changing event data.
+    #[must_use]
+    pub fn with_checksum(mut self, checksum: Option<Sha256Digest>) -> Self {
+        self.checksum = checksum;
+        self
+    }
+}
+
+impl PartialEq for EventEnvelope {
+    fn eq(&self, other: &Self) -> bool {
+        self.seq == other.seq
+            && self.ts == other.ts
+            && self.event == other.event
+            && self.extra == other.extra
+            && self.data_extra == other.data_extra
     }
 }
 
@@ -320,6 +387,9 @@ impl Serialize for EventEnvelope {
         for (key, value) in &self.extra {
             out.serialize_entry(key, value)?;
         }
+        if let Some(checksum) = &self.checksum {
+            out.serialize_entry("checksum", checksum)?;
+        }
         out.end()
     }
 }
@@ -347,6 +417,7 @@ impl<'de> Deserialize<'de> for EventEnvelope {
                 let mut event_type = None;
                 let mut data = None;
                 let mut extra = BTreeMap::new();
+                let mut checksum = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "seq" => {
@@ -376,6 +447,12 @@ impl<'de> Deserialize<'de> for EventEnvelope {
                         "kind" => {
                             let _: IgnoredAny = map.next_value()?;
                         }
+                        "checksum" => {
+                            if checksum.is_some() {
+                                return Err(de::Error::duplicate_field("checksum"));
+                            }
+                            checksum = Some(map.next_value::<Sha256Digest>()?);
+                        }
                         _ => {
                             extra.insert(key, map.next_value::<Value>()?);
                         }
@@ -393,6 +470,7 @@ impl<'de> Deserialize<'de> for EventEnvelope {
                     event,
                     extra,
                     data_extra,
+                    checksum,
                 })
             }
         }

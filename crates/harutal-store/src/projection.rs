@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,9 +25,9 @@ use harutal_core::compaction::{
 use harutal_core::content::{AssistantPart, OriginIdentity, ProviderItem, UserContentPart};
 use harutal_core::error::{DiagnosticWarning, SessionDiagnostic, ToolError};
 use harutal_core::events::{
-    ApprovalActor, ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope, LogRecord,
+    ApprovalActor, ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope,
     OutputStream, ProgramOutcome, PruneAction, ReminderTier, ResetReason, SessionEvent,
-    SessionHeader, ToolCallPayload, ToolOutcome, ToolResultPayload,
+    ToolCallPayload, ToolOutcome, ToolResultPayload,
 };
 use harutal_core::ids::{
     ApiProtocol, ApprovalId, BlockId, BlockRange, CallId, ChainId, CompactionId, ModelId,
@@ -2461,8 +2461,8 @@ pub struct SessionSummary {
 ///
 /// Returns a store error when the log cannot be opened or line 1 is not a valid header.
 pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError> {
-    let header = read_header_line(log.path())?;
-    let (tail_events, tail_truncated) = read_tail_events(log.path())?;
+    let header = log.read_header()?;
+    let (tail_events, tail_truncated) = read_tail_events(log.path(), header.checksum().is_some())?;
     let mut updated_at = header.created_at;
     let mut last_seq: Option<Seq> = None;
     let mut last_message: Option<SessionSummaryMessage> = None;
@@ -2540,45 +2540,10 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
     })
 }
 
-fn read_header_line(path: &Path) -> Result<SessionHeader, StoreError> {
-    let file = File::open(path).map_err(|source| StoreError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    let read = reader
-        .read_until(b'\n', &mut line)
-        .map_err(|source| StoreError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if read == 0 {
-        return Err(StoreError::EmptyLog {
-            path: path.to_path_buf(),
-        });
-    }
-    if !line.ends_with(b"\n") {
-        return Err(StoreError::InvalidHeader {
-            path: path.to_path_buf(),
-            reason: "header line is not newline-terminated".to_owned(),
-        });
-    }
-    line.pop();
-    match serde_json::from_slice::<LogRecord>(&line) {
-        Ok(LogRecord::Header(header)) => Ok(header),
-        Ok(LogRecord::Event(_)) => Err(StoreError::InvalidHeader {
-            path: path.to_path_buf(),
-            reason: "first line is an event record, not a session header".to_owned(),
-        }),
-        Err(error) => Err(StoreError::InvalidHeader {
-            path: path.to_path_buf(),
-            reason: error.to_string(),
-        }),
-    }
-}
-
-fn read_tail_events(path: &Path) -> Result<(Vec<EventEnvelope>, bool), StoreError> {
+fn read_tail_events(
+    path: &Path,
+    require_checksum: bool,
+) -> Result<(Vec<EventEnvelope>, bool), StoreError> {
     let mut file = File::open(path).map_err(|source| StoreError::Io {
         path: path.to_path_buf(),
         source,
@@ -2618,9 +2583,8 @@ fn read_tail_events(path: &Path) -> Result<(Vec<EventEnvelope>, bool), StoreErro
         if line.is_empty() {
             continue;
         }
-        match serde_json::from_slice::<LogRecord>(line) {
-            Ok(LogRecord::Event(env)) => events.push(env),
-            Ok(LogRecord::Header(_)) | Err(_) => {}
+        if let Ok(env) = crate::jsonl::parse_event_line(line, require_checksum) {
+            events.push(env);
         }
     }
     Ok((events, start > 0))
@@ -2687,7 +2651,7 @@ mod tests {
     use harutal_core::content::OpaqueProviderPayload;
     use harutal_core::error::DiagnosticWarning;
     use harutal_core::events::{
-        ChainResetReason, CompactionStatus, CompactionTrigger, TurnEndReason,
+        ChainResetReason, CompactionStatus, CompactionTrigger, SessionHeader, TurnEndReason,
     };
     use harutal_core::ids::BaseUrl;
     use harutal_core::llm::{ProviderErrorKind, ResponsesRequestState};
