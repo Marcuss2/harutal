@@ -468,13 +468,14 @@ pub fn show_approval_card_with_tooltips(
                 }
                 button_ids = [Some(allow_once.id), Some(allow_session.id), Some(deny.id)];
 
-                if ui.available_width() > 210.0 {
+                if ui.available_width() > 240.0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Enter: Allow once · Esc: Deny · Tab: cycle")
-                                .small()
-                                .color(theme.fg_muted),
-                        );
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        for (key, action) in
+                            [("Tab", "cycle"), ("Esc", "Deny"), ("Enter", "Allow once")]
+                        {
+                            paint_kbd_hint(ui, &theme, key, action);
+                        }
                     });
                 }
             });
@@ -518,6 +519,58 @@ pub fn show_approval_card_with_tooltips(
         });
     }
     None
+}
+
+fn paint_kbd_hint(ui: &mut Ui, theme: &HarutalTheme, key: &str, action: &str) {
+    let key_font = egui::FontId::monospace(theme.meta_px());
+    let action_font = egui::FontId::proportional(theme.meta_px());
+    let key_galley = ui
+        .painter()
+        .layout_no_wrap(key.to_owned(), key_font, theme.fg_sec);
+    let action_galley = ui
+        .painter()
+        .layout_no_wrap(action.to_owned(), action_font, theme.fg_muted);
+    let pad = egui::vec2(5.0, 1.5);
+    let cap_size = egui::vec2(
+        key_galley.size().x + pad.x * 2.0,
+        (key_galley.size().y + pad.y * 2.0).max(17.0),
+    );
+    let gap = 5.0_f32;
+    let total_size = egui::vec2(
+        cap_size.x + gap + action_galley.size().x,
+        cap_size.y.max(action_galley.size().y),
+    );
+    let (rect, _resp) = ui.allocate_exact_size(total_size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let cap_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.center().y - cap_size.y * 0.5),
+            cap_size,
+        );
+        painter.rect_filled(cap_rect, CornerRadius::same(3), theme.code_bg);
+        painter.rect_stroke(
+            cap_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(
+                cap_rect.center().x - key_galley.size().x * 0.5,
+                cap_rect.center().y - key_galley.size().y * 0.5,
+            ),
+            key_galley,
+            theme.fg_sec,
+        );
+        painter.galley(
+            egui::pos2(
+                cap_rect.right() + gap,
+                rect.center().y - action_galley.size().y * 0.5,
+            ),
+            action_galley,
+            theme.fg_muted,
+        );
+    }
 }
 
 fn restore_focus(ui: &Ui, state: &mut ApprovalCardState) {

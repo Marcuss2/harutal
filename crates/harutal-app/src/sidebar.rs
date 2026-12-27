@@ -555,14 +555,35 @@ fn render_session_row(
             });
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                let meta = match status {
-                    RowStatus::Approval => format!("{ws_name} · Approval · {age}"),
-                    RowStatus::LogError => format!("{ws_name} · Repair · {age}"),
-                    RowStatus::Active => format!("{ws_name} · Active · {age}"),
-                    RowStatus::Idle => format!("{ws_name} · {age}"),
-                };
-                ui.add(
-                    egui::Label::new(RichText::new(meta).small().color(theme.fg_muted)).truncate(),
+                egui::Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add(
+                            egui::Label::new(RichText::new(&ws_name).small().color(theme.fg_muted))
+                                .truncate(),
+                        );
+                        let status_pill = match status {
+                            RowStatus::Approval => Some(("Approval", theme.warn, theme.warn_soft)),
+                            RowStatus::LogError => {
+                                Some(("Repair", theme.danger, theme.danger_soft))
+                            }
+                            RowStatus::Active => Some(("Active", theme.accent, theme.accent_soft)),
+                            RowStatus::Idle => None,
+                        };
+                        if let Some((label, fg, bg)) = status_pill {
+                            egui::Frame::new()
+                                .fill(bg)
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(5, 0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(label).small().color(fg));
+                                });
+                        }
+                    },
+                    |ui| {
+                        ui.label(RichText::new(&age).small().color(theme.fg_muted));
+                    },
                 );
             });
         });
@@ -916,9 +937,9 @@ fn model_summary(top_bar: &TopBarView) -> String {
     }
     match (&top_bar.provider, &top_bar.model) {
         (Some(provider), Some(model)) => {
-            let mut text = format!("{provider} · {model}");
+            let mut text = format!("{provider} / {model}");
             if let Some(reasoning) = &top_bar.reasoning {
-                text.push_str(&format!(" · reasoning: {reasoning}"));
+                text.push_str(&format!(" (reasoning: {reasoning})"));
             }
             text
         }
@@ -1192,7 +1213,9 @@ mod tests {
             let _ = show_sidebar(ui, &app, false);
         });
         assert!(text.contains("Active"), "{text}");
-        assert!(text.contains("project · Active · 2m ago"), "{text}");
+        assert!(text.contains("project"), "{text}");
+        assert!(text.contains("2m ago"), "{text}");
+        assert!(!text.contains('·'), "no middle dots in sidebar: {text}");
         assert!(text.contains("You: hello world evil"), "{text}");
         assert!(!text.contains('\u{202E}'), "{text}");
         assert!(!text.contains("No workspace open"), "{text}");
@@ -1268,7 +1291,7 @@ mod tests {
         let text = render_ui_text(|ui| show_top_bar(ui, &top_bar));
         assert!(text.contains("/workspace/demo"), "{text}");
         assert!(
-            text.contains("openai · gpt-5.2 · reasoning: high"),
+            text.contains("openai / gpt-5.2 (reasoning: high)"),
             "{text}"
         );
         assert!(

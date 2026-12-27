@@ -253,7 +253,7 @@ fn build_rich_session(env: &TestEnv) -> SessionId {
         },
     );
 
-    // Five consecutive read-only probe steps -> auto-grouped into "Explored 5 steps · blocks 0–4".
+    // Five consecutive read-only probe steps -> auto-grouped into "Explored 5 steps" + "blocks 0–4".
     for i in 0..5u64 {
         let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 20 + i, 0));
         let outer = CallId::try_new(format!("call_probe_{i}")).unwrap();
@@ -610,7 +610,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     let send_btn = harness
         .query_by_label("Send")
         .expect("composer Send button");
-    if let Some(model_lbl) = harness.query_by_label_contains("mock · mock-model") {
+    if let Some(model_lbl) = harness.query_by_label_contains("mock / mock-model") {
         assert!(
             model_lbl.rect().right() <= send_btn.rect().left(),
             "composer model label {:?} overlaps Send button {:?}",
@@ -1751,5 +1751,73 @@ Following paragraph text should still wrap cleanly inside the 800 px reading col
 
     let img = harness.render().expect("wgpu render markdown table");
     save_if_requested("16-markdown-table-1440", &img);
+    harness.state_mut().shutdown();
+}
+
+/// Captures hovering a dot on the session minimap so the floating user-message preview card is
+/// visually verified beside the scaled rail, and verifies 4K-tall viewport minimap scaling.
+#[test]
+fn visual_minimap_hover_preview_and_4k_scaling() {
+    let env = TestEnv::new();
+    let session_id = build_rich_session(&env);
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    apply_theme(&mut harness, HarutalTheme::breeze_dark());
+    harness.state_mut().select_session(session_id);
+    for _ in 0..4 {
+        harness.step();
+    }
+
+    let rail_1440 = harness
+        .query_by_label("Session minimap")
+        .expect("minimap rail must render in rich session")
+        .rect();
+    // Hover near the first turn dot at the top of the rail.
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            rail_1440.center().x,
+            rail_1440.top() + 20.0,
+        )));
+    for _ in 0..3 {
+        harness.step();
+    }
+
+    let preview_heading = harness
+        .query_by_label_contains("Turn 1")
+        .expect("hovering minimap dot must show Turn 1 preview card");
+    assert!(
+        preview_heading.rect().left() >= rail_1440.right(),
+        "preview card must open to the right of the minimap rail: heading={:?}, rail={:?}",
+        preview_heading.rect(),
+        rail_1440
+    );
+    let preview_body = harness
+        .query_by_label_contains("HTML blueprint. [image]")
+        .expect("minimap hover preview must display the user message sent at Turn 1");
+    assert!(
+        preview_body.rect().left() >= rail_1440.right(),
+        "preview body must sit inside the floating hover card to the right of the minimap rail: {:?} vs {:?}",
+        preview_body.rect(),
+        rail_1440
+    );
+
+    let img = harness.render().expect("wgpu render minimap hover preview");
+    save_if_requested("19-minimap-hover-preview-1440", &img);
+
+    // Resize to a 4K-tall viewport and confirm the minimap rail scales up noticeably.
+    harness.set_size(Vec2::new(1920.0, 1800.0));
+    for _ in 0..3 {
+        harness.step();
+    }
+    let rail_4k = harness
+        .query_by_label("Session minimap")
+        .expect("minimap rail must render at 4K height")
+        .rect();
+    assert!(
+        rail_4k.width() > rail_1440.width() + 10.0,
+        "minimap rail must scale wider on 4K-tall viewports: 1440={rail_1440:?}, 4k={rail_4k:?}"
+    );
     harness.state_mut().shutdown();
 }

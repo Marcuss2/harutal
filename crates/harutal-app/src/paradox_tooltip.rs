@@ -1229,23 +1229,23 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             context_hero: None,
             rows: vec![
                 plain_row(
-                    format!("Soft ({})", t.reminder.short_label()),
-                    format!("{} · Reminder", format_count(resolved.reminder)),
+                    format!("Soft ({}) — Reminder", t.reminder.short_label()),
+                    format_count(resolved.reminder),
                     None,
                 ),
                 plain_row(
-                    format!("Hard ({})", t.hard_push.short_label()),
-                    format!("{} · Stronger push", format_count(resolved.hard_push)),
+                    format!("Hard ({}) — Stronger push", t.hard_push.short_label()),
+                    format_count(resolved.hard_push),
                     None,
                 ),
                 plain_row(
-                    format!("Enforce ({})", t.enforce.short_label()),
-                    format!("{} · Audit + follow-up", format_count(resolved.enforce)),
+                    format!("Enforce ({}) — Audit + follow-up", t.enforce.short_label()),
+                    format_count(resolved.enforce),
                     None,
                 ),
                 plain_row(
-                    format!("Complete ({})", t.complete.short_label()),
-                    format!("{} · Host fallback", format_count(resolved.complete)),
+                    format!("Complete ({}) — Host fallback", t.complete.short_label()),
+                    format_count(resolved.complete),
                     None,
                 ),
             ],

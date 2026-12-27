@@ -75,10 +75,10 @@ const TIMELINE_WINDOW_CHUNK_MAX: usize = 320;
 fn timeline_window_chunk(loaded: usize) -> usize {
     (loaded / 2).clamp(TIMELINE_WINDOW_CHUNK, TIMELINE_WINDOW_CHUNK_MAX)
 }
-/// Width of the turn minimap strip in logical pixels.
-const MINIMAP_WIDTH: f32 = 16.0;
-/// Radius of the minimap's "latest message" teardrop in logical pixels.
-const MINIMAP_TEARDROP_RADIUS: f32 = 3.4;
+/// Base width of the turn minimap strip at 1× scale (scales up to 2× on 4K / large font setups).
+const MINIMAP_BASE_WIDTH: f32 = 22.0;
+/// Base radius of the minimap's "latest message" teardrop at 1× scale.
+const MINIMAP_BASE_TEARDROP_RADIUS: f32 = 4.8;
 const WARN_COLOR: Color32 = Color32::from_rgb(220, 170, 60);
 const ERROR_COLOR: Color32 = Color32::from_rgb(220, 80, 70);
 const OK_COLOR: Color32 = Color32::from_rgb(90, 180, 110);
@@ -266,7 +266,7 @@ pub fn show_timeline_with_options(
             } else if ui
                 .selectable_label(
                     raw_open,
-                    format!("Raw events (read-only) · {}", events.len()),
+                    format!("Raw events (read-only) ({})", events.len()),
                 )
                 .on_hover_text(
                     "Show original log events verbatim, including shadowed events and failed/unclosed compactions",
@@ -566,7 +566,7 @@ impl RowBlock {
     fn copy_hint(self) -> String {
         match self {
             Self::Block(block_id) => {
-                format!("Click to copy {block_id} · context.recall(block_id=\"{block_id}\")")
+                format!("Click to copy {block_id}\ncontext.recall(block_id=\"{block_id}\")")
             }
             Self::PreB0 => {
                 "the header before block 0 (instructions, leading user messages, runtime resets) — not part of a block".to_owned()
@@ -1012,12 +1012,14 @@ fn render_session_timeline(
     let had_previous_layout = state.last_content_height > 0.0;
     let show_minimap = ui.available_width() >= 560.0;
     if show_minimap {
+        let minimap_metrics =
+            MinimapMetrics::for_viewport(ui.available_height().max(1.0), theme.body_px());
         egui::Panel::left(egui::Id::unique((
             "harutal_turn_minimap",
             session.session_id,
         )))
         .resizable(false)
-        .exact_size(MINIMAP_WIDTH + 8.0)
+        .exact_size(minimap_metrics.panel_width)
         .show_separator_line(false)
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
@@ -1029,6 +1031,7 @@ fn render_session_timeline(
                 viewport_center_full,
                 &state,
                 &theme,
+                minimap_metrics,
             ) {
                 state.jump = Some(jump);
             }
@@ -1288,6 +1291,43 @@ enum MinimapJump {
     Latest,
 }
 
+/// Responsive geometry for the turn minimap so markers remain crisp and easy to hit from
+/// 1080p laptops up to 4K monitors and `HiDPI` OS font scales.
+#[derive(Debug, Clone, Copy)]
+struct MinimapMetrics {
+    scale: f32,
+    strip_width: f32,
+    panel_width: f32,
+    pill_width: f32,
+    min_pill_height: f32,
+    max_pill_height: f32,
+    guide_stroke: f32,
+    teardrop_radius: f32,
+}
+
+impl MinimapMetrics {
+    fn for_viewport(avail_height: f32, body_px: f32) -> Self {
+        let font_scale = (body_px / 13.0).clamp(1.0, 2.0);
+        let height_scale = (avail_height / 820.0).clamp(1.0, 2.0);
+        let scale = font_scale.max(height_scale).clamp(1.0, 2.0);
+        let strip_width = (MINIMAP_BASE_WIDTH * scale).round();
+        Self {
+            scale,
+            strip_width,
+            panel_width: strip_width + (8.0 * scale).round(),
+            pill_width: 6.0 * scale,
+            min_pill_height: 5.0 * scale,
+            max_pill_height: 14.0 * scale,
+            guide_stroke: (1.5 * scale).clamp(1.2, 2.6),
+            teardrop_radius: MINIMAP_BASE_TEARDROP_RADIUS * scale,
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Minimap needs row geometry, viewport scroll state, theme, and responsive metrics."
+)]
 fn draw_turn_minimap(
     ui: &mut Ui,
     turn_entries: &[(usize, String)],
@@ -1296,6 +1336,7 @@ fn draw_turn_minimap(
     viewport_center_full: f32,
     state: &TimelineState,
     theme: &HarutalTheme,
+    metrics: MinimapMetrics,
 ) -> Option<MinimapJump> {
     if turn_entries.is_empty() {
         return None;
@@ -1313,21 +1354,32 @@ fn draw_turn_minimap(
         })
         .collect();
     let height = ui.available_height().max(1.0);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(MINIMAP_WIDTH, height), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(metrics.strip_width, height),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Session minimap"));
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let marker_y = |fraction: f32| rect.top() + fraction.clamp(0.0, 1.0) * rect.height();
+
+    let latest_y = rect.bottom() - metrics.teardrop_radius * 2.1 - 2.0 * metrics.scale;
+    let latest_rect = Rect::from_min_max(
+        egui::pos2(
+            rect.left(),
+            (latest_y - metrics.teardrop_radius * 1.6).max(rect.top()),
+        ),
+        rect.max,
+    );
+    let track_top = rect.top() + metrics.max_pill_height * 0.5 + 2.0;
+    let track_bottom =
+        (latest_rect.top() - metrics.max_pill_height * 0.5 - 4.0 * metrics.scale).max(track_top);
+    let track_span = (track_bottom - track_top).max(1.0);
+    let marker_y = |fraction: f32| track_top + fraction.clamp(0.0, 1.0) * track_span;
+
     let viewport_center_fraction = (viewport_center_full / total_height).clamp(0.0, 1.0);
     let active = turns
         .iter()
         .rposition(|(_, fraction, _)| *fraction <= viewport_center_fraction);
-    let latest_rect = Rect::from_min_max(
-        egui::pos2(
-            rect.left(),
-            rect.bottom() - MINIMAP_TEARDROP_RADIUS * 3.0 - 4.0,
-        ),
-        rect.max,
-    );
+
     let over_latest = response
         .hover_pos()
         .is_some_and(|pointer| latest_rect.contains(pointer));
@@ -1348,33 +1400,53 @@ fn draw_turn_minimap(
                 .map(|(index, _)| index)
         })
     };
+
     let painter = ui.painter_at(rect);
     let guide = theme.hairline;
     let active_color = theme.accent;
     let idle_color = theme.border_strong;
     let hover_color = theme.fg_sec;
-    let width = 4.0_f32;
-    let dash_height = (rect.height() / (turns.len() as f32 * 2.2)).clamp(3.0, 9.0);
+    let dash_height = (track_span / (turns.len() as f32 * 2.2))
+        .clamp(metrics.min_pill_height, metrics.max_pill_height);
     let center_x = rect.center().x;
     let first = marker_y(turns[0].1);
-    let latest_y = rect.bottom() - MINIMAP_TEARDROP_RADIUS * 2.1 - 1.0;
     // The guide line runs from the first turn marker all the way down to the latest teardrop.
     painter.line_segment(
         [
             egui::pos2(center_x, first),
             egui::pos2(center_x, latest_y.max(first)),
         ],
-        egui::Stroke::new(1.0, guide),
+        egui::Stroke::new(metrics.guide_stroke, guide),
     );
     for (index, (_, top, _)) in turns.iter().enumerate() {
-        let y = marker_y(*top);
+        let y = marker_y(*top).clamp(
+            rect.top() + dash_height * 0.5,
+            latest_rect.top() - dash_height * 0.5,
+        );
         let is_active = active == Some(index);
         let is_hovered = hovered == Some(index);
         let (half_height, half_width) = if is_active || is_hovered {
-            (dash_height * 0.72, width * 0.55)
+            (dash_height * 0.68, metrics.pill_width * 0.62)
         } else {
-            (dash_height * 0.5, width * 0.5)
+            (dash_height * 0.5, metrics.pill_width * 0.5)
         };
+        if is_hovered {
+            painter.rect_filled(
+                Rect::from_center_size(
+                    egui::pos2(center_x, y),
+                    egui::vec2(
+                        (half_width + 3.0 * metrics.scale) * 2.0,
+                        (half_height + 3.0 * metrics.scale) * 2.0,
+                    ),
+                ),
+                half_width + 3.0 * metrics.scale,
+                if is_active {
+                    theme.accent_soft
+                } else {
+                    theme.hover_surface
+                },
+            );
+        }
         let color = if is_active {
             active_color
         } else if is_hovered {
@@ -1384,10 +1456,7 @@ fn draw_turn_minimap(
         };
         painter.rect_filled(
             Rect::from_center_size(
-                egui::pos2(
-                    center_x,
-                    y.clamp(rect.top() + half_height, rect.bottom() - half_height),
-                ),
+                egui::pos2(center_x, y),
                 egui::vec2(half_width * 2.0, half_height * 2.0),
             ),
             half_width,
@@ -1396,6 +1465,13 @@ fn draw_turn_minimap(
     }
     // The bottom teardrop is the "latest message" target: clicking it returns to the newest
     // rows and resumes following the conversation.
+    if over_latest {
+        painter.circle_filled(
+            egui::pos2(center_x, latest_y + metrics.teardrop_radius * 0.45),
+            metrics.teardrop_radius * 1.65,
+            theme.hover_surface,
+        );
+    }
     let latest_color = if over_latest || state.following {
         active_color
     } else {
@@ -1404,25 +1480,136 @@ fn draw_turn_minimap(
     paint_teardrop(
         &painter,
         egui::pos2(center_x, latest_y),
-        MINIMAP_TEARDROP_RADIUS,
+        metrics.teardrop_radius,
         latest_color,
     );
+
     let mut jumped = None;
     if over_latest {
-        response.clone().on_hover_text("Jump to the latest message");
+        render_minimap_hover_card(
+            ui.ctx(),
+            theme,
+            rect,
+            latest_y,
+            "Latest message",
+            None,
+            "Jump to the newest message and resume following.",
+            metrics.scale,
+        );
         if response.clicked() {
             jumped = Some(MinimapJump::Latest);
         }
     } else if let Some(index) = hovered {
-        let (_, _, preview) = &turns[index];
-        response
-            .clone()
-            .on_hover_text(format!("Turn {} · {preview}", index + 1));
+        let (_, fraction, preview) = &turns[index];
+        let y = marker_y(*fraction);
+        let status_tag = if active == Some(index) {
+            Some("Current")
+        } else {
+            None
+        };
+        render_minimap_hover_card(
+            ui.ctx(),
+            theme,
+            rect,
+            y,
+            &format!("Turn {}", index + 1),
+            status_tag,
+            preview,
+            metrics.scale,
+        );
         if response.clicked() {
             jumped = Some(MinimapJump::Row(turns[index].0));
         }
     }
     jumped
+}
+
+/// Renders a floating message-preview tooltip directly beside the hovered minimap dot.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Floating preview card needs screen geometry, turn metadata, and theme."
+)]
+fn render_minimap_hover_card(
+    ctx: &egui::Context,
+    theme: &HarutalTheme,
+    rail_rect: Rect,
+    anchor_y: f32,
+    heading: &str,
+    status_pill: Option<&str>,
+    preview_text: &str,
+    scale: f32,
+) {
+    let screen = ctx.content_rect();
+    let card_w = (300.0 * scale.clamp(1.0, 1.35))
+        .min((screen.width() - rail_rect.right() - 28.0).max(180.0));
+    let height_key = egui::Id::unique("harutal_minimap_preview_h");
+    let prev_h = ctx.data(|d| d.get_temp::<f32>(height_key).unwrap_or(68.0));
+    let left =
+        (rail_rect.right() + 10.0).min((screen.right() - card_w - 12.0).max(screen.left() + 12.0));
+    let min_top = rail_rect.top().max(screen.top() + 8.0);
+    let max_top = (rail_rect.bottom().min(screen.bottom() - 8.0) - prev_h).max(min_top);
+    let top = (anchor_y - prev_h * 0.5).clamp(min_top, max_top);
+
+    let area = egui::Area::new(egui::Id::unique("harutal_minimap_hover_preview"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(egui::pos2(left, top))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.tip_bg)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::symmetric(11, 8))
+                .show(ui, |ui| {
+                    let inner_w = card_w - 22.0;
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.label(RichText::new(heading).strong().small().color(
+                                if status_pill.is_some() {
+                                    theme.accent
+                                } else {
+                                    theme.tip_fg
+                                },
+                            ));
+                        },
+                        |ui| {
+                            if let Some(tag) = status_pill {
+                                theme.paint_pill(
+                                    ui,
+                                    tag,
+                                    theme.accent,
+                                    theme.accent_soft,
+                                    theme.border,
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Click to jump").small().color(theme.fg_muted),
+                                );
+                            }
+                        },
+                    );
+                    let (line_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(inner_w, 1.0), egui::Sense::hover());
+                    ui.painter().hline(
+                        line_rect.x_range(),
+                        line_rect.center().y,
+                        Stroke::new(1.0, theme.hairline),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(preview_text).small().color(theme.tip_fg))
+                            .wrap(),
+                    );
+                });
+        });
+
+    let measured_h = area.response.rect.height();
+    if (measured_h - prev_h).abs() > 1.0 && measured_h > 10.0 {
+        ctx.data_mut(|d| d.insert_temp(height_key, measured_h));
+    }
 }
 
 /// Paints a teardrop marker (round head, point at the bottom) used for the latest message.
@@ -1439,8 +1626,9 @@ fn paint_teardrop(painter: &egui::Painter, center: egui::Pos2, radius: f32, colo
     ));
 }
 
-/// One-line preview of a user message used as the turn minimap tooltip.
+/// Bounded preview of a user message shown when hovering a turn dot on the minimap.
 fn turn_preview(content: &[UserContentPart]) -> String {
+    const MAX_PREVIEW_CHARS: usize = 220;
     let mut text = String::new();
     for part in content {
         match part {
@@ -1459,8 +1647,8 @@ fn turn_preview(content: &[UserContentPart]) -> String {
         }
     }
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut preview: String = collapsed.chars().take(64).collect();
-    if collapsed.chars().count() > 64 {
+    let mut preview: String = collapsed.chars().take(MAX_PREVIEW_CHARS).collect();
+    if collapsed.chars().count() > MAX_PREVIEW_CHARS {
         preview.push('…');
     }
     if preview.is_empty() {
@@ -1752,10 +1940,39 @@ fn render_file_edits(
                             .sense(Sense::click()),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let summary_label = if primary_path.is_empty() {
-                        count.clone()
+                    let summary_job = if primary_path.is_empty() {
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            &count,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::monospace(11.5),
+                                color: theme.fg_sec,
+                                ..Default::default()
+                            },
+                        );
+                        job
                     } else {
-                        format!("{primary_path} · {count}")
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            primary_path,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::monospace(11.5),
+                                color: theme.fg_sec,
+                                ..Default::default()
+                            },
+                        );
+                        job.append(
+                            &count,
+                            8.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(11.5),
+                                color: theme.fg_muted,
+                                ..Default::default()
+                            },
+                        );
+                        job
                     };
                     if toggle_resp.clicked() || edited_resp.clicked() || stats_resp.clicked() {
                         toggled = true;
@@ -1768,14 +1985,9 @@ fn render_file_edits(
                         |ui| {
                             let path_resp = ui
                                 .add(
-                                    egui::Label::new(
-                                        RichText::new(&summary_label)
-                                            .monospace()
-                                            .small()
-                                            .color(theme.fg_sec),
-                                    )
-                                    .sense(Sense::click())
-                                    .truncate(),
+                                    egui::Label::new(summary_job)
+                                        .sense(Sense::click())
+                                        .truncate(),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
                             if path_resp.clicked() {
@@ -2185,7 +2397,6 @@ fn render_image_attachment(
     actions: &mut Vec<TimelineAction>,
 ) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
-    let caption = image_caption(image);
     match thumbnail_state(ui.ctx(), session_dir, image) {
         ThumbState::Loaded(texture) => {
             let size = thumbnail_display_size(image);
@@ -2195,11 +2406,7 @@ fn render_image_attachment(
             if img_resp.clicked() {
                 actions.push(TimelineAction::OpenImageLightbox(image.clone()));
             }
-            ui.add(
-                egui::Label::new(RichText::new(&caption).small().color(theme.fg_muted))
-                    .selectable(true)
-                    .wrap(),
-            );
+            render_image_meta_row(ui, image, &theme);
         }
         ThumbState::Unavailable(reason) => {
             egui::Frame::new()
@@ -2218,17 +2425,13 @@ fn render_image_attachment(
                             .selectable(true)
                             .wrap(),
                     );
-                    ui.add(
-                        egui::Label::new(RichText::new(&caption).small().color(theme.fg_muted))
-                            .selectable(true)
-                            .wrap(),
-                    );
+                    render_image_meta_row(ui, image, &theme);
                 });
         }
     }
 }
 
-fn image_caption(image: &ImageRef) -> String {
+fn render_image_meta_row(ui: &mut Ui, image: &ImageRef, theme: &HarutalTheme) {
     let name = image.name.as_deref().map_or_else(
         || "untitled image".to_owned(),
         |name| {
@@ -2240,13 +2443,29 @@ fn image_caption(image: &ImageRef) -> String {
             }
         },
     );
-    format!(
-        "{name} · {}×{} · {} ({})",
-        image.width.get(),
-        image.height.get(),
-        format_bytes(image.bytes.get()),
-        image.media_type.as_str()
-    )
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add(egui::Label::new(RichText::new(&name).small().color(theme.fg_sec)).selectable(true));
+        for chip in [
+            format!("{}×{}", image.width.get(), image.height.get()),
+            format_bytes(image.bytes.get()),
+            image.media_type.as_str().to_owned(),
+        ] {
+            egui::Frame::new()
+                .fill(theme.code_bg)
+                .stroke(Stroke::new(1.0, theme.hairline))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(5, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(chip)
+                            .small()
+                            .monospace()
+                            .color(theme.fg_muted),
+                    );
+                });
+        }
+    });
 }
 
 fn thumbnail_display_size(image: &ImageRef) -> egui::Vec2 {
@@ -2307,7 +2526,7 @@ fn take_collapse_toggle(ctx: &egui::Context) -> bool {
     })
 }
 
-/// Renders one compact single-line collapsible row (`label · preview`).
+/// Renders one compact single-line collapsible row (label + spaced preview).
 fn compact_row<R>(
     ui: &mut Ui,
     id_salt: impl egui::AsIdSalt,
@@ -2327,8 +2546,9 @@ fn compact_row<R>(
     response
 }
 
-/// Builds a single styled `LayoutJob` (`label · detail · ...`) so narrow viewports truncate
-/// the trailing detail instead of collapsing the leading label (`Think`, `run_code`) into `...`.
+/// Builds a single styled `LayoutJob` (`label` followed by spaced detail atoms) so narrow
+/// viewports truncate the trailing detail instead of collapsing the leading label (`Think`,
+/// `run_code`) into `...`.
 fn row_atoms(label: &str, details: &[(&str, Color32)]) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let label_font = egui::FontId::proportional(11.5);
@@ -2347,8 +2567,8 @@ fn row_atoms(label: &str, details: &[(&str, Color32)]) -> egui::text::LayoutJob 
             continue;
         }
         job.append(
-            &format!(" · {detail}"),
-            0.0,
+            detail,
+            8.0,
             egui::TextFormat {
                 font_id: detail_font.clone(),
                 color: *color,
@@ -2684,9 +2904,11 @@ fn log_excerpt(output: &[UiProgramOutput]) -> Option<String> {
 }
 
 fn render_program_result(ui: &mut Ui, result: &UiToolResult, block_id: Option<BlockId>) {
-    let response = egui::CollapsingHeader::new(format!(
-        "Model-visible result · {}",
-        format_duration(result.duration)
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let duration_label = format_duration(result.duration);
+    let response = egui::CollapsingHeader::new(row_atoms(
+        "Model-visible result",
+        &[(&duration_label, theme.fg_muted)],
     ))
     .default_open(false)
     .id_salt(("program-result", result.seq.0))
@@ -3008,17 +3230,42 @@ fn render_shell_output(ui: &mut Ui, call: &HostToolCall, output: &ShellExecOutpu
             .wrap(),
         );
     }
-    let exit = match output.exit_code {
-        Some(code) => format!("exit code {code}"),
-        None => "exit code none (signal or timeout)".to_owned(),
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let (exit, exit_fg, exit_bg) = match output.exit_code {
+        Some(0) => ("exit code 0".to_owned(), theme.pos, theme.pos_soft),
+        Some(code) => (format!("exit code {code}"), theme.danger, theme.danger_soft),
+        None => (
+            "exit code none (signal or timeout)".to_owned(),
+            theme.warn,
+            theme.warn_soft,
+        ),
     };
-    ui.label(
-        RichText::new(format!(
-            "{exit} · timeout: {}",
-            if output.timed_out { "yes" } else { "no" }
-        ))
-        .small(),
-    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        egui::Frame::new()
+            .fill(exit_bg)
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(6, 1))
+            .show(ui, |ui| {
+                ui.label(RichText::new(exit).small().monospace().color(exit_fg));
+            });
+        if output.timed_out {
+            egui::Frame::new()
+                .fill(theme.danger_soft)
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("timeout: yes")
+                            .small()
+                            .monospace()
+                            .color(theme.danger),
+                    );
+                });
+        } else {
+            ui.label(RichText::new("timeout: no").small().color(theme.fg_muted));
+        }
+    });
     if !output.stdout.is_empty() {
         ui.label(RichText::new("stdout").small().weak());
         scroll_code(ui, "shell-stdout", &output.stdout, OUTPUT_MAX_HEIGHT);
@@ -3060,6 +3307,43 @@ fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
         Some(end) => format!("seq {}–{}", card.start_seq, end),
         None => format!("seq {}–?", card.start_seq),
     };
+    let mut header_job = egui::text::LayoutJob::default();
+    header_job.append(
+        "Compaction",
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.5),
+            color: theme.fg_sec,
+            ..Default::default()
+        },
+    );
+    header_job.append(
+        trigger,
+        8.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.5),
+            color: theme.fg_muted,
+            ..Default::default()
+        },
+    );
+    header_job.append(
+        status_short,
+        8.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.5),
+            color: status_color,
+            ..Default::default()
+        },
+    );
+    header_job.append(
+        &range,
+        8.0,
+        egui::TextFormat {
+            font_id: egui::FontId::monospace(11.0),
+            color: theme.fg_muted,
+            ..Default::default()
+        },
+    );
     egui::Frame::new()
         .fill(theme.view_alt)
         .stroke(Stroke::new(1.0, theme.hairline))
@@ -3067,12 +3351,7 @@ fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let response = egui::CollapsingHeader::new(
-                RichText::new(format!("Compaction · {trigger} · {status_short} · {range}"))
-                    .small()
-                    .strong()
-                    .color(theme.fg_sec),
-            )
+            let response = egui::CollapsingHeader::new(header_job)
             .default_open(false)
             .id_salt(("compaction", card.compaction_id.to_string()))
             .show(ui, |ui| {
@@ -3126,18 +3405,32 @@ fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
 }
 
 fn render_prune(ui: &mut Ui, prune: &harutal_store::projection::UiCompactionPrune) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     match &prune.action {
         PruneAction::ToolResultsDropped {
             block_id,
             replacement_text,
         } => {
-            ui.label(
-                RichText::new(format!(
-                    "seq {} · target seq {} · tool results dropped for {block_id}",
-                    prune.seq, prune.target_seq
-                ))
-                .small(),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(format!("seq {}", prune.seq))
+                        .small()
+                        .monospace()
+                        .color(theme.fg_muted),
+                );
+                ui.label(
+                    RichText::new(format!("target seq {}", prune.target_seq))
+                        .small()
+                        .monospace()
+                        .color(theme.fg_muted),
+                );
+                ui.label(
+                    RichText::new(format!("tool results dropped for {block_id}"))
+                        .small()
+                        .color(theme.fg_sec),
+                );
+            });
             if !replacement_text.is_empty() {
                 scroll_code(
                     ui,
@@ -3148,15 +3441,29 @@ fn render_prune(ui: &mut Ui, prune: &harutal_store::projection::UiCompactionPrun
             }
         }
         PruneAction::ImagesDropped { replacement } => {
-            ui.label(
-                RichText::new(format!(
-                    "seq {} · target seq {} · images dropped; {} replacement part(s)",
-                    prune.seq,
-                    prune.target_seq,
-                    replacement.len()
-                ))
-                .small(),
-            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(format!("seq {}", prune.seq))
+                        .small()
+                        .monospace()
+                        .color(theme.fg_muted),
+                );
+                ui.label(
+                    RichText::new(format!("target seq {}", prune.target_seq))
+                        .small()
+                        .monospace()
+                        .color(theme.fg_muted),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "images dropped ({} replacement part(s))",
+                        replacement.len()
+                    ))
+                    .small()
+                    .color(theme.fg_sec),
+                );
+            });
             for part in replacement {
                 if let UserContentPart::Text { text } = part {
                     ui.add(
@@ -3171,18 +3478,33 @@ fn render_prune(ui: &mut Ui, prune: &harutal_store::projection::UiCompactionPrun
 }
 
 fn render_compaction_summary(ui: &mut Ui, summary: &UiCompactionSummary) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     ui.group(|ui| {
         ui.label(RichText::new(&summary.tag).monospace().strong());
-        ui.label(
-            RichText::new(format!(
-                "blocks {}–{} · anchor seq {} · {} chars",
-                summary.block_range.from.as_u64(),
-                summary.block_range.to.as_u64(),
-                summary.anchor_seq,
-                summary.chars
-            ))
-            .small(),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new(format!(
+                    "blocks {}–{}",
+                    summary.block_range.from.as_u64(),
+                    summary.block_range.to.as_u64()
+                ))
+                .small()
+                .monospace()
+                .color(theme.fg_sec),
+            );
+            ui.label(
+                RichText::new(format!("anchor seq {}", summary.anchor_seq))
+                    .small()
+                    .monospace()
+                    .color(theme.fg_muted),
+            );
+            ui.label(
+                RichText::new(format!("{} chars", summary.chars))
+                    .small()
+                    .color(theme.fg_muted),
+            );
+        });
         if let Some(freed) = summary.chars_freed {
             ui.label(RichText::new(format!("freed {freed} chars")).small());
         }
@@ -3216,7 +3538,7 @@ fn render_retry(
     error: &ProviderErrorSummary,
 ) {
     let headline = format!(
-        "Retrying request ({}/{}) · {}",
+        "Retrying request ({}/{}) in {}",
         attempt.get(),
         max_attempts.get(),
         format_retry_delay(delay)
@@ -3350,15 +3672,22 @@ fn render_reminder_audit(
         .checked_div(effective_input_tokens.max(1))
         .unwrap_or(0);
     let weak = ui.visuals().weak_text_color();
-    let preview = format!(
-        "{input_tokens}/{effective_input_tokens} tokens ({percent}%) · {} blocks / {} chars · {} summaries",
-        compactable.count, compactable.chars, summaries.count
-    );
+    let tokens_part = format!("{input_tokens}/{effective_input_tokens} tokens ({percent}%)");
+    let blocks_part = format!("{} blocks / {} chars", compactable.count, compactable.chars);
+    let summaries_part = format!("{} summaries", summaries.count);
     card_frame(ui).show(ui, |ui| {
         compact_row(
             ui,
             ("reminder", seq.0),
-            row_atoms("Context reminder", &[(tier_text, color), (&preview, weak)]),
+            row_atoms(
+                "Context reminder",
+                &[
+                    (tier_text, color),
+                    (&tokens_part, weak),
+                    (&blocks_part, weak),
+                    (&summaries_part, weak),
+                ],
+            ),
             None,
             |ui| {
                 ui.label(
@@ -3726,8 +4055,25 @@ impl RawEventFlags {
 /// Renders the read-only raw event view for `events`, marking shadowed events and failed or
 /// unclosed compaction transactions from the current projection.
 pub fn show_raw_events(ui: &mut Ui, events: &[EventEnvelope], projection: &UiProjection) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let flags = RawEventFlags::from_projection(projection);
-    ui.label(RichText::new(format!("Raw events (read-only) · {} events", events.len())).strong());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("Raw events (read-only)").strong());
+        egui::Frame::new()
+            .fill(theme.code_bg)
+            .stroke(Stroke::new(1.0, theme.hairline))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(6, 1))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("{} events", events.len()))
+                        .small()
+                        .monospace()
+                        .color(theme.fg_muted),
+                );
+            });
+    });
     ui.label(
         RichText::new(
             "Original log events verbatim. Shadowed events and failed/unclosed compactions never alter the transcript.",
@@ -3745,16 +4091,37 @@ pub fn show_raw_events(ui: &mut Ui, events: &[EventEnvelope], projection: &UiPro
             }
             for envelope in events {
                 let marks = flags.label_for(envelope.seq);
-                let title = if marks.is_empty() {
-                    format!("seq {} · {}", envelope.seq.0, envelope.event.event_type())
-                } else {
-                    format!(
-                        "seq {} · {} · {marks}",
-                        envelope.seq.0,
-                        envelope.event.event_type()
-                    )
-                };
-                egui::CollapsingHeader::new(title)
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &format!("seq {}", envelope.seq.0),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::monospace(11.5),
+                        color: theme.fg_muted,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    envelope.event.event_type(),
+                    8.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(12.0),
+                        color: theme.fg,
+                        ..Default::default()
+                    },
+                );
+                if !marks.is_empty() {
+                    job.append(
+                        &marks,
+                        8.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(11.5),
+                            color: theme.warn,
+                            ..Default::default()
+                        },
+                    );
+                }
+                egui::CollapsingHeader::new(job)
                     .id_salt(("raw-event", envelope.seq.0))
                     .default_open(false)
                     .show(ui, |ui| {
@@ -4171,7 +4538,8 @@ mod tests {
         assert!(text.contains("evil shot.png"), "{text}");
         assert!(!text.contains('\u{202E}'), "{text}");
         assert!(text.contains("2×2"), "{text}");
-        assert!(text.contains("(png)"), "{text}");
+        assert!(text.contains("png"), "{text}");
+        assert!(!text.contains('·'), "no middle dots in image meta: {text}");
         assert!(text.contains("Image unavailable"), "{text}");
         assert!(
             text.contains("image blob is missing from this session"),
@@ -4560,15 +4928,23 @@ mod tests {
         let app = app_with(session);
         let collapsed = render_text(&app, None, &events);
         assert!(
-            collapsed.contains("Compaction · manual complete · committed · seq 0–3"),
+            collapsed.contains("Compactionmanual completecommittedseq 0–3")
+                || (collapsed.contains("Compaction")
+                    && collapsed.contains("manual complete")
+                    && collapsed.contains("committed")
+                    && collapsed.contains("seq 0–3")),
             "{collapsed}"
         );
         assert!(
-            collapsed.contains("Compaction · threshold · failed · seq 4–5"),
+            collapsed.contains("threshold")
+                && collapsed.contains("failed")
+                && collapsed.contains("seq 4–5"),
             "{collapsed}"
         );
         assert!(
-            collapsed.contains("Compaction · overflow · unclosed (interrupted) · seq 6–?"),
+            collapsed.contains("overflow")
+                && collapsed.contains("unclosed (interrupted)")
+                && collapsed.contains("seq 6–?"),
             "{collapsed}"
         );
 
@@ -4579,9 +4955,7 @@ mod tests {
                 let _ = show_timeline(ui, &app, None, &events);
             });
         harness.run();
-        harness
-            .get_by_label_contains("Compaction · manual complete · committed")
-            .click();
+        harness.get_by_label_contains("manual complete").click();
         harness.run();
         let expanded = collect_shape_text(&harness.output().shapes);
         assert!(expanded.contains("[summary block 0–1]"), "{expanded}");
@@ -4594,9 +4968,7 @@ mod tests {
             expanded.contains("[tool results dropped for b0]"),
             "{expanded}"
         );
-        harness
-            .get_by_label_contains("Compaction · threshold · failed")
-            .click();
+        harness.get_by_label_contains("threshold").click();
         harness.run();
         let expanded_failed = collect_shape_text(&harness.output().shapes);
         assert!(
@@ -4619,10 +4991,8 @@ mod tests {
         });
         let raw_text = collect_shape_text(&output.shapes);
         output.drop_without_applying_deltas();
-        assert!(
-            raw_text.contains("Raw events (read-only) · 7 events"),
-            "{raw_text}"
-        );
+        assert!(raw_text.contains("Raw events (read-only)"), "{raw_text}");
+        assert!(raw_text.contains("7 events"), "{raw_text}");
         assert!(raw_text.contains("shadowed"), "{raw_text}");
         assert!(raw_text.contains("failed compaction"), "{raw_text}");
         assert!(raw_text.contains("unclosed compaction"), "{raw_text}");
@@ -4732,7 +5102,7 @@ mod tests {
         session.interrupted = true;
         let app = app_with(session);
         let text = render_text(&app, None, &events);
-        assert!(text.contains("Retrying request (2/3) · 4s"), "{text}");
+        assert!(text.contains("Retrying request (2/3) in 4s"), "{text}");
         assert!(text.contains("rate_limit: slow down"), "{text}");
         assert!(text.contains("Request failed after 3 attempt(s)"), "{text}");
         assert!(text.contains("Send your message again to retry"), "{text}");
@@ -5509,7 +5879,10 @@ mod tests {
         harness.run();
         let text = collect_shape_text(&harness.output().shapes);
         assert!(
-            text.contains("Compaction · overflow · failed · seq 0–1"),
+            text.contains("Compaction")
+                && text.contains("overflow")
+                && text.contains("failed")
+                && text.contains("seq 0–1"),
             "{text}"
         );
     }
@@ -5553,9 +5926,7 @@ mod tests {
             .allow_missing_glyphs()
             .build_ui(|ui| render_compaction_card(ui, &card));
         harness.run();
-        harness
-            .get_by_label_contains("Compaction · manual complete")
-            .click();
+        harness.get_by_label_contains("manual complete").click();
         harness.run();
         let text = collect_shape_text(&harness.output().shapes);
         assert!(text.contains("summary 4 text"), "{text}");
@@ -5585,13 +5956,16 @@ mod tests {
             });
         harness.run();
         let before = collect_shape_text(&harness.output().shapes);
-        assert!(!before.contains("seq 0 · user/message"), "{before}");
+        assert!(!before.contains("user/message"), "{before}");
         harness
             .get_by_label_contains("Raw events (read-only)")
             .click();
         harness.run();
         let after = collect_shape_text(&harness.output().shapes);
-        assert!(after.contains("seq 0 · user/message"), "{after}");
+        assert!(
+            after.contains("seq 0") && after.contains("user/message"),
+            "{after}"
+        );
     }
 
     #[test]
@@ -5780,6 +6154,132 @@ mod tests {
         assert!(
             expanded_all.contains("block 5"),
             "clicking pagination reveals remaining steps: {expanded_all}"
+        );
+    }
+
+    #[test]
+    fn minimap_metrics_scale_for_4k_and_hidpi_viewports() {
+        let laptop = MinimapMetrics::for_viewport(800.0, 13.0);
+        let qhd = MinimapMetrics::for_viewport(1280.0, 14.0);
+        let four_k = MinimapMetrics::for_viewport(2000.0, 16.0);
+
+        assert!(
+            (laptop.scale - 1.0).abs() < 0.01,
+            "laptop scale: {laptop:?}"
+        );
+        assert!(
+            qhd.scale > laptop.scale + 0.4,
+            "QHD viewport must enlarge minimap: laptop={laptop:?}, qhd={qhd:?}"
+        );
+        assert!(
+            (four_k.scale - 2.0).abs() < 0.01,
+            "4K viewport scales to 2x cap: {four_k:?}"
+        );
+        assert!(
+            four_k.strip_width >= 40.0 && four_k.pill_width >= 11.0,
+            "4K minimap must stay easy to see and click: {four_k:?}"
+        );
+    }
+
+    #[test]
+    fn minimap_hover_shows_user_message_preview_beside_dot() {
+        let turn1 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 500, 0));
+        let turn2 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 600, 0));
+        let first_prompt = "Audit the sidebar layout and remove all middle dot separators.";
+        let second_prompt = "Scale the session minimap for 4K displays and show hover previews.";
+        let events = [
+            env(0, SessionEvent::TurnStart { turn_id: turn1 }),
+            env(
+                1,
+                SessionEvent::UserMessage {
+                    turn_id: turn1,
+                    content: vec![UserContentPart::Text {
+                        text: first_prompt.to_owned(),
+                    }],
+                },
+            ),
+            env(
+                2,
+                SessionEvent::AssistantMessage {
+                    turn_id: turn1,
+                    step_id: StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 501, 0)),
+                    content: vec![AssistantPart::Text {
+                        text: "Done auditing the sidebar layout.".to_owned(),
+                    }],
+                    finish_reason: Some(harutal_core::llm::FinishReason::Stop),
+                    provider_items: Vec::new(),
+                },
+            ),
+            env(
+                3,
+                SessionEvent::TurnEnd {
+                    turn_id: turn1,
+                    reason: TurnEndReason::Complete,
+                },
+            ),
+            env(4, SessionEvent::TurnStart { turn_id: turn2 }),
+            env(
+                5,
+                SessionEvent::UserMessage {
+                    turn_id: turn2,
+                    content: vec![UserContentPart::Text {
+                        text: second_prompt.to_owned(),
+                    }],
+                },
+            ),
+            env(
+                6,
+                SessionEvent::AssistantMessage {
+                    turn_id: turn2,
+                    step_id: StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 601, 0)),
+                    content: vec![AssistantPart::Text {
+                        text: "Scaled the minimap and added hover previews.".to_owned(),
+                    }],
+                    finish_reason: Some(harutal_core::llm::FinishReason::Stop),
+                    provider_items: Vec::new(),
+                },
+            ),
+            env(
+                7,
+                SessionEvent::TurnEnd {
+                    turn_id: turn2,
+                    reason: TurnEndReason::Complete,
+                },
+            ),
+        ];
+
+        let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        let app = app_with(session);
+        let mut harness = Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(vec2(1000.0, 800.0))
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                let _ = show_timeline_with_options(
+                    ui,
+                    &app,
+                    None,
+                    &events,
+                    TimelineOptions::blueprint(),
+                );
+            });
+        harness.run();
+        let rail = harness.get_by_label("Session minimap").rect();
+        // Hover over the top (Turn 1) marker on the minimap rail.
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(pos2(
+                rail.center().x,
+                rail.top() + 18.0,
+            )));
+        harness.step();
+        harness.step();
+        let text = collect_shape_text(&harness.output().shapes);
+        assert!(text.contains("Turn 1"), "expected Turn 1 heading: {text}");
+        assert!(
+            text.contains("Audit the sidebar layout"),
+            "expected Turn 1 user prompt in minimap preview card: {text}"
         );
     }
 }

@@ -3356,31 +3356,47 @@ impl SettingsState {
                     &policy,
                     theme,
                 );
-                ui.label(
-                    RichText::new(format!(
-                        "Window W = {} · Reserve O = {} · Margin B = {} · Live budget E = {}",
-                        format_count(preview.context_window),
-                        format_count(preview.output_limit),
-                        format_count(preview.safety_margin_tokens),
-                        format_count(preview.effective_input_budget)
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_sec),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Reminder {} · Hard push {} · Enforce {} · Complete {} · Retain {:.2}",
-                        format_count(preview.reminder_threshold),
-                        format_count(preview.hard_push_threshold),
-                        format_count(preview.enforce_threshold),
-                        format_count(preview.complete_threshold),
-                        preview.retain_ratio
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    for (label, value) in [
+                        ("Window W", format_count(preview.context_window)),
+                        ("Reserve O", format_count(preview.output_limit)),
+                        ("Margin B", format_count(preview.safety_margin_tokens)),
+                        ("Live budget E", format_count(preview.effective_input_budget)),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(RichText::new(label).small().color(theme.fg_muted));
+                            ui.label(
+                                RichText::new(value)
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_sec),
+                            );
+                        });
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    for (label, value) in [
+                        ("Reminder", format_count(preview.reminder_threshold)),
+                        ("Hard push", format_count(preview.hard_push_threshold)),
+                        ("Enforce", format_count(preview.enforce_threshold)),
+                        ("Complete", format_count(preview.complete_threshold)),
+                        ("Retain", format!("{:.2}", preview.retain_ratio)),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(RichText::new(label).small().color(theme.fg_muted));
+                            ui.label(
+                                RichText::new(value)
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_muted),
+                            );
+                        });
+                    }
+                });
                 if let Some(max_raw) = preview.max_threshold_exceeding_live_budget {
                     ui.colored_label(
                         theme.warn,
@@ -3430,15 +3446,30 @@ impl SettingsState {
                 .small()
                 .color(theme.fg_sec),
         );
-        ui.label(
-            RichText::new(format!(
-                "Fonts: UI {} · Mono {}",
-                theme.ui_font_label, theme.mono_font_label
-            ))
-            .monospace()
-            .small()
-            .color(theme.fg_sec),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(RichText::new("Fonts:").small().color(theme.fg_muted));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("UI").small().color(theme.fg_muted));
+                ui.label(
+                    RichText::new(&theme.ui_font_label)
+                        .monospace()
+                        .small()
+                        .color(theme.fg_sec),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("Mono").small().color(theme.fg_muted));
+                ui.label(
+                    RichText::new(&theme.mono_font_label)
+                        .monospace()
+                        .small()
+                        .color(theme.fg_sec),
+                );
+            });
+        });
         ui.horizontal_wrapped(|ui| {
             if ui.add(theme.secondary_button("Reload OS theme")).clicked() {
                 actions.push(UiAction::ReloadOsTheme);
@@ -3484,7 +3515,7 @@ impl SettingsState {
             ("Log folder", about.logs_dir.display().to_string()),
             (
                 "Version",
-                format!("{} · {}", about.app_version, about.license),
+                format!("{} ({})", about.app_version, about.license),
             ),
         ];
         let two_col = ui.available_width() >= BREAKPOINT_STACK_SETTINGS;
@@ -3642,27 +3673,11 @@ impl SettingsState {
             }
             RowControl::Integer { value, .. } => {
                 self.render_text_control(ui, theme, row, &value.to_string(), false, actions);
-                ui.label(
-                    RichText::new(format!(
-                        "Effective: {} · Default: {}",
-                        row.effective, row.default_text
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
             }
             RowControl::Float { value } => {
                 self.render_text_control(ui, theme, row, &format!("{value:.2}"), false, actions);
-                ui.label(
-                    RichText::new(format!(
-                        "Effective: {} · Default: {}",
-                        row.effective, row.default_text
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
             }
             RowControl::Threshold { value } => {
                 self.render_threshold_control(ui, theme, row, *value, actions);
@@ -3680,52 +3695,21 @@ impl SettingsState {
                 } else {
                     format!("{} tokens", format_count(resolved_tokens))
                 };
-                ui.label(
-                    RichText::new(format!(
-                        "Effective: {} ({resolved_note}) · Default: {}",
-                        row.effective, row.default_text
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                let effective = format!("{} ({resolved_note})", row.effective);
+                render_effective_default_meta(ui, theme, &effective, &row.default_text);
             }
             RowControl::Text { value, multiline } => {
                 self.render_text_control(ui, theme, row, value, *multiline, actions);
-                ui.label(
-                    RichText::new(format!(
-                        "Effective: {} · Default: {}",
-                        row.effective, row.default_text
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
             }
             RowControl::Url { value } => {
                 self.render_text_control(ui, theme, row, value, false, actions);
-                ui.label(
-                    RichText::new(format!(
-                        "Effective: {} · Default: {}",
-                        row.effective, row.default_text
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
             }
             RowControl::StringList { values } => {
                 let initial = values.join(", ");
                 self.render_text_control(ui, theme, row, &initial, false, actions);
-                ui.label(
-                    RichText::new(format!(
-                        "Effective: {} · Default: {}",
-                        row.effective, row.default_text
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
             }
             RowControl::Enum { options, selected } => {
                 let mut current = selected.clone();
@@ -3751,15 +3735,7 @@ impl SettingsState {
                         });
                     }
                 });
-                ui.label(
-                    RichText::new(format!(
-                        "Effective: {} · Default: {}",
-                        row.effective, row.default_text
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
                 if current != *selected {
                     actions.push(UiAction::SetFieldEnum {
                         segments: row.segments.clone(),
@@ -3801,15 +3777,7 @@ impl SettingsState {
                         });
                     }
                 });
-                ui.label(
-                    RichText::new(format!(
-                        "Effective: {} · Default: {}",
-                        row.effective, row.default_text
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
                 if current != *selected {
                     actions.push(UiAction::SetFieldText {
                         segments: row.segments.clone(),
@@ -3841,15 +3809,7 @@ impl SettingsState {
                         });
                     }
                 });
-                ui.label(
-                    RichText::new(format!(
-                        "Effective: {} · Default: {}",
-                        row.effective, row.default_text
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.fg_muted),
-                );
+                render_effective_default_meta(ui, theme, &row.effective, &row.default_text);
                 if current != *selected {
                     actions.push(UiAction::SetFieldText {
                         segments: row.segments.clone(),
@@ -4060,15 +4020,27 @@ impl SettingsState {
             if let Some(error) = &display.preview_error {
                 ui.colored_label(theme.danger, format!("Credential error: {error}"));
             } else if display.configured {
-                ui.label(
-                    RichText::new(format!(
-                        "Reading {var_name} from environment · {}",
-                        display.masked
-                    ))
-                    .monospace()
-                    .small()
-                    .color(theme.pos),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    egui::Frame::new()
+                        .fill(theme.pos_soft)
+                        .corner_radius(egui::CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(var_name).monospace().small().color(theme.pos));
+                        });
+                    ui.label(
+                        RichText::new("from environment")
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                    ui.label(
+                        RichText::new(&display.masked)
+                            .monospace()
+                            .small()
+                            .color(theme.fg_sec),
+                    );
+                });
             } else {
                 ui.label(
                     RichText::new(format!("{var_name} is not set in the current environment."))
@@ -4133,12 +4105,27 @@ impl SettingsState {
                     Some(CredentialSource::Env) => "environment",
                     None => "credential store",
                 };
-                ui.label(
-                    RichText::new(format!("Saved in {store_label} · {}", display.masked))
-                        .monospace()
-                        .small()
-                        .color(theme.fg_sec),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    egui::Frame::new()
+                        .fill(theme.code_bg)
+                        .stroke(egui::Stroke::new(1.0, theme.hairline))
+                        .corner_radius(egui::CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("Saved in {store_label}"))
+                                    .small()
+                                    .color(theme.fg_sec),
+                            );
+                        });
+                    ui.label(
+                        RichText::new(&display.masked)
+                            .monospace()
+                            .small()
+                            .color(theme.fg_sec),
+                    );
+                });
             } else {
                 ui.label(
                     RichText::new(
@@ -5202,12 +5189,25 @@ fn render_threshold_typing_tooltip(
                         )
                         .wrap(),
                     );
-                    ui.label(
-                        RichText::new("Examples: 40% · 0.40 · 400000")
-                            .monospace()
-                            .small()
-                            .color(theme.fg_muted),
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("Examples:").small().color(theme.fg_muted));
+                        for sample in ["40%", "0.40", "400000"] {
+                            egui::Frame::new()
+                                .fill(theme.code_bg)
+                                .stroke(egui::Stroke::new(1.0, theme.hairline))
+                                .corner_radius(egui::CornerRadius::same(3))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(sample)
+                                            .monospace()
+                                            .small()
+                                            .color(theme.tip_fg),
+                                    );
+                                });
+                        }
+                    });
                     match CompactionThreshold::parse(draft) {
                         Ok(CompactionThreshold::Ratio(ratio)) => {
                             let raw_tokens =
@@ -5665,6 +5665,37 @@ fn threshold_row(
     )
 }
 
+fn render_effective_default_meta(
+    ui: &mut egui::Ui,
+    theme: &HarutalTheme,
+    effective: &str,
+    default_text: &str,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("Effective:").small().color(theme.fg_muted));
+            ui.label(
+                RichText::new(effective)
+                    .monospace()
+                    .small()
+                    .color(theme.fg_sec),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("Default:").small().color(theme.fg_muted));
+            ui.label(
+                RichText::new(default_text)
+                    .monospace()
+                    .small()
+                    .color(theme.fg_muted),
+            );
+        });
+    });
+}
+
 fn describe_reasoning(capability: &ReasoningCapability) -> String {
     match capability {
         ReasoningCapability::Unsupported => "unsupported".to_owned(),
@@ -5673,7 +5704,7 @@ fn describe_reasoning(capability: &ReasoningCapability) -> String {
             let default = default
                 .as_ref()
                 .map_or_else(|| "(none)".to_owned(), ToString::to_string);
-            format!("supported: {} · default: {default}", levels.join(", "))
+            format!("supported: {} (default: {default})", levels.join(", "))
         }
     }
 }
@@ -5702,7 +5733,7 @@ fn credential_effective(display: &CredentialDisplay) -> String {
     }
     match display.source {
         Some(source) => format!(
-            "{} · source: {} · {}",
+            "{} ({}, {})",
             display.reference,
             source_label(source),
             display.masked

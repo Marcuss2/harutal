@@ -12,6 +12,7 @@ Concrete behavior and schemas. If a behavior is not specified here (or in an acc
 | [skills-and-config.md](skills-and-config.md) | XDG layout, v1 config schema (compaction ratios, `response_state`, 1M context baseline), provenance, credential fallback (latest-write-wins, stale-store cleanup, 0600-at-open), image limits, `AGENTS.md` instructions (skills are post-v1) |
 | [agent-runtime.md](agent-runtime.md) | Default agent loop, Stop/cancellation and crash settlement, runtime reset notices, block-aware SelfCompact (footers after truncation, summary tags/re-compaction, head absorption, rubric, recall, soft/hard/enforcement tiers without output withholding, 1M ratios, `drop_images_before` `"active"`/removed block ids, `NOOP_COMPACTION`), complete compaction fallback and idle Full, image token accounting |
 | [gui.md](gui.md) | Minimal egui layout, timeline, composer with image attachments/Stop, approvals (exact-call session-grant explanation), settings (including `response_state` and compaction tiers), states |
+| [ui-guidelines.md](ui-guidelines.md) | Anti-slop UI rules, native OS theming, 4K/HiDPI scaling, Paradox hover tooltips, `egui` performance/stability pitfalls, and mandatory `wgpu` visual verification |
 | [security.md](security.md) | V1 trust model, permission modes, path policy, image attachment safety, credential fallback and stale-store cleanup, opt-in stateful Responses retention/chain-tip caveat, profile-less shell approvals with exact-call session grants, redaction |
 
 ## Post-v1 specifications (not in v1)

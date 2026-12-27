@@ -348,12 +348,10 @@ pub fn show_compact_context_meter(
 ) -> Option<ContextMeterAction> {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let pct_str = percent_text(&model.stats);
-    let mut visible_text = pct_str.clone();
-    if let Some(tier) = model.active_tier {
-        visible_text.push_str(" · ");
-        visible_text.push_str(tier_text(tier));
-    }
-    let accessible = format!("Context {visible_text}");
+    let accessible = match model.active_tier {
+        Some(tier) => format!("Context {pct_str} {}", tier_text(tier)),
+        None => format!("Context {pct_str}"),
+    };
 
     let font = egui::FontId::monospace(theme.meta_px());
     let text_color = match model.active_tier {
@@ -361,15 +359,35 @@ pub fn show_compact_context_meter(
         Some(ReminderTier::Hard) => theme.warn,
         _ => theme.fg_sec,
     };
-    let galley = ui.painter().layout_no_wrap(visible_text, font, text_color);
+    let pct_galley = ui
+        .painter()
+        .layout_no_wrap(pct_str, font.clone(), text_color);
+
+    let tier_pill = model.active_tier.map(|tier| {
+        let (fg, bg) = match tier {
+            ReminderTier::Enforced => (theme.danger, theme.danger_soft),
+            ReminderTier::Hard => (theme.warn, theme.warn_soft),
+            ReminderTier::Soft => (theme.accent, theme.accent_soft),
+        };
+        let pill_font = egui::FontId::proportional((theme.meta_px() - 0.5).max(10.0));
+        let galley = ui
+            .painter()
+            .layout_no_wrap(tier_text(tier).to_owned(), pill_font, fg);
+        (galley, fg, bg)
+    });
 
     let bar_w = 68.0_f32;
     let bar_h = 5.0_f32;
     let gap = 7.0_f32;
     let pad_x = 5.0_f32;
     let pad_y = 3.0_f32;
-    let total_w = pad_x * 2.0 + bar_w + gap + galley.size().x;
-    let total_h = (galley.size().y + pad_y * 2.0).max(22.0);
+    let pill_pad_x = 5.0_f32;
+    let pill_pad_y = 1.5_f32;
+    let pill_extra_w = tier_pill.as_ref().map_or(0.0, |(galley, _, _)| {
+        6.0 + galley.size().x + pill_pad_x * 2.0
+    });
+    let total_w = pad_x * 2.0 + bar_w + gap + pct_galley.size().x + pill_extra_w;
+    let total_h = (pct_galley.size().y + pad_y * 2.0).max(22.0);
 
     let (rect, response) = ui.allocate_exact_size(egui::vec2(total_w, total_h), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &accessible));
@@ -400,11 +418,31 @@ pub fn show_compact_context_meter(
             &model.policy,
             &theme,
         );
+        let pct_w = pct_galley.size().x;
         let text_pos = Pos2::new(
             bar_rect.right() + gap,
-            rect.center().y - galley.size().y * 0.5,
+            rect.center().y - pct_galley.size().y * 0.5,
         );
-        painter.galley(text_pos, galley, text_color);
+        painter.galley(text_pos, pct_galley, text_color);
+        if let Some((pill_galley, fg, bg)) = tier_pill {
+            let pill_size = egui::vec2(
+                pill_galley.size().x + pill_pad_x * 2.0,
+                pill_galley.size().y + pill_pad_y * 2.0,
+            );
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(
+                    text_pos.x + pct_w + 6.0,
+                    rect.center().y - pill_size.y * 0.5,
+                ),
+                pill_size,
+            );
+            painter.rect_filled(pill_rect, CornerRadius::same(3), bg);
+            painter.galley(
+                Pos2::new(pill_rect.left() + pill_pad_x, pill_rect.top() + pill_pad_y),
+                pill_galley,
+                fg,
+            );
+        }
     }
 
     if response.clicked() {

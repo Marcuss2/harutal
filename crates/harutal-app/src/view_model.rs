@@ -164,11 +164,11 @@ pub struct RetryView {
 }
 
 impl RetryView {
-    /// Returns the inline headline such as `Retrying request (2/3) · 4s`.
+    /// Returns the inline headline such as `Retrying request (2/3) in 4s`.
     #[must_use]
     pub fn headline(&self) -> String {
         format!(
-            "Retrying request ({}/{}) · {}s",
+            "Retrying request ({}/{}) in {}s",
             self.attempt.get(),
             self.max_attempts.get(),
             self.delay.as_secs()
@@ -2234,7 +2234,7 @@ mod tests {
         );
         assert!(live.provisional_text().is_empty());
         let retry = live.retry.as_ref().unwrap();
-        assert_eq!(retry.headline(), "Retrying request (2/3) · 4s");
+        assert_eq!(retry.headline(), "Retrying request (2/3) in 4s");
         assert_eq!(retry.error.message, "rate limited");
         live.apply_ui_event(&UiEvent::EventAppended(request_attempt(2)));
         assert!(live.retry.is_none());

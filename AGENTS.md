@@ -12,6 +12,7 @@ Harutal is a local-first Rust native desktop coding-agent harness. Models work i
 | Crate boundaries, event flow, dependency direction | [architecture.md](docs/architecture.md) |
 | An existing decision | [ADR index](docs/adr/README.md) and the owning ADR |
 | User-visible behavior | [design index](docs/design/README.md) and the owning spec |
+| Desktop GUI / `egui` changes | [ui-guidelines.md](docs/design/ui-guidelines.md) and [gui.md](docs/design/gui.md) |
 | Event log, checksums, segments, recovery | [sessions.md](docs/design/sessions.md), [ADR 0036](docs/adr/0036-segmented-session-log.md) |
 | Canonical terms | [glossary.md](docs/glossary.md) |
 | An unresolved decision | [open-questions.md](docs/open-questions.md); ask the user before guessing |
@@ -36,6 +37,6 @@ If no ADR or design spec owns the change, write the decision first, then impleme
 
 1. **Orient.** Read the owning ADR/spec; name the crate, events, and settings affected. If none owns the change, write the decision first.
 2. **Implement.** Put the change in its owning crate and follow the dependency direction in [architecture.md](docs/architecture.md). Declare dependency versions once in root `[workspace.dependencies]`; keep `unsafe_code = "deny"` and the workspace lints intact; production `expect`/`unwrap` needs an invariant-backed `#[expect(..., reason = "...")]`, not `#[allow]`. Keep `cargo deny` and `cargo machete` green; new licenses or advisory exceptions need explicit user approval.
-3. **Verify.** Run `mise run check` (the full gate: mise-fmt, fmt, typos, clippy, tests, rustdoc, deny, machete). New behavior gets a deterministic test using a fake provider or recorded fixture; live-provider tests stay `#[ignore]`. GUI changes also need state-to-view or visual coverage and a run via `mise run app`.
+3. **Verify.** Run `mise run check` (the full gate: mise-fmt, fmt, typos, clippy, tests, rustdoc, deny, machete). New behavior gets a deterministic test using a fake provider or recorded fixture; live-provider tests stay `#[ignore]`. GUI changes must follow [ui-guidelines.md](docs/design/ui-guidelines.md) and include state-to-view tests, inspected `wgpu` visual snapshots, and a run via `mise run app`.
 4. **Record.** Update the owning spec or README; add or supersede an ADR when a decision changes.
 5. **Commit.** Commit to `main` and push to `origin`. Keep hooks active; bypass them only on explicit user instruction.

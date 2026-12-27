@@ -2142,19 +2142,37 @@ fn render_image_lightbox(
                 ui.add(egui::Image::new((tex.id(), sz * scale)));
             }
         }
-        ui.label(
-            RichText::new(format!(
-                "{}×{} · {} bytes · {} · sha256 {}",
-                image.width.get(),
-                image.height.get(),
-                image.bytes.get(),
-                image.media_type.as_str(),
-                image.sha256
-            ))
-            .monospace()
-            .small()
-            .color(theme.fg_muted),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for chip in [
+                format!("{}×{}", image.width.get(), image.height.get()),
+                format!("{} bytes", image.bytes.get()),
+                image.media_type.as_str().to_owned(),
+            ] {
+                egui::Frame::new()
+                    .fill(theme.code_bg)
+                    .stroke(Stroke::new(1.0, theme.hairline))
+                    .corner_radius(egui::CornerRadius::same(3))
+                    .inner_margin(Margin::symmetric(5, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(chip)
+                                .monospace()
+                                .small()
+                                .color(theme.fg_muted),
+                        );
+                    });
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("sha256 {}", image.sha256))
+                        .monospace()
+                        .small()
+                        .color(theme.fg_muted),
+                )
+                .selectable(true),
+            );
+        });
     });
     close
 }
@@ -2196,9 +2214,9 @@ fn bottom_model_summary(view: &AppViewModel) -> String {
     let top_bar = &view.top_bar;
     match (&top_bar.provider, &top_bar.model) {
         (Some(provider), Some(model)) => {
-            let mut text = format!("{provider} · {model}");
+            let mut text = format!("{provider} / {model}");
             if let Some(reasoning) = &top_bar.reasoning {
-                text.push_str(&format!(" · reasoning: {reasoning}"));
+                text.push_str(&format!(" (reasoning: {reasoning})"));
             }
             text
         }

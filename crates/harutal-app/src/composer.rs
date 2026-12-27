@@ -422,7 +422,7 @@ impl PendingImage {
     #[must_use]
     pub fn preview_caption(&self) -> String {
         format!(
-            "{} · {} · {} · {}",
+            "{} ({}, {}, {})",
             self.display_name(),
             self.size_label(),
             self.dimensions_label(),
@@ -1419,16 +1419,37 @@ pub fn show_with_footer(
                                                         .strong()
                                                         .color(theme.fg),
                                                 );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{} · {} · {}",
-                                                        attachment.size_label(),
-                                                        attachment.dimensions_label(),
-                                                        attachment.format_label()
-                                                    ))
-                                                    .small()
-                                                    .color(theme.fg_muted),
-                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.label(
+                                                        RichText::new(attachment.size_label())
+                                                            .small()
+                                                            .color(theme.fg_muted),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(
+                                                            attachment.dimensions_label(),
+                                                        )
+                                                        .small()
+                                                        .monospace()
+                                                        .color(theme.fg_muted),
+                                                    );
+                                                    egui::Frame::new()
+                                                        .fill(theme.code_bg)
+                                                        .stroke(Stroke::new(1.0, theme.hairline))
+                                                        .corner_radius(CornerRadius::same(3))
+                                                        .inner_margin(Margin::symmetric(4, 0))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    attachment.format_label(),
+                                                                )
+                                                                .small()
+                                                                .monospace()
+                                                                .color(theme.fg_muted),
+                                                            );
+                                                        });
+                                                });
                                             });
                                             if ui
                                                 .add(theme.quiet_button("Remove", false))
@@ -2106,7 +2127,7 @@ mod tests {
         assert!(image.size_label().ends_with(" B"), "small fixture is bytes");
         assert_eq!(
             image.preview_caption(),
-            format!("shot  name.png · {} · 640×480 · PNG", image.size_label())
+            format!("shot  name.png ({}, 640×480, PNG)", image.size_label())
         );
         assert_eq!(image.byte_len().get(), image.bytes().len() as u64);
         assert_eq!(image.width().get(), 640);
