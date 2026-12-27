@@ -189,12 +189,14 @@ pub fn show_inspector(
     // Top 42 px underline tab bar.
     egui::Frame::new()
         .fill(theme.win_alt)
-        .inner_margin(Margin::symmetric(10, 0))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), TOP_BAR_HEIGHT),
+                egui::vec2(ui.available_width(), TOP_BAR_HEIGHT - 16.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+                    ui.spacing_mut().interact_size.y = 24.0;
                     for (tab, label) in [
                         (InspectorTab::Changes, "Changes"),
                         (InspectorTab::Context, "Context"),
@@ -206,7 +208,11 @@ pub fn show_inspector(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add(theme.quiet_button("×", false))
+                            .add(
+                                theme
+                                    .quiet_button("×", false)
+                                    .min_size(egui::vec2(24.0, 24.0)),
+                            )
                             .on_hover_text("Close inspector")
                             .clicked()
                         {
@@ -307,43 +313,48 @@ fn render_changes_tab(
         } else {
             Stroke::NONE
         };
-        let frame_resp = egui::Frame::new()
+        let row_id = ui.scope_id().with(("insp-file", &file.path));
+        let mut prepared = egui::Frame::new()
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
             .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&file.basename)
-                                .monospace()
-                                .color(if selected { theme.fg } else { theme.fg_sec }),
-                        )
-                        .truncate(),
+            .begin(ui);
+        {
+            let content_ui = &mut prepared.content_ui;
+            content_ui.set_width(content_ui.available_width());
+            content_ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&file.basename)
+                            .monospace()
+                            .color(if selected { theme.fg } else { theme.fg_sec }),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("-{}", file.removed))
+                            .monospace()
+                            .small()
+                            .color(theme.danger),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("-{}", file.removed))
-                                .monospace()
-                                .small()
-                                .color(theme.danger),
-                        );
-                        ui.label(
-                            RichText::new(format!("+{}", file.added))
-                                .monospace()
-                                .small()
-                                .color(theme.pos),
-                        );
-                    });
+                    ui.label(
+                        RichText::new(format!("+{}", file.added))
+                            .monospace()
+                            .small()
+                            .color(theme.pos),
+                    );
                 });
             });
-        let click = ui.interact(
-            frame_resp.response.rect,
-            ui.scope_id().with(("insp-file", &file.path)),
-            Sense::click(),
-        );
+        }
+        let row_rect = prepared.allocate_space(ui).rect;
+        let click = ui.interact(row_rect, row_id, Sense::click());
+        if click.hovered() && !selected {
+            prepared.frame.fill = theme.view_alt;
+            prepared.frame.stroke = Stroke::new(1.0, theme.border);
+        }
+        prepared.paint(ui);
         if click.clicked() {
             state.selected_file = Some(file.path.clone());
         }
@@ -512,45 +523,50 @@ fn render_context_tab(
         }
 
         ui.add_space(4.0);
-        match &model.full_compaction {
-            FullCompactionState::InProgress => {
-                if ui
-                    .add_sized(
-                        egui::vec2(ui.available_width(), 28.0),
-                        theme.danger_button("Stop compaction"),
-                    )
-                    .clicked()
-                {
-                    action = Some(InspectorAction::StopCompaction);
-                }
-            }
-            FullCompactionState::Idle | FullCompactionState::Finished(_) => {
-                let label = if model.idle {
-                    "Run full compaction"
-                } else {
-                    "Run full compaction (idle only)"
-                };
-                if ui
-                    .add_enabled(
-                        model.idle,
-                        egui::Button::new(label).min_size(egui::vec2(ui.available_width(), 28.0)),
-                    )
-                    .clicked()
-                {
-                    action = Some(InspectorAction::RequestFullCompaction);
-                }
-                if let FullCompactionState::Finished(outcome) = &model.full_compaction {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(outcome.message())
-                                .small()
-                                .color(theme.fg_muted),
+        ui.with_layout(
+            egui::Layout::top_down_justified(egui::Align::Center),
+            |ui| match &model.full_compaction {
+                FullCompactionState::InProgress => {
+                    if ui
+                        .add(
+                            theme
+                                .danger_button("Stop compaction")
+                                .min_size(egui::vec2(ui.available_width(), 28.0)),
                         )
-                        .wrap(),
-                    );
+                        .clicked()
+                    {
+                        action = Some(InspectorAction::StopCompaction);
+                    }
                 }
-            }
-        }
+                FullCompactionState::Idle | FullCompactionState::Finished(_) => {
+                    let label = if model.idle {
+                        "Run full compaction"
+                    } else {
+                        "Run full compaction (idle only)"
+                    };
+                    if ui
+                        .add_enabled(
+                            model.idle,
+                            egui::Button::new(label)
+                                .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(InspectorAction::RequestFullCompaction);
+                    }
+                    if let FullCompactionState::Finished(outcome) = &model.full_compaction {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(outcome.message())
+                                    .small()
+                                    .color(theme.fg_muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            },
+        );
         paint_divider(ui, theme.hairline);
     }
 
@@ -728,7 +744,8 @@ fn render_raw_event_card(ui: &mut Ui, envelope: &EventEnvelope, theme: &HarutalT
         });
 }
 
-/// Renders a horizontal-scroll, non-wrapping unified diff well (`white-space: pre` equivalent).
+/// Renders a horizontal-scroll, non-wrapping unified diff well (`white-space: pre` equivalent)
+/// with crisp full-width pre-blended line backgrounds matching the HTML blueprint.
 pub fn render_non_wrapping_diff(
     ui: &mut Ui,
     id_salt: impl egui::AsIdSalt,
@@ -736,47 +753,94 @@ pub fn render_non_wrapping_diff(
     theme: &HarutalTheme,
     max_height: f32,
 ) {
+    let add_bg = theme.diff_add_bg();
+    let del_bg = theme.diff_del_bg();
     egui::Frame::new()
         .fill(theme.code_bg)
         .stroke(Stroke::new(1.0, theme.hairline))
         .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(0, 6))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             if diff.is_empty() {
-                ui.label(
-                    RichText::new("(no diff recorded)")
-                        .small()
-                        .color(theme.fg_muted),
-                );
+                egui::Frame::NONE
+                    .inner_margin(Margin::symmetric(10, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("(no diff recorded)")
+                                .small()
+                                .color(theme.fg_muted),
+                        );
+                    });
                 return;
             }
-            ScrollArea::both()
-                .id_salt(id_salt)
-                .max_height(max_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    for line in diff.lines() {
-                        let (fg, bg) = if line.starts_with("+++")
-                            || line.starts_with("---")
-                            || line.starts_with("@@")
-                        {
-                            (theme.fg_muted, Color32::TRANSPARENT)
-                        } else if line.starts_with('+') {
-                            (theme.pos, theme.pos_soft)
-                        } else if line.starts_with('-') {
-                            (theme.danger, theme.danger_soft)
-                        } else {
-                            (theme.fg_sec, Color32::TRANSPARENT)
-                        };
-                        let rich = RichText::new(line)
-                            .monospace()
-                            .small()
-                            .color(fg)
-                            .background_color(bg);
+            let min_stripe_w = ui.available_width();
+            let font = egui::FontId::monospace(theme.meta_px().max(11.0));
+            let lines: Vec<&str> = diff.lines().collect();
+            let max_text_w = lines
+                .iter()
+                .map(|line| {
+                    ui.painter()
+                        .layout_no_wrap((*line).to_owned(), font.clone(), theme.fg)
+                        .size()
+                        .x
+                })
+                .fold(0.0_f32, f32::max);
+            let line_h = ui.text_style_height(&egui::TextStyle::Small).max(14.0) + 2.0;
+            let needs_hscroll = max_text_w + 20.0 > min_stripe_w;
+            let needs_vscroll = (lines.len() as f32) * line_h > max_height;
+            let row_w = if needs_hscroll {
+                max_text_w + 20.0
+            } else {
+                min_stripe_w.max(1.0)
+            };
+
+            let paint_lines = |ui: &mut Ui| {
+                ui.set_min_width(row_w);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for line in &lines {
+                    let (fg, bg) = if line.starts_with("+++")
+                        || line.starts_with("---")
+                        || line.starts_with("@@")
+                    {
+                        (theme.fg_muted, None)
+                    } else if line.starts_with('+') {
+                        (theme.pos, Some(add_bg))
+                    } else if line.starts_with('-') {
+                        (theme.danger, Some(del_bg))
+                    } else {
+                        (theme.fg_sec, None)
+                    };
+                    let bg_idx = ui.painter().add(egui::Shape::Noop);
+                    let row_resp = ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        let rich = RichText::new(*line).font(font.clone()).color(fg);
                         ui.add(egui::Label::new(rich).selectable(true).extend());
+                    });
+                    if let Some(bg_color) = bg {
+                        let rect = row_resp.response.rect;
+                        let stripe = Rect::from_min_max(
+                            Pos2::new(rect.left(), rect.top()),
+                            Pos2::new(rect.left() + row_w, rect.bottom()),
+                        );
+                        ui.painter()
+                            .set(bg_idx, egui::Shape::rect_filled(stripe, 0.0, bg_color));
                     }
-                });
+                }
+                if needs_hscroll {
+                    ui.add_space(10.0);
+                }
+            };
+
+            if needs_hscroll || needs_vscroll {
+                ScrollArea::new([needs_hscroll, needs_vscroll])
+                    .id_salt(id_salt)
+                    .max_height(max_height)
+                    .auto_shrink([false, true])
+                    .show(ui, paint_lines);
+            } else {
+                paint_lines(ui);
+            }
         });
 }
 

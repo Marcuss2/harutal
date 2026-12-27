@@ -1584,143 +1584,240 @@ pub fn show_with_footer(
                 .fill(theme.view_alt)
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    let footer_w = ui.available_width();
+                    ui.set_min_width(footer_w);
+                    ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+                    let gate_enabled = matches!(gate, ImageAttachGate::Enabled);
+                    let narrow_footer = footer_w < 620.0;
 
-                        let gate_enabled = matches!(gate, ImageAttachGate::Enabled);
-                        let attach = ui.add_enabled(
-                            gate_enabled,
-                            theme.quiet_button("Attach images", false),
-                        );
-                        if attach.clicked() {
-                            let _outcome = state.attach_from_picker(services.picker.as_mut(), env);
-                        }
-                        if !gate_enabled && let Some(reason) = gate.reason() {
-                            let _tooltip = attach.on_disabled_hover_text(reason);
-                        }
-
-                        let paste = ui.add_enabled(
-                            gate_enabled,
-                            theme.quiet_button("Paste image", false),
-                        );
-                        if paste.clicked() {
-                            let _outcome =
-                                state.attach_from_clipboard(services.clipboard.as_mut(), env);
-                        }
-                        if !gate_enabled && let Some(reason) = gate.reason() {
-                            let _tooltip = paste.on_disabled_hover_text(reason);
-                        }
-
-                        if let Some(controls) = footer.as_mut() {
-                            // Permission mode selector.
-                            let selected = controls.permission_mode;
-                            let combo_resp = egui::ComboBox::from_id_salt("harutal_composer_perm")
-                                .selected_text(permission_label(selected))
-                                .show_ui(ui, |ui| {
-                                    for candidate in [
-                                        PermissionMode::ReadOnly,
-                                        PermissionMode::WorkspaceWrite,
-                                        PermissionMode::DangerFullAccess,
-                                    ] {
-                                        if ui
-                                            .selectable_label(
-                                                selected == candidate,
-                                                permission_label(candidate),
-                                            )
-                                            .clicked()
-                                        {
-                                            output.permission_change = Some(candidate);
-                                        }
-                                    }
-                                })
-                                .response;
-                            combo_resp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::ComboBox,
-                                    true,
-                                    format!("Permission: {}", permission_label(selected)),
-                                )
-                            });
-                            if let Some(tips) = controls.tooltips.as_deref_mut() {
-                                tips.register_trigger(&combo_resp, TipId::DangerMode);
-                            }
-
-                            // Calibrated compact context meter + popover trigger.
-                            if let Some(model) = controls.meter_model
-                                && let Some(action) = show_compact_context_meter(
-                                    ui,
-                                    controls.meter_state,
-                                    model,
-                                    controls.tooltips.as_deref_mut(),
-                                )
-                            {
-                                output.meter_action = Some(action);
-                            }
-
-                            // Active model/reasoning label (hidden on ultra-narrow widths to prevent wrap crowding).
-                            if ui.available_width() > 200.0 && !controls.model_label.is_empty() {
-                                let model_resp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(controls.model_label)
-                                            .monospace()
-                                            .small()
-                                            .color(theme.fg_muted),
-                                    )
-                                    .sense(Sense::hover())
-                                    .truncate(),
-                                );
-                                if let Some(tips) = controls.tooltips.as_deref_mut() {
-                                    tips.register_trigger(&model_resp, TipId::ResponseState);
-                                }
-                            }
-                        }
-
-                        // Right-aligned primary action button (Send or solid Stop).
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            match mode {
-                                ComposerMode::Send => {
-                                    let send_clicked = ui
-                                        .add_enabled(
-                                            state.has_content(),
-                                            theme
-                                                .primary_button("Send")
-                                                .min_size(egui::vec2(72.0, 26.0)),
-                                        )
-                                        .clicked();
-                                    if send_clicked
-                                        && output.send.is_none()
-                                        && let Ok(request) = state.submit(env)
-                                    {
-                                        output.send = Some(request);
-                                    }
-                                }
-                                ComposerMode::Stop => {
-                                    let stop_clicked = ui
-                                        .add(
-                                            theme
-                                                .danger_button("Stop")
-                                                .min_size(egui::vec2(78.0, 26.0)),
-                                        )
-                                        .clicked();
-                                    if stop_clicked {
-                                        output.stop = true;
-                                    }
-                                }
-                                ComposerMode::Disabled(_) => {
-                                    let _disabled_send = ui.add_enabled(
-                                        false,
-                                        egui::Button::new("Send")
-                                            .min_size(egui::vec2(72.0, 26.0)),
-                                    );
-                                }
-                            }
+                    if narrow_footer {
+                        // Portrait / narrow 2-row footer: instrument controls above, model + primary action below.
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                            render_composer_attach_and_controls(
+                                ui,
+                                &theme,
+                                state,
+                                env,
+                                services,
+                                gate,
+                                gate_enabled,
+                                footer.as_mut(),
+                                &mut output,
+                            );
                         });
-                    });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let btn_reserve = 86.0_f32;
+                            if let Some(controls) = footer.as_mut()
+                                && !controls.model_label.is_empty()
+                            {
+                                let max_label_w = (ui.available_width() - btn_reserve).max(40.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(max_label_w, 26.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let model_resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(controls.model_label)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(theme.fg_muted),
+                                            )
+                                            .sense(Sense::hover())
+                                            .truncate(),
+                                        );
+                                        if let Some(tips) = controls.tooltips.as_deref_mut() {
+                                            tips.register_trigger(
+                                                &model_resp,
+                                                TipId::ResponseState,
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                render_composer_primary_button(
+                                    ui,
+                                    &theme,
+                                    mode,
+                                    state,
+                                    env,
+                                    &mut output,
+                                );
+                            });
+                        });
+                    } else {
+                        // Wide single-row footer: left controls, right-aligned [model label] + [Send/Stop] with zero overlap.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            render_composer_attach_and_controls(
+                                ui,
+                                &theme,
+                                state,
+                                env,
+                                services,
+                                gate,
+                                gate_enabled,
+                                footer.as_mut(),
+                                &mut output,
+                            );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                render_composer_primary_button(
+                                    ui,
+                                    &theme,
+                                    mode,
+                                    state,
+                                    env,
+                                    &mut output,
+                                );
+                                if let Some(controls) = footer.as_mut()
+                                    && !controls.model_label.is_empty()
+                                    && ui.available_width() > 64.0
+                                {
+                                    let model_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(controls.model_label)
+                                                .monospace()
+                                                .small()
+                                                .color(theme.fg_muted),
+                                        )
+                                        .sense(Sense::hover())
+                                        .truncate(),
+                                    );
+                                    if let Some(tips) = controls.tooltips.as_deref_mut() {
+                                        tips.register_trigger(&model_resp, TipId::ResponseState);
+                                    }
+                                }
+                            });
+                        });
+                    }
                 });
         });
 
     output
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared footer helper avoids duplicating attach, permission, and meter controls between wide and narrow composer layouts."
+)]
+fn render_composer_attach_and_controls(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    state: &mut ComposerState,
+    env: &ComposerEnvironment,
+    services: &mut ComposerServices,
+    gate: ImageAttachGate,
+    gate_enabled: bool,
+    footer: Option<&mut ComposerFooterControls<'_>>,
+    output: &mut ComposerOutput,
+) {
+    let attach = ui.add_enabled(gate_enabled, theme.quiet_button("Attach images", false));
+    if attach.clicked() {
+        let _outcome = state.attach_from_picker(services.picker.as_mut(), env);
+    }
+    if !gate_enabled && let Some(reason) = gate.reason() {
+        let _tooltip = attach.on_disabled_hover_text(reason);
+    }
+
+    let paste = ui.add_enabled(gate_enabled, theme.quiet_button("Paste image", false));
+    if paste.clicked() {
+        let _outcome = state.attach_from_clipboard(services.clipboard.as_mut(), env);
+    }
+    if !gate_enabled && let Some(reason) = gate.reason() {
+        let _tooltip = paste.on_disabled_hover_text(reason);
+    }
+
+    if let Some(controls) = footer {
+        let selected = controls.permission_mode;
+        let combo_resp = egui::ComboBox::from_id_salt("harutal_composer_perm")
+            .selected_text(permission_label(selected))
+            .show_ui(ui, |ui| {
+                for candidate in [
+                    PermissionMode::ReadOnly,
+                    PermissionMode::WorkspaceWrite,
+                    PermissionMode::DangerFullAccess,
+                ] {
+                    if ui
+                        .selectable_label(selected == candidate, permission_label(candidate))
+                        .clicked()
+                    {
+                        output.permission_change = Some(candidate);
+                    }
+                }
+            })
+            .response;
+        combo_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::ComboBox,
+                true,
+                format!("Permission: {}", permission_label(selected)),
+            )
+        });
+        if let Some(tips) = controls.tooltips.as_deref_mut() {
+            tips.register_trigger(&combo_resp, TipId::DangerMode);
+        }
+
+        if let Some(model) = controls.meter_model
+            && let Some(action) = show_compact_context_meter(
+                ui,
+                controls.meter_state,
+                model,
+                controls.tooltips.as_deref_mut(),
+            )
+        {
+            output.meter_action = Some(action);
+        }
+    }
+}
+
+fn render_composer_primary_button(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    mode: ComposerMode,
+    state: &mut ComposerState,
+    env: &ComposerEnvironment,
+    output: &mut ComposerOutput,
+) {
+    match mode {
+        ComposerMode::Send => {
+            let can_send = state.has_content();
+            let btn = if can_send {
+                theme.primary_button("Send")
+            } else {
+                theme.disabled_primary_button("Send")
+            };
+            let send_clicked = ui
+                .add_enabled(can_send, btn.min_size(egui::vec2(72.0, 26.0)))
+                .clicked();
+            if send_clicked
+                && output.send.is_none()
+                && let Ok(request) = state.submit(env)
+            {
+                output.send = Some(request);
+            }
+        }
+        ComposerMode::Stop => {
+            let stop_clicked = ui
+                .add(theme.danger_button("Stop").min_size(egui::vec2(78.0, 26.0)))
+                .clicked();
+            if stop_clicked {
+                output.stop = true;
+            }
+        }
+        ComposerMode::Disabled(_) => {
+            let _disabled_send = ui.add_enabled(
+                false,
+                theme
+                    .disabled_primary_button("Send")
+                    .min_size(egui::vec2(72.0, 26.0)),
+            );
+        }
+    }
 }
 
 fn permission_label(mode: PermissionMode) -> &'static str {

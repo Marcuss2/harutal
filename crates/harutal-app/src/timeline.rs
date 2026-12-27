@@ -33,7 +33,7 @@ use harutal_store::projection::{
 };
 
 use crate::inspector::render_non_wrapping_diff;
-use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, READING_MAX_WIDTH};
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, READING_MAX_WIDTH, centered_column};
 use crate::sidebar::sanitize_untrusted_text;
 use crate::view_model::{
     AppViewModel, BlockSummary, Notice, NoticeLevel, SessionLoadError, SessionViewModel,
@@ -835,13 +835,7 @@ fn render_session_timeline(
         });
     }
     let avail_w = ui.available_width();
-    let side_pad = if avail_w > READING_MAX_WIDTH + 32.0 {
-        ((avail_w - READING_MAX_WIDTH) * 0.5).floor()
-    } else if avail_w < 560.0 {
-        8.0
-    } else {
-        16.0
-    };
+    let min_pad = if avail_w < 560.0 { 8.0 } else { 16.0 };
     {
         let mut positions: Vec<Option<usize>> = Vec::with_capacity(loaded + 1);
         if window_start > 0 {
@@ -897,33 +891,28 @@ fn render_session_timeline(
                 };
                 ui.push_id(row_salt, |ui| {
                     ui.style_mut().interaction.selectable_labels = true;
-                    egui::Frame::NONE
-                        .inner_margin(Margin::symmetric(side_pad as i8, 0))
-                        .show(ui, |ui| {
-                            ui.set_max_width(READING_MAX_WIDTH);
-                            match position {
-                                Some(index) => {
-                                    render_row(
-                                        ui,
-                                        &rows[*index],
-                                        session,
-                                        session_dir,
-                                        &mut state,
-                                        actions,
-                                    );
-                                }
-                                None => {
-                                    if ui
-                                        .button(format!(
-                                            "Load earlier messages ({window_start} older rows)"
-                                        ))
-                                        .clicked()
-                                    {
-                                        state.load_requested = true;
-                                    }
-                                }
+                    centered_column(ui, READING_MAX_WIDTH, min_pad, |ui| match position {
+                        Some(index) => {
+                            render_row(
+                                ui,
+                                &rows[*index],
+                                session,
+                                session_dir,
+                                &mut state,
+                                actions,
+                            );
+                        }
+                        None => {
+                            if ui
+                                .button(format!(
+                                    "Load earlier messages ({window_start} older rows)"
+                                ))
+                                .clicked()
+                            {
+                                state.load_requested = true;
                             }
-                        });
+                        }
+                    });
                 });
                 let after = ui.cursor().top();
                 let consumed = (after - before).max(1.0);
@@ -1103,12 +1092,14 @@ fn draw_turn_minimap(
                 .map(|(index, _)| index)
         })
     };
+    let theme = HarutalTheme::from_ctx(ui.ctx());
     let painter = ui.painter_at(rect);
-    let guide = ui.visuals().weak_text_color().gamma_multiply(0.25);
-    let active_color = ui.visuals().strong_text_color();
-    let idle_color = ui.visuals().weak_text_color().gamma_multiply(0.7);
-    let width = MINIMAP_WIDTH * 0.45;
-    let dash_height = (rect.height() / (turns.len() as f32 * 2.2)).clamp(2.5, 9.0);
+    let guide = theme.hairline;
+    let active_color = theme.accent;
+    let idle_color = theme.border_strong;
+    let hover_color = theme.fg_sec;
+    let width = 4.0_f32;
+    let dash_height = (rect.height() / (turns.len() as f32 * 2.2)).clamp(3.0, 9.0);
     let center_x = rect.center().x;
     let first = marker_y(turns[0].1);
     let latest_y = rect.bottom() - MINIMAP_TEARDROP_RADIUS * 2.1 - 1.0;
@@ -1125,14 +1116,14 @@ fn draw_turn_minimap(
         let is_active = active == Some(index);
         let is_hovered = hovered == Some(index);
         let (half_height, half_width) = if is_active || is_hovered {
-            (dash_height * 0.75, width * 0.62)
+            (dash_height * 0.72, width * 0.55)
         } else {
             (dash_height * 0.5, width * 0.5)
         };
         let color = if is_active {
             active_color
         } else if is_hovered {
-            ui.visuals().strong_text_color().gamma_multiply(0.8)
+            hover_color
         } else {
             idle_color
         };
@@ -1437,8 +1428,8 @@ fn render_probe_group(
     );
 }
 
-/// Renders the Tier B mutation card (`Edited N files +added -removed`) with inline non-wrapping
-/// diffs and an `"Inspector ↗"` deep-link button (zero colored left borders).
+/// Renders the Tier B mutation card (`Edited +added -removed path`) with a header-level
+/// `"Inspector ↗"` deep-link and inline non-wrapping diffs when expanded.
 fn render_file_edits(
     ui: &mut Ui,
     id: &str,
@@ -1453,7 +1444,10 @@ fn render_file_edits(
         files.len(),
         if files.len() == 1 { "" } else { "s" }
     );
-    let stats = format!("+{added} -{removed}");
+    let primary_path = files.first().map(|f| f.path.as_str()).unwrap_or("");
+    let state_id = ui.make_persistent_id(("file-edits", id));
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, false);
     egui::Frame::new()
         .fill(theme.view_bg)
         .stroke(Stroke::new(1.0, theme.border))
@@ -1461,50 +1455,115 @@ fn render_file_edits(
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            compact_row(
-                ui,
-                ("file-edits", id.to_owned()),
-                row_atoms("Edited", &[(&count, theme.fg_sec), (&stats, theme.pos)]),
-                None,
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    for file in files {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(&file.path)
+            let mut toggled = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let arrow = if state.is_open() { "▾" } else { "▸" };
+                let toggle_resp = ui.add(
+                    egui::Label::new(RichText::new(arrow).small().color(theme.fg_muted))
+                        .sense(Sense::click()),
+                );
+                let edited_resp = ui.add(
+                    egui::Label::new(RichText::new("Edited").small().strong().color(theme.fg))
+                        .sense(Sense::click()),
+                );
+                let stats_text = format!("+{added} -{removed}");
+                let stats_resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(&stats_text)
+                            .monospace()
+                            .small()
+                            .color(if added > 0 { theme.pos } else { theme.danger }),
+                    )
+                    .sense(Sense::click()),
+                );
+                let summary_label = if primary_path.is_empty() {
+                    count.clone()
+                } else {
+                    format!("{primary_path} · {count}")
+                };
+                if toggle_resp.clicked() || edited_resp.clicked() || stats_resp.clicked() {
+                    toggled = true;
+                }
+                let inspect_reserve = 92.0_f32;
+                let path_w = (ui.available_width() - inspect_reserve).max(40.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(path_w, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let path_resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&summary_label)
                                     .monospace()
                                     .small()
-                                    .color(theme.fg),
-                            );
-                            ui.label(
-                                RichText::new(format!("+{}", file.added))
-                                    .monospace()
-                                    .small()
-                                    .color(theme.pos),
-                            );
-                            ui.label(
-                                RichText::new(format!("-{}", file.removed))
-                                    .monospace()
-                                    .small()
-                                    .color(theme.danger),
-                            );
-                            if ui.add(theme.quiet_button("Inspector ↗", false)).clicked() {
-                                actions
-                                    .push(TimelineAction::OpenFileInInspector(file.path.clone()));
-                            }
-                        });
-                        if !file.diff.is_empty() {
-                            render_non_wrapping_diff(
-                                ui,
-                                ("file-edit-diff", id, &file.path),
-                                &file.diff,
-                                &theme,
-                                DIFF_MAX_HEIGHT,
-                            );
+                                    .color(theme.fg_sec),
+                            )
+                            .sense(Sense::click())
+                            .truncate(),
+                        );
+                        if path_resp.clicked() {
+                            toggled = true;
                         }
+                    },
+                );
+                if let Some(first) = files.first() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                theme
+                                    .quiet_button("Inspector ↗", false)
+                                    .min_size(egui::vec2(0.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            actions.push(TimelineAction::OpenFileInInspector(first.path.clone()));
+                        }
+                    });
+                }
+            });
+            if toggled {
+                state.toggle(ui);
+                mark_collapse_toggle(ui);
+            }
+            state.show_body_unindented(ui, |ui| {
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for file in files {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(&file.path)
+                                .monospace()
+                                .small()
+                                .color(theme.fg),
+                        );
+                        ui.label(
+                            RichText::new(format!("+{}", file.added))
+                                .monospace()
+                                .small()
+                                .color(theme.pos),
+                        );
+                        ui.label(
+                            RichText::new(format!("-{}", file.removed))
+                                .monospace()
+                                .small()
+                                .color(theme.danger),
+                        );
+                        if ui.add(theme.quiet_button("Inspector ↗", false)).clicked() {
+                            actions.push(TimelineAction::OpenFileInInspector(file.path.clone()));
+                        }
+                    });
+                    if !file.diff.is_empty() {
+                        render_non_wrapping_diff(
+                            ui,
+                            ("file-edit-diff", id, &file.path),
+                            &file.diff,
+                            &theme,
+                            DIFF_MAX_HEIGHT,
+                        );
                     }
-                },
-            );
+                }
+            });
+            state.store(ui.ctx());
         });
 }
 fn render_timeline_item(
@@ -1687,7 +1746,17 @@ fn render_markdown(ui: &mut Ui, text: &str) {
     }
     let cache = markdown_cache(ui.ctx());
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    CommonMarkViewer::new().show(ui, &mut guard, text);
+    let max_w = ui.available_width().max(120.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(max_w, 0.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.set_width(max_w);
+            ui.set_max_width(max_w);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            CommonMarkViewer::new().show(ui, &mut guard, text);
+        },
+    );
 }
 
 fn markdown_cache(ctx: &egui::Context) -> Arc<Mutex<CommonMarkCache>> {
@@ -1937,11 +2006,11 @@ fn take_collapse_toggle(ctx: &egui::Context) -> bool {
 fn compact_row<R>(
     ui: &mut Ui,
     id_salt: impl egui::AsIdSalt,
-    atoms: Vec<egui::Atom<'_>>,
+    header: egui::text::LayoutJob,
     open: Option<bool>,
     add_body: impl FnOnce(&mut Ui) -> R,
 ) -> egui::CollapsingResponse<R> {
-    let response = egui::CollapsingHeader::new(egui::Atoms::from(atoms))
+    let response = egui::CollapsingHeader::new(header)
         .default_open(false)
         .open(open)
         .id_salt(id_salt)
@@ -1953,21 +2022,36 @@ fn compact_row<R>(
     response
 }
 
-/// Builds the `label · detail` atom list for one compact row.
-fn row_atoms<'a>(label: &str, details: &[(&str, Color32)]) -> Vec<egui::Atom<'a>> {
-    let mut atoms: Vec<egui::Atom<'a>> = vec![RichText::new(label).small().strong().into()];
+/// Builds a single styled `LayoutJob` (`label · detail · ...`) so narrow viewports truncate
+/// the trailing detail instead of collapsing the leading label (`Think`, `run_code`) into `...`.
+fn row_atoms(label: &str, details: &[(&str, Color32)]) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let label_font = egui::FontId::proportional(11.5);
+    let detail_font = egui::FontId::proportional(11.5);
+    job.append(
+        label,
+        0.0,
+        egui::TextFormat {
+            font_id: label_font,
+            color: Color32::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
     for (detail, color) in details {
         if detail.is_empty() {
             continue;
         }
-        atoms.push(
-            RichText::new(format!(" · {detail}"))
-                .small()
-                .color(*color)
-                .into(),
+        job.append(
+            &format!(" · {detail}"),
+            0.0,
+            egui::TextFormat {
+                font_id: detail_font.clone(),
+                color: *color,
+                ..Default::default()
+            },
         );
     }
-    atoms
+    job
 }
 
 fn render_assistant_message(
@@ -3153,24 +3237,16 @@ fn render_load_error(ui: &mut Ui, error: &SessionLoadError, actions: &mut Vec<Ti
     } else {
         theme.danger
     };
-    let avail = ui.available_width();
-    let pad = if avail > 560.0 {
-        ((avail - 520.0) * 0.5).floor()
-    } else {
-        12.0
-    };
     ui.add_space(32.0);
-    egui::Frame::NONE
-        .inner_margin(Margin::symmetric(pad as i8, 0))
-        .show(ui, |ui| {
-            ui.set_max_width(520.0);
-            egui::Frame::new()
-                .fill(theme.view_bg)
-                .stroke(Stroke::new(2.0, border_color))
-                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
+    centered_column(ui, 520.0, 12.0, |ui| {
+        egui::Frame::new()
+            .fill(theme.view_bg)
+            .stroke(Stroke::new(2.0, border_color))
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
                     ui.label(
                         RichText::new("Session could not be loaded")
                             .size(15.0)
@@ -3244,7 +3320,7 @@ fn render_load_error(ui: &mut Ui, error: &SessionLoadError, actions: &mut Vec<Ti
                         }
                     });
                 });
-        });
+    });
 }
 
 fn render_no_session(ui: &mut Ui, app: &AppViewModel) {

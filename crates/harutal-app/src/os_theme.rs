@@ -592,6 +592,70 @@ impl HarutalTheme {
         .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
     }
 
+    /// Legible neutral disabled primary action button (avoids washed-out dark text on blue).
+    pub fn disabled_primary_button(&self, label: impl Into<String>) -> egui::Button<'static> {
+        egui::Button::new(egui::RichText::new(label.into()).color(self.fg_muted))
+            .fill(self.btn_bg)
+            .stroke(Stroke::new(1.0, self.border))
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+    }
+
+    /// Opaque pre-blended background tint for added unified-diff rows.
+    #[must_use]
+    pub fn diff_add_bg(&self) -> Color32 {
+        mix_color(
+            self.code_bg,
+            self.pos,
+            if self.is_dark { 0.14 } else { 0.12 },
+        )
+    }
+
+    /// Opaque pre-blended background tint for removed unified-diff rows.
+    #[must_use]
+    pub fn diff_del_bg(&self) -> Color32 {
+        mix_color(
+            self.code_bg,
+            self.danger,
+            if self.is_dark { 0.14 } else { 0.12 },
+        )
+    }
+
+    /// Paints a fixed-height semantic pill directly without expanding to fill parent containers.
+    pub fn paint_pill(
+        &self,
+        ui: &mut egui::Ui,
+        text: &str,
+        fg: Color32,
+        bg: Color32,
+        border: Color32,
+    ) -> egui::Response {
+        let font = FontId::new(self.meta_px(), FontFamily::Proportional);
+        let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+        let pad = egui::vec2(6.0, 2.0);
+        let size = egui::vec2(
+            galley.size().x + pad.x * 2.0,
+            (galley.size().y + pad.y * 2.0).max(18.0),
+        );
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(CORNER_RADIUS_PX), bg);
+        if border != Color32::TRANSPARENT {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(CORNER_RADIUS_PX),
+                Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text_pos = Pos2::new(
+            rect.left() + (rect.width() - galley.size().x) * 0.5,
+            rect.top() + (rect.height() - galley.size().y) * 0.5,
+        );
+        painter.galley(text_pos, galley, fg);
+        response
+    }
+
     /// Solid danger breaker button (`■ Stop`).
     pub fn danger_button(&self, label: impl Into<String>) -> egui::Button<'static> {
         egui::Button::new(
@@ -856,7 +920,44 @@ fn relative_luminance(color: Color32) -> f64 {
         + 0.0722 * srgb_channel(color.b())
 }
 
-fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+/// Centers a bounded reading column inside `ui` using exact `f32` padding.
+///
+/// Unlike `Margin::symmetric(pad as i8, 0)` (which overflows `i8::MAX = 127` on wide viewports)
+/// and bare `ui.set_max_width(max_width)` (which widens narrow viewports), this helper always
+/// clamps content width to `<= available_width` so portrait viewports (`480 px`) never clip.
+pub fn centered_column<R>(
+    ui: &mut egui::Ui,
+    max_width: f32,
+    min_pad: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let avail = ui.available_width().max(1.0);
+    let content_w = (avail - min_pad * 2.0).min(max_width).max(120.0).min(avail);
+    let left_pad = ((avail - content_w) * 0.5).max(0.0).floor();
+    let orig_spacing_x = ui.spacing().item_spacing.x;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if left_pad > 0.0 {
+            ui.add_space(left_pad);
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(content_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(content_w);
+                ui.set_max_width(content_w);
+                add_contents(ui)
+            },
+        )
+        .inner
+    })
+    .inner
+}
+
+/// Blends `a` toward `b` by `t` in `0.0..=1.0` in sRGB space.
+#[must_use]
+pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
     let blend = |x: u8, y: u8| -> u8 { (f32::from(x) * inv + f32::from(y) * t).round() as u8 };

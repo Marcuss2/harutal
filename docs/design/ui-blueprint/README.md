@@ -207,5 +207,5 @@ Agents implementing or revising the GUI MUST pass **both** programmatic layout/g
 
 ### Visual Comparison Workflow for Agents
 1. Open [prototype.html](prototype.html) in a headless browser (or inspect the exported reference PNG images for `UI-01`..`UI-08`).
-2. Run Harutal's `egui_kittest` snapshot tests to emit `target/ui-snapshots/UI-*.png`.
-3. Attach/inspect both reference PNG and `egui_kittest` PNG side-by-side to catch alignment, contrast, truncation, and spacing discrepancies before finishing the milestone.
+2. Run Harutal's cross-platform `egui_kittest` (`wgpu`) visual-parity test suite with `HARUTAL_SNAPSHOT_DIR=target/ui-snapshots cargo test -p harutal-app --lib visual_parity` to verify pixel/geometry invariants and export lossless PNG captures (`01`..`12`).
+3. Inspect both reference PNG and `egui_kittest` PNG side-by-side to catch alignment, contrast, truncation, and spacing discrepancies before finishing the milestone.

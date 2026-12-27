@@ -189,6 +189,15 @@ impl ParadoxTooltipState {
         self.stack.get(index).is_some_and(|layer| layer.locked)
     }
 
+    /// Returns the last rendered screen rectangle for layer `index`, if open.
+    #[must_use]
+    pub fn layer_rect(&self, index: usize) -> Option<Rect> {
+        self.stack
+            .get(index)
+            .map(|layer| layer.last_rect)
+            .filter(|rect| rect.is_positive())
+    }
+
     /// Pops the topmost tooltip layer; returns `true` if one was closed.
     pub fn pop_layer(&mut self) -> bool {
         self.pending = None;
@@ -348,8 +357,19 @@ impl ParadoxTooltipState {
         let count = self.stack.len();
         for depth in 0..count {
             let layer = self.stack[depth].clone();
+            let parent_rect = depth
+                .checked_sub(1)
+                .and_then(|parent| self.stack.get(parent))
+                .map(|parent| parent.last_rect)
+                .filter(|rect| rect.width() > 40.0 && rect.height() > 40.0);
             let content = build_tip_content(layer.key, data);
-            let pos = compute_layer_pos(layer.anchor, depth, screen, layer.last_rect.size());
+            let pos = compute_layer_pos(
+                layer.anchor,
+                parent_rect,
+                depth,
+                screen,
+                layer.last_rect.size(),
+            );
             let dwell_fraction = if layer.locked {
                 1.0
             } else if self.mode == TooltipLockMode::DwellAndMiddleClick {
@@ -503,7 +523,7 @@ impl ParadoxTooltipState {
 
                         paint_hairline(ui, theme.hairline);
                         egui::Frame::new()
-                            .inner_margin(Margin::symmetric(11, 5))
+                            .inner_margin(Margin::symmetric(11, 7))
                             .show(ui, |ui| {
                                 let status = if layer.locked {
                                     "Locked — hover underlined terms or press Esc"
@@ -512,7 +532,12 @@ impl ParadoxTooltipState {
                                 } else {
                                     "Click or middle-click to lock"
                                 };
-                                ui.label(RichText::new(status).small().color(theme.fg_muted));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(status).small().color(theme.fg_muted),
+                                    )
+                                    .wrap(),
+                                );
                             });
                     });
                 });
@@ -984,13 +1009,38 @@ fn paint_hairline(ui: &mut Ui, color: egui::Color32) {
     );
 }
 
-fn compute_layer_pos(anchor: Rect, depth: usize, screen: Rect, measured: egui::Vec2) -> Pos2 {
+fn compute_layer_pos(
+    anchor: Rect,
+    parent_rect: Option<Rect>,
+    depth: usize,
+    screen: Rect,
+    measured: egui::Vec2,
+) -> Pos2 {
     let w = if measured.x > 40.0 {
         measured.x
     } else {
         TOOLTIP_WIDTH
     };
-    let h = if measured.y > 40.0 { measured.y } else { 190.0 };
+    let h = if measured.y > 40.0 { measured.y } else { 220.0 };
+    if depth > 0
+        && let Some(parent) = parent_rect
+    {
+        // Dock child layers cleanly beside their parent layer with an 8 px gutter (zero overlap).
+        let right_candidate = parent.right() + 8.0;
+        let left_candidate = parent.left() - w - 8.0;
+        let left = if right_candidate + w <= screen.right() - 12.0 {
+            right_candidate
+        } else if left_candidate >= screen.left() + 12.0 {
+            left_candidate
+        } else {
+            (screen.right() - w - 12.0).max(screen.left() + 12.0)
+        };
+        let top = anchor
+            .top()
+            .max(parent.top())
+            .min((screen.bottom() - h - 12.0).max(screen.top() + 8.0));
+        return Pos2::new(left, top);
+    }
     let mut left = if depth == 0 {
         anchor.left()
     } else {

@@ -373,25 +373,21 @@ pub fn show_approval_card_with_tooltips(
         .fill(theme.view_bg)
         .stroke(Stroke::new(2.0, theme.warn))
         .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
 
             // Header row: amber pill + mono tool name + right-aligned redaction indicator.
-            ui.horizontal_wrapped(|ui| {
-                egui::Frame::new()
-                    .fill(theme.warn_soft)
-                    .stroke(Stroke::new(1.0, theme.warn_border))
-                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                    .inner_margin(Margin::symmetric(6, 2))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Approval required")
-                                .small()
-                                .strong()
-                                .color(theme.warn),
-                        );
-                    });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                theme.paint_pill(
+                    ui,
+                    "Approval required",
+                    theme.warn,
+                    theme.warn_soft,
+                    theme.warn_border,
+                );
                 ui.label(
                     RichText::new(&tool_line)
                         .monospace()
@@ -407,34 +403,40 @@ pub fn show_approval_card_with_tooltips(
                 });
             });
 
-            ui.label(RichText::new(&reason).color(theme.fg_sec));
+            ui.add(egui::Label::new(RichText::new(&reason).small().color(theme.fg_sec)).wrap());
 
             // Recessed code well with horizontal scrolling for exact, untruncated arguments.
             egui::Frame::new()
                 .fill(theme.code_bg)
                 .stroke(Stroke::new(1.0, theme.hairline))
                 .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                .inner_margin(Margin::symmetric(10, 8))
+                .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ScrollArea::both()
                         .id_salt(("harutal_approval_args", data.approval_id))
-                        .max_height(180.0)
+                        .max_height(96.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.spacing_mut().item_spacing.y = 3.0;
                             for field in &fields {
-                                ui.label(
-                                    RichText::new(format!("{}:", field.label))
-                                        .small()
-                                        .color(theme.fg_muted),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&field.value).monospace().color(theme.fg),
-                                    )
-                                    .selectable(true)
-                                    .extend(),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}:", field.label))
+                                            .small()
+                                            .color(theme.fg_muted),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&field.value)
+                                                .monospace()
+                                                .small()
+                                                .color(theme.fg),
+                                        )
+                                        .selectable(true)
+                                        .extend(),
+                                    );
+                                });
                             }
                         });
                 });
@@ -468,13 +470,15 @@ pub fn show_approval_card_with_tooltips(
                 }
                 button_ids = [Some(allow_once.id), Some(allow_session.id), Some(deny.id)];
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("Enter: Allow once · Esc: Deny · Tab: cycle")
-                            .small()
-                            .color(theme.fg_muted),
-                    );
-                });
+                if ui.available_width() > 210.0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Enter: Allow once · Esc: Deny · Tab: cycle")
+                                .small()
+                                .color(theme.fg_muted),
+                        );
+                    });
+                }
             });
         });
     state.button_ids = button_ids;

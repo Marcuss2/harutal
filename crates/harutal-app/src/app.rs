@@ -49,7 +49,7 @@ use crate::inspector::{
 };
 use crate::os_theme::{
     BREAKPOINT_INSPECTOR_OVERLAY, BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, INSPECTOR_DEFAULT_WIDTH,
-    READING_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH, paint_pinch_h_logo,
+    READING_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH, centered_column, paint_pinch_h_logo,
 };
 use crate::paradox_tooltip::{ParadoxTooltipState, TooltipAction, TooltipData};
 use crate::session_bridge::SessionBridge;
@@ -911,9 +911,17 @@ impl HarutalApp {
         })
     }
 
-    fn composer_environment(&self, _session_id: SessionId) -> ComposerEnvironment {
+    fn composer_environment(&self, session_id: SessionId) -> ComposerEnvironment {
         let config = self.settings.config();
         let summary = self.view.config_summary();
+        let status_to_work = |status: &SessionUiStatus| match status {
+            SessionUiStatus::Idle => None,
+            SessionUiStatus::Streaming => Some(WorkState::Streaming),
+            SessionUiStatus::Running => Some(WorkState::ProgramRunning),
+            SessionUiStatus::AwaitingApproval => Some(WorkState::AwaitingApproval),
+            SessionUiStatus::Compacting => Some(WorkState::Compacting),
+            SessionUiStatus::Retrying { .. } => Some(WorkState::RetryWait),
+        };
         let mut work = if matches!(
             self.settings.model_refresh_status(),
             ModelRefreshStatus::Running { .. }
@@ -922,20 +930,21 @@ impl HarutalApp {
         } else {
             WorkState::Idle
         };
+        if work == WorkState::Idle
+            && let Some(active) = self.view.session(session_id)
+            && let Some(active_work) = status_to_work(&active.status)
+        {
+            work = active_work;
+        }
         if work == WorkState::Idle {
             for item in &self.view.sessions {
                 let Some(view) = self.view.session(item.session_id) else {
                     continue;
                 };
-                work = match view.status {
-                    SessionUiStatus::Idle => continue,
-                    SessionUiStatus::Streaming => WorkState::Streaming,
-                    SessionUiStatus::Running => WorkState::ProgramRunning,
-                    SessionUiStatus::AwaitingApproval => WorkState::AwaitingApproval,
-                    SessionUiStatus::Compacting => WorkState::Compacting,
-                    SessionUiStatus::Retrying { .. } => WorkState::RetryWait,
-                };
-                break;
+                if let Some(item_work) = status_to_work(&view.status) {
+                    work = item_work;
+                    break;
+                }
             }
         }
         if work == WorkState::Idle
@@ -1585,7 +1594,7 @@ impl eframe::App for HarutalApp {
                         );
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
-                            let btn_row_w = 260.0_f32;
+                            let btn_row_w = 236.0_f32;
                             let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
                             ui.add_space(pad);
                             if ui
@@ -1613,13 +1622,7 @@ impl eframe::App for HarutalApp {
                     );
                 } else {
                     let central_w = ui.available_width();
-                    let pad = if central_w > READING_MAX_WIDTH + 32.0 {
-                        ((central_w - READING_MAX_WIDTH) * 0.5).floor()
-                    } else if central_w < 560.0 {
-                        8.0
-                    } else {
-                        16.0
-                    };
+                    let min_pad = if central_w < 560.0 { 8.0 } else { 16.0 };
 
                     // Unified composer + instrument footer pinned to the bottom of the central pane.
                     if let Some(session_id) = active_id {
@@ -1634,31 +1637,32 @@ impl eframe::App for HarutalApp {
                         composer_output = egui::Panel::bottom("harutal_composer")
                             .show_separator_line(false)
                             .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                                left: pad as i8,
-                                right: pad as i8,
+                                left: 0,
+                                right: 0,
                                 top: 6,
                                 bottom: 10,
                             }))
                             .show(ui, |ui| {
-                                ui.set_max_width(READING_MAX_WIDTH);
-                                composers.get_mut(&session_id).map_or_else(
-                                    ComposerOutput::default,
-                                    |composer| {
-                                        show_composer(
-                                            ui,
-                                            composer,
-                                            &env,
-                                            services,
-                                            Some(ComposerFooterControls {
-                                                permission_mode: perm_mode,
-                                                meter_state,
-                                                meter_model: meter_model.as_ref(),
-                                                model_label: &model_label,
-                                                tooltips: Some(tooltips),
-                                            }),
-                                        )
-                                    },
-                                )
+                                centered_column(ui, READING_MAX_WIDTH, min_pad, |ui| {
+                                    composers.get_mut(&session_id).map_or_else(
+                                        ComposerOutput::default,
+                                        |composer| {
+                                            show_composer(
+                                                ui,
+                                                composer,
+                                                &env,
+                                                services,
+                                                Some(ComposerFooterControls {
+                                                    permission_mode: perm_mode,
+                                                    meter_state,
+                                                    meter_model: meter_model.as_ref(),
+                                                    model_label: &model_label,
+                                                    tooltips: Some(tooltips),
+                                                }),
+                                            )
+                                        },
+                                    )
+                                })
                             })
                             .inner;
                         if let Some(composer) = self.composers.get(&session_id) {
@@ -1670,22 +1674,26 @@ impl eframe::App for HarutalApp {
                     // Approval gate directly above the composer when a host approval is pending.
                     if let Some(data) = self.active_approval_data() {
                         let bg = self.theme.win_bg;
+                        let max_approval_h = (ui.available_height() * 0.68).max(320.0);
                         approval_action = egui::Panel::bottom("harutal_approval")
+                            .resizable(false)
+                            .size_range(0.0..=max_approval_h)
                             .show_separator_line(false)
                             .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                                left: pad as i8,
-                                right: pad as i8,
+                                left: 0,
+                                right: 0,
                                 top: 6,
                                 bottom: 4,
                             }))
                             .show(ui, |ui| {
-                                ui.set_max_width(READING_MAX_WIDTH);
-                                show_approval_card_with_tooltips(
-                                    ui,
-                                    &mut self.approval_state,
-                                    &data,
-                                    Some(&mut self.tooltips),
-                                )
+                                centered_column(ui, READING_MAX_WIDTH, min_pad, |ui| {
+                                    show_approval_card_with_tooltips(
+                                        ui,
+                                        &mut self.approval_state,
+                                        &data,
+                                        Some(&mut self.tooltips),
+                                    )
+                                })
                             })
                             .inner;
                     }
@@ -3492,5 +3500,9 @@ mod tests {
             "Data & About exposes Reload OS theme action"
         );
         harness.state_mut().shutdown();
+    }
+
+    mod visual_parity {
+        include!("visual_parity_tests.rs");
     }
 }
