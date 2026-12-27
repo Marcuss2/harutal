@@ -413,8 +413,8 @@ impl ParadoxTooltipState {
                             ui.painter().rect_filled(filled, 0.0, theme.accent);
                         }
 
-                        // Header: title left, compact readout + close button right; long identifiers
-                        // (e.g. full model paths) sit on a clean subtitle line below so they never overlap.
+                        // Header: title left, compact readout + fixed close-button slot right so
+                        // locking never shifts the readout, title, or vertical card height.
                         let inline_value = content
                             .value
                             .as_deref()
@@ -428,55 +428,77 @@ impl ParadoxTooltipState {
                             .show(ui, |ui| {
                                 ui.set_min_width(tip_w - 22.0);
                                 ui.set_max_width(tip_w - 22.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let right_reserve = if layer.locked { 28.0 } else { 0.0 }
-                                        + if inline_value.is_some() { 108.0 } else { 0.0 };
-                                    let title_w = (ui.available_width() - right_reserve).max(96.0);
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(title_w, 22.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&content.title)
-                                                        .strong()
-                                                        .color(theme.tip_fg),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if layer.locked
-                                                && ui
-                                                    .add(
-                                                        theme
-                                                            .quiet_button("×", false)
-                                                            .icon_only(icon::X)
-                                                            .min_size(egui::vec2(22.0, 22.0)),
-                                                    )
-                                                    .on_hover_text("Close")
-                                                    .clicked()
-                                            {
-                                                close_from = Some(depth);
-                                            }
-                                            if let Some(val) = inline_value {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(tip_w - 22.0, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.spacing_mut().button_padding = egui::vec2(3.0, 1.0);
+                                        ui.spacing_mut().interact_size.y = 22.0;
+                                        let right_reserve =
+                                            30.0 + if inline_value.is_some() { 108.0 } else { 0.0 };
+                                        let title_w =
+                                            (ui.available_width() - right_reserve).max(96.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(title_w, 24.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(val)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(theme.fg_muted),
+                                                        RichText::new(&content.title)
+                                                            .strong()
+                                                            .color(theme.tip_fg),
                                                     )
                                                     .truncate(),
                                                 );
-                                            }
-                                        },
-                                    );
-                                });
+                                            },
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                // Always reserve the exact 24×24 close slot in the
+                                                // parent layout and paint the button inside a child
+                                                // UI so locking transitions with 0.00 px layout shift.
+                                                let (close_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(24.0, 24.0),
+                                                    Sense::hover(),
+                                                );
+                                                if layer.locked {
+                                                    let mut close_ui = ui.new_child(
+                                                        egui::UiBuilder::new().max_rect(close_rect),
+                                                    );
+                                                    close_ui.centered_and_justified(|ui| {
+                                                        if ui
+                                                            .add(
+                                                                theme
+                                                                    .quiet_button("×", false)
+                                                                    .icon_only(icon::X)
+                                                                    .min_size(egui::vec2(
+                                                                        22.0, 22.0,
+                                                                    )),
+                                                            )
+                                                            .on_hover_text("Close")
+                                                            .clicked()
+                                                        {
+                                                            close_from = Some(depth);
+                                                        }
+                                                    });
+                                                }
+                                                if let Some(val) = inline_value {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(val)
+                                                                .monospace()
+                                                                .small()
+                                                                .color(theme.fg_muted),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
                                 if let Some(subtitle) = subtitle_value {
                                     ui.add_space(2.0);
                                     ui.add(
@@ -588,7 +610,16 @@ impl ParadoxTooltipState {
                 });
 
             let rect = area_response.response.rect;
+            let prev_rect = self.stack[depth].last_rect;
             self.stack[depth].last_rect = rect;
+            if prev_rect == Rect::NOTHING
+                && ((rect.width() - TOOLTIP_WIDTH).abs() > 1.0
+                    || (rect.height() - 220.0).abs() > 1.0)
+            {
+                // First pass measured the real tooltip height; discard so bottom-anchored tooltips
+                // appear immediately at their final position without a 1-frame vertical jump.
+                ctx.request_discard("paradox tooltip initial placement");
+            }
             if pointer_pos.is_some_and(|p| rect.expand(4.0).contains(p)) {
                 pointer_inside_any = true;
             }
@@ -1171,5 +1202,93 @@ mod tests {
         assert_eq!(state.depth(), 1);
         state.close_all();
         assert!(!state.is_open());
+    }
+
+    #[test]
+    fn locking_tooltip_causes_zero_horizontal_or_vertical_layout_shift() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use harutal_core::compaction::CompactionPolicy;
+
+        let theme = HarutalTheme::breeze_dark();
+        let policy = CompactionPolicy::default();
+        let bottom_anchor = Rect::from_min_size(Pos2::new(420.0, 660.0), egui::vec2(120.0, 24.0));
+        let mut tip_state = ParadoxTooltipState {
+            mode: TooltipLockMode::ManualOnly,
+            ..Default::default()
+        };
+        tip_state.open_at(TipId::ContextMeter, bottom_anchor, 0, false, Instant::now());
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(960.0, 720.0))
+            .with_context_setup(|ctx| {
+                let theme = HarutalTheme::breeze_dark();
+                crate::os_theme::install_fonts_for_theme(ctx, &theme);
+                theme.apply_to_ctx(ctx);
+            })
+            .build_ui(move |ui| {
+                let data = TooltipData {
+                    last_input_tokens: Some(276_592),
+                    last_cached_input_tokens: Some(276_044),
+                    effective_input_tokens: 918_528,
+                    context_window: 1_000_000,
+                    output_limit_tokens: 79_424,
+                    policy,
+                    summaries_count: 2,
+                    summaries_chars: 23_095,
+                    provider: Some("mock"),
+                    model: Some("mock-model"),
+                    reasoning: Some("default"),
+                    stateful_responses: true,
+                    agents_md_files: Vec::new(),
+                    agents_md_chars: 0,
+                    workspace_path: None,
+                    session_count: 1,
+                    max_image_bytes: 10 * 1024 * 1024,
+                    max_images_per_message: 10,
+                    max_message_image_bytes: 32 * 1024 * 1024,
+                };
+                let _ = tip_state.show(ui.ctx(), &theme, &data);
+                // After two settled unlocked frames, lock the layer (simulating dwell lock).
+                if ui.ctx().data(|d| {
+                    d.get_temp::<bool>(egui::Id::unique("test_force_lock"))
+                        .unwrap_or(false)
+                }) && let Some(layer) = tip_state.stack.first_mut()
+                {
+                    layer.locked = true;
+                }
+            });
+
+        harness.step();
+        harness.step();
+        let unlocked_title = harness.get_by_label("Context usage").rect();
+        let unlocked_pct = harness.get_by_label("30.1%").rect();
+        let unlocked_row = harness.get_by_label("Input tokens").rect();
+
+        harness.ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique("test_force_lock"), true);
+        });
+        harness.step();
+        harness.step();
+
+        let locked_title = harness.get_by_label("Context usage").rect();
+        let locked_pct = harness.get_by_label("30.1%").rect();
+        let locked_row = harness.get_by_label("Input tokens").rect();
+        assert!(
+            harness.query_by_label("×").is_some(),
+            "locked tooltip should expose close button"
+        );
+        assert!(
+            (unlocked_title.min - locked_title.min).length() < 0.01,
+            "title shifted on lock: unlocked={unlocked_title:?}, locked={locked_title:?}"
+        );
+        assert!(
+            (unlocked_pct.min - locked_pct.min).length() < 0.01,
+            "readout shifted on lock: unlocked={unlocked_pct:?}, locked={locked_pct:?}"
+        );
+        assert!(
+            (unlocked_row.min - locked_row.min).length() < 0.01,
+            "body row shifted on lock: unlocked={unlocked_row:?}, locked={locked_row:?}"
+        );
     }
 }

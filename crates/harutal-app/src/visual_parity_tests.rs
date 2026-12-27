@@ -607,7 +607,9 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         settings_btn.rect()
     );
     // Composer model label must NEVER overlap the right-aligned Send button.
-    let send_btn = harness.query_by_label("Send").expect("composer Send button");
+    let send_btn = harness
+        .query_by_label("Send")
+        .expect("composer Send button");
     if let Some(model_lbl) = harness.query_by_label_contains("mock · mock-model") {
         assert!(
             model_lbl.rect().right() <= send_btn.rect().left(),
@@ -617,7 +619,8 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         );
     }
     // Full-width unified diff add/delete stripes must paint cleanly to the right of short lines.
-    if let Some(add_line) = harness.query_by_label_contains("+pub const CORNER_RADIUS_PX: u8 = 2;") {
+    if let Some(add_line) = harness.query_by_label_contains("+pub const CORNER_RADIUS_PX: u8 = 2;")
+    {
         let sample_x = (add_line.rect().right() as u32 + 24).min(1415);
         let sample_y = add_line.rect().center().y as u32;
         assert_pixel_near(
@@ -673,8 +676,14 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     if let Some(node) = harness.query_by_label_contains("Run workspace clippy") {
         let rect = node.rect();
         let c = rect.center();
-        hovered_row_sample = Some(((rect.left() as u32).saturating_sub(2).max(16), rect.bottom() as u32 + 4));
-        harness.input_mut().events.push(egui::Event::PointerMoved(c));
+        hovered_row_sample = Some((
+            (rect.left() as u32).saturating_sub(2).max(16),
+            rect.bottom() as u32 + 4,
+        ));
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(c));
     }
     harness.step();
     harness.step();
@@ -700,7 +709,11 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         }
     }
     harness.step();
-    assert_hover_changes_widget_pixels(&mut harness, "Context", Some("13-hover-inspector-tab-1440"));
+    assert_hover_changes_widget_pixels(
+        &mut harness,
+        "Context",
+        Some("13-hover-inspector-tab-1440"),
+    );
     assert_hover_changes_widget_pixels(&mut harness, "Changes 1", None);
     assert_hover_changes_widget_pixels(&mut harness, "+ New session", None);
     assert_hover_changes_widget_pixels(&mut harness, "Attach images", None);
@@ -778,7 +791,8 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     {
         let app = harness.state_mut();
         app.view.top_bar.provider = Some("fireworks-nexus".to_owned());
-        app.view.top_bar.model = Some("accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned());
+        app.view.top_bar.model =
+            Some("accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned());
         app.view.top_bar.stateful_responses = true;
         app.tooltips.open_locked(
             TipId::ResponseState,
@@ -952,7 +966,10 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
 
     // 7. Settings — Compaction tab & Data & About tab (1280x800).
     harness.state_mut().settings_open = true;
-    harness.state_mut().settings.select_tab(SettingsTab::Compaction);
+    harness
+        .state_mut()
+        .settings
+        .select_tab(SettingsTab::Compaction);
     harness.step();
     harness.step();
     let complete_row = harness
@@ -967,7 +984,10 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     save_if_requested("07-settings-compaction-1280", &img_settings_comp);
     assert_hover_changes_widget_pixels(&mut harness, "Permissions", None);
 
-    harness.state_mut().settings.select_tab(SettingsTab::DataAbout);
+    harness
+        .state_mut()
+        .settings
+        .select_tab(SettingsTab::DataAbout);
     harness.step();
     harness.step();
     let open_logs_btn = harness
@@ -1006,7 +1026,11 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         );
     }
     let img_portrait = harness.render().expect("wgpu render portrait 480");
-    assert_eq!(img_portrait.dimensions(), (480, 800), "exact 480px portrait size");
+    assert_eq!(
+        img_portrait.dimensions(),
+        (480, 800),
+        "exact 480px portrait size"
+    );
     save_if_requested("09-portrait-480", &img_portrait);
 
     click_button(&mut harness, "☰");
@@ -1326,7 +1350,9 @@ fn visual_parity_kde_dark_accent_many_files_and_danger_footer() {
         "45-file Changes list must virtualize off-screen rows via show_rows"
     );
     // Composer `100% cached` and `Send` must NEVER overlap under DangerFullAccess!
-    let send_btn = harness.query_by_label("Send").expect("composer Send button");
+    let send_btn = harness
+        .query_by_label("Send")
+        .expect("composer Send button");
     if let Some(cached_lbl) = harness.query_by_label_contains("100% cached") {
         assert!(
             cached_lbl.rect().right() <= send_btn.rect().left()
@@ -1380,10 +1406,16 @@ fn scroll_frame_budget_stays_fast_with_100_files_and_1200_line_diff() {
     );
 
     // Build a 1,200-line diff for file 0 + 99 additional modified files + 60 probe steps.
-    let mut huge_diff = String::from("--- a/crates/harutal-agent/src/turn_sync.rs\n+++ b/crates/harutal-agent/src/turn_sync.rs\n@@ -1,600 +1,600 @@\n");
+    let mut huge_diff = String::from(
+        "--- a/crates/harutal-agent/src/turn_sync.rs\n+++ b/crates/harutal-agent/src/turn_sync.rs\n@@ -1,600 +1,600 @@\n",
+    );
     for line_idx in 0..600usize {
-        huge_diff.push_str(&format!("-    let old_value_{line_idx} = compute_legacy({line_idx});\n"));
-        huge_diff.push_str(&format!("+    let new_value_{line_idx} = compute_fast({line_idx});\n"));
+        huge_diff.push_str(&format!(
+            "-    let old_value_{line_idx} = compute_legacy({line_idx});\n"
+        ));
+        huge_diff.push_str(&format!(
+            "+    let new_value_{line_idx} = compute_fast({line_idx});\n"
+        ));
     }
 
     let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 201, 0));
@@ -1488,7 +1520,11 @@ fn scroll_frame_budget_stays_fast_with_100_files_and_1200_line_diff() {
         },
     );
     for msg_idx in 1..=60u64 {
-        let a_step = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 210 + msg_idx, 0));
+        let a_step = StepId::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            210 + msg_idx,
+            0,
+        ));
         let a_seq = push_ev(
             &mut events,
             SessionEvent::AssistantMessage {
@@ -1556,5 +1592,100 @@ fn scroll_frame_budget_stays_fast_with_100_files_and_1200_line_diff() {
         avg_ms < 45.0,
         "scroll frame time regressed on large session with 1200-line diff: {avg_ms:.2} ms/frame"
     );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn markdown_table_keeps_columns_unwrapped_and_aligned() {
+    let env = TestEnv::new();
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    log.create(&SessionHeader::new(
+        session_id,
+        jiff::Timestamp::now(),
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+
+    let ts = jiff::Timestamp::now();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 300, 0));
+    let md_table = "\
+### What already existed
+
+| Test | Covers |
+| --- | --- |
+| `turn_sync.rs::stop_during_complete_compaction_settles_cancelled` | semantics: `CompactionProgress{Cancelled}`, gap-free log, one `ManualComplete` |
+| `fault_injection.rs::stop_latency_complete_compaction_unblocks_promptly` | latency: < 5 s against a 30 s chunk delay, same log assertions, plus sequence order |
+
+Following paragraph text should still wrap cleanly inside the 800 px reading column without forcing narrow table columns.";
+    let events = vec![
+        EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id }),
+        EventEnvelope::new(
+            Seq(1),
+            ts,
+            SessionEvent::UserMessage {
+                turn_id,
+                content: vec![UserContentPart::Text {
+                    text: "Summarize the cancellation test coverage in a table.".to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            ts,
+            SessionEvent::AssistantMessage {
+                turn_id,
+                step_id: StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 301, 0)),
+                content: vec![AssistantPart::Text {
+                    text: md_table.to_owned(),
+                }],
+                finish_reason: Some(harutal_core::llm::FinishReason::Stop),
+                provider_items: Vec::new(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            ts,
+            SessionEvent::TurnEnd {
+                turn_id,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+    ];
+    log.append_batch(&events).unwrap();
+
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    apply_theme(&mut harness, HarutalTheme::breeze_dark());
+    harness.state_mut().select_session(session_id);
+    for _ in 0..4 {
+        harness.step();
+    }
+
+    let first_cell = harness
+        .query_by_label_contains("turn_sync.rs::stop_during_complete_compaction_settles_cancelled")
+        .expect("table first column cell must render");
+    assert!(
+        first_cell.rect().height() < 32.0 && first_cell.rect().width() > 240.0,
+        "table column 0 must stay single-line inside horizontal scroll instead of squishing vertically: {:?}",
+        first_cell.rect()
+    );
+    let second_cell = harness
+        .query_by_label_contains(
+            "fault_injection.rs::stop_latency_complete_compaction_unblocks_promptly",
+        )
+        .expect("table second row cell must render");
+    assert!(
+        (second_cell.rect().top() - first_cell.rect().bottom()).abs() < 40.0,
+        "table rows must sit tightly aligned without a huge empty gap: row1={:?}, row2={:?}",
+        first_cell.rect(),
+        second_cell.rect()
+    );
+
+    let img = harness.render().expect("wgpu render markdown table");
+    save_if_requested("16-markdown-table-1440", &img);
     harness.state_mut().shutdown();
 }

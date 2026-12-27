@@ -57,7 +57,10 @@ const DIFF_MAX_HEIGHT: f32 = 260.0;
 const SUMMARY_TEXT_MAX_HEIGHT: f32 = 240.0;
 const RAW_EVENT_MAX_HEIGHT: f32 = 260.0;
 const DEFAULT_ROW_HEIGHT: f32 = 96.0;
-const VIEWPORT_OVERSCAN: f32 = 48.0;
+const LOAD_ROW_DEFAULT_HEIGHT: f32 = 34.0;
+const VIEWPORT_OVERSCAN: f32 = 240.0;
+/// Distance from the top of the current window at which scrolling up pre-loads earlier rows.
+const TIMELINE_PRELOAD_MARGIN: f32 = 360.0;
 /// Default number of trailing rows loaded before older history is requested.
 const TIMELINE_WINDOW_INITIAL: usize = 40;
 /// Minimum rows added each time earlier history is loaded.
@@ -94,8 +97,10 @@ struct TimelineState {
     viewport_height: f32,
     /// Whether the viewport was at the bottom (following the conversation).
     following: bool,
-    /// Explicit scroll offset to apply on this frame (after loading earlier rows).
+    /// Explicit scroll offset to apply on this frame (after loading earlier rows or anchoring).
     pending_offset: Option<f32>,
+    /// Next-frame scroll offset and saved `ScrollArea` state restored after a discard anchor pass.
+    post_anchor_restore: Option<(f32, egui::scroll_area::State)>,
     /// Pending minimap jump applied on the next frame.
     jump: Option<MinimapJump>,
     /// Measured content height from the previous frame.
@@ -121,6 +126,7 @@ impl Default for TimelineState {
             viewport_height: 0.0,
             following: true,
             pending_offset: None,
+            post_anchor_restore: None,
             jump: None,
             last_content_height: 0.0,
             load_row_height: None,
@@ -836,6 +842,35 @@ fn build_rows_with_options(
     rows
 }
 
+fn estimated_row_height(row: &RowKind, session: &SessionViewModel) -> f32 {
+    match row {
+        RowKind::ProgramGroup { .. }
+        | RowKind::ProbeGroup { .. }
+        | RowKind::FileEdits { .. }
+        | RowKind::ProviderDropSummary { .. }
+        | RowKind::Instructions
+        | RowKind::Interrupted
+        | RowKind::EmptyHint => 32.0,
+        RowKind::Item(index) => match session.timeline().get(*index) {
+            Some(UiTimelineItem::UserMessage { .. }) => 80.0,
+            Some(UiTimelineItem::AssistantMessage { .. }) => 120.0,
+            Some(
+                UiTimelineItem::Program { .. }
+                | UiTimelineItem::HostTool { .. }
+                | UiTimelineItem::Compaction(_)
+                | UiTimelineItem::RuntimeReset { .. }
+                | UiTimelineItem::Retry { .. }
+                | UiTimelineItem::Reminder { .. }
+                | UiTimelineItem::Diagnostic { .. },
+            ) => 32.0,
+            Some(UiTimelineItem::Approval { .. } | UiTimelineItem::RequestFailure { .. }) => 72.0,
+            None => DEFAULT_ROW_HEIGHT,
+        },
+        RowKind::Streaming => 120.0,
+        RowKind::AppNotice(_) | RowKind::SessionNotice(_) => 56.0,
+    }
+}
+
 fn render_session_timeline(
     ui: &mut Ui,
     app: &AppViewModel,
@@ -871,6 +906,12 @@ fn render_session_timeline(
     let heights = &*heights_guard;
     let spacing = ui.spacing().item_spacing.y;
     let total_rows = rows.len();
+    let row_height = |index: usize| -> f32 {
+        heights
+            .get(&index)
+            .copied()
+            .unwrap_or_else(|| estimated_row_height(&rows[index], session))
+    };
 
     // Progressive loading: only the newest window of rows is in the scroll area, so the
     // scrollbar stays short and earlier history is loaded on demand.
@@ -896,13 +937,19 @@ fn render_session_timeline(
     let mut window_start = total_rows - loaded;
     let pointer_over_timeline = ui.rect_contains_pointer(ui.max_rect());
     let scrolling_up = pointer_over_timeline && ui.input(|input| input.smooth_scroll_delta.y > 0.0);
-    if window_start > 0 && (state.load_requested || (state.offset <= 0.5 && scrolling_up)) {
+    if window_start > 0
+        && (state.load_requested || (state.offset <= TIMELINE_PRELOAD_MARGIN && scrolling_up))
+    {
         let new_loaded = (loaded + timeline_window_chunk(loaded)).min(total_rows);
         let new_start = total_rows - new_loaded;
-        let added: f32 = (new_start..window_start)
-            .map(|index| heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing)
+        let mut added: f32 = (new_start..window_start)
+            .map(|index| row_height(index) + spacing)
             .sum();
-        state.pending_offset = Some(state.offset + added);
+        if new_start == 0 {
+            // Once row 0 enters the window, the "Load earlier" row is removed from the top.
+            added -= state.load_row_height.unwrap_or(LOAD_ROW_DEFAULT_HEIGHT) + spacing;
+        }
+        state.pending_offset = Some((state.offset + added).max(0.0));
         loaded = new_loaded;
         window_start = new_start;
     }
@@ -914,7 +961,7 @@ fn render_session_timeline(
     let mut total_all = 0.0_f32;
     for index in 0..total_rows {
         row_tops.push(total_all);
-        total_all += heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing;
+        total_all += row_height(index) + spacing;
     }
     // A minimap jump scrolls with a scroll target instead of an explicit offset so the scroll
     // area clamps it against the real content size and drops the "stuck to bottom" state.
@@ -924,12 +971,12 @@ fn render_session_timeline(
         match jump {
             MinimapJump::Row(target) => {
                 let mut y = if window_start > 0 {
-                    state.load_row_height.unwrap_or(DEFAULT_ROW_HEIGHT) + spacing
+                    state.load_row_height.unwrap_or(LOAD_ROW_DEFAULT_HEIGHT) + spacing
                 } else {
                     0.0
                 };
                 for index in window_start..target.min(total_rows) {
-                    y += heights.get(&index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing;
+                    y += row_height(index) + spacing;
                 }
                 jump_to_y = Some(y);
             }
@@ -959,6 +1006,10 @@ fn render_session_timeline(
 
     let mut rendered_heights: Vec<(usize, f32)> = Vec::new();
     let mut rendered_load_height: Option<f32> = None;
+    let mut above_anchor_delta = 0.0_f32;
+    let mut viewport_min_y = 0.0_f32;
+    let mut collapse_toggled = false;
+    let had_previous_layout = state.last_content_height > 0.0;
     let show_minimap = ui.available_width() >= 560.0;
     if show_minimap {
         egui::Panel::left(egui::Id::unique((
@@ -985,7 +1036,7 @@ fn render_session_timeline(
     }
     let avail_w = ui.available_width();
     let min_pad = if avail_w < 560.0 { 8.0 } else { 16.0 };
-    {
+    let (scroll_output_id, scroll_output_state) = {
         let mut positions: Vec<Option<usize>> = Vec::with_capacity(loaded + 1);
         if window_start > 0 {
             positions.push(None);
@@ -994,8 +1045,8 @@ fn render_session_timeline(
         let total = (positions
             .iter()
             .map(|position| match position {
-                Some(index) => heights.get(index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing,
-                None => state.load_row_height.unwrap_or(DEFAULT_ROW_HEIGHT) + spacing,
+                Some(index) => row_height(*index) + spacing,
+                None => state.load_row_height.unwrap_or(LOAD_ROW_DEFAULT_HEIGHT) + spacing,
             })
             .sum::<f32>()
             - spacing)
@@ -1005,30 +1056,31 @@ fn render_session_timeline(
             .auto_shrink([false, false]);
         if let Some(offset) = state.pending_offset.take() {
             area = area.vertical_scroll_offset(offset);
-        } else if state.last_content_height <= 0.0 {
+        } else if !had_previous_layout {
             // First frame for this session: start at the newest rows instead of the top.
             let bottom = (total - ui.available_height()).max(0.0);
             area = area.vertical_scroll_offset(bottom);
         }
         let output = area.show_viewport(ui, |ui, viewport| {
+            viewport_min_y = viewport.min.y;
             ui.set_min_height(total);
             let content_top = ui.cursor().top();
-            let mut cursor = 0.0_f32;
+            // Track estimated positions separately from rendered Y so we know exactly which
+            // rows sat above the top edge of the viewport before this pass's measurements.
+            let mut est_cursor = 0.0_f32;
             let mut pending_skip = 0.0_f32;
             for position in &positions {
                 let estimated = match position {
-                    Some(index) => {
-                        heights.get(index).copied().unwrap_or(DEFAULT_ROW_HEIGHT) + spacing
-                    }
-                    None => state.load_row_height.unwrap_or(DEFAULT_ROW_HEIGHT) + spacing,
+                    Some(index) => row_height(*index) + spacing,
+                    None => state.load_row_height.unwrap_or(LOAD_ROW_DEFAULT_HEIGHT) + spacing,
                 };
-                let top = cursor;
-                let bottom = top + estimated;
-                if bottom < viewport.min.y - VIEWPORT_OVERSCAN
-                    || top > viewport.max.y + VIEWPORT_OVERSCAN
+                let est_top = est_cursor;
+                let est_bottom = est_top + estimated;
+                if est_bottom < viewport.min.y - VIEWPORT_OVERSCAN
+                    || est_top > viewport.max.y + VIEWPORT_OVERSCAN
                 {
                     pending_skip += estimated;
-                    cursor = bottom;
+                    est_cursor = est_bottom;
                     continue;
                 }
                 if pending_skip > 0.0 {
@@ -1071,6 +1123,10 @@ fn render_session_timeline(
                 });
                 let after = ui.cursor().top();
                 let consumed = (after - before).max(1.0);
+                let delta = consumed - estimated;
+                if est_top < viewport.min.y + 1.0 && delta.abs() > 0.5 {
+                    above_anchor_delta += delta;
+                }
                 match position {
                     Some(index) => {
                         rendered_heights.push((*index, (consumed - spacing).max(1.0)));
@@ -1099,15 +1155,12 @@ fn render_session_timeline(
                         response.on_hover_text(block.copy_hint());
                     }
                 }
-                // `ui.cursor()` is in screen coordinates, shifted by the scroll offset;
-                // keep the manual content cursor in content coordinates so later rows
-                // are not wrongly skipped once the timeline is scrolled.
-                cursor = top + consumed;
+                est_cursor = est_bottom;
             }
             if pending_skip > 0.0 {
                 ui.add_space((pending_skip - spacing).max(0.0));
             }
-            let collapse_toggled = take_collapse_toggle(ui.ctx());
+            collapse_toggled = take_collapse_toggle(ui.ctx());
             let left = ui.max_rect().left();
             if let Some(y) = jump_to_y {
                 ui.scroll_to_rect_animation(
@@ -1115,11 +1168,10 @@ fn render_session_timeline(
                     Some(egui::Align::TOP),
                     egui::style::ScrollAnimation::none(),
                 );
-            } else if jump_to_latest || (state.following && !collapse_toggled) {
+            } else if jump_to_latest || (state.following && !collapse_toggled && !scrolling_up) {
                 // Follow the conversation (or the minimap's latest jump): keep the newest rows
-                // at the bottom. A collapsible the user just opened or closed wins instead, so
-                // the clicked header stays put and only the rows below it move. `align: None`
-                // settles exactly at the bottom without a residual per-frame delta.
+                // at the bottom. A collapsible toggle or upward scroll detaches immediately so
+                // the clicked header or scrolled content never snaps back.
                 let bottom = ui.cursor().top() - spacing;
                 ui.scroll_to_rect_animation(
                     Rect::from_min_size(egui::pos2(left, bottom - 1.0), egui::vec2(1.0, 1.0)),
@@ -1133,8 +1185,9 @@ fn render_session_timeline(
         state.last_content_height = output.content_size.y;
         state.offset = offset;
         state.viewport_height = output.inner_rect.height();
-        state.following = offset >= max_offset - 1.0;
-    }
+        state.following = !scrolling_up && offset >= max_offset - 1.0;
+        (output.id, output.state)
+    };
     drop(heights_guard);
     let mut heights_changed = false;
     if !rendered_heights.is_empty() {
@@ -1157,10 +1210,42 @@ fn render_session_timeline(
         }
         state.load_row_height = rendered_load_height;
     }
-    if heights_changed {
-        // A measured row height changed the layout; repaint once so the view settles
-        // immediately instead of shifting on the next unrelated frame.
-        ui.ctx().request_repaint();
+    // Restore next-frame scroll state after a same-frame anchor discard pass so pass 0's wheel
+    // delta and kinetic velocity apply exactly once without pulling extra unmeasured rows into
+    // pass 1.
+    if let Some((next_offset, saved_state)) = state.post_anchor_restore.take() {
+        saved_state.store(ui.ctx(), scroll_output_id);
+        let adjusted_next = (next_offset + above_anchor_delta).max(0.0);
+        state.pending_offset = Some(adjusted_next);
+        state.offset = adjusted_next;
+        if heights_changed {
+            ui.ctx().request_repaint();
+        }
+    } else {
+        // Scroll-anchor stabilization: when an unmeasured row above the viewport top renders with
+        // a height different from its estimate, re-render pass 1 at `viewport_min_y + delta`
+        // (keeping the exact same visible anchor pixel-stable) and carry `pass 0`'s post-wheel
+        // offset forward to the next frame.
+        let should_anchor = above_anchor_delta.abs() > 0.5
+            && !state.following
+            && jump_to_y.is_none()
+            && !jump_to_latest
+            && !collapse_toggled
+            && had_previous_layout
+            && viewport_min_y > 0.5;
+        if should_anchor {
+            let pass1_offset = (viewport_min_y + above_anchor_delta).max(0.0);
+            let next_offset = (state.offset + above_anchor_delta).max(0.0);
+            state.pending_offset = Some(pass1_offset);
+            state.post_anchor_restore = Some((next_offset, scroll_output_state));
+            state.offset = next_offset;
+            ui.ctx()
+                .request_discard("timeline scroll anchor stabilized");
+        } else if heights_changed {
+            // A measured row height changed the layout; repaint once so the view settles
+            // immediately instead of shifting on the next unrelated frame.
+            ui.ctx().request_repaint();
+        }
     }
     ui.ctx().data_mut(|data| data.insert_temp(state_id, state));
 }
@@ -1968,8 +2053,13 @@ fn render_markdown(ui: &mut Ui, text: &str) {
         |ui| {
             ui.set_width(max_w);
             ui.set_max_width(max_w);
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            CommonMarkViewer::new().show(ui, &mut guard, text);
+            // Leave `wrap_mode` at `None` so `CommonMarkViewer` wraps prose/lists inside its
+            // main-wrap layout while allowing `egui::Grid` Markdown tables inside horizontal
+            // scroll areas to size columns to natural text width instead of squishing column 0.
+            ui.style_mut().wrap_mode = None;
+            CommonMarkViewer::new()
+                .table_column_spacing(16.0)
+                .show(ui, &mut guard, text);
         },
     );
 }
@@ -4786,6 +4876,104 @@ mod tests {
             rendered.contains(&0),
             "scrolling up loads and reaches the first message: {rendered:?}"
         );
+    }
+
+    #[test]
+    fn scrolling_up_through_unmeasured_variable_height_rows_does_not_jitter() {
+        // Alternate short 1-line rows and tall 14-line Markdown rows so unmeasured rows above
+        // the viewport have large height deltas (`> 180 px`) when first measured.
+        let mut events = Vec::new();
+        for index in 0..60_u64 {
+            let text = if index.is_multiple_of(3) {
+                let mut body = format!("anchor-row-{index:02}\n\n");
+                for line in 0..14 {
+                    body.push_str(&format!(
+                        "- Detailed verification bullet {line} for turn {index} ensuring large row height.\n"
+                    ));
+                }
+                body
+            } else {
+                format!("anchor-row-{index:02}")
+            };
+            events.push(user_message(index, vec![UserContentPart::Text { text }]));
+        }
+        let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+        let app = app_with(session);
+
+        let ctx = egui::Context::default();
+        crate::app::install_system_fonts(&ctx);
+        let size = vec2(900.0, 500.0);
+
+        let anchor_positions = |shapes: &[egui::epaint::ClippedShape]| -> BTreeMap<usize, f32> {
+            let mut map = BTreeMap::new();
+            for clipped in shapes {
+                if let egui::Shape::Text(text_shape) = &clipped.shape {
+                    let s = text_shape.galley.text();
+                    if let Some(rest) = s.strip_prefix("anchor-row-")
+                        && let Some(num) = rest.get(..2).and_then(|d| d.parse::<usize>().ok())
+                    {
+                        map.entry(num).or_insert(text_shape.pos.y);
+                    }
+                }
+            }
+            map
+        };
+
+        // Settle at bottom first.
+        let mut prev_pos = BTreeMap::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_timeline(ui, &app, None, &events);
+                });
+            });
+            prev_pos = anchor_positions(&out.shapes);
+            out.drop_without_applying_deltas();
+        }
+
+        // Scroll up 35 times with 120 px ticks; every shared visible anchor must move smoothly
+        // downward on screen (never jumping upward/backward or teleporting by uncompensated deltas).
+        let wheel_tick = 120.0_f32;
+        for step in 0..35 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                events: vec![
+                    egui::Event::PointerMoved(pos2(450.0, 250.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, wheel_tick),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_timeline(ui, &app, None, &events);
+                });
+            });
+            let curr_pos = anchor_positions(&out.shapes);
+            for (row_idx, &prev_y) in &prev_pos {
+                if let Some(&curr_y) = curr_pos.get(row_idx)
+                    && prev_y >= 20.0
+                    && prev_y <= size.y - 20.0
+                {
+                    let dy = curr_y - prev_y;
+                    assert!(
+                        dy >= -2.0 && dy <= wheel_tick + 8.0,
+                        "step {step} row {row_idx} jittered on upward scroll: prev_y={prev_y:.1}, curr_y={curr_y:.1}, dy={dy:.1}"
+                    );
+                }
+            }
+            prev_pos = curr_pos;
+            out.drop_without_applying_deltas();
+        }
     }
 
     #[test]
