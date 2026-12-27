@@ -70,12 +70,15 @@ const MAX_PREVIEW_CHARS: usize = 120;
 /// Opens the native folder picker for choosing the single v1 workspace root.
 ///
 /// This blocks the calling thread until the dialog closes and must only be called from the app
-/// shell in response to [`SidebarAction::OpenWorkspace`], never from headless tests.
+/// shell in response to [`SidebarAction::OpenWorkspace`], never from headless tests. The dialog
+/// runs with `runtime` entered because `rfd`'s portal request spawns tasks on the Tokio runtime.
 #[must_use]
-pub fn pick_workspace_folder() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title("Open workspace")
-        .pick_folder()
+pub fn pick_workspace_folder(runtime: &tokio::runtime::Handle) -> Option<PathBuf> {
+    crate::portal::with_portal_runtime(runtime, || {
+        rfd::FileDialog::new()
+            .set_title("Open workspace")
+            .pick_folder()
+    })
 }
 
 /// Returns the display name of a workspace path (its final component, or the full path for `/`).

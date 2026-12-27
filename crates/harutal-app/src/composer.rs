@@ -670,15 +670,27 @@ pub trait ImagePicker {
 }
 
 /// Native file picker backed by `rfd` with PNG/JPEG/WebP filters.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RfdImagePicker;
+#[derive(Debug, Clone)]
+pub struct RfdImagePicker {
+    runtime: tokio::runtime::Handle,
+}
+
+impl RfdImagePicker {
+    /// Creates a picker that opens the portal dialog on `runtime`.
+    #[must_use]
+    pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self { runtime }
+    }
+}
 
 impl ImagePicker for RfdImagePicker {
     fn pick_images(&mut self) -> Vec<PathBuf> {
-        rfd::FileDialog::new()
-            .add_filter("Images (PNG, JPEG, WebP)", &["png", "jpg", "jpeg", "webp"])
-            .pick_files()
-            .unwrap_or_default()
+        crate::portal::with_portal_runtime(&self.runtime, || {
+            rfd::FileDialog::new()
+                .add_filter("Images (PNG, JPEG, WebP)", &["png", "jpg", "jpeg", "webp"])
+                .pick_files()
+                .unwrap_or_default()
+        })
     }
 }
 
@@ -1089,10 +1101,10 @@ impl ComposerServices {
         }
     }
 
-    /// Builds the native `rfd` picker service.
+    /// Builds the native `rfd` picker service, which opens its portal dialog on `runtime`.
     #[must_use]
-    pub fn native() -> Self {
-        Self::new(Box::new(RfdImagePicker))
+    pub fn native(runtime: &tokio::runtime::Handle) -> Self {
+        Self::new(Box::new(RfdImagePicker::new(runtime.clone())))
     }
 
     fn preview_texture(

@@ -375,7 +375,7 @@ impl HarutalApp {
             sidebar_drawer_open: false,
             lightbox_image: None,
             tooltips: ParadoxTooltipState::default(),
-            composer_services: ComposerServices::native(),
+            composer_services: ComposerServices::native(&runtime),
             composers: BTreeMap::new(),
             approval_state: ApprovalCardState::default(),
             context_meter_state: ContextMeterState::default(),
@@ -437,7 +437,7 @@ impl HarutalApp {
     }
 
     fn open_workspace_from_picker(&mut self) {
-        if let Some(path) = pick_workspace_folder() {
+        if let Some(path) = pick_workspace_folder(&self.runtime) {
             self.open_workspace(path);
         }
     }

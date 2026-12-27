@@ -9,6 +9,7 @@ pub mod context_meter;
 pub mod inspector;
 pub mod os_theme;
 pub mod paradox_tooltip;
+mod portal;
 pub mod session_bridge;
 pub mod settings;
 pub mod sidebar;
