@@ -326,24 +326,8 @@ fn in_seq_range(seq: Seq, first: Seq, last: Seq) -> bool {
     first.0 <= seq.0 && seq.0 <= last.0
 }
 
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
-    }
-    index
-}
-
 fn line_bounded_prefix_end(text: &str, budget: usize) -> usize {
-    let index = floor_char_boundary(text, budget);
+    let index = text.floor_char_boundary(budget);
     if let Some(position) = text[..index].rfind('\n') {
         return position + 1;
     }
@@ -352,7 +336,7 @@ fn line_bounded_prefix_end(text: &str, budget: usize) -> usize {
 
 fn line_bounded_suffix_start(text: &str, budget: usize) -> usize {
     let raw_start = text.len().saturating_sub(budget);
-    let start = ceil_char_boundary(text, raw_start);
+    let start = text.ceil_char_boundary(raw_start);
     if start == 0 {
         return 0;
     }

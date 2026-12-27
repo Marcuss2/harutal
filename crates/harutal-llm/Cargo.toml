@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 base64.workspace = true
 harutal-core.workspace = true
+httpdate.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true

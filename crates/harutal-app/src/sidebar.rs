@@ -12,6 +12,8 @@
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use egui_extras::{Size, StripBuilder};
+use egui_phosphor::regular as icon;
 use harutal_core::compaction::CONTEXT_WINDOW_BASELINE;
 use harutal_core::events::ReminderTier;
 use harutal_core::ids::SessionId;
@@ -177,6 +179,7 @@ pub fn show_sidebar_with_options(
                                 .add(
                                     theme
                                         .quiet_button("×", false)
+                                        .icon_only(icon::X)
                                         .min_size(egui::vec2(26.0, 26.0)),
                                 )
                                 .on_hover_text("Close sidebar")
@@ -204,7 +207,9 @@ pub fn show_sidebar_with_options(
                 .add_enabled(
                     can_create,
                     theme
-                        .secondary_button("+ New session")
+                        .secondary_button("New session")
+                        .with_icon(icon::PLUS)
+                        .with_accessible_label("+ New session")
                         .min_size(egui::vec2(ui.available_width(), 30.0)),
                 )
                 .on_disabled_hover_text("Open a workspace before creating a session");
@@ -223,7 +228,7 @@ pub fn show_sidebar_with_options(
     let footer_min_h = if app.workspace.is_some() {
         (theme.body_px() + theme.meta_px() + 34.0).max(60.0)
     } else {
-        (theme.meta_px() + 60.0).max(72.0)
+        (theme.meta_px() + 90.0).max(102.0)
     };
     egui::Panel::bottom(footer_id)
         .min_size(footer_min_h)
@@ -241,79 +246,99 @@ pub fn show_sidebar_with_options(
                     if let Some(path) = &app.workspace {
                         let display = workspace_display_name(path);
                         let path_str = path.display().to_string();
-                        let total_w = ui.available_width();
-                        let settings_w = 70.0_f32;
-                        let ws_w = (total_w - settings_w - 8.0).max(80.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let ws_id = ui.scope_id().with("sidebar_workspace_switch");
-                            let mut prepared = egui::Frame::new()
-                                .fill(Color32::TRANSPARENT)
-                                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                                .inner_margin(Margin::symmetric(6, 4))
-                                .begin(ui);
-                            {
-                                let content_ui = &mut prepared.content_ui;
-                                content_ui.set_width((ws_w - 12.0).max(60.0));
-                                content_ui.set_max_width((ws_w - 12.0).max(60.0));
-                                content_ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&display).strong().color(theme.fg),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&path_str)
-                                                .monospace()
-                                                .small()
-                                                .color(theme.fg_muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                            }
-                            let ws_rect = prepared.allocate_space(ui).rect;
-                            let ws_resp = ui
-                                .interact(ws_rect, ws_id, Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if ws_resp.is_pointer_button_down_on() {
-                                prepared.frame.fill = theme.accent_soft;
-                                prepared.frame.stroke = Stroke::new(1.0, theme.accent);
-                            } else if ws_resp.hovered() {
-                                prepared.frame.fill = theme.hover_surface;
-                                prepared.frame.stroke = Stroke::new(1.0, theme.border);
-                            }
-                            prepared.paint(ui);
-                            if let Some(tips) = tooltips {
-                                tips.register_trigger(&ws_resp, TipId::Workspace);
-                            } else {
-                                ws_resp
-                                    .clone()
-                                    .on_hover_text("Click to switch workspace folder");
-                            }
-                            if ws_resp.clicked() {
-                                actions.push(SidebarAction::OpenWorkspace);
-                            }
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let settings_btn = ui
-                                        .add(
-                                            theme
-                                                .quiet_button("Settings", settings_open)
-                                                .min_size(egui::vec2(settings_w, 26.0)),
-                                        )
-                                        .on_hover_text("Open schema-generated settings (Ctrl+,)");
-                                    if settings_btn.clicked() {
-                                        actions.push(SidebarAction::ToggleSettings);
-                                    }
-                                },
-                            );
-                        });
+                        let row_h = (theme.body_px() + theme.meta_px() + 14.0).max(38.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                StripBuilder::new(ui)
+                                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                                    .size(Size::remainder().at_least(80.0))
+                                    .size(Size::exact(88.0))
+                                    .horizontal(|mut strip| {
+                                        strip.cell(|ui| {
+                                            let ws_w = ui.available_width().max(64.0);
+                                            let ws_id = ui.scope_id().with("sidebar_workspace_switch");
+                                            let mut prepared = egui::Frame::new()
+                                                .fill(Color32::TRANSPARENT)
+                                                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                                                .inner_margin(Margin::symmetric(6, 4))
+                                                .begin(ui);
+                                            {
+                                                let content_ui = &mut prepared.content_ui;
+                                                content_ui.set_width((ws_w - 12.0).max(52.0));
+                                                content_ui.set_max_width((ws_w - 12.0).max(52.0));
+                                                content_ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&display)
+                                                                .strong()
+                                                                .color(theme.fg),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&path_str)
+                                                                .monospace()
+                                                                .small()
+                                                                .color(theme.fg_muted),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                            }
+                                            let ws_rect = prepared.allocate_space(ui).rect;
+                                            let ws_resp = ui
+                                                .interact(ws_rect, ws_id, Sense::click())
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if ws_resp.is_pointer_button_down_on() {
+                                                prepared.frame.fill = theme.accent_soft;
+                                                prepared.frame.stroke = Stroke::new(1.0, theme.accent);
+                                            } else if ws_resp.hovered() {
+                                                prepared.frame.fill = theme.hover_surface;
+                                                prepared.frame.stroke = Stroke::new(1.0, theme.border);
+                                            }
+                                            prepared.paint(ui);
+                                            if let Some(tips) = tooltips {
+                                                tips.register_trigger(&ws_resp, TipId::Workspace);
+                                            } else {
+                                                ws_resp
+                                                    .clone()
+                                                    .on_hover_text("Click to switch workspace folder");
+                                            }
+                                            if ws_resp.clicked() {
+                                                actions.push(SidebarAction::OpenWorkspace);
+                                            }
+                                        });
+                                        strip.cell(|ui| {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let settings_btn = ui
+                                                        .add(
+                                                            theme
+                                                                .quiet_button(
+                                                                    "Settings",
+                                                                    settings_open,
+                                                                )
+                                                                .with_icon(icon::GEAR)
+                                                                .min_size(egui::vec2(84.0, 26.0)),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Open schema-generated settings (Ctrl+,)",
+                                                        );
+                                                    if settings_btn.clicked() {
+                                                        actions.push(SidebarAction::ToggleSettings);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                            },
+                        );
                     } else {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.label(
@@ -321,25 +346,25 @@ pub fn show_sidebar_with_options(
                                 .small()
                                 .color(theme.fg_muted),
                         );
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let open_w = (ui.available_width() - 76.0).max(96.0);
-                            if ui
-                                .add(
-                                    theme
-                                        .secondary_button("Open workspace…")
-                                        .min_size(egui::vec2(open_w, 26.0)),
-                                )
-                                .on_hover_text("Choose the single workspace folder for v1")
-                                .clicked()
-                            {
-                                actions.push(SidebarAction::OpenWorkspace);
-                            }
+                        if ui
+                            .add(
+                                theme
+                                    .secondary_button("Open workspace…")
+                                    .with_icon(icon::FOLDER)
+                                    .min_size(egui::vec2(ui.available_width(), 26.0)),
+                            )
+                            .on_hover_text("Choose the single workspace folder for v1")
+                            .clicked()
+                        {
+                            actions.push(SidebarAction::OpenWorkspace);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let settings_btn = ui
                                 .add(
                                     theme
                                         .quiet_button("Settings", settings_open)
-                                        .min_size(egui::vec2(70.0, 26.0)),
+                                        .with_icon(icon::GEAR)
+                                        .min_size(egui::vec2(84.0, 26.0)),
                                 )
                                 .on_hover_text("Open schema-generated settings (Ctrl+,)");
                             if settings_btn.clicked() {
@@ -595,130 +620,155 @@ pub fn show_session_top_bar(
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
                     ui.spacing_mut().interact_size.y = 24.0;
-                    if options.narrow_sidebar
-                        && ui
-                            .add(
-                                theme
-                                    .quiet_button("☰", false)
-                                    .min_size(egui::vec2(26.0, 24.0)),
-                            )
-                            .on_hover_text("Open sessions sidebar")
-                            .clicked()
-                    {
-                        actions.push(TopBarAction::ToggleSidebarDrawer);
-                    }
-
-                    paint_status_square(ui, 7.0, dot_color);
-                    ui.add(
-                        egui::Label::new(RichText::new(session_title).strong().color(theme.fg))
-                            .truncate(),
-                    );
-
-                    if top_bar.status != SessionUiStatus::Idle {
-                        let status_bg = match top_bar.status {
-                            SessionUiStatus::AwaitingApproval
-                            | SessionUiStatus::Retrying { .. } => theme.warn_soft,
-                            _ => theme.accent_soft,
-                        };
-                        let status_border = match top_bar.status {
-                            SessionUiStatus::AwaitingApproval
-                            | SessionUiStatus::Retrying { .. } => theme.warn_border,
-                            _ => theme.accent,
-                        };
-                        theme.paint_pill(
+                    let (left_action, right_actions) =
+                        egui::Sides::new().spacing(8.0).shrink_left().show(
                             ui,
-                            &status_text(&top_bar.status),
-                            dot_color,
-                            status_bg,
-                            status_border,
+                            |ui| {
+                                let mut left_act = None;
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if options.narrow_sidebar
+                                    && ui
+                                        .add(
+                                            theme
+                                                .quiet_button("☰", false)
+                                                .icon_only(icon::LIST)
+                                                .min_size(egui::vec2(26.0, 24.0)),
+                                        )
+                                        .on_hover_text("Open sessions sidebar")
+                                        .clicked()
+                                {
+                                    left_act = Some(TopBarAction::ToggleSidebarDrawer);
+                                }
+
+                                paint_status_square(ui, 7.0, dot_color);
+                                if top_bar.status != SessionUiStatus::Idle {
+                                    let status_bg = match top_bar.status {
+                                        SessionUiStatus::AwaitingApproval
+                                        | SessionUiStatus::Retrying { .. } => theme.warn_soft,
+                                        _ => theme.accent_soft,
+                                    };
+                                    let status_border = match top_bar.status {
+                                        SessionUiStatus::AwaitingApproval
+                                        | SessionUiStatus::Retrying { .. } => theme.warn_border,
+                                        _ => theme.accent,
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(session_title).strong().color(theme.fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                    theme.paint_pill(
+                                        ui,
+                                        &status_text(&top_bar.status),
+                                        dot_color,
+                                        status_bg,
+                                        status_border,
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(session_title).strong().color(theme.fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                                left_act
+                            },
+                            |ui| {
+                                let mut right_acts = Vec::new();
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let insp_label = if options.file_changes_count > 0 {
+                                    format!("Changes {}", options.file_changes_count)
+                                } else {
+                                    "Inspector".to_owned()
+                                };
+                                if ui
+                                    .add(
+                                        theme
+                                            .quiet_button(insp_label, options.inspector_open)
+                                            .with_icon(icon::SIDEBAR_SIMPLE)
+                                            .min_size(egui::vec2(0.0, 24.0)),
+                                    )
+                                    .on_hover_text("Toggle Inspector drawer (Ctrl+Shift+I)")
+                                    .clicked()
+                                {
+                                    right_acts.push(TopBarAction::ToggleInspector);
+                                }
+
+                                // Exception-only alerts (zero noise in normal operation).
+                                if top_bar.danger_full_access() {
+                                    let resp = theme.paint_pill(
+                                        ui,
+                                        "Danger: Full Access",
+                                        theme.danger,
+                                        theme.danger_soft,
+                                        theme.danger_border,
+                                    );
+                                    if let Some(tips) = tooltips.as_deref_mut() {
+                                        tips.register_trigger(&resp, TipId::DangerMode);
+                                    } else {
+                                        resp.on_hover_text(
+                                            "Full access is active: tools run without approval prompts. Change the mode in Settings.",
+                                        );
+                                    }
+                                }
+
+                                if top_bar.stateful_responses {
+                                    let resp = theme.paint_pill(
+                                        ui,
+                                        "Stateful",
+                                        theme.accent,
+                                        theme.accent_soft,
+                                        theme.border,
+                                    );
+                                    if let Some(tips) = tooltips {
+                                        tips.register_trigger(&resp, TipId::ResponseState);
+                                    } else {
+                                        resp.on_hover_text(
+                                            "Provider-side response state is enabled; the provider retains response state per its retention policy.",
+                                        );
+                                    }
+                                }
+
+                                if !top_bar.provider_model_configured {
+                                    let cfg_btn = ui.add(
+                                        theme
+                                            .warn_outline_button("Configure provider")
+                                            .with_icon(icon::WARNING)
+                                            .min_size(egui::vec2(0.0, 24.0)),
+                                    );
+                                    if cfg_btn.clicked() {
+                                        right_acts.push(TopBarAction::OpenSettings);
+                                    }
+                                }
+
+                                if top_bar.context_window < CONTEXT_WINDOW_BASELINE {
+                                    theme.paint_pill(
+                                        ui,
+                                        "<1M window",
+                                        theme.warn,
+                                        theme.warn_soft,
+                                        theme.warn_border,
+                                    );
+                                }
+
+                                if top_bar.effective_input_tokens == 0 {
+                                    theme.paint_pill(
+                                        ui,
+                                        "0 budget",
+                                        theme.danger,
+                                        theme.danger_soft,
+                                        theme.danger_border,
+                                    );
+                                }
+                                right_acts
+                            },
                         );
+                    if let Some(act) = left_action {
+                        actions.push(act);
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let insp_label = if options.file_changes_count > 0 {
-                            format!("Changes {}", options.file_changes_count)
-                        } else {
-                            "Inspector".to_owned()
-                        };
-                        if ui
-                            .add(
-                                theme
-                                    .quiet_button(insp_label, options.inspector_open)
-                                    .min_size(egui::vec2(0.0, 24.0)),
-                            )
-                            .on_hover_text("Toggle Inspector drawer (Ctrl+Shift+I)")
-                            .clicked()
-                        {
-                            actions.push(TopBarAction::ToggleInspector);
-                        }
-
-                        // Exception-only alerts (zero noise in normal operation).
-                        if top_bar.danger_full_access() {
-                            let resp = theme.paint_pill(
-                                ui,
-                                "Danger: Full Access",
-                                theme.danger,
-                                theme.danger_soft,
-                                theme.danger_border,
-                            );
-                            if let Some(tips) = tooltips.as_deref_mut() {
-                                tips.register_trigger(&resp, TipId::DangerMode);
-                            } else {
-                                resp.on_hover_text(
-                                    "Full access is active: tools run without approval prompts. Change the mode in Settings.",
-                                );
-                            }
-                        }
-
-                        if top_bar.stateful_responses {
-                            let resp = theme.paint_pill(
-                                ui,
-                                "Stateful",
-                                theme.accent,
-                                theme.accent_soft,
-                                theme.border,
-                            );
-                            if let Some(tips) = tooltips {
-                                tips.register_trigger(&resp, TipId::ResponseState);
-                            } else {
-                                resp.on_hover_text(
-                                    "Provider-side response state is enabled; the provider retains response state per its retention policy.",
-                                );
-                            }
-                        }
-
-                        if !top_bar.provider_model_configured {
-                            let cfg_btn = ui.add(
-                                theme
-                                    .warn_outline_button("Configure provider")
-                                    .min_size(egui::vec2(0.0, 24.0)),
-                            );
-                            if cfg_btn.clicked() {
-                                actions.push(TopBarAction::OpenSettings);
-                            }
-                        }
-
-                        if top_bar.context_window < CONTEXT_WINDOW_BASELINE {
-                            theme.paint_pill(
-                                ui,
-                                "<1M window",
-                                theme.warn,
-                                theme.warn_soft,
-                                theme.warn_border,
-                            );
-                        }
-
-                        if top_bar.effective_input_tokens == 0 {
-                            theme.paint_pill(
-                                ui,
-                                "0 budget",
-                                theme.danger,
-                                theme.danger_soft,
-                                theme.danger_border,
-                            );
-                        }
-                    });
+                    actions.extend(right_actions);
                 },
             );
         });
@@ -758,6 +808,7 @@ pub fn show_utility_top_bar(
                             .add(
                                 theme
                                     .quiet_button("☰", false)
+                                    .icon_only(icon::LIST)
                                     .min_size(egui::vec2(26.0, 24.0)),
                             )
                             .on_hover_text("Open sessions sidebar")
@@ -772,6 +823,7 @@ pub fn show_utility_top_bar(
                                 .add(
                                     theme
                                         .quiet_button(label, false)
+                                        .with_icon(icon::ARROW_LEFT)
                                         .min_size(egui::vec2(0.0, 24.0)),
                                 )
                                 .clicked()
@@ -1155,7 +1207,7 @@ mod tests {
         assert!(text.contains("No workspace open"), "{text}");
         assert!(text.contains("No sessions yet"), "{text}");
         assert!(text.contains("Open workspace…"), "{text}");
-        assert!(text.contains("+ New session"), "{text}");
+        assert!(text.contains("New session"), "{text}");
         assert!(text.contains("Settings"), "{text}");
     }
 

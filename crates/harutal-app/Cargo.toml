@@ -9,10 +9,15 @@ publish = false
 
 [dependencies]
 arboard.workspace = true
+ashpd.workspace = true
 eframe.workspace = true
 egui.workspace = true
+egui-phosphor.workspace = true
 egui_commonmark.workspace = true
+egui_extras.workspace = true
 egui_system_font_provider.workspace = true
+fontdb.workspace = true
+futures-util.workspace = true
 harutal-agent.workspace = true
 harutal-config.workspace = true
 harutal-core.workspace = true
@@ -20,6 +25,7 @@ harutal-llm.workspace = true
 harutal-store.workspace = true
 image.workspace = true
 jiff.workspace = true
+open.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

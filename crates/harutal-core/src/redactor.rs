@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use thiserror::Error;
 
 /// Replacement token emitted for every scrubbed secret occurrence.
@@ -25,7 +26,8 @@ pub enum RedactorError {
 #[derive(Clone)]
 pub struct SecretRedactor {
     patterns: Vec<String>,
-    buckets: [Vec<usize>; 256],
+    max_pattern_len: usize,
+    matcher: Option<AhoCorasick>,
 }
 
 impl fmt::Debug for SecretRedactor {
@@ -95,32 +97,17 @@ impl SecretRedactor {
     /// Returns a redacted copy of `text`.
     #[must_use]
     pub fn redact(&self, text: &str) -> String {
-        if self.patterns.is_empty() || text.is_empty() {
+        let Some(matcher) = &self.matcher else {
             return text.to_owned();
+        };
+        if text.is_empty() {
+            return String::new();
         }
         let mut output = String::with_capacity(text.len());
-        let mut index = 0usize;
-        while index < text.len() {
-            let rest = &text[index..];
-            if rest.starts_with(REDACTED) {
-                output.push_str(REDACTED);
-                index += REDACTED.len();
-                continue;
-            }
-            let Some(&first) = rest.as_bytes().first() else {
-                break;
-            };
-            if let Some(pattern) = self.match_at(rest, first) {
-                output.push_str(REDACTED);
-                index += pattern.len();
-                continue;
-            }
-            let Some(ch) = rest.chars().next() else {
-                break;
-            };
-            output.push(ch);
-            index += ch.len_utf8();
-        }
+        matcher.replace_all_with(text, &mut output, |_matched, _slice, dst| {
+            dst.push_str(REDACTED);
+            true
+        });
         output
     }
 
@@ -150,29 +137,17 @@ impl SecretRedactor {
     /// UTF-8 character boundary.
     #[must_use]
     pub fn partial_match_suffix_len(&self, text: &str) -> usize {
-        if self.patterns.is_empty() || text.is_empty() {
+        if self.patterns.is_empty() || text.is_empty() || self.max_pattern_len <= 1 {
             return 0;
         }
-        let Some(max_len) = self.patterns.iter().map(String::len).max() else {
-            return 0;
-        };
-        if max_len <= 1 {
-            return 0;
-        }
-        let mut start = text.len().saturating_sub(max_len - 1);
-        while start < text.len() && !text.is_char_boundary(start) {
-            start += 1;
-        }
+        let mut start =
+            text.ceil_char_boundary(text.len().saturating_sub(self.max_pattern_len - 1));
         while start < text.len() {
             let suffix = &text[start..];
-            let Some(&first) = suffix.as_bytes().first() else {
-                break;
-            };
-            let is_partial = self.buckets[usize::from(first)].iter().any(|&index| {
-                self.patterns.get(index).is_some_and(|pattern| {
-                    pattern.len() > suffix.len() && pattern.starts_with(suffix)
-                })
-            });
+            let is_partial = self
+                .patterns
+                .iter()
+                .any(|pattern| pattern.len() > suffix.len() && pattern.starts_with(suffix));
             if is_partial {
                 return text.len() - start;
             }
@@ -187,24 +162,32 @@ impl SecretRedactor {
     fn from_patterns(mut patterns: Vec<String>) -> Self {
         patterns.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
         patterns.dedup();
-        let mut buckets: [Vec<usize>; 256] = std::array::from_fn(|_| Vec::new());
-        for (index, pattern) in patterns.iter().enumerate() {
-            if let Some(&first) = pattern.as_bytes().first() {
-                buckets[usize::from(first)].push(index);
+        let max_pattern_len = patterns.iter().map(String::len).max().unwrap_or(0);
+        let matcher = if patterns.is_empty() {
+            None
+        } else {
+            // Include `[REDACTED]` as a leftmost-longest pattern so existing placeholders are
+            // preserved verbatim even when a secret is a substring of `[REDACTED]`.
+            let mut ac_patterns = Vec::with_capacity(patterns.len() + 1);
+            ac_patterns.push(REDACTED);
+            for pattern in &patterns {
+                ac_patterns.push(pattern.as_str());
             }
+            #[expect(
+                clippy::expect_used,
+                reason = "NFA Aho-Corasick build over non-empty UTF-8 secret encodings only fails on u32 state exhaustion"
+            )]
+            let built = AhoCorasickBuilder::new()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&ac_patterns)
+                .expect("build Aho-Corasick secret redactor");
+            Some(built)
+        };
+        Self {
+            patterns,
+            max_pattern_len,
+            matcher,
         }
-        Self { patterns, buckets }
-    }
-
-    fn match_at(&self, rest: &str, first: u8) -> Option<&str> {
-        for &index in &self.buckets[usize::from(first)] {
-            if let Some(pattern) = self.patterns.get(index)
-                && rest.starts_with(pattern.as_str())
-            {
-                return Some(pattern.as_str());
-            }
-        }
-        None
     }
 }
 

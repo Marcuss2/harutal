@@ -3,7 +3,8 @@
 //! Resolves the user's desktop color scheme without linking Qt C++ libraries:
 //! 1. `$XDG_CONFIG_HOME/kdeglobals` (KDE Plasma Breeze / custom color schemes)
 //! 2. `$XDG_CONFIG_HOME/qt6ct/qt6ct.conf` or `qt5ct/qt5ct.conf` (`color_scheme_path` + fonts)
-//! 3. Calibrated Breeze Dark / Breeze Light fallback matching `docs/design/ui-blueprint/ui-tokens.toml`
+//! 3. XDG Desktop Portal `org.freedesktop.portal.Settings` (`color-scheme` + `accent-color`)
+//! 4. Calibrated Breeze Dark / Breeze Light fallback matching `docs/design/ui-blueprint/ui-tokens.toml`
 //!
 //! After resolving any external palette, a WCAG contrast guard verifies primary and muted text
 //! against the window background (`>= 4.5:1`), adjusting only derived ink when a custom theme
@@ -12,14 +13,16 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use ashpd::desktop::settings::{ColorScheme as PortalColorScheme, Settings as PortalSettings};
 use egui::epaint::{CornerRadius, Shadow, Shape};
 use egui::{
     Color32, Context, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Margin, Painter,
     Pos2, Rect, Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2, Widget,
 };
+use futures_util::StreamExt as _;
+use tokio::sync::mpsc;
 
 /// Bundled SIL OFL-1.1 sans-serif fallback font (`Noto Sans Regular`).
 const BUNDLED_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
@@ -172,6 +175,15 @@ impl Default for HarutalTheme {
     }
 }
 
+/// Appearance preference read from the XDG Desktop Portal (`org.freedesktop.portal.Settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PortalAppearance {
+    /// Preferred color scheme (`Some(true)` = dark, `Some(false)` = light, `None` = no preference).
+    pub prefer_dark: Option<bool>,
+    /// System accent color reported by `org.freedesktop.appearance.accent-color`, when present.
+    pub accent: Option<Color32>,
+}
+
 impl HarutalTheme {
     /// Returns Harutal's calibrated Breeze Dark fallback palette.
     #[must_use]
@@ -242,20 +254,36 @@ impl HarutalTheme {
     /// Resolves the theme from the live Linux environment (`kdeglobals` → `qt6ct` → `qt5ct` → fallback).
     #[must_use]
     pub fn detect_from_env(prefer_light: bool) -> Self {
+        Self::detect_from_env_with_portal(prefer_light, None)
+    }
+
+    /// Resolves the theme from the live Linux environment with an optional XDG Desktop Portal
+    /// appearance snapshot (`kdeglobals` → `qt6ct` → `qt5ct` → XDG Portal → Breeze fallback).
+    #[must_use]
+    pub fn detect_from_env_with_portal(
+        prefer_light: bool,
+        portal: Option<PortalAppearance>,
+    ) -> Self {
         let config_home = xdg_config_home();
         if let Some(dir) = config_home.as_deref() {
-            return Self::detect_from_config_dir(dir, prefer_light);
+            return Self::detect_from_config_dir_with_portal(dir, prefer_light, portal);
         }
-        if prefer_light {
-            Self::breeze_light()
-        } else {
-            Self::breeze_dark()
-        }
+        Self::fallback_with_portal(prefer_light, portal)
     }
 
     /// Resolves the theme from an explicit XDG config root (used by tests and `detect_from_env`).
     #[must_use]
     pub fn detect_from_config_dir(config_dir: &Path, prefer_light: bool) -> Self {
+        Self::detect_from_config_dir_with_portal(config_dir, prefer_light, None)
+    }
+
+    /// Resolves the theme from an explicit XDG config root plus an optional XDG Portal snapshot.
+    #[must_use]
+    pub fn detect_from_config_dir_with_portal(
+        config_dir: &Path,
+        prefer_light: bool,
+        portal: Option<PortalAppearance>,
+    ) -> Self {
         let kdeglobals = config_dir.join("kdeglobals");
         if let Ok(content) = fs::read_to_string(&kdeglobals)
             && let Some(theme) = Self::parse_kdeglobals(&content)
@@ -269,6 +297,63 @@ impl HarutalTheme {
             {
                 return theme;
             }
+        }
+        Self::fallback_with_portal(prefer_light, portal)
+    }
+
+    /// Builds a contrast-guarded theme from an XDG Desktop Portal appearance snapshot.
+    #[must_use]
+    pub fn from_portal(appearance: PortalAppearance, fallback_prefer_light: bool) -> Self {
+        let is_dark = match appearance.prefer_dark {
+            Some(dark) => dark,
+            None => !fallback_prefer_light,
+        };
+        let base = if is_dark {
+            Self::breeze_dark()
+        } else {
+            Self::breeze_light()
+        };
+        let label = if is_dark {
+            "XDG Desktop Portal (dark)"
+        } else {
+            "XDG Desktop Portal (light)"
+        };
+        let accent = appearance.accent.unwrap_or(base.accent);
+        let mut theme = Self::from_core_roles(
+            CoreRoles {
+                win_bg: base.win_bg,
+                win_alt: base.win_alt,
+                view_bg: base.view_bg,
+                view_alt: base.view_alt,
+                btn_bg: base.btn_bg,
+                fg: base.fg,
+                fg_muted: base.fg_muted,
+                accent,
+                accent_fg: base.accent_fg,
+                link: appearance.accent.unwrap_or(base.link),
+                pos: base.pos,
+                warn: base.warn,
+                danger: base.danger,
+                tip_bg: base.tip_bg,
+                tip_fg: base.tip_fg,
+            },
+            label.to_owned(),
+            base.ui_font_label,
+            base.mono_font_label,
+            base.ui_font_family,
+            base.mono_font_family,
+            base.ui_pt,
+            base.mono_pt,
+        );
+        theme.code_bg = base.code_bg;
+        theme
+    }
+
+    fn fallback_with_portal(prefer_light: bool, portal: Option<PortalAppearance>) -> Self {
+        if let Some(appearance) = portal
+            && (appearance.prefer_dark.is_some() || appearance.accent.is_some())
+        {
+            return Self::from_portal(appearance, prefer_light);
         }
         if prefer_light {
             Self::breeze_light()
@@ -957,9 +1042,24 @@ enum ButtonTone {
 /// Unlike `egui::Button::fill(...)` (which overrides hover/active colors to one static fill),
 /// `ThemedButton` scopes `Visuals::widgets.{inactive,hovered,active}` around a native `egui::Button`
 /// so hover highlights, press feedback, keyboard focus rings, and AccessKit metadata all work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconPlacement {
+    Leading,
+    Trailing,
+    Only,
+}
+
+/// Interactive themed button preserving distinct rest, hover, pressed, active, and disabled visuals.
+///
+/// Unlike `egui::Button::fill(...)` (which overrides hover/active colors to one static fill),
+/// `ThemedButton` scopes `Visuals::widgets.{inactive,hovered,active}` around a native `egui::Button`
+/// so hover highlights, press feedback, keyboard focus rings, and AccessKit metadata all work.
 #[derive(Debug, Clone)]
 pub struct ThemedButton {
     label: String,
+    accessible_label: Option<String>,
+    icon: Option<&'static str>,
+    icon_placement: IconPlacement,
     tone: ButtonTone,
     min_size: Vec2,
     strong: bool,
@@ -1090,6 +1190,9 @@ impl ThemedButton {
         };
         Self {
             label,
+            accessible_label: None,
+            icon: None,
+            icon_placement: IconPlacement::Leading,
             tone,
             min_size: Vec2::ZERO,
             strong,
@@ -1120,6 +1223,38 @@ impl ThemedButton {
     #[must_use]
     pub fn min_size(mut self, min_size: Vec2) -> Self {
         self.min_size = min_size;
+        self
+    }
+
+    /// Prepends a crisp Phosphor icon glyph visually while preserving a clean accessible label.
+    #[must_use]
+    pub fn with_icon(mut self, icon: &'static str) -> Self {
+        self.icon = Some(icon);
+        self.icon_placement = IconPlacement::Leading;
+        self
+    }
+
+    /// Appends a trailing Phosphor icon glyph visually while preserving a clean accessible label.
+    #[must_use]
+    pub fn with_trailing_icon(mut self, icon: &'static str) -> Self {
+        self.icon = Some(icon);
+        self.icon_placement = IconPlacement::Trailing;
+        self
+    }
+
+    /// Renders only the Phosphor icon glyph visually while keeping the text string as the
+    /// screen-reader / AccessKit accessible label.
+    #[must_use]
+    pub fn icon_only(mut self, icon: &'static str) -> Self {
+        self.icon = Some(icon);
+        self.icon_placement = IconPlacement::Only;
+        self
+    }
+
+    /// Overrides the AccessKit / screen-reader label without changing the visible button text.
+    #[must_use]
+    pub fn with_accessible_label(mut self, accessible_label: impl Into<String>) -> Self {
+        self.accessible_label = Some(accessible_label.into());
         self
     }
 }
@@ -1160,7 +1295,13 @@ impl Widget for ThemedButton {
             widgets.active.expansion = 0.0;
         }
 
-        let mut text = RichText::new(self.label);
+        let display_text = match (self.icon, self.icon_placement) {
+            (Some(icon), IconPlacement::Only) => icon.to_owned(),
+            (Some(icon), IconPlacement::Leading) => format!("{icon} {}", self.label),
+            (Some(icon), IconPlacement::Trailing) => format!("{} {icon}", self.label),
+            (None, _) => self.label.clone(),
+        };
+        let mut text = RichText::new(display_text);
         if self.strong {
             text = text.strong();
         }
@@ -1175,12 +1316,36 @@ impl Widget for ThemedButton {
         }
         let resp = ui.add(button);
         ui.visuals_mut().widgets = saved_widgets;
+        if self.icon.is_some() || self.accessible_label.is_some() {
+            let a11y_label = self.accessible_label.unwrap_or(self.label);
+            resp.widget_info(move || {
+                egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y_label.clone())
+            });
+        }
         if enabled {
             resp.on_hover_cursor(CursorIcon::PointingHand)
         } else {
             resp
         }
     }
+}
+
+/// Returns a memoized syntax-highlighted [`egui::text::LayoutJob`] for `code` in `language`,
+/// powered by `egui_extras::syntax_highlighting` (`syntect`) and synced to `theme`.
+#[must_use]
+pub fn highlight_code_job(
+    ui: &Ui,
+    theme: &HarutalTheme,
+    code: &str,
+    language: &str,
+) -> egui::text::LayoutJob {
+    let font_size = theme.meta_px().max(11.0);
+    let code_theme = if theme.is_dark {
+        egui_extras::syntax_highlighting::CodeTheme::dark(font_size)
+    } else {
+        egui_extras::syntax_highlighting::CodeTheme::light(font_size)
+    };
+    egui_extras::syntax_highlighting::highlight(ui.ctx(), ui.style(), &code_theme, code, language)
 }
 
 /// Paints Harutal's brand wordmark (`HARUTAL`) using the bundled bold brand font with subtle tracking.
@@ -1202,7 +1367,7 @@ pub fn paint_brand_wordmark(ui: &mut Ui, size_px: f32, color: Color32) -> Respon
 }
 
 /// Installs OS/Qt fonts (when resolved) with Harutal's bundled OFL-1.1 brand & fallback fonts,
-/// plus `egui_system_font_provider` for CJK, emoji, and extended Unicode scripts.
+/// the Phosphor icon font, and `egui_system_font_provider` for CJK, emoji, and extended Unicode.
 pub fn install_fonts_for_theme(ctx: &Context, theme: &HarutalTheme) {
     let mut defs = FontDefinitions::default();
     defs.font_data.insert(
@@ -1217,6 +1382,19 @@ pub fn install_fonts_for_theme(ctx: &Context, theme: &HarutalTheme) {
         "harutal_mono_fallback".to_owned(),
         Arc::new(FontData::from_static(BUNDLED_MONO_REGULAR)),
     );
+    // Phosphor regular icons with baseline vertical centering (`y_offset_factor: 0.1`), placed
+    // AFTER both OS and bundled text fonts so Phosphor's ligature stubs never shadow Latin text.
+    defs.font_data.insert(
+        "harutal_phosphor".to_owned(),
+        Arc::new(
+            FontData::from_static(egui_phosphor::Variant::Regular.font_bytes()).tweak(
+                egui::FontTweak {
+                    y_offset_factor: 0.1,
+                    ..Default::default()
+                },
+            ),
+        ),
+    );
 
     let mut prop_chain = Vec::new();
     if let Some(family) = theme.ui_font_family.as_deref()
@@ -1229,6 +1407,7 @@ pub fn install_fonts_for_theme(ctx: &Context, theme: &HarutalTheme) {
         prop_chain.push("harutal_os_ui".to_owned());
     }
     prop_chain.push("harutal_sans_fallback".to_owned());
+    prop_chain.push("harutal_phosphor".to_owned());
     defs.families.insert(FontFamily::Proportional, prop_chain);
 
     let mut mono_chain = Vec::new();
@@ -1242,12 +1421,20 @@ pub fn install_fonts_for_theme(ctx: &Context, theme: &HarutalTheme) {
         mono_chain.push("harutal_os_mono".to_owned());
     }
     mono_chain.push("harutal_mono_fallback".to_owned());
+    mono_chain.push("harutal_phosphor".to_owned());
     defs.families.insert(FontFamily::Monospace, mono_chain);
 
     defs.families.insert(
         FontFamily::Name(Arc::from(BRAND_FONT_FAMILY)),
         vec![
             "harutal_brand_bold".to_owned(),
+            "harutal_sans_fallback".to_owned(),
+        ],
+    );
+    defs.families.insert(
+        FontFamily::Name(Arc::from("phosphor")),
+        vec![
+            "harutal_phosphor".to_owned(),
             "harutal_sans_fallback".to_owned(),
         ],
     );
@@ -1258,6 +1445,91 @@ pub fn install_fonts_for_theme(ctx: &Context, theme: &HarutalTheme) {
     ));
 }
 
+/// Spawns a non-blocking XDG Desktop Portal settings watcher on `runtime`.
+///
+/// Reads initial `org.freedesktop.appearance` (`color-scheme` and `accent-color`) values and
+/// streams live updates whenever the desktop theme changes. Exits quietly when the portal is
+/// unavailable (for example in headless environments or containers without a session D-Bus).
+#[must_use]
+pub fn spawn_portal_theme_watcher(
+    runtime: &tokio::runtime::Handle,
+    ctx: Context,
+) -> mpsc::UnboundedReceiver<PortalAppearance> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    runtime.spawn(async move {
+        let Ok(settings) = PortalSettings::new().await else {
+            return;
+        };
+        if let Some(initial) = read_portal_appearance(&settings).await {
+            if sender.send(initial).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
+        let Ok(stream) = settings.receive_setting_changed().await else {
+            return;
+        };
+        futures_util::pin_mut!(stream);
+        while let Some(setting) = stream.next().await {
+            let relevant = matches!(
+                (setting.namespace(), setting.key()),
+                (
+                    "org.freedesktop.appearance",
+                    "color-scheme" | "accent-color"
+                ) | ("org.kde.kdeglobals.General", "ColorScheme")
+            );
+            if !relevant {
+                continue;
+            }
+            if let Some(updated) = read_portal_appearance(&settings).await {
+                if sender.send(updated).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        }
+    });
+    receiver
+}
+
+async fn read_portal_appearance(settings: &PortalSettings<'_>) -> Option<PortalAppearance> {
+    let prefer_dark = match settings.color_scheme().await {
+        Ok(PortalColorScheme::PreferDark) => Some(true),
+        Ok(PortalColorScheme::PreferLight) => Some(false),
+        Ok(PortalColorScheme::NoPreference) | Err(_) => None,
+    };
+    let accent = settings.accent_color().await.ok().and_then(|color| {
+        let r = color.red();
+        let g = color.green();
+        let b = color.blue();
+        if (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b) {
+            Some(Color32::from_rgb(
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+            ))
+        } else {
+            None
+        }
+    });
+    if prefer_dark.is_none() && accent.is_none() {
+        return None;
+    }
+    Some(PortalAppearance {
+        prefer_dark,
+        accent,
+    })
+}
+
+fn system_font_db() -> &'static fontdb::Database {
+    static DB: OnceLock<fontdb::Database> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        db
+    })
+}
+
 fn resolve_os_font_bytes(family: &str) -> Option<Vec<u8>> {
     let trimmed = family.trim();
     if trimmed.is_empty()
@@ -1266,27 +1538,37 @@ fn resolve_os_font_bytes(family: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let output = Command::new("fc-match")
-        .args(["-f", "%{file}\n", &format!("{trimmed}:style=Regular")])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    let db = system_font_db();
+    let id = db.query(&fontdb::Query {
+        families: &[fontdb::Family::Name(trimmed)],
+        weight: fontdb::Weight::NORMAL,
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    })?;
+    let face = db.face(id)?;
+    match &face.source {
+        fontdb::Source::File(path) => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            if !matches!(ext.as_deref(), Some("ttf" | "otf")) {
+                return None;
+            }
+            let meta = fs::metadata(path).ok()?;
+            if meta.len() == 0 || meta.len() > MAX_OS_FONT_BYTES {
+                return None;
+            }
+            fs::read(path).ok()
+        }
+        fontdb::Source::Binary(data) => {
+            let bytes = data.as_ref().as_ref();
+            if bytes.is_empty() || (bytes.len() as u64) > MAX_OS_FONT_BYTES {
+                return None;
+            }
+            Some(bytes.to_vec())
+        }
     }
-    let path_str = String::from_utf8(output.stdout).ok()?;
-    let path = Path::new(path_str.trim());
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    if !matches!(ext.as_deref(), Some("ttf" | "otf")) {
-        return None;
-    }
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() == 0 || meta.len() > MAX_OS_FONT_BYTES {
-        return None;
-    }
-    fs::read(path).ok()
 }
 
 /// Paints Harutal's canonical **Pinch H** brand logo (`docs/design/branding/harutal-logo.svg`).
@@ -1752,5 +2034,42 @@ ForegroundNormal=29,32,33
             assert_eq!(ctx.global_style().visuals.dark_mode, theme.is_dark);
             assert_eq!(HarutalTheme::from_ctx(&ctx), theme);
         }
+    }
+
+    #[test]
+    fn portal_appearance_applies_when_qt_config_is_absent_and_yields_to_kdeglobals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let portal = PortalAppearance {
+            prefer_dark: Some(false),
+            accent: Some(Color32::from_rgb(0x22, 0x88, 0xdd)),
+        };
+        let from_portal =
+            HarutalTheme::detect_from_config_dir_with_portal(dir.path(), false, Some(portal));
+        assert!(
+            !from_portal.is_dark,
+            "portal PreferLight overrides dark fallback"
+        );
+        assert!(
+            from_portal.source_label.contains("XDG Desktop Portal"),
+            "source label should note XDG Desktop Portal: {}",
+            from_portal.source_label
+        );
+        assert!(
+            contrast_ratio(from_portal.accent, from_portal.win_bg) >= 4.0,
+            "portal accent must stay contrast-guarded"
+        );
+
+        fs::write(dir.path().join("kdeglobals"), BREEZE_DARK_INI).expect("write kdeglobals");
+        let from_kde =
+            HarutalTheme::detect_from_config_dir_with_portal(dir.path(), true, Some(portal));
+        assert!(
+            from_kde.is_dark,
+            "kdeglobals takes precedence over portal fallback"
+        );
+        assert!(
+            from_kde.source_label.contains("BreezeDark"),
+            "kdeglobals scheme name preserved: {}",
+            from_kde.source_label
+        );
     }
 }

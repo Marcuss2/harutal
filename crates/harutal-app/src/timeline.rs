@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use egui_phosphor::regular as icon;
 use harutal_core::content::{AssistantPart, ImageRef, UserContentPart};
 use harutal_core::error::{
     DiagnosticError, DiagnosticWarning, SessionDiagnostic, ToolError, ToolErrorCode,
@@ -33,7 +34,9 @@ use harutal_store::projection::{
 };
 
 use crate::inspector::render_non_wrapping_diff;
-use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, READING_MAX_WIDTH, centered_column};
+use crate::os_theme::{
+    CORNER_RADIUS_PX, HarutalTheme, READING_MAX_WIDTH, centered_column, highlight_code_job,
+};
 use crate::sidebar::sanitize_untrusted_text;
 use crate::view_model::{
     AppViewModel, BlockSummary, Notice, NoticeLevel, SessionLoadError, SessionViewModel,
@@ -1633,7 +1636,11 @@ fn render_file_edits(
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let arrow = if state.is_open() { "▾" } else { "▸" };
+                    let arrow = if state.is_open() {
+                        icon::CARET_DOWN
+                    } else {
+                        icon::CARET_RIGHT
+                    };
                     let toggle_resp = ui
                         .add(
                             egui::Label::new(RichText::new(arrow).small().color(theme.fg_muted))
@@ -1696,7 +1703,9 @@ fn render_file_edits(
                             if ui
                                 .add(
                                     theme
-                                        .quiet_button("Inspector ↗", false)
+                                        .quiet_button("Inspector", false)
+                                        .with_trailing_icon(icon::ARROW_UP_RIGHT)
+                                        .with_accessible_label("Inspector ↗")
                                         .min_size(egui::vec2(0.0, 22.0)),
                                 )
                                 .clicked()
@@ -1746,7 +1755,15 @@ fn render_file_edits(
                                 .small()
                                 .color(theme.danger),
                         );
-                        if ui.add(theme.quiet_button("Inspector ↗", false)).clicked() {
+                        if ui
+                            .add(
+                                theme
+                                    .quiet_button("Inspector", false)
+                                    .with_trailing_icon(icon::ARROW_UP_RIGHT)
+                                    .with_accessible_label("Inspector ↗"),
+                            )
+                            .clicked()
+                        {
                             actions.push(TimelineAction::OpenFileInInspector(file.path.clone()));
                         }
                     });
@@ -2373,7 +2390,7 @@ fn render_program_card(
         open,
         |ui| {
             ui.label(RichText::new("Python").small().weak());
-            scroll_code(ui, "program-source", code, CODE_BLOCK_MAX_HEIGHT);
+            scroll_code_lang(ui, "program-source", code, "py", CODE_BLOCK_MAX_HEIGHT);
             render_program_output(ui, output);
             render_program_outcome(ui, outcome.as_ref(), output);
             if let Some(result) = result {
@@ -2497,10 +2514,11 @@ fn render_program_outcome(
         Some(ProgramOutcome::Ok { value }) => {
             if let Some(value) = value {
                 ui.label(RichText::new("Result").small().weak());
-                scroll_code(
+                scroll_code_lang(
                     ui,
                     "program-result-value",
                     &pretty_json(value),
+                    "json",
                     CODE_BLOCK_MAX_HEIGHT,
                 );
             }
@@ -2645,10 +2663,11 @@ fn render_host_tool(ui: &mut Ui, item: &UiTimelineItem) {
         None,
         |ui| {
             ui.label(RichText::new("Arguments").small().weak());
-            scroll_code(
+            scroll_code_lang(
                 ui,
                 "tool-arguments",
                 &tool_arguments_json(call),
+                "json",
                 CODE_BLOCK_MAX_HEIGHT,
             );
             match result {
@@ -2850,10 +2869,11 @@ fn render_host_tool_output(ui: &mut Ui, call: &HostToolCall, output: &HostToolOu
             scroll_code(ui, "fs-grep-matches", &lines, CODE_BLOCK_MAX_HEIGHT);
         }
         HostToolOutput::ContextStats(stats) | HostToolOutput::ContextCompact(stats) => {
-            scroll_code(
+            scroll_code_lang(
                 ui,
                 "context-stats",
                 &pretty_json(stats),
+                "json",
                 CODE_BLOCK_MAX_HEIGHT,
             );
         }
@@ -3706,6 +3726,31 @@ fn scroll_code(ui: &mut Ui, id_salt: impl egui::AsIdSalt, text: &str, max_height
                             .selectable(true)
                             .extend(),
                     );
+                });
+        });
+}
+
+fn scroll_code_lang(
+    ui: &mut Ui,
+    id_salt: impl egui::AsIdSalt,
+    text: &str,
+    language: &str,
+    max_height: f32,
+) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    egui::Frame::new()
+        .fill(theme.code_bg)
+        .stroke(Stroke::new(1.0, theme.hairline))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ScrollArea::both()
+                .id_salt(id_salt)
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let job = highlight_code_job(ui, &theme, text, language);
+                    ui.add(egui::Label::new(job).selectable(true).extend());
                 });
         });
 }

@@ -1,11 +1,10 @@
 //! Deterministic text read/write/edit/list/glob/grep tools.
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, Permissions};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use globset::{GlobBuilder, GlobMatcher};
 use harutal_core::error::{NotTextReason, ToolError};
@@ -50,9 +49,7 @@ const GIT_WRITE_DENIED_REASON: &str = "writes to .git internals are denied in al
 const MAX_MULTI_MATCH_LINES: usize = 20;
 const MAX_CONTEXT_LINES: u64 = 5;
 const MAX_CONTEXT_LINE_CHARS: usize = 200;
-const TEMP_FILE_ATTEMPTS: u32 = 128;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the six `fs.*` tool descriptors in canonical order.
 #[must_use]
@@ -1129,37 +1126,13 @@ fn atomic_write(
             message: format!("path {} has no parent directory", target.display()),
         });
     };
-    let mut temp_path = PathBuf::new();
-    let mut opened = None;
-    for _ in 0..TEMP_FILE_ATTEMPTS {
-        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".harutal-tmp-{}-{counter}", std::process::id()));
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .mode(existing_mode.unwrap_or(0o666));
-        match options.open(&candidate) {
-            Ok(file) => {
-                temp_path = candidate;
-                opened = Some(file);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(io_error(parent, "cannot create temporary file in", &error));
-            }
-        }
-    }
-    let Some(mut file) = opened else {
-        return Err(ToolError::Io {
-            message: format!(
-                "cannot create a unique temporary file in {}",
-                parent.display()
-            ),
-        });
-    };
+    let mut temp = tempfile::Builder::new()
+        .prefix(".harutal-tmp-")
+        .permissions(Permissions::from_mode(existing_mode.unwrap_or(0o666)))
+        .tempfile_in(parent)
+        .map_err(|error| io_error(parent, "cannot create temporary file in", &error))?;
     let write_result = (|| -> std::io::Result<()> {
+        let file = temp.as_file_mut();
         file.write_all(content)?;
         if let Some(mode) = existing_mode {
             file.set_permissions(Permissions::from_mode(mode))?;
@@ -1168,19 +1141,12 @@ fn atomic_write(
         Ok(())
     })();
     if let Err(error) = write_result {
-        drop(file);
-        drop(fs::remove_file(&temp_path));
+        let temp_path = temp.path().to_path_buf();
+        drop(temp);
         return Err(io_error(&temp_path, "cannot write temporary file", &error));
     }
-    drop(file);
-    if let Err(error) = fs::rename(&temp_path, target) {
-        drop(fs::remove_file(&temp_path));
-        return Err(io_error(
-            target,
-            "cannot rename temporary file onto",
-            &error,
-        ));
-    }
+    temp.persist(target)
+        .map_err(|error| io_error(target, "cannot rename temporary file onto", &error.error))?;
     Ok(())
 }
 

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use egui::epaint::CornerRadius;
 use egui::{Area, Context, Id, Margin, Order, Pos2, Rect, Response, RichText, Sense, Stroke, Ui};
+use egui_phosphor::regular as icon;
 use harutal_core::compaction::CompactionPolicy;
 
 use crate::context_meter::format_count;
@@ -454,6 +455,7 @@ impl ParadoxTooltipState {
                                                     .add(
                                                         theme
                                                             .quiet_button("×", false)
+                                                            .icon_only(icon::X)
                                                             .min_size(egui::vec2(22.0, 22.0)),
                                                     )
                                                     .on_hover_text("Close")
@@ -558,12 +560,19 @@ impl ParadoxTooltipState {
                                     ui.add_space(4.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        if let Some((tab, label)) = &content.settings_jump
-                                            && ui
-                                                .add(theme.secondary_button(label.as_str()))
+                                        if let Some((tab, label)) = &content.settings_jump {
+                                            let clean = label.trim_end_matches(" ↗");
+                                            if ui
+                                                .add(
+                                                    theme
+                                                        .secondary_button(clean)
+                                                        .with_trailing_icon(icon::ARROW_UP_RIGHT)
+                                                        .with_accessible_label(label.as_str()),
+                                                )
                                                 .clicked()
-                                        {
-                                            action = Some(TooltipAction::OpenSettings(*tab));
+                                            {
+                                                action = Some(TooltipAction::OpenSettings(*tab));
+                                            }
                                         }
                                         if content.open_context_tab
                                             && ui

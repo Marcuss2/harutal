@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+aho-corasick.workspace = true
 const-hex.workspace = true
 derive_more.workspace = true
 jiff.workspace = true

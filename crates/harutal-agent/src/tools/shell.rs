@@ -36,15 +36,6 @@ const DEFAULT_HOME: &str = "/";
 const DEFAULT_USER: &str = "user";
 const DEFAULT_LANG: &str = "C.UTF-8";
 const DEFAULT_TMPDIR: &str = "/tmp";
-const LF_CODE: u32 = 0x0a;
-const CR_CODE: u32 = 0x0d;
-const ESC_CODE: u32 = 0x1b;
-const BEL_CODE: u32 = 0x07;
-const BACKSLASH_CODE: u32 = 0x5c;
-const CSI_OPEN_CODE: u32 = 0x5b;
-const OSC_OPEN_CODE: u32 = 0x5d;
-const ST_STRING_CODES: [u32; 4] = [0x50, 0x58, 0x5e, 0x5f];
-const REPLACEMENT_CHAR: char = '\u{FFFD}';
 
 /// The minimal non-interactive environment passed to `shell.exec` children.
 ///
@@ -550,15 +541,6 @@ async fn read_stream<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> String 
     sink.finish()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EscapeState {
-    Normal,
-    Escape,
-    Csi,
-    Osc,
-    OscEscape,
-}
-
 #[derive(Debug)]
 struct CaptureSnapshot {
     head_len: usize,
@@ -599,7 +581,7 @@ impl StreamCapture {
             let end = if text.len() <= remaining {
                 text.len()
             } else {
-                floor_char_boundary(text, remaining)
+                text.floor_char_boundary(remaining)
             };
             self.head.push_str(&text[..end]);
         }
@@ -691,24 +673,8 @@ impl StreamCapture {
     }
 }
 
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
-    }
-    index
-}
-
 fn line_bounded_prefix_end(text: &str, budget: usize) -> usize {
-    let index = floor_char_boundary(text, budget);
+    let index = text.floor_char_boundary(budget);
     if let Some(position) = text[..index].rfind('\n') {
         return position + 1;
     }
@@ -717,7 +683,7 @@ fn line_bounded_prefix_end(text: &str, budget: usize) -> usize {
 
 fn line_bounded_suffix_start(text: &str, budget: usize) -> usize {
     let raw_start = text.len().saturating_sub(budget);
-    let start = ceil_char_boundary(text, raw_start);
+    let start = text.ceil_char_boundary(raw_start);
     if start == 0 {
         return 0;
     }
@@ -739,135 +705,15 @@ fn tail_char_boundary(bytes: &[u8]) -> usize {
     0
 }
 
-#[derive(Debug)]
-struct OutputSink {
+struct OutputSinkState {
     capture: StreamCapture,
     line: String,
     overflow: Option<CaptureSnapshot>,
     line_overflowed: bool,
     pending_cr: bool,
-    escape: EscapeState,
-    utf8_pending: Vec<u8>,
 }
 
-impl OutputSink {
-    fn new(cap: usize) -> Self {
-        Self {
-            capture: StreamCapture::new(cap),
-            line: String::new(),
-            overflow: None,
-            line_overflowed: false,
-            pending_cr: false,
-            escape: EscapeState::Normal,
-            utf8_pending: Vec::new(),
-        }
-    }
-
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        self.utf8_pending.extend_from_slice(bytes);
-        loop {
-            let decoded = match std::str::from_utf8(&self.utf8_pending) {
-                Ok(valid) => Ok(valid.to_owned()),
-                Err(error) => Err((error.valid_up_to(), error.error_len())),
-            };
-            match decoded {
-                Ok(valid) => {
-                    self.utf8_pending.clear();
-                    if !valid.is_empty() {
-                        self.process_text(&valid);
-                    }
-                    break;
-                }
-                Err((valid_up_to, error_len)) => {
-                    if valid_up_to > 0 {
-                        let text =
-                            String::from_utf8_lossy(&self.utf8_pending[..valid_up_to]).into_owned();
-                        self.utf8_pending.drain(..valid_up_to);
-                        self.process_text(&text);
-                    }
-                    match error_len {
-                        Some(invalid_len) => {
-                            self.utf8_pending.drain(..invalid_len);
-                            self.process_char(REPLACEMENT_CHAR);
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-    }
-
-    fn process_text(&mut self, text: &str) {
-        for ch in text.chars() {
-            self.process_char(ch);
-        }
-    }
-
-    fn process_char(&mut self, ch: char) {
-        match self.escape {
-            EscapeState::Normal => self.process_normal(ch),
-            EscapeState::Escape => {
-                let code = ch as u32;
-                if code == CSI_OPEN_CODE {
-                    self.escape = EscapeState::Csi;
-                } else if code == OSC_OPEN_CODE || ST_STRING_CODES.contains(&code) {
-                    self.escape = EscapeState::Osc;
-                } else {
-                    self.escape = EscapeState::Normal;
-                    if !(0x20..=0x7e).contains(&code) {
-                        self.process_normal(ch);
-                    }
-                }
-            }
-            EscapeState::Csi => {
-                let code = ch as u32;
-                if (0x40..=0x7e).contains(&code) {
-                    self.escape = EscapeState::Normal;
-                } else if !(0x20..=0x3f).contains(&code) {
-                    self.escape = EscapeState::Normal;
-                    self.process_normal(ch);
-                }
-            }
-            EscapeState::Osc => {
-                let code = ch as u32;
-                if code == BEL_CODE {
-                    self.escape = EscapeState::Normal;
-                } else if code == ESC_CODE {
-                    self.escape = EscapeState::OscEscape;
-                }
-            }
-            EscapeState::OscEscape => {
-                let code = ch as u32;
-                if code == BACKSLASH_CODE {
-                    self.escape = EscapeState::Normal;
-                } else if code != ESC_CODE {
-                    self.escape = EscapeState::Osc;
-                }
-            }
-        }
-    }
-
-    fn process_normal(&mut self, ch: char) {
-        if self.pending_cr {
-            self.pending_cr = false;
-            if (ch as u32) == LF_CODE {
-                self.emit_line_end();
-                return;
-            }
-            self.clear_line();
-        }
-        let code = ch as u32;
-        if code == ESC_CODE {
-            self.escape = EscapeState::Escape;
-        } else if code == CR_CODE {
-            self.pending_cr = true;
-        } else if code == LF_CODE {
-            self.emit_line_end();
-        } else {
-            self.push_line_char(ch);
-        }
-    }
-
+impl OutputSinkState {
     fn emit_line_end(&mut self) {
         if self.line_overflowed {
             self.line_overflowed = false;
@@ -905,19 +751,70 @@ impl OutputSink {
             self.line_overflowed = true;
         }
     }
+}
+
+impl vte::Perform for OutputSinkState {
+    fn print(&mut self, ch: char) {
+        if self.pending_cr {
+            self.pending_cr = false;
+            self.clear_line();
+        }
+        self.push_line_char(ch);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            b'\r' => {
+                self.pending_cr = true;
+            }
+            b'\n' => {
+                self.pending_cr = false;
+                self.emit_line_end();
+            }
+            b'\t' => {
+                if self.pending_cr {
+                    self.pending_cr = false;
+                    self.clear_line();
+                }
+                self.push_line_char('\t');
+            }
+            _ => {}
+        }
+    }
+}
+
+struct OutputSink {
+    parser: vte::Parser,
+    state: OutputSinkState,
+}
+
+impl OutputSink {
+    fn new(cap: usize) -> Self {
+        Self {
+            parser: vte::Parser::new(),
+            state: OutputSinkState {
+                capture: StreamCapture::new(cap),
+                line: String::new(),
+                overflow: None,
+                line_overflowed: false,
+                pending_cr: false,
+            },
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.state, bytes);
+    }
 
     fn finish(mut self) -> String {
-        if !self.utf8_pending.is_empty() {
-            let text = String::from_utf8_lossy(&self.utf8_pending).into_owned();
-            self.utf8_pending.clear();
-            self.process_text(&text);
+        // Flush any dangling partial UTF-8 sequence at EOF into U+FFFD without emitting text.
+        self.parser.advance(&mut self.state, &[0x1b]);
+        self.state.pending_cr = false;
+        if !self.state.line_overflowed {
+            let line = std::mem::take(&mut self.state.line);
+            self.state.capture.push_str(&line);
         }
-        self.pending_cr = false;
-        if !self.line_overflowed {
-            let line = std::mem::take(&mut self.line);
-            self.capture.push_str(&line);
-        }
-        self.capture.finalize()
+        self.state.capture.finalize()
     }
 }
 

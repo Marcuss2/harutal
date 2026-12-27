@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Key, Margin, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke};
+use egui_phosphor::regular as icon;
 use harutal_agent::protocol::{SessionCommand, SessionStatus, UiEvent};
 use harutal_agent::tools::pipeline::{EventSink, ProgramClockPause};
 use harutal_agent::{
@@ -50,8 +51,8 @@ use crate::inspector::{
 };
 use crate::os_theme::{
     BREAKPOINT_INSPECTOR_OVERLAY, BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, INSPECTOR_DEFAULT_WIDTH,
-    READING_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH, centered_column, install_fonts_for_theme,
-    paint_brand_wordmark, paint_pinch_h_logo,
+    PortalAppearance, READING_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH, centered_column,
+    install_fonts_for_theme, paint_brand_wordmark, paint_pinch_h_logo, spawn_portal_theme_watcher,
 };
 use crate::paradox_tooltip::{ParadoxTooltipState, TooltipAction, TooltipData};
 use crate::session_bridge::SessionBridge;
@@ -226,6 +227,7 @@ struct AppParts {
     resolver: Arc<AppProviderResolver>,
     llm: Arc<HttpLlmClient>,
     open_logs: OpenLogsHandler,
+    portal_theme_rx: Option<mpsc::UnboundedReceiver<PortalAppearance>>,
 }
 
 struct FullCompactionTracking {
@@ -277,6 +279,7 @@ pub struct HarutalApp {
     last_reload_at: Option<Instant>,
     last_reload_cost: Duration,
     model_refresh_rx: Option<mpsc::UnboundedReceiver<ModelRefreshResult>>,
+    portal_theme_rx: Option<mpsc::UnboundedReceiver<PortalAppearance>>,
     closed: bool,
     #[cfg(test)]
     observed_stream_deltas: usize,
@@ -319,6 +322,7 @@ impl HarutalApp {
             Arc::<AppProviderResolver>::clone(&resolver);
         let llm = Arc::new(HttpLlmClient::new(resolver_trait, xdg.cache_dir()));
         let open_logs: OpenLogsHandler = Box::new(|path: &Path| open_logs_with_system(path));
+        let portal_theme_rx = Some(spawn_portal_theme_watcher(&handle, cc.egui_ctx.clone()));
         Ok(Self::from_parts(AppParts {
             ctx: cc.egui_ctx.clone(),
             xdg,
@@ -330,6 +334,7 @@ impl HarutalApp {
             resolver,
             llm,
             open_logs,
+            portal_theme_rx,
         }))
     }
 
@@ -345,6 +350,7 @@ impl HarutalApp {
             resolver,
             llm,
             open_logs,
+            portal_theme_rx,
         } = parts;
         let config = settings.config().clone();
         resolver.set_config(config.clone());
@@ -353,8 +359,8 @@ impl HarutalApp {
         if let Err(error) = view.apply_config(&config, &capabilities) {
             view.push_notice(Notice::error(format!("Configuration error: {error}")));
         }
-        let prefer_dark = ctx.theme() != egui::Theme::Light;
-        let theme = HarutalTheme::detect_from_env(prefer_dark);
+        let prefer_light = ctx.theme() == egui::Theme::Light;
+        let theme = HarutalTheme::detect_from_env(prefer_light);
         theme.apply_to_ctx(&ctx);
         let mut app = Self {
             ctx,
@@ -388,6 +394,7 @@ impl HarutalApp {
             last_reload_at: None,
             last_reload_cost: Duration::ZERO,
             model_refresh_rx: None,
+            portal_theme_rx,
             closed: false,
             #[cfg(test)]
             observed_stream_deltas: 0,
@@ -1100,8 +1107,38 @@ impl HarutalApp {
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.drain_bridges(ctx);
         self.poll_model_refresh();
+        self.poll_portal_theme(ctx);
         self.process_settings_effects(ctx);
         self.settings.set_mid_session(self.mid_session_active());
+    }
+
+    fn poll_portal_theme(&mut self, ctx: &egui::Context) {
+        let mut latest = None;
+        let mut disconnected = false;
+        if let Some(receiver) = self.portal_theme_rx.as_mut() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(appearance) => latest = Some(appearance),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.portal_theme_rx = None;
+        }
+        if let Some(appearance) = latest {
+            let prefer_light = ctx.theme() == egui::Theme::Light;
+            let next_theme =
+                HarutalTheme::detect_from_env_with_portal(prefer_light, Some(appearance));
+            if next_theme != self.theme {
+                self.theme = next_theme;
+                self.theme.apply_to_ctx(ctx);
+            }
+        }
     }
 
     fn poll_model_refresh(&mut self) {
@@ -1632,17 +1669,25 @@ impl eframe::App for HarutalApp {
                         );
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
-                            let btn_row_w = 264.0_f32;
+                            let btn_row_w = 296.0_f32;
                             let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
                             ui.add_space(pad);
                             if ui
-                                .add(self.theme.primary_button("Open workspace…"))
+                                .add(
+                                    self.theme
+                                        .primary_button("Open workspace…")
+                                        .with_icon(icon::FOLDER),
+                                )
                                 .clicked()
                             {
                                 open_workspace_clicked = true;
                             }
                             if ui
-                                .add(self.theme.secondary_button("Open Settings"))
+                                .add(
+                                    self.theme
+                                        .secondary_button("Open Settings")
+                                        .with_icon(icon::GEAR),
+                                )
                                 .clicked()
                             {
                                 open_settings_clicked = true;
@@ -2176,14 +2221,7 @@ fn resolve_worker_binary() -> Result<PathBuf, AppInitError> {
 }
 
 fn open_logs_with_system(path: &Path) {
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(target_os = "windows") {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    let _ignored = std::process::Command::new(program).arg(path).spawn();
+    let _ignored = open::that_detached(path);
 }
 
 #[cfg(test)]
@@ -2357,6 +2395,7 @@ mod tests {
                         resolver,
                         llm,
                         open_logs,
+                        portal_theme_rx: None,
                     })
                 })
         }

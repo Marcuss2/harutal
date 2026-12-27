@@ -16,6 +16,7 @@ use egui::{
     ColorImage, Context, CornerRadius, Event, ImeEvent, Key, Margin, Modifiers, RichText, Sense,
     Stroke, Ui,
 };
+use egui_phosphor::regular as icon;
 use harutal_agent::{SessionStatus, UserImageAttachment};
 use harutal_config::schema::LimitsConfig;
 use harutal_core::content::ImageMediaType;
@@ -1613,7 +1614,7 @@ pub fn show_with_footer(
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            let btn_reserve = 88.0_f32;
+                            let btn_reserve = 104.0_f32;
                             if let Some(controls) = footer.as_mut()
                                 && !controls.model_label.is_empty()
                             {
@@ -1655,7 +1656,7 @@ pub fn show_with_footer(
                     } else {
                         // Wide single-row footer: left controls bounded strictly inside `left_w`
                         // so they can never collide with the dedicated right Send/Stop slot.
-                        let btn_slot_w = 84.0_f32;
+                        let btn_slot_w = 100.0_f32;
                         let left_w = (footer_w - btn_slot_w - 8.0).max(120.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1739,7 +1740,12 @@ fn render_composer_attach_and_controls(
     footer: Option<&mut ComposerFooterControls<'_>>,
     output: &mut ComposerOutput,
 ) {
-    let attach = ui.add_enabled(gate_enabled, theme.quiet_button("Attach images", false));
+    let attach = ui.add_enabled(
+        gate_enabled,
+        theme
+            .quiet_button("Attach images", false)
+            .with_icon(icon::PAPERCLIP),
+    );
     if attach.clicked() {
         let _outcome = state.attach_from_picker(services.picker.as_mut(), env);
     }
@@ -1747,7 +1753,12 @@ fn render_composer_attach_and_controls(
         let _tooltip = attach.on_disabled_hover_text(reason);
     }
 
-    let paste = ui.add_enabled(gate_enabled, theme.quiet_button("Paste image", false));
+    let paste = ui.add_enabled(
+        gate_enabled,
+        theme
+            .quiet_button("Paste image", false)
+            .with_icon(icon::CLIPBOARD),
+    );
     if paste.clicked() {
         let _outcome = state.attach_from_clipboard(services.clipboard.as_mut(), env);
     }
@@ -1817,9 +1828,10 @@ fn render_composer_primary_button(
                 theme.primary_button("Send")
             } else {
                 theme.disabled_primary_button("Send")
-            };
+            }
+            .with_icon(icon::PAPER_PLANE_RIGHT);
             let send_clicked = ui
-                .add_enabled(can_send, btn.min_size(egui::vec2(72.0, 26.0)))
+                .add_enabled(can_send, btn.min_size(egui::vec2(84.0, 26.0)))
                 .clicked();
             if send_clicked
                 && output.send.is_none()
@@ -1830,7 +1842,12 @@ fn render_composer_primary_button(
         }
         ComposerMode::Stop => {
             let stop_clicked = ui
-                .add(theme.danger_button("Stop").min_size(egui::vec2(78.0, 26.0)))
+                .add(
+                    theme
+                        .danger_button("Stop")
+                        .with_icon(icon::STOP)
+                        .min_size(egui::vec2(88.0, 26.0)),
+                )
                 .clicked();
             if stop_clicked {
                 output.stop = true;
@@ -1841,7 +1858,8 @@ fn render_composer_primary_button(
                 false,
                 theme
                     .disabled_primary_button("Send")
-                    .min_size(egui::vec2(72.0, 26.0)),
+                    .with_icon(icon::PAPER_PLANE_RIGHT)
+                    .min_size(egui::vec2(84.0, 26.0)),
             );
         }
     }

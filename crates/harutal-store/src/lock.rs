@@ -71,10 +71,10 @@ impl SessionLock {
             .mode(0o600)
             .open(&path)
             .map_err(|source| io_error(&path, source))?;
-        match fs2::FileExt::try_lock_exclusive(&file) {
+        match file.try_lock() {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-            Err(error) => return Err(io_error(&path, error)),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => return Err(io_error(&path, error)),
         }
         let holder = LockHolder {
             pid: std::process::id(),
@@ -102,12 +102,13 @@ impl SessionLock {
         let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
             return false;
         };
-        match fs2::FileExt::try_lock_exclusive(&file) {
+        match file.try_lock() {
             Ok(()) => {
-                let _unlock_result = fs2::FileExt::unlock(&file);
+                let _unlock_result = file.unlock();
                 false
             }
-            Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(_)) => false,
         }
     }
 
@@ -144,7 +145,7 @@ impl SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        let _unlock_result = fs2::FileExt::unlock(&self.file);
+        let _unlock_result = self.file.unlock();
     }
 }
 

@@ -1,6 +1,6 @@
 //! Secret-safe HTTP, wire, and streaming error normalization.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use harutal_core::llm::{ProviderError, ProviderErrorKind};
 use harutal_core::redactor::SecretRedactor;
@@ -240,17 +240,8 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     if value.bytes().all(|byte| byte.is_ascii_digit()) {
         return value.parse::<u64>().ok().map(Duration::from_secs);
     }
-    let target = parse_http_date_seconds(value)?;
-    let now_seconds = now.duration_since(UNIX_EPOCH).map_or(0, |duration| {
-        i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-    });
-    if target <= now_seconds {
-        Some(Duration::ZERO)
-    } else {
-        Some(Duration::from_secs(
-            u64::try_from(target - now_seconds).unwrap_or(u64::MAX),
-        ))
-    }
+    let target = httpdate::parse_http_date(value).ok()?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
 /// Builds a redacted `Parse` provider error.
@@ -1241,136 +1232,6 @@ fn looks_like_secret_token(token: &str) -> bool {
         return true;
     }
     token.starts_with("eyJ") && len >= 20 && token.matches('.').count() >= 2
-}
-
-fn parse_http_date_seconds(value: &str) -> Option<i64> {
-    if let Some(rest) = value.split_once(',').map(|(_, rest)| rest.trim()) {
-        let tokens: Vec<&str> = rest.split_whitespace().collect();
-        if tokens.len() == 5 && is_gmt(tokens[4]) {
-            let day = parse_u32(tokens[0])?;
-            let month = parse_month(tokens[1])?;
-            let year = parse_u32(tokens[2])?;
-            let (hour, minute, second) = parse_time(tokens[3])?;
-            return civil_to_unix(year, month, day, hour, minute, second);
-        }
-        if tokens.len() == 3 && is_gmt(tokens[2]) {
-            let mut parts = tokens[0].split('-');
-            let day = parse_u32(parts.next()?)?;
-            let month = parse_month(parts.next()?)?;
-            let year_part = parts.next()?;
-            if parts.next().is_some() {
-                return None;
-            }
-            let year = parse_two_digit_year(year_part)?;
-            let (hour, minute, second) = parse_time(tokens[1])?;
-            return civil_to_unix(year, month, day, hour, minute, second);
-        }
-        return None;
-    }
-    let tokens: Vec<&str> = value.split_whitespace().collect();
-    if tokens.len() == 5 {
-        let month = parse_month(tokens[1])?;
-        let day = parse_u32(tokens[2])?;
-        let (hour, minute, second) = parse_time(tokens[3])?;
-        let year = parse_u32(tokens[4])?;
-        return civil_to_unix(year, month, day, hour, minute, second);
-    }
-    None
-}
-
-fn is_gmt(value: &str) -> bool {
-    value.eq_ignore_ascii_case("GMT") || value.eq_ignore_ascii_case("UTC")
-}
-
-fn parse_u32(value: &str) -> Option<u32> {
-    value.parse::<u32>().ok()
-}
-
-fn parse_month(value: &str) -> Option<u32> {
-    match value.to_ascii_lowercase().as_str() {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
-        _ => None,
-    }
-}
-
-fn parse_time(value: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = value.split(':');
-    let hour = parse_u32(parts.next()?)?;
-    let minute = parse_u32(parts.next()?)?;
-    let second = parse_u32(parts.next()?)?;
-    if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    Some((hour, minute, second))
-}
-
-fn parse_two_digit_year(value: &str) -> Option<u32> {
-    if value.len() != 2 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let year = value.parse::<u32>().ok()?;
-    Some(if year >= 70 { 1900 + year } else { 2000 + year })
-}
-
-fn civil_to_unix(
-    year: u32,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
-) -> Option<i64> {
-    if year > 9999 || !(1..=12).contains(&month) {
-        return None;
-    }
-    if day == 0 || day > days_in_month(year, month) {
-        return None;
-    }
-    let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
-    days.checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3_600)?
-        .checked_add(i64::from(minute) * 60)?
-        .checked_add(i64::from(second))
-}
-
-fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let adjusted_year = if month <= 2 { year - 1 } else { year };
-    let era = if adjusted_year >= 0 {
-        adjusted_year
-    } else {
-        adjusted_year - 399
-    } / 400;
-    let year_of_era = adjusted_year - era * 400;
-    let shifted_month = if month > 2 { month - 3 } else { month + 9 };
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
 }
 
 #[cfg(test)]

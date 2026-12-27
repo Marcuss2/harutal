@@ -10,13 +10,15 @@ use std::sync::Arc;
 
 use egui::epaint::CornerRadius;
 use egui::{Color32, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use egui_extras::{Column, TableBuilder};
+use egui_phosphor::regular as icon;
 use harutal_core::events::{EventEnvelope, ToolOutcome, ToolResultPayload};
 use harutal_core::ids::BlockId;
 use harutal_core::tools::{HostToolCall, HostToolOutput};
 use harutal_store::projection::UiTimelineItem;
 
 use crate::context_meter::{ContextMeterModel, FullCompactionState, format_count, percent_text};
-use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT};
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT, highlight_code_job};
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 use crate::view_model::SessionViewModel;
 
@@ -275,6 +277,7 @@ pub fn show_inspector(
                             .add(
                                 theme
                                     .quiet_button("×", false)
+                                    .icon_only(icon::X)
                                     .min_size(egui::vec2(26.0, 26.0)),
                             )
                             .on_hover_text("Close inspector")
@@ -363,86 +366,76 @@ fn render_changes_tab(
         state.selected_file = changes.first().map(|c| c.path.clone());
     }
 
-    // Virtualize file list (`show_rows`) and cap height at 216 px so the unified diff stays
-    // immediately visible and scrolling remains O(visible) even with 100+ modified files.
-    let file_row_h = (theme.body_px() + 12.0).max(26.0);
-    ScrollArea::vertical()
+    // Virtualized modified-files table (`egui_extras::TableBuilder`), capped at 216 px so the
+    // unified diff stays immediately visible and scrolling remains O(visible) on 100+ files.
+    let file_row_h = (theme.body_px() + 10.0).max(24.0);
+    let mut next_selected: Option<String> = None;
+    TableBuilder::new(ui)
         .id_salt("harutal_inspector_changes_list")
-        .max_height(216.0)
+        .striped(false)
+        .sense(Sense::click())
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .min_scrolled_height(0.0)
+        .max_scroll_height(216.0)
         .auto_shrink([false, true])
-        .show_rows(ui, file_row_h, changes.len(), |ui, row_range| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            for file in &changes[row_range] {
+        .column(Column::remainder().clip(true))
+        .column(Column::exact(46.0))
+        .column(Column::exact(46.0))
+        .body(|body| {
+            body.rows(file_row_h, changes.len(), |mut row| {
+                let file = &changes[row.index()];
                 let selected = state.selected_file.as_deref() == Some(file.path.as_str());
-                let fill = if selected {
-                    theme.view_bg
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let stroke = if selected {
-                    Stroke::new(1.0, theme.border)
-                } else {
-                    Stroke::NONE
-                };
-                let row_id = ui.scope_id().with(("insp-file", &file.path));
-                let mut prepared = egui::Frame::new()
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .begin(ui);
-                {
-                    let content_ui = &mut prepared.content_ui;
-                    content_ui.set_width(content_ui.available_width());
-                    content_ui.horizontal(|ui| {
-                        ui.add(
+                row.set_selected(selected);
+                let mut cell_clicked = false;
+                row.col(|ui| {
+                    let resp = ui
+                        .add(
                             egui::Label::new(
                                 RichText::new(&file.basename)
                                     .monospace()
                                     .color(if selected { theme.fg } else { theme.fg_sec }),
                             )
+                            .sense(Sense::click())
                             .truncate(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        cell_clicked = true;
+                    }
+                });
+                row.col(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("+{}", file.added))
+                                .monospace()
+                                .small()
+                                .color(theme.pos),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("-{}", file.removed))
-                                    .monospace()
-                                    .small()
-                                    .color(theme.danger),
-                            );
-                            ui.label(
-                                RichText::new(format!("+{}", file.added))
-                                    .monospace()
-                                    .small()
-                                    .color(theme.pos),
-                            );
-                        });
                     });
+                });
+                row.col(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("-{}", file.removed))
+                                .monospace()
+                                .small()
+                                .color(theme.danger),
+                        );
+                    });
+                });
+                if row
+                    .response()
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    || cell_clicked
+                {
+                    next_selected = Some(file.path.clone());
                 }
-                let row_rect = prepared.allocate_space(ui).rect;
-                let click = ui
-                    .interact(row_rect, row_id, Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if click.is_pointer_button_down_on() {
-                    prepared.frame.fill = theme.accent_soft;
-                    prepared.frame.stroke = Stroke::new(1.0, theme.accent);
-                } else if click.hovered() {
-                    prepared.frame.fill = theme.hover_surface;
-                    prepared.frame.stroke = Stroke::new(
-                        1.0,
-                        if selected {
-                            theme.border_strong
-                        } else {
-                            theme.border
-                        },
-                    );
-                }
-                prepared.paint(ui);
-                if click.clicked() {
-                    state.selected_file = Some(file.path.clone());
-                }
-            }
+            });
         });
+    if let Some(path) = next_selected {
+        state.selected_file = Some(path);
+    }
 
     if let Some(current) = state
         .selected_file
@@ -655,7 +648,7 @@ fn render_context_tab(
         paint_divider(ui, theme.hairline);
     }
 
-    // Virtualized block summary table with right-aligned tabular numeric columns (O(visible) on 1,000+ block sessions).
+    // Virtualized sticky-header block summary table (`egui_extras::TableBuilder`, O(visible)).
     if session.block_summaries.is_empty() {
         ui.label(
             RichText::new("No completed blocks yet.")
@@ -663,86 +656,73 @@ fn render_context_tab(
                 .color(theme.fg_muted),
         );
     } else {
-        let block_col_w = 62.0_f32;
-        let chars_col_w = 50.0_f32;
         let row_h = (theme.meta_px() + 9.0).max(20.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.allocate_ui_with_layout(
-                egui::vec2(block_col_w, row_h),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label(RichText::new("Block").small().color(theme.fg_muted));
-                },
-            );
-            ui.allocate_ui_with_layout(
-                egui::vec2(chars_col_w, row_h),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    ui.label(RichText::new("Chars").small().color(theme.fg_muted));
-                },
-            );
-            ui.label(RichText::new("Summary").small().color(theme.fg_muted));
-        });
         let entries: Vec<_> = session.block_summaries.iter().collect();
-        ScrollArea::vertical()
+        TableBuilder::new(ui)
             .id_salt(("harutal_inspector_block_table", session.session_id))
-            .max_height(360.0)
+            .striped(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .min_scrolled_height(0.0)
+            .max_scroll_height(360.0)
             .auto_shrink([false, true])
-            .show_rows(ui, row_h, entries.len(), |ui, row_range| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for (block_id, summary) in &entries[row_range] {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(block_col_w, row_h),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let label = block_id.to_string();
-                                let block_btn = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(&label)
-                                                .monospace()
-                                                .small()
-                                                .color(theme.fg),
-                                        )
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if block_btn.hovered() {
-                                    ui.painter().rect_filled(
-                                        block_btn.rect.expand2(egui::vec2(3.0, 1.0)),
-                                        f32::from(CORNER_RADIUS_PX),
-                                        theme.hover_surface,
-                                    );
-                                    let font = egui::FontId::monospace(theme.meta_px());
-                                    let galley = ui.painter().layout_no_wrap(
-                                        label.clone(),
-                                        font,
-                                        theme.accent,
-                                    );
-                                    ui.painter()
-                                        .galley(block_btn.rect.min, galley, theme.accent);
-                                }
-                                if block_btn.clicked() {
-                                    ui.ctx().copy_text(label.clone());
-                                }
-                                block_btn.on_hover_text(format!("Click to copy {label}"));
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(chars_col_w, row_h),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(format_compact_chars(summary.chars))
-                                        .monospace()
-                                        .small()
-                                        .color(theme.fg_sec),
-                                );
-                            },
-                        );
+            .column(Column::exact(62.0))
+            .column(Column::exact(52.0))
+            .column(Column::remainder().clip(true))
+            .header(row_h, |mut header| {
+                header.col(|ui| {
+                    ui.label(RichText::new("Block").small().color(theme.fg_muted));
+                });
+                header.col(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("Chars").small().color(theme.fg_muted));
+                    });
+                });
+                header.col(|ui| {
+                    ui.label(RichText::new("Summary").small().color(theme.fg_muted));
+                });
+            })
+            .body(|body| {
+                body.rows(row_h, entries.len(), |mut row| {
+                    let (block_id, summary) = entries[row.index()];
+                    row.col(|ui| {
+                        let label = block_id.to_string();
+                        let block_btn = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&label).monospace().small().color(theme.fg),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if block_btn.hovered() {
+                            ui.painter().rect_filled(
+                                block_btn.rect.expand2(egui::vec2(3.0, 1.0)),
+                                f32::from(CORNER_RADIUS_PX),
+                                theme.hover_surface,
+                            );
+                            let font = egui::FontId::monospace(theme.meta_px());
+                            let galley =
+                                ui.painter()
+                                    .layout_no_wrap(label.clone(), font, theme.accent);
+                            ui.painter()
+                                .galley(block_btn.rect.min, galley, theme.accent);
+                        }
+                        if block_btn.clicked() {
+                            ui.ctx().copy_text(label.clone());
+                        }
+                        block_btn.on_hover_text(format!("Click to copy {label}"));
+                    });
+                    row.col(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format_compact_chars(summary.chars))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_sec),
+                            );
+                        });
+                    });
+                    row.col(|ui| {
                         let preview = if summary.preview.is_empty() {
                             format!("{} tools", summary.tools.values().sum::<u32>())
                         } else {
@@ -758,7 +738,7 @@ fn render_context_tab(
                             .truncate(),
                         );
                     });
-                }
+                });
             });
     }
 
@@ -855,19 +835,14 @@ fn render_raw_event_card(ui: &mut Ui, envelope: &EventEnvelope, theme: &HarutalT
                         .max_height(180.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&pretty)
-                                        .monospace()
-                                        .small()
-                                        .color(theme.fg_sec),
-                                )
-                                .selectable(true)
-                                .extend(),
-                            );
+                            let job = highlight_code_job(ui, theme, &pretty, "json");
+                            ui.add(egui::Label::new(job).selectable(true).extend());
                         });
                 });
-            if ui.add(theme.quiet_button("Copy JSON", false)).clicked() {
+            if ui
+                .add(theme.quiet_button("Copy JSON", false).with_icon(icon::COPY))
+                .clicked()
+            {
                 ui.ctx().copy_text(pretty);
             }
         });
