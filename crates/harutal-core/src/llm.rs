@@ -462,6 +462,9 @@ pub enum ProviderErrorKind {
     /// The session actor, not the wire client, rebuilds a full projected history before its
     /// single permitted chain-restart request.
     ExpiredPreviousResponseId,
+    /// The provider explicitly rejected stateful Responses parameters (`store` or
+    /// `previous_response_id`) as unsupported.
+    StatefulUnsupported,
     /// Invalid request payload or parameters.
     InvalidRequest,
     /// Content policy or refusal.
@@ -549,6 +552,7 @@ impl fmt::Display for ProviderErrorKind {
             Self::Auth => "auth",
             Self::NotFound => "not_found",
             Self::ExpiredPreviousResponseId => "expired_previous_response_id",
+            Self::StatefulUnsupported => "stateful_unsupported",
             Self::InvalidRequest => "invalid_request",
             Self::ContentPolicy => "content_policy",
             Self::RateLimit { .. } => "rate_limit",
@@ -903,6 +907,7 @@ mod tests {
             ProviderErrorKind::Auth,
             ProviderErrorKind::NotFound,
             ProviderErrorKind::ExpiredPreviousResponseId,
+            ProviderErrorKind::StatefulUnsupported,
             ProviderErrorKind::InvalidRequest,
             ProviderErrorKind::ContentPolicy,
             ProviderErrorKind::RateLimit { retry_after: None },

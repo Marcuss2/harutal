@@ -12,6 +12,9 @@ const REDACTED_URL: &str = "[REDACTED_URL]";
 
 /// Marker included in protocol-rejection guidance so the helper stays idempotent.
 const PROTOCOL_GUIDANCE_MARKER: &str = "Harutal does not automatically retry on another protocol";
+/// Marker included in stateful-rejection guidance so the helper stays idempotent.
+const STATEFUL_UNSUPPORTED_GUIDANCE_MARKER: &str =
+    "The provider rejected stateful Responses parameters";
 
 /// Provider message phrases consistent with an unsupported endpoint or parameter.
 const UNSUPPORTED_ENDPOINT_OR_PARAMETER_SIGNALS: &[&str] = &[
@@ -196,6 +199,30 @@ pub fn with_protocol_rejection_guidance(
     }
     let guidance = format!(
         " The provider rejected the `{endpoint}` generation endpoint or one of its parameters as unsupported. {PROTOCOL_GUIDANCE_MARKER}; if this provider implements the other API, switch `api` in Settings to `{switch_to_api}` and send the request again."
+    );
+    ProviderError {
+        kind: error.kind,
+        message: sanitize_message(&format!("{}{guidance}", error.message), secrets),
+        status_code: error.status_code,
+        provider_request_id: error
+            .provider_request_id
+            .map(|request_id| sanitize_message(&request_id, secrets)),
+    }
+}
+
+/// Appends actionable guidance when a provider explicitly rejects stateful Responses.
+///
+/// The original error kind, status, and request id are preserved; the guidance is idempotent
+/// and redacted with the resolved secrets.
+#[must_use]
+pub fn with_stateful_unsupported_guidance(error: ProviderError, secrets: &[&str]) -> ProviderError {
+    if error.kind != ProviderErrorKind::StatefulUnsupported
+        || error.message.contains(STATEFUL_UNSUPPORTED_GUIDANCE_MARKER)
+    {
+        return error;
+    }
+    let guidance = format!(
+        " {STATEFUL_UNSUPPORTED_GUIDANCE_MARKER} (`store` or `previous_response_id`) as unsupported. If `response_state` is explicitly `stateful`, set it to `stateless` or `autodetect` in Settings."
     );
     ProviderError {
         kind: error.kind,
@@ -523,8 +550,53 @@ fn is_expired_previous_response_id_fields(fields: &ErrorFields) -> bool {
     mentions_previous && mentions_missing
 }
 
+fn mentions_token(text: &str, token: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|part| part == token)
+}
+
+fn is_stateful_unsupported_fields(fields: &ErrorFields) -> bool {
+    let code_type = code_type_signal(fields);
+    let message = lowercase(fields.message.as_deref());
+    let param = lowercase(fields.param.as_deref());
+    let mentions_stateful_parameter = mentions_token(&param, "previous_response_id")
+        || mentions_token(&param, "store")
+        || mentions_token(&message, "previous_response_id")
+        || mentions_token(&message, "store")
+        || mentions_token(&message, "stateful")
+        || message.contains("previous response")
+        || message.contains("previous_response")
+        || code_type.contains("previous_response");
+    let unsupported = contains_any(
+        &code_type,
+        &[
+            "unsupported_parameter",
+            "unknown_parameter",
+            "unsupported_field",
+            "unknown_field",
+        ],
+    ) || contains_any(
+        &message,
+        &[
+            "does not support",
+            "doesn't support",
+            "not supported",
+            "unsupported",
+            "not implemented",
+            "unknown parameter",
+            "unrecognized parameter",
+            "unexpected parameter",
+            "unknown field",
+            "unexpected field",
+            "not allowed",
+        ],
+    );
+    mentions_stateful_parameter && unsupported
+}
+
 fn is_unsupported_endpoint_or_parameter(status: u16, error: &ProviderError) -> bool {
     if error.kind == ProviderErrorKind::ExpiredPreviousResponseId
+        || error.kind == ProviderErrorKind::StatefulUnsupported
         || is_expired_previous_response_id(error)
     {
         return false;
@@ -762,7 +834,9 @@ fn classify_http_kind(
     match status {
         401 | 403 => ProviderErrorKind::Auth,
         404 => {
-            if is_expired_previous_response_id_fields(fields) {
+            if is_stateful_unsupported_fields(fields) {
+                ProviderErrorKind::StatefulUnsupported
+            } else if is_expired_previous_response_id_fields(fields) {
                 ProviderErrorKind::ExpiredPreviousResponseId
             } else {
                 ProviderErrorKind::NotFound
@@ -772,7 +846,9 @@ fn classify_http_kind(
         429 => ProviderErrorKind::RateLimit { retry_after },
         529 => ProviderErrorKind::Overload,
         400..=499 => {
-            if is_expired_previous_response_id_fields(fields) {
+            if is_stateful_unsupported_fields(fields) {
+                ProviderErrorKind::StatefulUnsupported
+            } else if is_expired_previous_response_id_fields(fields) {
                 ProviderErrorKind::ExpiredPreviousResponseId
             } else if is_context_overflow(fields) {
                 ProviderErrorKind::ContextOverflow
@@ -795,7 +871,9 @@ fn classify_http_kind(
             }
         }
         500..=599 => {
-            if is_expired_previous_response_id_fields(fields) {
+            if is_stateful_unsupported_fields(fields) {
+                ProviderErrorKind::StatefulUnsupported
+            } else if is_expired_previous_response_id_fields(fields) {
                 ProviderErrorKind::ExpiredPreviousResponseId
             } else if is_context_overflow(fields) {
                 ProviderErrorKind::ContextOverflow
@@ -806,7 +884,9 @@ fn classify_http_kind(
             }
         }
         _ => {
-            if is_expired_previous_response_id_fields(fields) {
+            if is_stateful_unsupported_fields(fields) {
+                ProviderErrorKind::StatefulUnsupported
+            } else if is_expired_previous_response_id_fields(fields) {
                 ProviderErrorKind::ExpiredPreviousResponseId
             } else if is_context_overflow(fields) {
                 ProviderErrorKind::ContextOverflow
@@ -822,7 +902,9 @@ fn classify_http_kind(
 }
 
 fn classify_stream_kind(fields: &ErrorFields) -> ProviderErrorKind {
-    if is_expired_previous_response_id_fields(fields) {
+    if is_stateful_unsupported_fields(fields) {
+        ProviderErrorKind::StatefulUnsupported
+    } else if is_expired_previous_response_id_fields(fields) {
         ProviderErrorKind::ExpiredPreviousResponseId
     } else if is_context_overflow(fields) {
         ProviderErrorKind::ContextOverflow
@@ -1241,7 +1323,7 @@ mod tests {
         cancelled, capability_mismatch, is_expired_previous_response_id, network_error,
         normalize_http_error, normalize_http_error_at, normalize_stream_error, parse_error,
         parse_retry_after, sanitize_message, sanitize_provider_error, stream_interrupted, timeout,
-        with_protocol_rejection_guidance,
+        with_protocol_rejection_guidance, with_stateful_unsupported_guidance,
     };
     use harutal_core::llm::{ProviderError, ProviderErrorKind};
     use harutal_core::traits::CancelToken;
@@ -1405,6 +1487,61 @@ mod tests {
             !is_expired_previous_response_id(&generic),
             "generic NotFound is not an expired previous response id"
         );
+    }
+
+    #[test]
+    fn stateful_unsupported_is_detected_without_protocol_guidance() {
+        let llama = normalize_http_error(
+            400,
+            r#"{"error":{"message":"llama.cpp does not support 'previous_response_id'.","type":"invalid_request_error","code":400}}"#,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(llama.kind, ProviderErrorKind::StatefulUnsupported);
+        assert!(!is_expired_previous_response_id(&llama));
+
+        let store = normalize_http_error(
+            400,
+            r#"{"error":{"message":"store is not supported","param":"store","code":"unsupported_parameter"}}"#,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(store.kind, ProviderErrorKind::StatefulUnsupported);
+
+        let guided = with_protocol_rejection_guidance(llama, "/responses", "chat_completions", &[]);
+        assert_eq!(guided.kind, ProviderErrorKind::StatefulUnsupported);
+        assert!(
+            !guided.message.contains("`api` in Settings"),
+            "stateful rejection must not suggest switching the API protocol: {}",
+            guided.message
+        );
+        let stateful_guided = with_stateful_unsupported_guidance(guided, &[]);
+        assert!(stateful_guided.message.contains("`response_state`"));
+        assert_eq!(
+            stateful_guided
+                .message
+                .matches("The provider rejected stateful Responses parameters")
+                .count(),
+            1,
+            "stateful guidance is appended once"
+        );
+        let repeated = with_stateful_unsupported_guidance(stateful_guided, &[]);
+        assert_eq!(
+            repeated
+                .message
+                .matches("The provider rejected stateful Responses parameters")
+                .count(),
+            1,
+            "stateful guidance is idempotent"
+        );
+
+        let stream = normalize_stream_error(
+            r#"{"type":"error","error":{"message":"llama.cpp does not support 'previous_response_id'.","type":"invalid_request_error","code":400}}"#,
+            &[],
+        );
+        assert_eq!(stream.kind, ProviderErrorKind::StatefulUnsupported);
     }
 
     #[test]

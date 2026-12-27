@@ -384,7 +384,7 @@ fn record_response_state_detection(
         )
     };
     let message = format!(
-        "Response state autodetect: provider `{}` has rejected every `previous_response_id` chain continuation without ever continuing one, so it does not keep stored responses; this session now uses stateless Responses and the detection is remembered for the provider.{cache_hint}",
+        "Response state autodetect: provider `{}` rejected stateful Responses continuation (`previous_response_id`/`store`), so this session now uses stateless Responses and the detection is remembered for the provider.{cache_hint}",
         provider_id.as_ref()
     );
     emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Warning(
@@ -1083,6 +1083,38 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                             }
                         }
                         continue;
+                    }
+                    if error.kind == ProviderErrorKind::StatefulUnsupported {
+                        append_request_failed(
+                            &emitter, &ctx, request_id, attempts, step_id, &error,
+                        )?;
+                        let events = ctx.events()?;
+                        let current = ProjectionEngine::derive_model_history(
+                            &events,
+                            &origin,
+                            Some(ctx.turn_id),
+                        );
+                        let previous_response_id = current
+                            .chain_tip
+                            .as_ref()
+                            .map(|tip| tip.response_id.clone());
+                        emitter.append(&[SessionEvent::ResponseChainReset {
+                            reason: ChainResetReason::StatefulUnsupported,
+                            previous_response_id,
+                        }])?;
+                        if autodetect && is_stateful(&protocol) {
+                            base_protocol = resolve_base_protocol(provider, true);
+                            step_config.stateful = false;
+                            force_full_history = true;
+                            detection_eligible = true;
+                            continue;
+                        }
+                        emitter.emit(UiEvent::Error(error.message.clone()));
+                        emitter.append(&[SessionEvent::TurnEnd {
+                            turn_id: ctx.turn_id,
+                            reason: TurnEndReason::Error,
+                        }])?;
+                        return Ok(());
                     }
                     return fail_provider_request(
                         &emitter, &ctx, request_id, attempts, step_id, &error,

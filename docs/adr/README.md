@@ -41,6 +41,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0034](0034-reminder-cadence-and-compact-rows.md) | Compaction reminder cadence and compact timeline rows | Accepted | Core (reminder interval) + GUI timeline |
 | [0035](0035-block-id-spelling.md) | Block ids are written `block N` (tolerant `bN` alias) | Accepted | Core ids + model-facing text |
 | [0036](0036-segmented-session-log.md) | Segmented session logs with self-contained context checkpoints | Accepted | Core storage + recovery |
+| [0037](0037-stateful-unsupported-fallback.md) | Explicit stateful rejection falls back immediately | Accepted | Core Responses state handling |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

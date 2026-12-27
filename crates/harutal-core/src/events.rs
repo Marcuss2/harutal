@@ -575,6 +575,8 @@ pub enum ChainResetReason {
     StateUnavailable,
     /// The provider rejected the stored `previous_response_id` as expired or unknown.
     ExpiryRecovery,
+    /// The provider explicitly rejected stateful Responses parameters as unsupported.
+    StatefulUnsupported,
 }
 
 /// What started a compaction transaction.
@@ -4096,6 +4098,10 @@ mod tests {
             (ChainResetReason::ManualReset, "manual_reset"),
             (ChainResetReason::StateUnavailable, "state_unavailable"),
             (ChainResetReason::ExpiryRecovery, "expiry_recovery"),
+            (
+                ChainResetReason::StatefulUnsupported,
+                "stateful_unsupported",
+            ),
         ];
         for (value, expected) in chain_reset {
             assert_eq!(

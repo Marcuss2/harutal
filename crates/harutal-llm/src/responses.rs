@@ -316,6 +316,8 @@ impl StreamTask {
                 ),
                 continuation,
             );
+            let provider_error =
+                error::with_stateful_unsupported_guidance(provider_error, &secrets);
             let provider_error = error::with_protocol_rejection_guidance(
                 provider_error,
                 RESPONSES_ENDPOINT,

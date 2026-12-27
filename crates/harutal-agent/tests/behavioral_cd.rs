@@ -1084,6 +1084,136 @@ async fn autodetect_downgrades_after_two_rejected_continuations() -> HarnessResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autodetect_downgrades_immediately_on_explicit_stateful_rejection() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        protocol: ApiProtocol::Responses,
+        response_state: ResponseState::Autodetect,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    let cache_file = environment.xdg.response_state_cache_file();
+    assert!(
+        !cache_file.exists(),
+        "no detection is recorded before the provider rejects stateful continuation"
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_1", "First answer.", 1000)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            400,
+            json!({"error": {"message": "llama.cpp does not support 'previous_response_id'.", "type": "invalid_request_error", "code": 400}}),
+        ),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_2", "Second answer.", 1100)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_3", "Third answer.", 1200)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.send_message("two", Vec::new()).await?;
+    harness.send_message("three", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 3]);
+    let resets = chain_resets(&events);
+    assert_eq!(resets.len(), 1, "one explicit stateful rejection is logged");
+    assert_eq!(resets[0].0, ChainResetReason::StatefulUnsupported);
+    assert_eq!(resets[0].1.as_ref().map(ResponseId::as_ref), Some("resp_1"));
+    assert_eq!(
+        stateful_previous_ids(&events),
+        vec![None, Some("resp_1".to_owned())],
+        "only the first turn and its rejected continuation are stateful"
+    );
+    let failures = request_failures(&events);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].2, ProviderErrorKind::StatefulUnsupported);
+    assert!(
+        events.iter().any(|envelope| matches!(
+            &envelope.event,
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::RuntimeNotice { message }
+            )) if message.contains("Response state autodetect")
+        )),
+        "the downgrade is recorded as a durable runtime warning"
+    );
+    assert!(cache_file.is_file(), "the detection is cached");
+    let cached = std::fs::read_to_string(&cache_file)?;
+    assert!(cached.contains("\"resolved_response_state\": \"stateless\""));
+    let bodies = harness.request_json()?;
+    assert_eq!(
+        bodies.len(),
+        4,
+        "one rejected continuation and one stateless retry"
+    );
+    assert_eq!(bodies[1]["previous_response_id"], json!("resp_1"));
+    assert_eq!(bodies[2]["store"], json!(false));
+    assert!(bodies[2].get("previous_response_id").is_none());
+    let full = bodies[2]["input"].to_string();
+    assert!(full.contains("one") && full.contains("First answer.") && full.contains("two"));
+    assert_eq!(bodies[3]["store"], json!(false));
+    assert!(bodies[3].get("previous_response_id").is_none());
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_stateful_unsupported_fails_without_stateless_fallback() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        protocol: ApiProtocol::Responses,
+        response_state: ResponseState::Stateful,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    let cache_file = environment.xdg.response_state_cache_file();
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_1", "First answer.", 1000)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            400,
+            json!({"error": {"message": "llama.cpp does not support 'previous_response_id'.", "type": "invalid_request_error", "code": 400}}),
+        ),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.send_message("two", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(
+        turn_ends(&events),
+        vec![TurnEndReason::Complete, TurnEndReason::Error],
+        "explicit stateful mode never falls back automatically"
+    );
+    let resets = chain_resets(&events);
+    assert_eq!(resets.len(), 1);
+    assert_eq!(resets[0].0, ChainResetReason::StatefulUnsupported);
+    let failures = request_failures(&events);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].2, ProviderErrorKind::StatefulUnsupported);
+    assert!(
+        !cache_file.exists(),
+        "explicit mode never records an autodetect cache"
+    );
+    assert_eq!(
+        harness.request_json()?.len(),
+        2,
+        "no stateless retry is sent"
+    );
+    harness.close().await?;
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn autodetect_keeps_stateful_after_a_successful_continuation() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(HarnessOptions {
         protocol: ApiProtocol::Responses,
