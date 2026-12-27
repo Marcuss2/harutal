@@ -88,6 +88,14 @@ pub enum StoreError {
         /// Why the record was rejected.
         reason: String,
     },
+    /// A sealed segment is missing, compressed incorrectly, or does not match its reference.
+    #[error("session segment {path} is corrupt: {reason}")]
+    CorruptSegment {
+        /// The segment file path.
+        path: PathBuf,
+        /// Why the segment was rejected.
+        reason: String,
+    },
     /// An incremental read cursor no longer describes the session log.
     ///
     /// This is not log corruption: the caller should fall back to a full

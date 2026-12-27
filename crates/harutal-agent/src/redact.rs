@@ -176,6 +176,11 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
                 redact_str(redactor, error);
             }
         }
+        SessionEvent::ContextCheckpoint { events, .. } => {
+            for event in events {
+                redact_event_in_place(&mut event.event, redactor);
+            }
+        }
         SessionEvent::Diagnostic(diagnostic) => redact_diagnostic(redactor, diagnostic),
         SessionEvent::Unknown { data, .. } => redact_json(redactor, data),
     }

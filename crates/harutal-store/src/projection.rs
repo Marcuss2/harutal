@@ -631,7 +631,8 @@ impl ProjectionEngine {
         origin: &OriginIdentity,
         active_turn: Option<TurnId>,
     ) -> ProjectedHistory {
-        project(events, Some(origin), active_turn, None)
+        let events = expand_context_checkpoints(events);
+        project(&events, Some(origin), active_turn, None)
     }
 
     /// Derives full projection metadata and indices from the complete log but emits only the
@@ -649,8 +650,9 @@ impl ProjectionEngine {
         active_turn: Option<TurnId>,
         after_seq: Seq,
     ) -> ProjectedHistory {
-        let full = project(events, Some(origin), active_turn, None);
-        let mut delta = project(events, Some(origin), active_turn, Some(after_seq));
+        let events = expand_context_checkpoints(events);
+        let full = project(&events, Some(origin), active_turn, None);
+        let mut delta = project(&events, Some(origin), active_turn, Some(after_seq));
         delta.current_projected_chars = full.current_projected_chars;
         delta.provider_item_drops = full.provider_item_drops;
         delta
@@ -659,8 +661,75 @@ impl ProjectionEngine {
     /// Derives the complete UI projection (including shadowed and failed/unclosed events).
     #[must_use]
     pub fn derive_ui_state(events: &[EventEnvelope]) -> UiProjection {
-        derive_ui_projection(events)
+        let events = expand_context_checkpoints(events);
+        derive_ui_projection(&events)
     }
+}
+
+/// Expands segment-start checkpoints into their embedded live events when the slice does not
+/// already contain those source events.
+///
+/// Full-chain reads keep the authoritative old events and leave checkpoints inert;
+/// active-segment reads expand the checkpoint to reconstruct context.
+#[must_use]
+pub fn expand_context_checkpoints(events: &[EventEnvelope]) -> Vec<EventEnvelope> {
+    let top_level_seqs: BTreeSet<Seq> = events.iter().map(|event| event.seq).collect();
+    let mut expanded = Vec::new();
+    for event in events {
+        if let SessionEvent::ContextCheckpoint {
+            events: embedded, ..
+        } = &event.event
+        {
+            if embedded
+                .iter()
+                .any(|inner| top_level_seqs.contains(&inner.seq))
+            {
+                continue;
+            }
+            expanded.extend(
+                embedded
+                    .iter()
+                    .cloned()
+                    .map(|inner| inner.with_checksum(None)),
+            );
+        } else {
+            expanded.push(event.clone());
+        }
+    }
+    expanded
+}
+
+/// Selects the live events needed to reconstruct the current projected context after committed
+/// compactions.
+///
+/// This keeps the latest system/instructions plus every non-shadowed event and compaction
+/// transaction. Shadowed historical blocks and messages stay only in the older segments.
+#[must_use]
+pub fn live_events_for_checkpoint(events: &[EventEnvelope]) -> Vec<EventEnvelope> {
+    let events = expand_context_checkpoints(events);
+    let committed = CommittedTxSet::from_events(&events);
+    let compaction = ActiveCompactionMap::apply_chronological(&events, &committed);
+    let blocks = collect_blocks(&events);
+    let block_aux = build_block_aux(&events, &blocks, &compaction);
+    let mut shadowed_block_seqs = BTreeSet::new();
+    for (block_id, aux) in &block_aux {
+        if aux.shadowed
+            && let Some(record) = blocks.get(block_id)
+        {
+            for seq in record.first_seq.0..=record.last_seq.0 {
+                shadowed_block_seqs.insert(Seq(seq));
+            }
+        }
+    }
+    events
+        .into_iter()
+        .filter(|event| {
+            !matches!(event.event, SessionEvent::ContextCheckpoint { .. })
+                && !compaction.shadowed_seqs.contains(&event.seq)
+                && !shadowed_block_seqs.contains(&event.seq)
+        })
+        .map(|event| event.with_checksum(None))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -4744,6 +4813,95 @@ mod tests {
                     }],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn checkpoint_events_reconstruct_live_context_after_compaction() {
+        let mut log = LogBuilder::new();
+        log.push(SessionEvent::SystemMessage {
+            text: "harness prompt".to_owned(),
+            sha256: Sha256Digest::from_bytes(b"harness prompt"),
+        });
+        log.push(SessionEvent::InstructionsSnapshot {
+            sha256: Sha256Digest::from_bytes(b"agents"),
+            files: vec![PathBuf::from("/workspace/AGENTS.md")],
+            text: "agents".to_owned(),
+        });
+        log.push(SessionEvent::TurnStart { turn_id: turn_id() });
+        let old_user = log.push(user_message(turn_id(), "old question"));
+        let b0_assistant = log.push(assistant_message(turn_id(), step_id(), "a0", Vec::new()));
+        let b0_call = log.push(run_code_call("call_0", turn_id(), step_id(), "print(0)"));
+        let b0_result = log.push(tool_result_ok("call_0", "r0"));
+        let b0_block = log.push(block_completed(0, b0_assistant, b0_result, 1, "block 0"));
+        let _current_user = log.push(user_message(turn_id(), "current question"));
+        let b1_assistant = log.push(assistant_message(turn_id(), step2_id(), "a1", Vec::new()));
+        let b1_call = log.push(run_code_call("call_1", turn_id(), step2_id(), "print(1)"));
+        let b1_result = log.push(tool_result_ok("call_1", "r1"));
+        let b1_block = log.push(block_completed(1, b1_assistant, b1_result, 1, "block 1"));
+        log.push(compaction_start(
+            compaction_id(),
+            CompactionTrigger::ModelBlocks,
+        ));
+        let summary_seq = log.push(summary_event(
+            compaction_id(),
+            0,
+            0,
+            b0_assistant,
+            vec![old_user, b0_assistant, b0_call, b0_result, b0_block],
+            "sum b0",
+        ));
+        log.push(compaction_end(compaction_id(), CompactionStatus::Ok));
+        let _ = (b1_call, b1_block);
+        let events = log.envelopes();
+        let full = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
+
+        let live = live_events_for_checkpoint(&events);
+        assert!(
+            live.iter()
+                .all(|event| event.seq != old_user && event.seq != b0_assistant)
+        );
+        assert!(live.iter().any(|event| event.seq == summary_seq));
+        let checkpoint = EventEnvelope::new(
+            Seq(events.len() as u64),
+            ts(),
+            SessionEvent::ContextCheckpoint {
+                source_seq: Seq(events.len() as u64 - 1),
+                events: live,
+            },
+        );
+        let reconstructed =
+            ProjectionEngine::derive_model_history(&[checkpoint], &origin(), Some(turn_id()));
+        assert_eq!(reconstructed.system_prompt, full.system_prompt);
+        assert_eq!(
+            reconstructed.instructions_snapshot,
+            full.instructions_snapshot
+        );
+        assert_eq!(reconstructed.items, full.items);
+        assert_eq!(reconstructed.live_blocks, full.live_blocks);
+        assert_eq!(reconstructed.live_summaries, full.live_summaries);
+        assert_eq!(reconstructed.compactable_units, full.compactable_units);
+        assert_eq!(reconstructed.protected_user_seq, full.protected_user_seq);
+        assert_eq!(
+            reconstructed.current_projected_chars,
+            full.current_projected_chars
+        );
+        assert_eq!(reconstructed.provider_item_drops, full.provider_item_drops);
+        assert_eq!(reconstructed.images, full.images);
+        assert_eq!(reconstructed.chain_tip, full.chain_tip);
+        assert_eq!(reconstructed.chain_reset_needed, full.chain_reset_needed);
+        assert_eq!(reconstructed.last_input_tokens, full.last_input_tokens);
+        assert_eq!(
+            reconstructed.active_reminder_tier,
+            full.active_reminder_tier
+        );
+        assert_eq!(reconstructed.open_turn, full.open_turn);
+        assert_eq!(full.system_prompt.as_deref(), Some("harness prompt"));
+        assert_eq!(
+            full.instructions_snapshot
+                .as_ref()
+                .map(|data| data.text.as_str()),
+            Some("agents")
         );
     }
 }

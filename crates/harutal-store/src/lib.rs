@@ -10,9 +10,14 @@ pub mod recovery;
 
 pub use blobs::{BlobLimits, BlobStore, ImageMetadata, StoredBlob};
 pub use fs::{SessionDir, StoreError};
-pub use jsonl::{JsonlLog, JsonlWriter, LogPrefix, RepairReport};
+pub use jsonl::{
+    JsonlLog, JsonlWriter, LogPrefix, RepairReport, SPLIT_EVENT_THRESHOLD, SplitReport,
+};
 pub use lock::{LockHolder, SessionLock};
-pub use projection::{ProjectedHistory, ProjectionEngine, UiProjection};
+pub use projection::{
+    ProjectedHistory, ProjectionEngine, UiProjection, expand_context_checkpoints,
+    live_events_for_checkpoint,
+};
 pub use recovery::{RecoveryOutcome, RecoveryPlan, RecoveryScanner, recover_writer};
 
 #[cfg(test)]

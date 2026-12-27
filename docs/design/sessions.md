@@ -6,7 +6,9 @@ A session is an append-only event log. Everything the model sees and the GUI sho
 
 ```text
 $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harutal/sessions/<session-id>/
-├── events.jsonl     # header record + one event per line, append-only
+├── events.jsonl     # active segment: header record + one event per line, append-only
+├── segments/        # immutable compressed sealed segments after compaction splits
+│   └── <first>-<last>-<sha256>.jsonl.zst
 ├── session.lock     # advisory single-writer lock (pid + host)
 └── blobs/
     └── <sha256>     # immutable image bytes, one file per content hash
@@ -15,6 +17,7 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 - Session ids are time-sortable UUIDv7 strings.
 - `events.jsonl` starts with a header record, then event records. Each line is one complete JSON object terminated by `\n`.
 - A record is appended with a single write and flushed at event boundaries. Crash recovery keeps the longest valid, gap-free prefix; a malformed line after a valid prefix is recoverable, while a malformed line before a later valid event is a hard error. New records carry a SHA-256 checksum over the record without the checksum field; legacy records without one remain readable, and any present checksum is verified.
+- **Segment split:** after a committed compaction, when the active segment has reached 20,000 top-level events, the active file is compressed with zstd into `segments/<first>-<last>-<sha256>.jsonl.zst` and replaced atomically by a format-2 active file. The new header references the sealed segment and the first active event is a `context/checkpoint` carrying the live events needed to reconstruct the current context. Sealed segments are immutable and verified by compressed and uncompressed SHA-256, event count, and sequence range when read.
 - Only one writer may own a session at a time. A second app instance opens it read-only or refuses writes until the lock is released.
 - No metadata file is authoritative; the sidebar derives workspace/updated/last-message from the header and log.
 - **Image blobs:** user image attachments are stored as immutable content-addressed files at `blobs/<sha256>` (SHA-256 of raw bytes), never inside `events.jsonl`. Before appending a `user/message` that references an image, the host validates the file (PNG/JPEG/WebP magic bytes, dimensions, size/count limits), writes a temp file in `blobs/`, fsyncs, and renames it to `blobs/<sha256>`. Duplicate images in the session reuse the blob. Events carry only metadata (`sha256`, media type, byte count, width, height, optional display name), never base64. Missing or corrupt blobs are reported as typed attachment errors and shown as placeholders; they are never silently dropped. Blobs are local unencrypted files; v1 has no blob GC or cross-session deduplication.
@@ -33,6 +36,32 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 }
 ```
 
+A segmented active header (format 2) adds the previous-segment reference:
+
+```json
+{
+  "kind": "header",
+  "format": 2,
+  "session_id": "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11",
+  "created_at": "2026-12-23T10:00:00Z",
+  "workspace": "/home/user/project",
+  "app_version": "0.0.0",
+  "segment": {
+    "index": 1,
+    "first_seq": 20003,
+    "previous": {
+      "path": "segments/0-20002-<compressed-sha256>.jsonl.zst",
+      "first_seq": 0,
+      "last_seq": 20002,
+      "event_count": 20003,
+      "sha256": "<compressed-sha256>",
+      "uncompressed_sha256": "<uncompressed-sha256>"
+    }
+  },
+  "checksum": "<64 lowercase hex characters>"
+}
+```
+
 ### Event envelope
 
 ```json
@@ -46,14 +75,14 @@ $XDG_DATA_HOME/harutal/sessions/<session-id>/     # default ~/.local/share/harut
 }
 ```
 
-- `seq` is a 0-based per-session monotonic `u64` (`0, 1, 2, …`); gaps are invalid.
+- `seq` is a 0-based per-session monotonic `u64` (`0, 1, 2, …`); gaps are invalid. The global sequence spans all segments; a segmented active segment starts at `segment.first_seq` (greater than zero after the first split).
 - `ts` is UTC RFC 3339 with milliseconds.
 - Unknown event types and unknown fields are preserved and skipped by projections that do not understand them.
 - `checksum` is an additive storage field: lowercase SHA-256 hex over the canonical JSON of the record (including `kind` and all other fields) with `checksum` omitted. Current writers emit it for headers and events. Headers without it open as legacy sessions; a header checksum makes event checksums mandatory for that session, while legacy sessions still verify any event checksum that is present. A checksum mismatch on the final record is a repairable truncated tail; a mismatch before a later record is fatal `CorruptLog` and is never repaired.
 
 ### Schema versioning
 
-`header.format` is a monotonically increasing integer for the event vocabulary. The app writes the current version. Additive fields that older logs deserialize with compatible defaults (for example the `RangeStats` paging fields absent from pre-paging `context.stats` results) do not increment `format`; they need a tested legacy-shape deserialization fixture. A breaking event change increments `format` and ships a deterministic, tested one-step converter that writes a new-format file atomically without editing the source log; unknown event types/fields are preserved. A session with a newer format than the app supports opens read-only. Exports/conversions are post-v1.
+`header.format` is a monotonically increasing integer for the log layout and event vocabulary. New single-file sessions are written as format 1; a split active segment is written as format 2 with `segment` metadata. Readers accept formats 1 and 2; a session with a newer format than the app supports opens read-only. Additive fields that older logs deserialize with compatible defaults (for example the `RangeStats` paging fields absent from pre-paging `context.stats` results) do not increment `format`; they need a tested legacy-shape deserialization fixture. A breaking event change increments `format` and ships a deterministic, tested one-step converter that writes a new-format file atomically without editing the source log; unknown event types/fields are preserved. Exports/conversions are post-v1.
 
 ## Event types
 
@@ -69,6 +98,7 @@ Data fields are illustrative but names are stable once implemented. Event payloa
 | `turn/end` | `{ turn_id: TurnId, reason: TurnEndReason }` (`complete` \| `cancelled` \| `limit` \| `error` \| `interrupted`) |
 | `user/message` | `{ turn_id: TurnId, content: Vec<UserContentPart> }` |
 | `assistant/message` | `{ turn_id: TurnId, step_id: StepId, content: Vec<AssistantPart>, provider_items: Vec<ProviderItem>, finish_reason?: FinishReason }` — completed assistant text/reasoning; provider items are opaque, non-tool-call, and origin-tagged |
+| `context/checkpoint` | `{ source_seq: Seq, events: Vec<EventEnvelope> }` — first event of a segmented active file; embedded live events retain their original sequence numbers and are not top-level records. Carries the latest system prompt, instructions snapshot, live non-shadowed history, and compaction transactions needed to reconstruct current context without loading older segments. |
 
 ### Requests and usage
 
@@ -133,6 +163,16 @@ V1 uses narrow, non-overlapping content types rather than a catch-all block unio
 
 `ProviderItem` wraps an explicit `OpaqueProviderPayload` newtype alongside `origin: OriginIdentity` (`{ provider: ProviderId, base_url: BaseUrl, model: ModelId, api: ApiProtocol, prompt_sha256: Sha256Digest, sdk_sha256: Sha256Digest }`), anchored to the assistant message/block that produced it (ADR 0025). Alongside `SessionEvent::Unknown`, `OpaqueProviderPayload` is one of the only two intentionally dynamic JSON payloads in `harutal-core`. `BaseUrl` normalizes trailing slashes once on construction so projection and wire layers never compute mismatched origins. `ProviderItem` carries non-tool-call opaque items only (Responses reasoning/encrypted items, assistant `phase`/message metadata, and Chat `reasoning_content`); wire `function_call` items are reconstructed from committed `tool/call` events. Items are replayed in order only when the origin identity matches and the containing block remains untouched and non-crash-recovered in projection; compacting earlier blocks, pruning earlier tool results, or dropping earlier images does not invalidate untouched later/active blocks. Items are dropped for their own block when it is altered/removed/crash-recovered, or all items when the model, provider, base URL, protocol, system prompt, tools, or SDK change. There is no global `prefix_digest`. Items are sensitive user-derived data. Provider trace/raw HTTP capture is not stored in v1.
 
+## Segmentation and checkpoints
+
+When a committed compaction finishes and the active segment has at least 20,000 top-level events, the store splits it before any subsequent append:
+
+1. The active file bytes are compressed with zstd into an immutable content-addressed segment at `segments/<first>-<last>-<compressed-sha256>.jsonl.zst`. The compressed and uncompressed SHA-256 digests, first/last sequence, and top-level event count are recorded in the new header's `segment.previous` reference.
+2. A new format-2 active file is written atomically with the same session metadata, `segment.index = previous.index + 1`, `segment.first_seq = previous.last_seq + 1`, and a `context/checkpoint` event at that first sequence. The old active file remains untouched until the new active file is durably in place; sealed segments are never rewritten or truncated.
+3. The checkpoint embeds the live events needed to reconstruct the current context: the latest rendered `system/message` (harness prompt, agent prompt, and generated SDK), the latest `instructions/snapshot` (the `AGENTS.md` chain), every non-shadowed event, live block/summary metadata, and the committed compaction transactions that keep the live summaries active. Shadowed history stays only in the sealed segment. Embedded events retain their original sequence numbers and are not top-level records; the checkpoint's own top-level sequence continues the session's gap-free sequence.
+4. Reading the active segment alone (`JsonlLog::read_active_prefix()`), projections expand the checkpoint's embedded events and reconstruct the same live model context without decompressing older segments. Reading the complete session (`JsonlLog::scan()` / `read_valid_prefix()`) verifies every sealed segment against its reference, checks the sequence chain, and combines old events with the active segment; checkpoints are inert when the source events are already present. Full-history reads fail with `CorruptSegment` when a sealed segment is missing, truncated, decompressed incorrectly, or fails its hash/count/range checks, while the active segment remains readable for context recovery and new appends. Old data is loaded only when a full-history read or explicit segment load is requested.
+5. Appends and `JsonlWriter` validation use the active segment only (plus its `segment.first_seq`), so a damaged sealed segment cannot block new writes to the active file. Tail repair operates on the active segment only.
+
 ## Projections
 
 ### Model history
@@ -161,7 +201,7 @@ Reading the whole `events.jsonl` and re-parsing it on every appended event is qu
 
 - `JsonlLog::read_suffix(LogCursor)` reads and validates only the events appended after a previously validated prefix (`LogCursor::after_prefix(&prefix)` records `valid_bytes` and the next expected `seq`). It re-checks that the file still contains the cursor and that the cursor sits on a line boundary; anything it cannot describe returns `StoreError::InvalidCursor`, and the caller falls back to a full strict read. A malformed or unterminated record at the very end of the file is reported as `LogSuffix::trailing` (the returned `valid_bytes` stops at the last complete valid line), and a sequence gap or mid-log corruption is still fatal.
 - `JsonlLog::read_header()` reads only line 1 with a buffered reader; it never loads the rest of the log.
-- `JsonlLog::scan()`, `JsonlLog::read_suffix()`, and explicit tail repair stream records through a buffered line reader instead of reading the whole file into memory. `scan()` still returns the parsed event vector, but the raw file bytes are never held in memory; repair reads only the damaged tail after the streaming scan.
+- `JsonlLog::scan()`, `JsonlLog::read_suffix()`, and explicit tail repair stream records through a buffered line reader instead of reading the whole file into memory. `scan()` reads the complete segment chain (decompressing sealed segments in order); `read_active_prefix()` reads only the active file. Both still return parsed event vectors, but raw file bytes are never held in memory beyond the active segment being read; repair reads only the damaged active tail after the streaming scan.
 - The GUI keeps one cursor per session. A reload reads the suffix and applies only the appended events; a cursor that no longer matches (repaired, rewritten, or damaged log) falls back to a full replay and drops the cursor. Reloads are coalesced: a burst of appended events triggers one reload, and the next reload waits at least `max(120 ms, 4 × previous reload cost)` so a long session cannot spend the whole UI thread re-deriving its projection. A session that ends a turn or goes idle bypasses the wait so its final state is shown immediately. The UI projection itself is still derived from the full event list, so the reload remains linear in the session length; the cursor removes the re-read and re-parse, not the derivation.
 - The agent's turn context holds an `EventCache` that keeps the parsed events and continues from a cursor, so the several full-event reads each step performs (system-message check, projection, request history, after-step decision, block completion) cost one file-length check instead of one full parse each. A cursor that no longer matches falls back to `read_valid_prefix`, so callers see exactly the errors a direct read would return. `context.stats`, `context.recall`, `context.compact`, and complete compaction still read the whole log per tool call.
 
@@ -176,6 +216,7 @@ Reading the whole `events.jsonl` and re-parsing it on every appended event is qu
 - **Idle Full compaction:** there is no active turn; the most recent user message is the protected current prompt and is never shadowed. The host summarizes every eligible span before the retained suffix (older turns before that prompt, and earlier blocks of its turn after the prompt as a separate summary when retained), keeping at least the newest complete block and the current prompt. If no block/summary is eligible, it fails with a typed no-op/error and changes nothing.
 - **Protected content:** the protected current user message (active user message, or latest user message during idle Full), system prompt, and in-flight step are never shadowed. Blocks/summaries in the retained tail are kept per `retain_ratio` (at least newest block).
 - **Transaction atomicity and recovery:** every compaction is bracketed by start/end; only `ok` ends commit. Recovery appends `compaction/end {status:"failed"}` for an unclosed start and ignores its partial prune/summary events; history stays readable.
+- **Segment split:** after a committed compaction, if the active segment has at least 20,000 top-level events, the store seals it and starts a new active segment with a self-contained `context/checkpoint` (see [Segmentation and checkpoints](#segmentation-and-checkpoints)).
 
 ## Cancellation and crash recovery
 
@@ -183,4 +224,5 @@ Reading the whole `events.jsonl` and re-parsing it on every appended event is qu
 - **Stop settlement.** Once an assistant message or any outer `tool/call` is committed, the step must be settled before `turn/end`: every committed outer call gets exactly one `tool/result` (completed calls real; aborted/unexecuted calls `is_error: true, error_code: "CANCELLED"`), then `block/completed`, then `turn/end {reason:"cancelled"}`. If Stop arrives before any assistant message/tool call is committed, no partial message, result, or block is created.
 - If a request fails after retries or has an unrecoverable stream error, `request/failed` is appended; the turn ends with `error` and the user can send again. There is no automatic Resume.
 - **Crash recovery.** A step's completed `assistant/message` and all of its outer `tool/call` events are appended as one atomic write batch, and wire `function_call` items are reconstructed from committed `tool/call` events rather than duplicated inside `assistant/message.provider_items`. On startup or before accepting the next turn/request, the writer scans sessions and repairs the longest valid prefix: append a host recovery `tool/result` with `is_error:true, error_code:"INTERRUPTED"` for every unmatched outer `tool/call`, append missing `block/completed` for persisted steps with assistant messages/tool calls, close an unclosed turn with `turn/end {reason:"interrupted"}`, and append failed `compaction/end` for unclosed compaction starts. Crash-recovered blocks drop opaque `provider_items` (ADR 0025), and any partial empty `assistant/message` with zero committed outer `tool/call`s is omitted from wire projection. Recovery is append-only, idempotent, never runs in a read-only viewer, and never rewrites/deletes history. Interrupted turns/programs/compactions are marked interrupted in the UI.
+- **Sealed segments.** Sealed segments are immutable and are never repaired in place; a corrupt or missing sealed segment is a typed `CorruptSegment` error for full-history reads. The active segment's checkpoint still reconstructs the live model context, and active appends/tail repair continue to operate on `events.jsonl`.
 - **Crash artifacts.** Crash recovery keeps the longest valid prefix and does not delete unreadable tails; damaged files are reported to the user. Every recovery-created `block/completed` is immediately preceded by a typed `diagnostic/warning {kind:"crash_recovered_block", block_id}` marker, deduplicated on retry, so a durable recovered block cannot lose its marker during another crash; only those marked blocks and blocks with synthetic `INTERRUPTED` results discard their opaque provider items. A normally completed block on a turn later closed as interrupted retains its origin-matching items. A truncated log does not open normally for writing. Explicit repair first preserves the exact unreadable trailing bytes in the sibling `events.jsonl.truncated` artifact using a durable no-clobber write, then truncates only the active log to its valid prefix and fsyncs the file and directory. An existing artifact is never overwritten; mid-log corruption and sequence gaps are fatal and are never repaired. `runtime/reset {reason:"app_restart"}` is appended when prior program state was lost.

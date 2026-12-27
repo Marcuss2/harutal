@@ -22,7 +22,7 @@ use harutal_runtime::ResetSink;
 use harutal_store::StoreError;
 use harutal_store::blobs::{BlobLimits, BlobStore};
 use harutal_store::fs::SessionDir;
-use harutal_store::jsonl::{JsonlLog, JsonlWriter};
+use harutal_store::jsonl::{JsonlLog, JsonlWriter, SPLIT_EVENT_THRESHOLD};
 use harutal_store::lock::SessionLock;
 use harutal_store::projection::ProjectionEngine;
 use harutal_store::recovery::recover_writer;
@@ -1371,22 +1371,47 @@ impl EventSink for SessionEventSink {
                 )
             })
             .collect();
-        match cache.append_batch(&envelopes) {
-            Ok(seqs) => Ok(seqs),
+        let seqs = match cache.append_batch(&envelopes) {
+            Ok(seqs) => seqs,
             Err(error) => {
                 *cached = None;
-                Err(ToolError::Io {
+                return Err(ToolError::Io {
                     message: error.to_string(),
-                })
+                });
+            }
+        };
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::CompactionEnd {
+                    status: CompactionStatus::Ok,
+                    ..
+                }
+            )
+        }) {
+            match self
+                .log
+                .split_after_compaction(SPLIT_EVENT_THRESHOLD, Timestamp::now())
+            {
+                Ok(_) => {
+                    *cached = None;
+                }
+                Err(error) => {
+                    *cached = None;
+                    return Err(ToolError::Io {
+                        message: error.to_string(),
+                    });
+                }
             }
         }
+        Ok(seqs)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harutal_core::ids::TurnId;
+    use harutal_core::ids::{CompactionId, TurnId};
 
     fn header() -> SessionHeader {
         let session_id: SessionId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11".parse().unwrap();
@@ -1427,5 +1452,37 @@ mod tests {
         let prefix = log.scan().unwrap();
         let seqs: Vec<u64> = prefix.events.iter().map(|event| event.seq.0).collect();
         assert_eq!(seqs, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn event_sink_splits_active_segment_after_compaction_threshold() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::new(temp.path().join("session"));
+        dir.ensure_layout().unwrap();
+        let log = JsonlLog::for_session(&dir);
+        log.create(&header()).unwrap();
+        let sink = SessionEventSink::new(log.clone());
+        let events: Vec<SessionEvent> = (0..SPLIT_EVENT_THRESHOLD).map(|_| turn_start()).collect();
+        sink.append_batch(&events).unwrap();
+        let compaction_id: CompactionId = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c16".parse().unwrap();
+        sink.append_batch(&[SessionEvent::CompactionStart {
+            compaction_id,
+            trigger: CompactionTrigger::ManualComplete,
+        }])
+        .unwrap();
+        sink.append_batch(&[SessionEvent::CompactionEnd {
+            compaction_id,
+            status: CompactionStatus::Ok,
+        }])
+        .unwrap();
+        let active = log.read_active_prefix().unwrap();
+        assert_eq!(active.header.format, SessionHeader::SEGMENTED_FORMAT);
+        assert_eq!(active.events.len(), 1);
+        assert_eq!(active.events[0].seq, Seq(SPLIT_EVENT_THRESHOLD + 2));
+        let full = log.read_valid_prefix().unwrap();
+        assert_eq!(
+            full.events.len(),
+            usize::try_from(SPLIT_EVENT_THRESHOLD).unwrap() + 3
+        );
     }
 }

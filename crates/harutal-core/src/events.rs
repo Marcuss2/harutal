@@ -72,15 +72,39 @@ impl Serialize for DurationMillis<'_> {
 /// One line of `events.jsonl`: either the session header or a sequenced session event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the on-disk tagged union keeps its header and event payloads inline"
-)]
 pub enum LogRecord {
     /// Line 1: the session header.
     Header(SessionHeader),
     /// Lines 2..N: a sequenced session event.
     Event(EventEnvelope),
+}
+
+/// Reference from a segmented active log to its immutable previous segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentReference {
+    /// Path relative to the session directory, e.g. `segments/<first>-<last>-<sha256>.jsonl.zst`.
+    pub path: String,
+    /// First event sequence number contained in the sealed segment.
+    pub first_seq: Seq,
+    /// Last event sequence number contained in the sealed segment.
+    pub last_seq: Seq,
+    /// Number of top-level event records in the sealed segment.
+    pub event_count: u64,
+    /// SHA-256 of the compressed segment file bytes.
+    pub sha256: Sha256Digest,
+    /// SHA-256 of the uncompressed segment bytes.
+    pub uncompressed_sha256: Sha256Digest,
+}
+
+/// Segment metadata stored in a segmented active log header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentInfo {
+    /// Zero-based segment index; the first active segment after a split is 1.
+    pub index: u32,
+    /// First global event sequence number expected in this segment.
+    pub first_seq: Seq,
+    /// Reference to the immediately previous sealed segment, when one exists.
+    pub previous: Option<SegmentReference>,
 }
 
 /// The first line of `events.jsonl`, identifying the session and its log format version.
@@ -99,11 +123,15 @@ pub struct SessionHeader {
     extra: BTreeMap<String, Value>,
     /// Optional SHA-256 checksum of the canonical header record without this field.
     checksum: Option<Sha256Digest>,
+    /// Segment-chain metadata for a segmented active log.
+    segment: Option<SegmentInfo>,
 }
 
 impl SessionHeader {
     /// The format version written for new v1 sessions.
     pub const CURRENT_FORMAT: NonZeroU32 = NonZeroU32::MIN;
+    /// Log format version written for a segmented active log with a checkpoint.
+    pub const SEGMENTED_FORMAT: NonZeroU32 = NonZeroU32::new(2).unwrap();
 
     /// Creates a version-1 session header.
     #[must_use]
@@ -139,6 +167,7 @@ impl SessionHeader {
             app_version: app_version.into(),
             extra: BTreeMap::new(),
             checksum: None,
+            segment: None,
         }
     }
 
@@ -160,6 +189,19 @@ impl SessionHeader {
         self.checksum = checksum;
         self
     }
+
+    /// Returns the segment-chain metadata, when this is a segmented active log.
+    #[must_use]
+    pub const fn segment(&self) -> Option<&SegmentInfo> {
+        self.segment.as_ref()
+    }
+
+    /// Sets or clears segment-chain metadata.
+    #[must_use]
+    pub fn with_segment(mut self, segment: Option<SegmentInfo>) -> Self {
+        self.segment = segment;
+        self
+    }
 }
 
 impl PartialEq for SessionHeader {
@@ -170,6 +212,7 @@ impl PartialEq for SessionHeader {
             && self.workspace == other.workspace
             && self.app_version == other.app_version
             && self.extra == other.extra
+            && self.segment == other.segment
     }
 }
 
@@ -186,6 +229,9 @@ impl Serialize for SessionHeader {
         out.serialize_entry("created_at", &MillisTimestamp::new(self.created_at))?;
         out.serialize_entry("workspace", &self.workspace)?;
         out.serialize_entry("app_version", &self.app_version)?;
+        if let Some(segment) = &self.segment {
+            out.serialize_entry("segment", segment)?;
+        }
         for (key, value) in &self.extra {
             out.serialize_entry(key, value)?;
         }
@@ -221,6 +267,7 @@ impl<'de> Deserialize<'de> for SessionHeader {
                 let mut app_version = None;
                 let mut extra = BTreeMap::new();
                 let mut checksum = None;
+                let mut segment = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "format" => {
@@ -263,6 +310,12 @@ impl<'de> Deserialize<'de> for SessionHeader {
                             }
                             checksum = Some(map.next_value::<Sha256Digest>()?);
                         }
+                        "segment" => {
+                            if segment.is_some() {
+                                return Err(de::Error::duplicate_field("segment"));
+                            }
+                            segment = Some(map.next_value::<SegmentInfo>()?);
+                        }
                         _ => {
                             extra.insert(key, map.next_value::<Value>()?);
                         }
@@ -284,6 +337,7 @@ impl<'de> Deserialize<'de> for SessionHeader {
                     app_version,
                     extra,
                     checksum,
+                    segment,
                 })
             }
         }
@@ -1031,6 +1085,14 @@ pub enum SessionEvent {
         /// The transaction outcome.
         status: CompactionStatus,
     },
+    /// A segment-start checkpoint carrying the live events needed to reconstruct context
+    /// (`context/checkpoint`). Embedded events are not top-level log records.
+    ContextCheckpoint {
+        /// The last top-level event sequence covered by the embedded live events.
+        source_seq: Seq,
+        /// Live events sufficient to reconstruct the current projected context.
+        events: Vec<EventEnvelope>,
+    },
     /// A typed diagnostic record (`diagnostic/error` or `diagnostic/warning`).
     Diagnostic(SessionDiagnostic),
     /// An event type this app does not understand, preserved verbatim.
@@ -1076,6 +1138,7 @@ impl SessionEvent {
             Self::CompactionSummary { .. } => "compaction/summary",
             Self::CompactionViolation { .. } => "compaction/violation",
             Self::CompactionEnd { .. } => "compaction/end",
+            Self::ContextCheckpoint { .. } => "context/checkpoint",
             Self::Diagnostic(diagnostic) => diagnostic.event_type(),
             Self::Unknown { event_type, .. } => event_type.as_str(),
         }
@@ -1401,6 +1464,9 @@ impl SessionEvent {
                 }
                 data
             }
+            Self::ContextCheckpoint { source_seq, events } => {
+                payload_map!("source_seq" => source_seq, "events" => events)
+            }
             Self::Diagnostic(diagnostic) => match diagnostic {
                 SessionDiagnostic::Error(error) => serde_json::to_value(error)?,
                 SessionDiagnostic::Warning(warning) => serde_json::to_value(warning)?,
@@ -1695,6 +1761,13 @@ impl SessionEvent {
                 Self::CompactionEnd {
                     compaction_id,
                     status,
+                }
+            }
+            "context/checkpoint" => {
+                let payload: payload::ContextCheckpoint = decode_payload(&data)?;
+                Self::ContextCheckpoint {
+                    source_seq: payload.source_seq,
+                    events: payload.events,
                 }
             }
             "diagnostic/error" => {
@@ -2010,6 +2083,12 @@ mod payload {
     pub(super) struct CompactionViolation {
         pub(super) step_id: StepId,
         pub(super) reason: ViolationReason,
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct ContextCheckpoint {
+        pub(super) source_seq: Seq,
+        pub(super) events: Vec<EventEnvelope>,
     }
 }
 

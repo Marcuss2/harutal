@@ -150,7 +150,8 @@ $XDG_CONFIG_HOME/harutal/   # default ~/.config/harutal
 $XDG_DATA_HOME/harutal/     # default ~/.local/share/harutal
 ├── credentials.toml        # fallback credential file (mode 0600)
 └── sessions/<session-id>/
-    ├── events.jsonl        # header + append-only events
+    ├── events.jsonl        # active segment: header + append-only events
+    ├── segments/           # immutable zstd-compressed sealed segments after compaction splits
     ├── session.lock        # single-writer lock
     └── blobs/<sha256>      # immutable user-image bytes
 
