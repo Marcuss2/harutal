@@ -150,7 +150,7 @@ pub fn show_sidebar_with_options(
     show_close_button: bool,
     tooltips: Option<&mut ParadoxTooltipState>,
 ) -> Vec<SidebarAction> {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut actions = Vec::new();
 
     // 44 px Brand header: enlarged 28×28 symmetrical Pinch H logo + bundled bold "HARUTAL" wordmark.
@@ -279,9 +279,12 @@ pub fn show_sidebar_with_options(
                             let ws_resp = ui
                                 .interact(ws_rect, ws_id, Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if ws_resp.hovered() {
-                                prepared.frame.fill = theme.btn_hover;
-                                prepared.frame.stroke = Stroke::new(1.0, theme.border_strong);
+                            if ws_resp.is_pointer_button_down_on() {
+                                prepared.frame.fill = theme.accent_soft;
+                                prepared.frame.stroke = Stroke::new(1.0, theme.accent);
+                            } else if ws_resp.hovered() {
+                                prepared.frame.fill = theme.hover_surface;
+                                prepared.frame.stroke = Stroke::new(1.0, theme.border);
                             }
                             prepared.paint(ui);
                             if let Some(tips) = tooltips {
@@ -543,9 +546,19 @@ fn render_session_row(
     let click_resp = ui
         .interact(row_rect, row_id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if click_resp.hovered() && !selected {
-        prepared.frame.fill = theme.btn_hover;
-        prepared.frame.stroke = Stroke::new(1.0, theme.border_strong);
+    if click_resp.is_pointer_button_down_on() {
+        prepared.frame.fill = theme.accent_soft;
+        prepared.frame.stroke = Stroke::new(1.0, theme.accent);
+    } else if click_resp.hovered() {
+        prepared.frame.fill = theme.hover_surface;
+        prepared.frame.stroke = Stroke::new(
+            1.0,
+            if selected {
+                theme.border_strong
+            } else {
+                theme.border
+            },
+        );
     }
     prepared.paint(ui);
     if click_resp.clicked() {
@@ -565,7 +578,7 @@ pub fn show_session_top_bar(
     options: SessionTopBarOptions,
     mut tooltips: Option<&mut ParadoxTooltipState>,
 ) -> Vec<TopBarAction> {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut actions = Vec::new();
     let dot_color = status_color_for_theme(&top_bar.status, &theme);
 
@@ -725,7 +738,7 @@ pub fn show_utility_top_bar(
     narrow_sidebar: bool,
     back_label: Option<&str>,
 ) -> Vec<TopBarAction> {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut actions = Vec::new();
     let bar_x = ui.max_rect().x_range();
     let bar_resp = egui::Frame::new()
@@ -781,7 +794,7 @@ pub fn show_utility_top_bar(
 
 /// Renders the legacy diagnostic summary bar for direct callers and unit tests.
 pub fn show_top_bar(ui: &mut Ui, top_bar: &TopBarView) {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     ui.horizontal_wrapped(|ui| {
         match &top_bar.workspace {
             Some(path) => {

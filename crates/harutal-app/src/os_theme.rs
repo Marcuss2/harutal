@@ -107,8 +107,10 @@ pub struct HarutalTheme {
     pub code_bg: Color32,
     /// Neutral button fill (`Colors:Button.BackgroundNormal`).
     pub btn_bg: Color32,
-    /// Neutral button hover fill.
+    /// Neutral button hover fill (hue-harmonized toward foreground).
     pub btn_hover: Color32,
+    /// Subtle hue-harmonized hover surface for quiet controls, tabs, and list rows.
+    pub hover_surface: Color32,
 
     /// Primary foreground ink (`Colors:Window.ForegroundNormal`).
     pub fg: Color32,
@@ -512,6 +514,10 @@ impl HarutalTheme {
                 roles.view_alt
             }
         };
+        let fg = ensure_contrast(roles.fg, win_bg, MIN_TEXT_CONTRAST, is_dark);
+        let fg_sec = mix_color(fg, win_bg, 0.20);
+        let fg_muted = ensure_contrast(roles.fg_muted, win_bg, MIN_TEXT_CONTRAST, is_dark);
+
         let btn_bg = {
             let delta = (relative_luminance(roles.btn_bg) - win_lum).abs();
             if delta > 0.10 {
@@ -520,11 +526,8 @@ impl HarutalTheme {
                 roles.btn_bg
             }
         };
-        let btn_hover = if is_dark {
-            mix_color(btn_bg, Color32::WHITE, 0.13)
-        } else {
-            mix_color(btn_bg, Color32::BLACK, 0.08)
-        };
+        let btn_hover = mix_color(btn_bg, fg, if is_dark { 0.12 } else { 0.08 });
+        let hover_surface = mix_color(win_bg, fg, if is_dark { 0.09 } else { 0.06 });
         let code_bg = {
             let darker_surface = if win_lum <= view_lum { win_bg } else { view_bg };
             if is_dark {
@@ -533,10 +536,6 @@ impl HarutalTheme {
                 mix_color(win_bg, Color32::from_rgb(0xd8, 0xde, 0xe4), 0.45)
             }
         };
-
-        let fg = ensure_contrast(roles.fg, win_bg, MIN_TEXT_CONTRAST, is_dark);
-        let fg_sec = mix_color(fg, win_bg, 0.20);
-        let fg_muted = ensure_contrast(roles.fg_muted, win_bg, MIN_TEXT_CONTRAST, is_dark);
 
         // Contrast-guard every semantic accent & status ink against dark and light surfaces so
         // tab underlines, `Stateful`, `Danger: Full Access`, and diff numbers stay legible even
@@ -596,6 +595,7 @@ impl HarutalTheme {
             code_bg,
             btn_bg,
             btn_hover,
+            hover_surface,
             fg,
             fg_sec,
             fg_muted,
@@ -688,9 +688,9 @@ impl HarutalTheme {
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.fg);
         visuals.widgets.inactive.corner_radius = radius;
 
-        visuals.widgets.hovered.bg_fill = self.btn_hover;
-        visuals.widgets.hovered.weak_bg_fill = self.btn_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border_strong);
+        visuals.widgets.hovered.bg_fill = self.hover_surface;
+        visuals.widgets.hovered.weak_bg_fill = self.hover_surface;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, self.fg);
         visuals.widgets.hovered.corner_radius = radius;
         visuals.widgets.hovered.expansion = 0.0;
@@ -744,14 +744,20 @@ impl HarutalTheme {
         });
 
         let id = theme_storage_id();
-        ctx.data_mut(|data| data.insert_temp(id, self.clone()));
+        ctx.data_mut(|data| data.insert_temp(id, Arc::new(self.clone())));
+    }
+
+    /// Reads the active [`HarutalTheme`] from `ctx` without heap-cloning its strings.
+    #[must_use]
+    pub fn from_ctx_arc(ctx: &Context) -> Arc<Self> {
+        ctx.data(|data| data.get_temp::<Arc<Self>>(theme_storage_id()))
+            .unwrap_or_else(|| Arc::new(Self::breeze_dark()))
     }
 
     /// Reads the active [`HarutalTheme`] from `ctx`, falling back to Breeze Dark if not installed.
     #[must_use]
     pub fn from_ctx(ctx: &Context) -> Self {
-        ctx.data(|data| data.get_temp::<Self>(theme_storage_id()))
-            .unwrap_or_else(Self::breeze_dark)
+        (*Self::from_ctx_arc(ctx)).clone()
     }
 
     /// Standard filled primary action button with distinct rest, hover, and pressed states.
@@ -880,10 +886,12 @@ impl HarutalTheme {
         let pressed = response.is_pointer_button_down_on();
         let bg = if pressed {
             self.accent_soft
-        } else if hovered {
-            self.btn_hover
+        } else if active && hovered {
+            alpha_tint(self.accent, if self.is_dark { 38 } else { 28 })
         } else if active {
-            alpha_tint(self.accent, if self.is_dark { 18 } else { 14 })
+            alpha_tint(self.accent, if self.is_dark { 22 } else { 16 })
+        } else if hovered {
+            self.hover_surface
         } else {
             Color32::TRANSPARENT
         };
@@ -920,7 +928,7 @@ impl HarutalTheme {
                     Pos2::new(rect.right() - 6.0, rect.bottom()),
                 ),
                 0.0,
-                self.border_strong,
+                self.border,
             );
         }
         response
@@ -1060,8 +1068,8 @@ impl ThemedButton {
                 Color32::TRANSPARENT,
                 Stroke::NONE,
                 theme.fg_sec,
-                theme.btn_hover,
-                Stroke::new(1.0, theme.border_strong),
+                theme.hover_surface,
+                Stroke::new(1.0, theme.border),
                 theme.fg,
                 theme.accent_soft,
                 Stroke::new(1.0, theme.accent),
@@ -1072,7 +1080,7 @@ impl ThemedButton {
                 theme.view_bg,
                 Stroke::new(1.0, theme.border),
                 theme.fg,
-                theme.btn_hover,
+                theme.hover_surface,
                 Stroke::new(1.0, theme.border_strong),
                 theme.fg,
                 theme.accent_soft,

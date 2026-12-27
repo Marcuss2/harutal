@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use harutal_agent::protocol::StreamChannel;
@@ -490,6 +491,32 @@ impl SessionLoadError {
     }
 }
 
+static NEXT_SESSION_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic per-instance revision counter for view-layer caches; ignored by `PartialEq`.
+#[derive(Debug, Clone, Copy)]
+struct RevisionCounter(u64);
+
+impl RevisionCounter {
+    fn fresh() -> Self {
+        Self(NEXT_SESSION_REVISION.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn bump(&mut self) {
+        self.0 = NEXT_SESSION_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl PartialEq for RevisionCounter {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// Render-ready state for one session, reduced from its UI projection and live UI events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionViewModel {
@@ -527,6 +554,7 @@ pub struct SessionViewModel {
     live_compaction: Option<bool>,
     stream_turn_id: Option<TurnId>,
     stream_step_id: Option<StepId>,
+    durable_revision: RevisionCounter,
 }
 
 impl SessionViewModel {
@@ -563,6 +591,7 @@ impl SessionViewModel {
             live_compaction: None,
             stream_turn_id: None,
             stream_step_id: None,
+            durable_revision: RevisionCounter::fresh(),
         };
         view.recompute_status();
         view
@@ -597,6 +626,7 @@ impl SessionViewModel {
             live_compaction: None,
             stream_turn_id: None,
             stream_step_id: None,
+            durable_revision: RevisionCounter::fresh(),
         };
         view.recompute_status();
         view
@@ -639,6 +669,7 @@ impl SessionViewModel {
         self.reconcile_provisional();
         self.normalize_live_status();
         self.recompute_status();
+        self.durable_revision.bump();
     }
 
     /// Applies one live UI event to the session view.
@@ -660,7 +691,10 @@ impl SessionViewModel {
                     StreamChannel::Reasoning => self.streaming_reasoning.push_str(text),
                 }
             }
-            UiEvent::EventAppended(event) => self.apply_session_event(event),
+            UiEvent::EventAppended(event) => {
+                self.apply_session_event(event);
+                self.durable_revision.bump();
+            }
             UiEvent::ApprovalRequired(prompt) => {
                 if let Some(existing) = self
                     .pending_approvals
@@ -691,11 +725,14 @@ impl SessionViewModel {
                     self.projection.context.active_reminder_tier = None;
                 }
             }
-            UiEvent::Error(message) => self.notices.push(Notice::error(message.clone())),
-            UiEvent::CommandError { message, .. } => {
+            UiEvent::Error(message) | UiEvent::CommandError { message, .. } => {
                 self.notices.push(Notice::error(message.clone()));
+                self.durable_revision.bump();
             }
-            UiEvent::Warning(message) => self.notices.push(Notice::warning(message.clone())),
+            UiEvent::Warning(message) => {
+                self.notices.push(Notice::warning(message.clone()));
+                self.durable_revision.bump();
+            }
         }
         self.recompute_status();
     }
@@ -759,14 +796,22 @@ impl SessionViewModel {
         &self.raw_events
     }
 
+    /// Monotonic counter incremented whenever durable timeline items, projection state, or notices change.
+    #[must_use]
+    pub const fn durable_revision(&self) -> u64 {
+        self.durable_revision.get()
+    }
+
     /// Pushes a transient sanitized notice.
     pub fn push_notice(&mut self, notice: Notice) {
         self.notices.push(notice);
+        self.durable_revision.bump();
     }
 
     /// Dismisses every transient notice.
     pub fn dismiss_notices(&mut self) {
         self.notices.clear();
+        self.durable_revision.bump();
     }
 
     /// Builds exact `ContextStats` from the projection and resolved context budget.

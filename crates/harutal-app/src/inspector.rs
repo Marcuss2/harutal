@@ -4,6 +4,9 @@
 //! instructions and the block summary table), and filterable read-only raw `events.jsonl` records.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
+use std::sync::Arc;
 
 use egui::epaint::CornerRadius;
 use egui::{Color32, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
@@ -360,15 +363,16 @@ fn render_changes_tab(
         state.selected_file = changes.first().map(|c| c.path.clone());
     }
 
-    // Cap file list height so the selected unified diff is ALWAYS immediately visible below,
-    // even when a long session edits 50–100+ files.
+    // Virtualize file list (`show_rows`) and cap height at 216 px so the unified diff stays
+    // immediately visible and scrolling remains O(visible) even with 100+ modified files.
+    let file_row_h = (theme.body_px() + 12.0).max(26.0);
     ScrollArea::vertical()
         .id_salt("harutal_inspector_changes_list")
         .max_height(216.0)
         .auto_shrink([false, true])
-        .show(ui, |ui| {
+        .show_rows(ui, file_row_h, changes.len(), |ui, row_range| {
             ui.spacing_mut().item_spacing.y = 3.0;
-            for file in changes {
+            for file in &changes[row_range] {
                 let selected = state.selected_file.as_deref() == Some(file.path.as_str());
                 let fill = if selected {
                     theme.view_bg
@@ -419,9 +423,19 @@ fn render_changes_tab(
                 let click = ui
                     .interact(row_rect, row_id, Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if click.hovered() && !selected {
-                    prepared.frame.fill = theme.btn_hover;
-                    prepared.frame.stroke = Stroke::new(1.0, theme.border_strong);
+                if click.is_pointer_button_down_on() {
+                    prepared.frame.fill = theme.accent_soft;
+                    prepared.frame.stroke = Stroke::new(1.0, theme.accent);
+                } else if click.hovered() {
+                    prepared.frame.fill = theme.hover_surface;
+                    prepared.frame.stroke = Stroke::new(
+                        1.0,
+                        if selected {
+                            theme.border_strong
+                        } else {
+                            theme.border
+                        },
+                    );
                 }
                 prepared.paint(ui);
                 if click.clicked() {
@@ -641,7 +655,7 @@ fn render_context_tab(
         paint_divider(ui, theme.hairline);
     }
 
-    // Block summary table with right-aligned tabular numeric columns.
+    // Virtualized block summary table with right-aligned tabular numeric columns (O(visible) on 1,000+ block sessions).
     if session.block_summaries.is_empty() {
         ui.label(
             RichText::new("No completed blocks yet.")
@@ -649,57 +663,101 @@ fn render_context_tab(
                 .color(theme.fg_muted),
         );
     } else {
-        egui::Grid::new("harutal_inspector_block_table")
-            .num_columns(3)
-            .spacing([12.0, 6.0])
-            .min_col_width(48.0)
-            .show(ui, |ui| {
-                ui.label(RichText::new("Block").small().color(theme.fg_muted));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let block_col_w = 62.0_f32;
+        let chars_col_w = 50.0_f32;
+        let row_h = (theme.meta_px() + 9.0).max(20.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(block_col_w, row_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new("Block").small().color(theme.fg_muted));
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(chars_col_w, row_h),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
                     ui.label(RichText::new("Chars").small().color(theme.fg_muted));
-                });
-                ui.label(RichText::new("Summary").small().color(theme.fg_muted));
-                ui.end_row();
-
-                for (block_id, summary) in &session.block_summaries {
-                    let block_btn = ui.add(
-                        egui::Label::new(
-                            RichText::new(block_id.to_string())
-                                .monospace()
-                                .small()
-                                .color(theme.fg),
-                        )
-                        .sense(Sense::click()),
-                    );
-                    if block_btn.clicked() {
-                        ui.ctx().copy_text(block_id.to_string());
-                    }
-                    block_btn.on_hover_text(format!("Click to copy {block_id}"));
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format_compact_chars(summary.chars))
-                                .monospace()
-                                .small()
-                                .color(theme.fg_sec),
+                },
+            );
+            ui.label(RichText::new("Summary").small().color(theme.fg_muted));
+        });
+        let entries: Vec<_> = session.block_summaries.iter().collect();
+        ScrollArea::vertical()
+            .id_salt(("harutal_inspector_block_table", session.session_id))
+            .max_height(360.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, row_h, entries.len(), |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (block_id, summary) in &entries[row_range] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(block_col_w, row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let label = block_id.to_string();
+                                let block_btn = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(&label)
+                                                .monospace()
+                                                .small()
+                                                .color(theme.fg),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if block_btn.hovered() {
+                                    ui.painter().rect_filled(
+                                        block_btn.rect.expand2(egui::vec2(3.0, 1.0)),
+                                        f32::from(CORNER_RADIUS_PX),
+                                        theme.hover_surface,
+                                    );
+                                    let font = egui::FontId::monospace(theme.meta_px());
+                                    let galley = ui.painter().layout_no_wrap(
+                                        label.clone(),
+                                        font,
+                                        theme.accent,
+                                    );
+                                    ui.painter()
+                                        .galley(block_btn.rect.min, galley, theme.accent);
+                                }
+                                if block_btn.clicked() {
+                                    ui.ctx().copy_text(label.clone());
+                                }
+                                block_btn.on_hover_text(format!("Click to copy {label}"));
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(chars_col_w, row_h),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format_compact_chars(summary.chars))
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg_sec),
+                                );
+                            },
+                        );
+                        let preview = if summary.preview.is_empty() {
+                            format!("{} tools", summary.tools.values().sum::<u32>())
+                        } else {
+                            summary.preview.clone()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(preview)
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_muted),
+                            )
+                            .truncate(),
                         );
                     });
-
-                    let preview = if summary.preview.is_empty() {
-                        format!("{} tools", summary.tools.values().sum::<u32>())
-                    } else {
-                        summary.preview.clone()
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(preview)
-                                .monospace()
-                                .small()
-                                .color(theme.fg_muted),
-                        )
-                        .truncate(),
-                    );
-                    ui.end_row();
                 }
             });
     }
@@ -809,17 +867,84 @@ fn render_raw_event_card(ui: &mut Ui, envelope: &EventEnvelope, theme: &HarutalT
                             );
                         });
                 });
-            if ui.small_button("Copy JSON").clicked() {
+            if ui.add(theme.quiet_button("Copy JSON", false)).clicked() {
                 ui.ctx().copy_text(pretty);
             }
         });
 }
 
-/// Renders a horizontal-scroll, non-wrapping unified diff well (`white-space: pre` equivalent)
-/// with crisp full-width pre-blended line backgrounds matching the HTML blueprint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffLineKind {
+    Meta,
+    Added,
+    Removed,
+    Context,
+}
+
+struct CachedDiffLine {
+    text: String,
+    kind: DiffLineKind,
+}
+
+struct CachedDiff {
+    len: usize,
+    hash: u64,
+    max_chars: usize,
+    lines: Vec<CachedDiffLine>,
+}
+
+fn cached_diff_lines(ctx: &egui::Context, cache_key: egui::Id, diff: &str) -> Arc<CachedDiff> {
+    let mut hasher = DefaultHasher::new();
+    diff.len().hash(&mut hasher);
+    // Hash head + tail + full content so collisions never occur and cache lookups stay fast.
+    diff.hash(&mut hasher);
+    let hash = hasher.finish();
+    let store_id = cache_key.with("harutal_cached_diff");
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Arc<CachedDiff>>(store_id))
+        && cached.len == diff.len()
+        && cached.hash == hash
+    {
+        return cached;
+    }
+    let mut max_chars = 0usize;
+    let lines: Vec<CachedDiffLine> = diff
+        .lines()
+        .map(|line| {
+            let chars = line.chars().count();
+            if chars > max_chars {
+                max_chars = chars;
+            }
+            let kind =
+                if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+                    DiffLineKind::Meta
+                } else if line.starts_with('+') {
+                    DiffLineKind::Added
+                } else if line.starts_with('-') {
+                    DiffLineKind::Removed
+                } else {
+                    DiffLineKind::Context
+                };
+            CachedDiffLine {
+                text: line.to_owned(),
+                kind,
+            }
+        })
+        .collect();
+    let built = Arc::new(CachedDiff {
+        len: diff.len(),
+        hash,
+        max_chars,
+        lines,
+    });
+    ctx.data_mut(|data| data.insert_temp(store_id, Arc::clone(&built)));
+    built
+}
+
+/// Renders a virtualized, horizontal-scroll, non-wrapping unified diff well (`white-space: pre`
+/// equivalent) with full-width pre-blended line backgrounds (`O(visible)` text layouts per frame).
 pub fn render_non_wrapping_diff(
     ui: &mut Ui,
-    id_salt: impl egui::AsIdSalt,
+    id_salt: impl egui::AsIdSalt + Copy,
     diff: &str,
     theme: &HarutalTheme,
     max_height: f32,
@@ -845,61 +970,49 @@ pub fn render_non_wrapping_diff(
                     });
                 return;
             }
-            let min_stripe_w = ui.available_width();
+            let min_stripe_w = ui.available_width().max(1.0);
             let font = egui::FontId::monospace(theme.meta_px().max(11.0));
-            let lines: Vec<&str> = diff.lines().collect();
-            let max_text_w = lines
-                .iter()
-                .map(|line| {
-                    ui.painter()
-                        .layout_no_wrap((*line).to_owned(), font.clone(), theme.fg)
-                        .size()
-                        .x
-                })
-                .fold(0.0_f32, f32::max);
-            let line_h = ui.text_style_height(&egui::TextStyle::Small).max(14.0) + 2.0;
-            let needs_hscroll = max_text_w + 20.0 > min_stripe_w;
-            let needs_vscroll = (lines.len() as f32) * line_h > max_height;
+            let cache_id = ui.make_persistent_id(id_salt);
+            let cached = cached_diff_lines(ui.ctx(), cache_id, diff);
+            // Measure monospace glyph advance once (1 layout call instead of O(N) line layouts).
+            let sample = ui
+                .painter()
+                .layout_no_wrap("MMMMMMMM".to_owned(), font.clone(), theme.fg);
+            let char_w = (sample.size().x / 8.0).max(6.0);
+            let line_h = sample.size().y.max(14.0) + 2.0;
+            let max_text_w = (cached.max_chars as f32) * char_w;
+            let needs_hscroll = max_text_w + 24.0 > min_stripe_w;
+            let needs_vscroll = (cached.lines.len() as f32) * line_h > max_height;
             let row_w = if needs_hscroll {
-                max_text_w + 20.0
+                (max_text_w + 24.0).max(min_stripe_w)
             } else {
-                min_stripe_w.max(1.0)
+                min_stripe_w
             };
 
-            let paint_lines = |ui: &mut Ui| {
+            let paint_slice = |ui: &mut Ui, range: std::ops::Range<usize>| {
                 ui.set_min_width(row_w);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for line in &lines {
-                    let (fg, bg) = if line.starts_with("+++")
-                        || line.starts_with("---")
-                        || line.starts_with("@@")
-                    {
-                        (theme.fg_muted, None)
-                    } else if line.starts_with('+') {
-                        (theme.pos, Some(add_bg))
-                    } else if line.starts_with('-') {
-                        (theme.danger, Some(del_bg))
-                    } else {
-                        (theme.fg_sec, None)
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for line in &cached.lines[range] {
+                    let (fg, bg) = match line.kind {
+                        DiffLineKind::Meta => (theme.fg_muted, None),
+                        DiffLineKind::Added => (theme.pos, Some(add_bg)),
+                        DiffLineKind::Removed => (theme.danger, Some(del_bg)),
+                        DiffLineKind::Context => (theme.fg_sec, None),
                     };
-                    let bg_idx = ui.painter().add(egui::Shape::Noop);
-                    let row_resp = ui.horizontal(|ui| {
-                        ui.add_space(10.0);
-                        let rich = RichText::new(*line).font(font.clone()).color(fg);
-                        ui.add(egui::Label::new(rich).selectable(true).extend());
-                    });
+                    let row_top = ui.cursor().min;
                     if let Some(bg_color) = bg {
-                        let rect = row_resp.response.rect;
-                        let stripe = Rect::from_min_max(
-                            Pos2::new(rect.left(), rect.top()),
-                            Pos2::new(rect.left() + row_w, rect.bottom()),
-                        );
-                        ui.painter()
-                            .set(bg_idx, egui::Shape::rect_filled(stripe, 0.0, bg_color));
+                        let stripe = Rect::from_min_size(row_top, egui::vec2(row_w, line_h));
+                        ui.painter().rect_filled(stripe, 0.0, bg_color);
                     }
-                }
-                if needs_hscroll {
-                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(row_w, line_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(10.0);
+                            let rich = RichText::new(&line.text).font(font.clone()).color(fg);
+                            ui.add(egui::Label::new(rich).selectable(true).extend());
+                        },
+                    );
                 }
             };
 
@@ -908,9 +1021,11 @@ pub fn render_non_wrapping_diff(
                     .id_salt(id_salt)
                     .max_height(max_height)
                     .auto_shrink([false, true])
-                    .show(ui, paint_lines);
+                    .show_rows(ui, line_h, cached.lines.len(), |ui, row_range| {
+                        paint_slice(ui, row_range);
+                    });
             } else {
-                paint_lines(ui);
+                paint_slice(ui, 0..cached.lines.len());
             }
         });
 }

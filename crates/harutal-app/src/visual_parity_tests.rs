@@ -684,9 +684,9 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
             &img_hover,
             sx,
             sy,
-            dark.btn_hover,
+            dark.hover_surface,
             12,
-            "hovered sidebar session row paints btn_hover highlight fill",
+            "hovered sidebar session row paints hover_surface highlight fill",
         );
     }
     save_if_requested("03-hover-sidebar-1440", &img_hover);
@@ -753,7 +753,62 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     let img_tip = harness.render().expect("wgpu render tooltip 1440");
     save_if_requested("04-paradox-tooltip-1440", &img_tip);
+    assert!(
+        harness.query_by_label_contains("Locked").is_none()
+            && harness.query_by_label_contains("Hold 450ms").is_none(),
+        "Paradox tooltips must omit redundant lock/wait footer copy"
+    );
     harness.state_mut().tooltips.close_all();
+    harness.step();
+
+    // 4b. Clicking Context meter must NEVER open a duplicate legacy "Context details" popup.
+    click_button(&mut harness, "Context 30.4%");
+    harness.step();
+    assert!(
+        harness.state().tooltips.is_open(),
+        "clicking Context meter locks the single Paradox tooltip"
+    );
+    assert!(
+        harness.query_by_label("Context details").is_none(),
+        "clicking Context meter must not open a second legacy Context details popup"
+    );
+    harness.state_mut().tooltips.close_all();
+
+    // 4c. Long provider/model names in TipId::ResponseState must never overlap in header.
+    {
+        let app = harness.state_mut();
+        app.view.top_bar.provider = Some("fireworks-nexus".to_owned());
+        app.view.top_bar.model = Some("accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned());
+        app.view.top_bar.stateful_responses = true;
+        app.tooltips.open_locked(
+            TipId::ResponseState,
+            Rect::from_min_size(Pos2::new(620.0, 44.0), Vec2::new(90.0, 22.0)),
+            0,
+        );
+    }
+    harness.step();
+    harness.step();
+    let prov_lbl = harness
+        .query_by_label("fireworks-nexus")
+        .expect("ResponseState provider title");
+    let model_lbl = harness
+        .query_by_label("accounts/fireworks/models/deepseek-v4p1-flash-1214")
+        .expect("ResponseState long model subtitle");
+    assert!(
+        !prov_lbl.rect().intersects(model_lbl.rect()),
+        "long model subtitle {:?} must not overlap provider title {:?}",
+        model_lbl.rect(),
+        prov_lbl.rect()
+    );
+    let img_long_tip = harness.render().expect("wgpu render long model tooltip");
+    save_if_requested("15-paradox-long-model-tooltip-1440", &img_long_tip);
+    {
+        let app = harness.state_mut();
+        app.tooltips.close_all();
+        app.view.top_bar.provider = Some("mock".to_owned());
+        app.view.top_bar.model = Some("mock-model".to_owned());
+        app.view.top_bar.stateful_responses = false;
+    }
 
     // 5. Approval gate — Breeze Dark, 1280x800 (auto-collapsed Inspector + pending shell.exec).
     harness.set_size(Vec2::new(1280.0, 800.0));
@@ -1103,7 +1158,7 @@ fn visual_parity_kde_dark_accent_many_files_and_danger_footer() {
     for idx in 0..45usize {
         let rel = match idx {
             0 => "crates/harutal-agent/src/actor.rs".to_owned(),
-            1 => "crates/harutal-runtime/src/actor.rs".to_owned(),
+            1 => "crates/harutal-agent-extra/src/actor.rs".to_owned(),
             _ => format!("crates/harutal-app/src/module_{idx:02}.rs"),
         };
         let full_path = env.workspace.join(&rel).display().to_string();
@@ -1255,15 +1310,20 @@ fn visual_parity_kde_dark_accent_many_files_and_danger_footer() {
         "unified diff pushed below viewport despite bounded file list: {:?}",
         diff_line.rect()
     );
-    // Duplicate basenames `actor.rs` must be disambiguated with parent directory names.
+    // Duplicate basenames `actor.rs` must be disambiguated with parent directory names,
+    // and the Changes list must virtualize (`show_rows`) so off-screen tail entries aren't laid out.
     assert!(
         harness
             .query_by_label("harutal-agent/src/actor.rs")
             .is_some()
             && harness
-                .query_by_label("harutal-runtime/src/actor.rs")
+                .query_by_label("harutal-agent-extra/src/actor.rs")
                 .is_some(),
         "duplicate basenames in Changes list must be disambiguated"
+    );
+    assert!(
+        harness.query_by_label("module_44.rs").is_none(),
+        "45-file Changes list must virtualize off-screen rows via show_rows"
     );
     // Composer `100% cached` and `Send` must NEVER overlap under DangerFullAccess!
     let send_btn = harness.query_by_label("Send").expect("composer Send button");
@@ -1281,5 +1341,220 @@ fn visual_parity_kde_dark_accent_many_files_and_danger_footer() {
         .render()
         .expect("wgpu render harsh kdeglobals 45-file scenario");
     save_if_requested("14-kde-dark-accent-45files-1440", &img_kde);
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn scroll_frame_budget_stays_fast_with_100_files_and_1200_line_diff() {
+    let env = TestEnv::new();
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    log.create(&SessionHeader::new(
+        session_id,
+        jiff::Timestamp::now(),
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+
+    let ts = jiff::Timestamp::now();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 200, 0));
+    let mut events = Vec::new();
+    let push_ev = |events: &mut Vec<EventEnvelope>, event: SessionEvent| -> Seq {
+        let s = Seq(events.len() as u64);
+        events.push(EventEnvelope::new(s, ts, event));
+        s
+    };
+    push_ev(&mut events, SessionEvent::TurnStart { turn_id });
+    push_ev(
+        &mut events,
+        SessionEvent::UserMessage {
+            turn_id,
+            content: vec![UserContentPart::Text {
+                text: "Stress test scrolling with 100 modified files and a 1200-line unified diff."
+                    .to_owned(),
+            }],
+        },
+    );
+
+    // Build a 1,200-line diff for file 0 + 99 additional modified files + 60 probe steps.
+    let mut huge_diff = String::from("--- a/crates/harutal-agent/src/turn_sync.rs\n+++ b/crates/harutal-agent/src/turn_sync.rs\n@@ -1,600 +1,600 @@\n");
+    for line_idx in 0..600usize {
+        huge_diff.push_str(&format!("-    let old_value_{line_idx} = compute_legacy({line_idx});\n"));
+        huge_diff.push_str(&format!("+    let new_value_{line_idx} = compute_fast({line_idx});\n"));
+    }
+
+    let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 201, 0));
+    let outer = CallId::try_new("call_stress_edits".to_owned()).unwrap();
+    let first_seq = push_ev(
+        &mut events,
+        SessionEvent::ToolCall {
+            turn_id,
+            step_id,
+            call_id: outer.clone(),
+            payload: ToolCallPayload::RunCode(RunCodeArgs {
+                code: "await stress_edit()".to_owned(),
+                timeout: None,
+            }),
+        },
+    );
+    push_ev(
+        &mut events,
+        SessionEvent::ProgramStart {
+            call_id: outer.clone(),
+            code: "await stress_edit()".to_owned(),
+            timeout: Duration::from_secs(300),
+        },
+    );
+    for idx in 0..100usize {
+        let rel = if idx == 0 {
+            "crates/harutal-agent/src/turn_sync.rs".to_owned()
+        } else {
+            format!("crates/harutal-app/src/stress_{idx:03}.rs")
+        };
+        let inner = CallId::try_new(format!("call_s_{idx}")).unwrap();
+        push_ev(
+            &mut events,
+            SessionEvent::ToolCall {
+                turn_id,
+                step_id,
+                call_id: inner.clone(),
+                payload: ToolCallPayload::HostTool {
+                    parent_call_id: outer.clone(),
+                    call: HostToolCall::FsEdit(FsEditArgs {
+                        path: rel.clone(),
+                        old_string: Some("old".to_owned()),
+                        new_string: Some("new".to_owned()),
+                        replace_all: Some(false),
+                        edits: None,
+                        expected_sha256: None,
+                    }),
+                },
+            },
+        );
+        let diff = if idx == 0 {
+            huge_diff.clone()
+        } else {
+            format!("--- a/{rel}\n+++ b/{rel}\n@@ -1,2 +1,2 @@\n-old_{idx}\n+new_{idx}\n")
+        };
+        push_ev(
+            &mut events,
+            SessionEvent::ToolResult {
+                call_id: inner,
+                outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(
+                    FsEditOutput {
+                        replacements: 1,
+                        diff,
+                        first_changed_line: Some(1),
+                        sha256: Sha256Digest::from_bytes(rel.as_bytes()),
+                    },
+                ))),
+                duration: Duration::from_millis(2),
+            },
+        );
+    }
+    push_ev(
+        &mut events,
+        SessionEvent::ProgramEnd {
+            call_id: outer.clone(),
+            outcome: ProgramOutcome::Ok { value: None },
+            duration: Duration::from_millis(100),
+        },
+    );
+    let last_seq = push_ev(
+        &mut events,
+        SessionEvent::ToolResult {
+            call_id: outer,
+            outcome: ToolOutcome::Ok(ToolResultPayload::RunCode {
+                text: "[block 0]".to_owned(),
+            }),
+            duration: Duration::from_millis(100),
+        },
+    );
+    let mut tools = BTreeMap::new();
+    tools.insert(ToolName::try_new("fs.edit").unwrap(), 100);
+    push_ev(
+        &mut events,
+        SessionEvent::BlockCompleted {
+            block_id: BlockId::new(0),
+            first_seq,
+            last_seq,
+            chars: 95_000,
+            tool_results: 100,
+            tools,
+            preview: "Edited 100 files".to_owned(),
+        },
+    );
+    for msg_idx in 1..=60u64 {
+        let a_step = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 210 + msg_idx, 0));
+        let a_seq = push_ev(
+            &mut events,
+            SessionEvent::AssistantMessage {
+                turn_id,
+                step_id: a_step,
+                content: vec![AssistantPart::Text {
+                    text: format!(
+                        "Step {msg_idx}: verified `turn_sync.rs` and checked compaction boundaries."
+                    ),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        );
+        push_ev(
+            &mut events,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(msg_idx),
+                first_seq: a_seq,
+                last_seq: a_seq,
+                chars: 420,
+                tool_results: 0,
+                tools: BTreeMap::new(),
+                preview: format!("Step {msg_idx}"),
+            },
+        );
+    }
+    push_ev(
+        &mut events,
+        SessionEvent::TurnEnd {
+            turn_id,
+            reason: TurnEndReason::Complete,
+        },
+    );
+    log.append_batch(&events).unwrap();
+
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    apply_theme(&mut harness, HarutalTheme::breeze_dark());
+    harness.state_mut().select_session(session_id);
+    harness.state_mut().inspector.tab = InspectorTab::Changes;
+    for _ in 0..4 {
+        harness.step();
+    }
+
+    // Measure 25 consecutive scroll frames with the 100-file Changes list + 1,200-line diff open.
+    let pointer = Pos2::new(640.0, 450.0);
+    let started = std::time::Instant::now();
+    for _ in 0..25 {
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(pointer));
+        harness.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, 90.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+    }
+    let avg_ms = started.elapsed().as_secs_f64() * 1000.0 / 25.0;
+    assert!(
+        avg_ms < 45.0,
+        "scroll frame time regressed on large session with 1200-line diff: {avg_ms:.2} ms/frame"
+    );
     harness.state_mut().shutdown();
 }

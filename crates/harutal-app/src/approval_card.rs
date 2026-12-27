@@ -302,7 +302,7 @@ pub fn show_approval_card_with_tooltips(
     data: &ApprovalCardData,
     tooltips: Option<&mut ParadoxTooltipState>,
 ) -> Option<ApprovalCardAction> {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let is_new = state.active_approval != Some(data.approval_id);
     if is_new {
         let focused = ui.memory(|memory| memory.focused());

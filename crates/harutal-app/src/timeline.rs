@@ -329,7 +329,144 @@ impl RowBlock {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimelineCacheKey {
+    session_id: harutal_core::ids::SessionId,
+    durable_revision: u64,
+    timeline_len: usize,
+    has_streaming: bool,
+    interrupted: bool,
+    session_notices_len: usize,
+    app_notices_len: usize,
+    options: TimelineOptions,
+}
+
+struct CachedTimelineRows {
+    key: TimelineCacheKey,
+    rows: Vec<RowKind>,
+    turn_entries: Vec<(usize, String)>,
+    block_seq_ranges: Vec<(Seq, Seq, BlockId)>,
+    first_block_seq: Option<Seq>,
+}
+
+fn cached_timeline_rows(
+    ctx: &egui::Context,
+    app: &AppViewModel,
+    session: &SessionViewModel,
+    options: TimelineOptions,
+) -> Arc<CachedTimelineRows> {
+    let key = TimelineCacheKey {
+        session_id: session.session_id,
+        durable_revision: session.durable_revision(),
+        timeline_len: session.timeline().len(),
+        has_streaming: !session.streaming_text.is_empty()
+            || !session.streaming_reasoning.is_empty(),
+        interrupted: session.interrupted,
+        session_notices_len: session.notices.len(),
+        app_notices_len: app.notices.len(),
+        options,
+    };
+    let cache_id = egui::Id::unique(("harutal_timeline_rows_cache", session.session_id));
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Arc<CachedTimelineRows>>(cache_id))
+        && cached.key == key
+    {
+        return cached;
+    }
+    let rows = build_rows_with_options(app, session, options);
+    let timeline = session.timeline();
+    let mut turn_entries = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let RowKind::Item(item_index) = row
+            && let Some(UiTimelineItem::UserMessage { content, .. }) = timeline.get(*item_index)
+        {
+            turn_entries.push((index, turn_preview(content)));
+        }
+    }
+    let mut block_seq_ranges: Vec<(Seq, Seq, BlockId)> = session
+        .block_summaries
+        .values()
+        .map(|summary| (summary.first_seq, summary.last_seq, summary.block_id))
+        .collect();
+    block_seq_ranges.sort_unstable_by_key(|(first, _, _)| *first);
+    let first_block_seq = block_seq_ranges.first().map(|(first, _, _)| *first);
+    let built = Arc::new(CachedTimelineRows {
+        key,
+        rows,
+        turn_entries,
+        block_seq_ranges,
+        first_block_seq,
+    });
+    ctx.data_mut(|data| data.insert_temp(cache_id, Arc::clone(&built)));
+    built
+}
+
+/// Returns the block a timeline row belongs to using O(log B) search over cached block seq ranges.
+fn row_block_cached(
+    row: &RowKind,
+    session: &SessionViewModel,
+    cached: &CachedTimelineRows,
+) -> Option<RowBlock> {
+    let ranges = &cached.block_seq_ranges;
+    let block_for_seq = |seq: Seq| -> Option<RowBlock> {
+        let idx = ranges.partition_point(|(first, _, _)| *first <= seq);
+        if let Some((first, last, block_id)) = idx.checked_sub(1).and_then(|i| ranges.get(i))
+            && *first <= seq
+            && seq <= *last
+        {
+            return Some(RowBlock::Block(*block_id));
+        }
+        match cached.first_block_seq {
+            Some(first) if seq.0 < first.0 => Some(RowBlock::PreB0),
+            _ => None,
+        }
+    };
+    match row {
+        RowKind::Instructions => Some(RowBlock::PreB0),
+        RowKind::Item(index) => match session.timeline().get(*index)? {
+            UiTimelineItem::AssistantMessage { block_id, seq, .. } => block_id
+                .map(RowBlock::Block)
+                .or_else(|| block_for_seq(*seq)),
+            UiTimelineItem::Program { block_id, .. } => block_id.map(RowBlock::Block),
+            UiTimelineItem::HostTool { block_id, seq, .. } => block_id
+                .map(RowBlock::Block)
+                .or_else(|| block_for_seq(*seq)),
+            UiTimelineItem::UserMessage { seq, .. } => block_for_seq(*seq).or_else(|| {
+                let idx = ranges.partition_point(|(first, _, _)| *first <= *seq);
+                ranges
+                    .get(idx)
+                    .map(|(_, _, block_id)| RowBlock::Block(*block_id))
+            }),
+            UiTimelineItem::Approval { seq, .. }
+            | UiTimelineItem::RuntimeReset { seq, .. }
+            | UiTimelineItem::Retry { seq, .. }
+            | UiTimelineItem::RequestFailure { seq, .. }
+            | UiTimelineItem::Reminder { seq, .. }
+            | UiTimelineItem::Diagnostic { seq, .. } => block_for_seq(*seq),
+            UiTimelineItem::Compaction(_) => None,
+        },
+        RowKind::ProgramGroup { program, .. } => match session.timeline().get(*program)? {
+            UiTimelineItem::Program { block_id, .. } => block_id.map(RowBlock::Block),
+            _ => None,
+        },
+        RowKind::ProbeGroup { steps } => {
+            let last = steps.last()?;
+            match session.timeline().get(last.program)? {
+                UiTimelineItem::Program { block_id, .. } => block_id.map(RowBlock::Block),
+                _ => None,
+            }
+        }
+        RowKind::FileEdits { block_id, .. } => block_id.map(RowBlock::Block),
+        RowKind::AppNotice(_)
+        | RowKind::Streaming
+        | RowKind::Interrupted
+        | RowKind::SessionNotice(_)
+        | RowKind::EmptyHint
+        | RowKind::ProviderDropSummary { .. } => None,
+    }
+}
+
 /// Returns the block a timeline row belongs to, or the pre-block-0 header exception.
+#[cfg(test)]
 fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<RowBlock> {
     let summaries = &session.block_summaries;
     let first_block_seq = summaries.values().map(|summary| summary.first_seq).min();
@@ -394,7 +531,7 @@ fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<RowBlock> {
 
 /// Paints the small hover badge naming the block a row belongs to.
 fn paint_row_block_badge(ui: &Ui, row_rect: Rect, block: RowBlock) -> Rect {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let label = block.label();
     let font = egui::FontId::monospace(11.0);
     let text_color = theme.fg_muted;
@@ -704,22 +841,31 @@ fn render_session_timeline(
     options: TimelineOptions,
     actions: &mut Vec<TimelineAction>,
 ) {
-    let rows = build_rows_with_options(app, session, options);
+    let cached_rows = cached_timeline_rows(ui.ctx(), app, session, options);
+    let rows = &cached_rows.rows;
     if rows.is_empty() {
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("No messages yet. Type below and press Enter to send.").weak());
         });
         return;
     }
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let state_id = egui::Id::unique(("harutal_timeline_state", session.session_id));
     let mut state: TimelineState = ui
         .ctx()
         .data(|data| data.get_temp(state_id).unwrap_or_default());
-    let heights_id = egui::Id::unique(("harutal_timeline_row_heights", session.session_id));
-    let heights: HashMap<usize, f32> = ui.ctx().data(|data| {
-        data.get_temp::<HashMap<usize, f32>>(heights_id)
-            .unwrap_or_default()
-    });
+    let heights_id = egui::Id::unique(("harutal_timeline_row_heights_arc", session.session_id));
+    let heights_arc: Arc<Mutex<HashMap<usize, f32>>> = ui
+        .ctx()
+        .data(|data| data.get_temp::<Arc<Mutex<HashMap<usize, f32>>>>(heights_id))
+        .unwrap_or_else(|| {
+            let map = Arc::new(Mutex::new(HashMap::new()));
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(heights_id, Arc::clone(&map)));
+            map
+        });
+    let heights_guard = heights_arc.lock().unwrap_or_else(PoisonError::into_inner);
+    let heights = &*heights_guard;
     let spacing = ui.spacing().item_spacing.y;
     let total_rows = rows.len();
 
@@ -791,7 +937,7 @@ fn render_session_timeline(
     // While following the conversation, exactly one collapsible is auto-opened: the item that
     // is currently streaming. When the next reasoning starts the previous one closes.
     let target = if state.following {
-        active_collapse_key(session, &rows)
+        active_collapse_key(session, rows)
     } else {
         state.auto_open_key.clone()
     };
@@ -808,7 +954,7 @@ fn render_session_timeline(
     let window_top_full = row_tops.get(window_start).copied().unwrap_or(0.0);
     let viewport_center_full = window_top_full + state.offset + state.viewport_height * 0.5;
 
-    let mut rendered_heights: BTreeMap<usize, f32> = BTreeMap::new();
+    let mut rendered_heights: Vec<(usize, f32)> = Vec::new();
     let mut rendered_load_height: Option<f32> = None;
     let show_minimap = ui.available_width() >= 560.0;
     if show_minimap {
@@ -823,12 +969,12 @@ fn render_session_timeline(
         .show(ui, |ui| {
             if let Some(jump) = draw_turn_minimap(
                 ui,
-                session,
-                &rows,
+                &cached_rows.turn_entries,
                 &row_tops,
                 total_all,
                 viewport_center_full,
                 &state,
+                &theme,
             ) {
                 state.jump = Some(jump);
             }
@@ -865,6 +1011,7 @@ fn render_session_timeline(
             ui.set_min_height(total);
             let content_top = ui.cursor().top();
             let mut cursor = 0.0_f32;
+            let mut pending_skip = 0.0_f32;
             for position in &positions {
                 let estimated = match position {
                     Some(index) => {
@@ -877,9 +1024,14 @@ fn render_session_timeline(
                 if bottom < viewport.min.y - VIEWPORT_OVERSCAN
                     || top > viewport.max.y + VIEWPORT_OVERSCAN
                 {
-                    ui.add_space(estimated);
+                    pending_skip += estimated;
                     cursor = bottom;
                     continue;
+                }
+                if pending_skip > 0.0 {
+                    // Coalesce consecutive off-screen rows into a single spacer allocation.
+                    ui.add_space((pending_skip - spacing).max(0.0));
+                    pending_skip = 0.0;
                 }
                 let before = ui.cursor().top();
                 // Every row gets its own id scope: widgets that derive a persistent id from a
@@ -904,9 +1056,9 @@ fn render_session_timeline(
                         }
                         None => {
                             if ui
-                                .button(format!(
+                                .add(theme.secondary_button(format!(
                                     "Load earlier messages ({window_start} older rows)"
-                                ))
+                                )))
                                 .clicked()
                             {
                                 state.load_requested = true;
@@ -918,12 +1070,12 @@ fn render_session_timeline(
                 let consumed = (after - before).max(1.0);
                 match position {
                     Some(index) => {
-                        rendered_heights.insert(*index, (consumed - spacing).max(1.0));
+                        rendered_heights.push((*index, (consumed - spacing).max(1.0)));
                     }
                     None => rendered_load_height = Some((consumed - spacing).max(1.0)),
                 }
                 if let Some(index) = position
-                    && let Some(block) = row_block(&rows[*index], session)
+                    && let Some(block) = row_block_cached(&rows[*index], session, &cached_rows)
                 {
                     let row_rect = Rect::from_min_max(
                         egui::pos2(ui.max_rect().left(), before),
@@ -931,11 +1083,13 @@ fn render_session_timeline(
                     );
                     if ui.rect_contains_pointer(row_rect) {
                         let badge = paint_row_block_badge(ui, row_rect, block);
-                        let response = ui.interact(
-                            badge,
-                            ui.scope_id().with(("row-block-badge", index)),
-                            egui::Sense::click(),
-                        );
+                        let response = ui
+                            .interact(
+                                badge,
+                                ui.scope_id().with(("row-block-badge", index)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         if response.clicked() {
                             ui.ctx().copy_text(block.label());
                         }
@@ -946,6 +1100,9 @@ fn render_session_timeline(
                 // keep the manual content cursor in content coordinates so later rows
                 // are not wrongly skipped once the timeline is scrolled.
                 cursor = top + consumed;
+            }
+            if pending_skip > 0.0 {
+                ui.add_space((pending_skip - spacing).max(0.0));
             }
             let collapse_toggled = take_collapse_toggle(ui.ctx());
             let left = ui.max_rect().left();
@@ -975,20 +1132,19 @@ fn render_session_timeline(
         state.viewport_height = output.inner_rect.height();
         state.following = offset >= max_offset - 1.0;
     }
+    drop(heights_guard);
     let mut heights_changed = false;
     if !rendered_heights.is_empty() {
-        ui.ctx().data_mut(|data| {
-            let stored = data.get_temp_mut_or_default::<HashMap<usize, f32>>(heights_id);
-            for (index, height) in rendered_heights {
-                if stored
-                    .get(&index)
-                    .is_none_or(|previous| (previous - height).abs() > 0.5)
-                {
-                    heights_changed = true;
-                }
-                stored.insert(index, height);
+        let mut stored = heights_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        for (index, height) in rendered_heights {
+            if stored
+                .get(&index)
+                .is_none_or(|previous| (previous - height).abs() > 0.5)
+            {
+                heights_changed = true;
             }
-        });
+            stored.insert(index, height);
+        }
     }
     if rendered_load_height.is_some() {
         if state.load_row_height.is_none_or(|previous| {
@@ -1010,6 +1166,7 @@ fn render_session_timeline(
 ///
 /// Each user message is one marker; the turn at the viewport center is highlighted. Clicking a
 /// marker returns the full row index to scroll to.
+#[cfg(test)]
 fn turn_markers(
     session: &SessionViewModel,
     rows: &[RowKind],
@@ -1045,21 +1202,32 @@ enum MinimapJump {
 
 fn draw_turn_minimap(
     ui: &mut Ui,
-    session: &SessionViewModel,
-    rows: &[RowKind],
+    turn_entries: &[(usize, String)],
     row_tops: &[f32],
     total_height: f32,
     viewport_center_full: f32,
     state: &TimelineState,
+    theme: &HarutalTheme,
 ) -> Option<MinimapJump> {
-    let turns = turn_markers(session, rows, row_tops, total_height);
-    if turns.is_empty() {
+    if turn_entries.is_empty() {
         return None;
     }
+    let total_height = total_height.max(1.0);
+    let turns: Vec<(usize, f32, &str)> = turn_entries
+        .iter()
+        .map(|(index, preview)| {
+            let top = row_tops.get(*index).copied().unwrap_or(0.0);
+            (
+                *index,
+                (top / total_height).clamp(0.0, 1.0),
+                preview.as_str(),
+            )
+        })
+        .collect();
     let height = ui.available_height().max(1.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(MINIMAP_WIDTH, height), egui::Sense::click());
-    let total_height = total_height.max(1.0);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let marker_y = |fraction: f32| rect.top() + fraction.clamp(0.0, 1.0) * rect.height();
     let viewport_center_fraction = (viewport_center_full / total_height).clamp(0.0, 1.0);
     let active = turns
@@ -1092,7 +1260,6 @@ fn draw_turn_minimap(
                 .map(|(index, _)| index)
         })
     };
-    let theme = HarutalTheme::from_ctx(ui.ctx());
     let painter = ui.painter_at(rect);
     let guide = theme.hairline;
     let active_color = theme.accent;
@@ -1347,7 +1514,7 @@ fn render_probe_group(
     block_summaries: &BTreeMap<BlockId, BlockSummary>,
     state: &mut TimelineState,
 ) {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut first_block: Option<BlockId> = None;
     let mut last_block: Option<BlockId> = None;
     let mut total_duration = Duration::ZERO;
@@ -1436,7 +1603,7 @@ fn render_file_edits(
     files: &[FileEditStat],
     actions: &mut Vec<TimelineAction>,
 ) {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let added: u32 = files.iter().map(|file| file.added).sum();
     let removed: u32 = files.iter().map(|file| file.removed).sum();
     let count = format!(
@@ -1456,71 +1623,102 @@ fn render_file_edits(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let mut toggled = false;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let arrow = if state.is_open() { "▾" } else { "▸" };
-                let toggle_resp = ui.add(
-                    egui::Label::new(RichText::new(arrow).small().color(theme.fg_muted))
-                        .sense(Sense::click()),
-                );
-                let edited_resp = ui.add(
-                    egui::Label::new(RichText::new("Edited").small().strong().color(theme.fg))
-                        .sense(Sense::click()),
-                );
-                let stats_text = format!("+{added} -{removed}");
-                let stats_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(&stats_text)
-                            .monospace()
-                            .small()
-                            .color(if added > 0 { theme.pos } else { theme.danger }),
-                    )
-                    .sense(Sense::click()),
-                );
-                let summary_label = if primary_path.is_empty() {
-                    count.clone()
-                } else {
-                    format!("{primary_path} · {count}")
-                };
-                if toggle_resp.clicked() || edited_resp.clicked() || stats_resp.clicked() {
-                    toggled = true;
-                }
-                let inspect_reserve = 92.0_f32;
-                let path_w = (ui.available_width() - inspect_reserve).max(40.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(path_w, 20.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        let path_resp = ui.add(
+            let header_id = ui.scope_id().with(("file-edits-hdr", id));
+            let mut hdr = egui::Frame::NONE
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::symmetric(4, 2))
+                .begin(ui);
+            {
+                let ui = &mut hdr.content_ui;
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let arrow = if state.is_open() { "▾" } else { "▸" };
+                    let toggle_resp = ui
+                        .add(
+                            egui::Label::new(RichText::new(arrow).small().color(theme.fg_muted))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let edited_resp = ui
+                        .add(
                             egui::Label::new(
-                                RichText::new(&summary_label)
+                                RichText::new("Edited").small().strong().color(theme.fg),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let stats_text = format!("+{added} -{removed}");
+                    let stats_resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(&stats_text)
                                     .monospace()
                                     .small()
-                                    .color(theme.fg_sec),
+                                    .color(if added > 0 { theme.pos } else { theme.danger }),
                             )
-                            .sense(Sense::click())
-                            .truncate(),
-                        );
-                        if path_resp.clicked() {
-                            toggled = true;
-                        }
-                    },
-                );
-                if let Some(first) = files.first() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                theme
-                                    .quiet_button("Inspector ↗", false)
-                                    .min_size(egui::vec2(0.0, 22.0)),
-                            )
-                            .clicked()
-                        {
-                            actions.push(TimelineAction::OpenFileInInspector(first.path.clone()));
-                        }
-                    });
-                }
-            });
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let summary_label = if primary_path.is_empty() {
+                        count.clone()
+                    } else {
+                        format!("{primary_path} · {count}")
+                    };
+                    if toggle_resp.clicked() || edited_resp.clicked() || stats_resp.clicked() {
+                        toggled = true;
+                    }
+                    let inspect_reserve = 92.0_f32;
+                    let path_w = (ui.available_width() - inspect_reserve).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(path_w, 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let path_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&summary_label)
+                                            .monospace()
+                                            .small()
+                                            .color(theme.fg_sec),
+                                    )
+                                    .sense(Sense::click())
+                                    .truncate(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if path_resp.clicked() {
+                                toggled = true;
+                            }
+                        },
+                    );
+                    if let Some(first) = files.first() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    theme
+                                        .quiet_button("Inspector ↗", false)
+                                        .min_size(egui::vec2(0.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                actions
+                                    .push(TimelineAction::OpenFileInInspector(first.path.clone()));
+                            }
+                        });
+                    }
+                });
+            }
+            let hdr_rect = hdr.allocate_space(ui).rect;
+            let hdr_resp = ui
+                .interact(hdr_rect, header_id, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if hdr_resp.hovered() {
+                hdr.frame.fill = theme.hover_surface;
+            }
+            hdr.paint(ui);
+            if hdr_resp.clicked() {
+                toggled = true;
+            }
             if toggled {
                 state.toggle(ui);
                 mark_collapse_toggle(ui);
@@ -1703,7 +1901,7 @@ fn render_user_message(
     session_dir: Option<&Path>,
     actions: &mut Vec<TimelineAction>,
 ) {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     egui::Frame::new()
         .fill(theme.view_alt)
         .stroke(Stroke::new(1.0, theme.hairline))
@@ -1879,7 +2077,7 @@ fn render_image_attachment(
     session_dir: Option<&Path>,
     actions: &mut Vec<TimelineAction>,
 ) {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let caption = image_caption(image);
     match thumbnail_state(ui.ctx(), session_dir, image) {
         ThumbState::Loaded(texture) => {
@@ -2725,7 +2923,7 @@ fn render_shell_output(ui: &mut Ui, call: &HostToolCall, output: &ShellExecOutpu
 }
 
 fn render_diff(ui: &mut Ui, diff: &str) {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     ui.label(RichText::new("Diff").small().color(theme.fg_muted));
     if diff.is_empty() {
         ui.label(RichText::new("(empty diff)").small().color(theme.fg_muted));
@@ -2735,7 +2933,7 @@ fn render_diff(ui: &mut Ui, diff: &str) {
 }
 
 fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let (status_short, status_color) = match &card.status {
         UiCompactionStatus::Committed => ("committed", theme.pos),
         UiCompactionStatus::Failed { .. } => ("failed", theme.danger),
@@ -3231,7 +3429,7 @@ fn render_provider_drop_summary(
 }
 
 fn render_load_error(ui: &mut Ui, error: &SessionLoadError, actions: &mut Vec<TimelineAction>) {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let border_color = if error.repairable {
         theme.warn
     } else {
@@ -3491,7 +3689,7 @@ fn format_retry_delay(delay: Duration) -> String {
 }
 
 fn scroll_code(ui: &mut Ui, id_salt: impl egui::AsIdSalt, text: &str, max_height: f32) {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     egui::Frame::new()
         .fill(theme.code_bg)
         .stroke(Stroke::new(1.0, theme.hairline))

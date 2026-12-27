@@ -1334,7 +1334,7 @@ pub fn show_with_footer(
     services: &mut ComposerServices,
     mut footer: Option<ComposerFooterControls<'_>>,
 ) -> ComposerOutput {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut output = ComposerOutput::default();
     let frame_events: Vec<Event> = ui.input(|input| input.events.clone());
     for event in &frame_events {
@@ -1782,7 +1782,11 @@ fn render_composer_attach_and_controls(
             )
         });
         if let Some(tips) = controls.tooltips.as_deref_mut() {
-            tips.register_trigger(&combo_resp, TipId::DangerMode);
+            if combo_resp.clicked() {
+                tips.close_all();
+            } else if selected == PermissionMode::DangerFullAccess {
+                tips.register_trigger(&combo_resp, TipId::DangerMode);
+            }
         }
 
         if let Some(model) = controls.meter_model

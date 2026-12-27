@@ -233,6 +233,14 @@ struct FullCompactionTracking {
     drive_sent: bool,
 }
 
+struct CachedFileChanges {
+    session_id: SessionId,
+    durable_revision: u64,
+    timeline_len: usize,
+    workspace: Option<PathBuf>,
+    changes: Arc<Vec<crate::inspector::SessionFileChange>>,
+}
+
 /// Native `eframe` application shell owning one open workspace and its session panels.
 pub struct HarutalApp {
     ctx: egui::Context,
@@ -243,6 +251,7 @@ pub struct HarutalApp {
     settings_open: bool,
     inspector: InspectorState,
     inspector_pref: Option<bool>,
+    cached_file_changes: Option<CachedFileChanges>,
     sidebar_drawer_open: bool,
     lightbox_image: Option<ImageRef>,
     tooltips: ParadoxTooltipState,
@@ -356,6 +365,7 @@ impl HarutalApp {
             settings_open: false,
             inspector: InspectorState::default(),
             inspector_pref: None,
+            cached_file_changes: None,
             sidebar_drawer_open: false,
             lightbox_image: None,
             tooltips: ParadoxTooltipState::default(),
@@ -1346,6 +1356,36 @@ impl HarutalApp {
         }
     }
 
+    fn cached_active_file_changes(&mut self) -> Arc<Vec<crate::inspector::SessionFileChange>> {
+        let Some(session) = self.view.active_session() else {
+            self.cached_file_changes = None;
+            return Arc::new(Vec::new());
+        };
+        let session_id = session.session_id;
+        let durable_revision = session.durable_revision();
+        let timeline_len = session.timeline().len();
+        if let Some(cached) = &self.cached_file_changes
+            && cached.session_id == session_id
+            && cached.durable_revision == durable_revision
+            && cached.timeline_len == timeline_len
+            && cached.workspace == self.view.workspace
+        {
+            return Arc::clone(&cached.changes);
+        }
+        let changes = Arc::new(collect_session_file_changes_for_workspace(
+            session,
+            self.view.workspace.as_deref(),
+        ));
+        self.cached_file_changes = Some(CachedFileChanges {
+            session_id,
+            durable_revision,
+            timeline_len,
+            workspace: self.view.workspace.clone(),
+            changes: Arc::clone(&changes),
+        });
+        changes
+    }
+
     fn toggle_inspector(&mut self, viewport_width: f32) {
         let currently_open = self
             .inspector_pref
@@ -1428,13 +1468,7 @@ impl eframe::App for HarutalApp {
                 .unwrap_or(viewport_width >= BREAKPOINT_INSPECTOR_OVERLAY);
         let docked_inspector = inspector_open && viewport_width >= BREAKPOINT_INSPECTOR_OVERLAY;
 
-        let file_changes = self
-            .view
-            .active_session()
-            .map(|session| {
-                collect_session_file_changes_for_workspace(session, self.view.workspace.as_deref())
-            })
-            .unwrap_or_default();
+        let file_changes = self.cached_active_file_changes();
 
         // Approval keyboard intercept runs first when the approval card holds focus.
         if let Some(data) = self.active_approval_data()
@@ -1891,6 +1925,7 @@ impl eframe::App for HarutalApp {
                     self.inspector_pref = Some(true);
                 }
             }
+            ctx.request_repaint();
         }
 
         // Global Escape hierarchy (Lightbox -> Settings confirmation -> Paradox tooltip ->
@@ -2650,9 +2685,23 @@ mod tests {
             "timeline shows the image caption"
         );
 
+        // Open the Inspector Context tab via the Paradox tooltip (no duplicate click popup) and run full compaction.
         click_button_contains(&mut harness, "Context ");
         harness.step();
-        click_button(&mut harness, "Full compaction");
+        assert!(
+            harness.state().tooltips.is_open(),
+            "clicking Context meter should lock the Paradox tooltip"
+        );
+        click_button(&mut harness, "Open Context tab");
+        assert_eq!(
+            harness.state().inspector_pref,
+            Some(true),
+            "clicking Open Context tab should open Inspector (tooltips_open={})",
+            harness.state().tooltips.is_open()
+        );
+        harness.step();
+        harness.step();
+        click_button(&mut harness, "Run full compaction");
         pump_until(&mut harness, Duration::from_secs(10), |app| {
             app.full_compaction.get(&session_id).is_some_and(|track| {
                 matches!(

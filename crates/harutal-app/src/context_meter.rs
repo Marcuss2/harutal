@@ -329,16 +329,16 @@ pub fn show_context_meter(
 
 /// Renders the compact calibrated context meter inside the unified composer footer.
 ///
-/// Displays the `68×5 px` threshold bar (`40/50/60/80%` ticks), exact percentage button
-/// (clickable to open the `Context details` popover and `Full compaction` control), and an
-/// optional green cache-hit readout when cached input tokens are present.
+/// Displays the `68×5 px` threshold bar (`40/50/60/80%` ticks), exact percentage readout wired
+/// strictly to the Paradox `ContextMeter` hover tooltip (never opening a duplicate click popup),
+/// and an optional green cache-hit readout when cached input tokens are present.
 pub fn show_compact_context_meter(
     ui: &mut Ui,
-    state: &mut ContextMeterState,
+    _state: &mut ContextMeterState,
     model: &ContextMeterModel,
     mut tooltips: Option<&mut ParadoxTooltipState>,
 ) -> Option<ContextMeterAction> {
-    let theme = HarutalTheme::from_ctx(ui.ctx());
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let fill_fraction = match model.stats.last_input_tokens {
         Some(tokens) if model.stats.effective_input_tokens > 0 => {
             (tokens as f64 / model.stats.effective_input_tokens as f64).clamp(0.0, 1.0) as f32
@@ -356,12 +356,13 @@ pub fn show_compact_context_meter(
         label.push_str(" · ");
         label.push_str(tier_text(tier));
     }
-    let meter_response = ui.add(theme.quiet_button(label, state.popover_open));
+    let meter_response = ui.add(theme.quiet_button(label, false));
     if let Some(tips) = tooltips.as_deref_mut() {
-        tips.register_trigger(&meter_response, TipId::ContextMeter);
-    }
-    if meter_response.clicked() {
-        state.popover_open = !state.popover_open;
+        if meter_response.clicked() {
+            tips.open_locked(TipId::ContextMeter, meter_response.rect, 0);
+        } else {
+            tips.register_trigger(&meter_response, TipId::ContextMeter);
+        }
     }
 
     if let (Some(inp), Some(cached)) = (
@@ -385,8 +386,7 @@ pub fn show_compact_context_meter(
         }
     }
 
-    let warnings = model.warning_texts();
-    show_context_popover(&meter_response, state, model, &warnings, &theme)
+    None
 }
 
 fn show_context_popover(

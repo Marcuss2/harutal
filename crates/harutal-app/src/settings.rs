@@ -2904,7 +2904,7 @@ impl SettingsState {
 
     /// Renders the centered, hairline-divided Settings panel with live OS theme & tooltip metadata.
     pub fn ui_with_tooltip_mode(&mut self, ui: &mut egui::Ui, tooltip_mode: TooltipLockMode) {
-        let theme = HarutalTheme::from_ctx(ui.ctx());
+        let theme = HarutalTheme::from_ctx_arc(ui.ctx());
         let mut actions = Vec::new();
         let current_tab = self.tab;
         ui.add_space(6.0);

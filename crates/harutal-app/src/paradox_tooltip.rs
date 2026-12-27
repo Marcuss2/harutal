@@ -226,6 +226,7 @@ impl ParadoxTooltipState {
 
     /// Opens and immediately locks `key` at `depth` (enforcing cycle freedom and `MAX_TOOLTIP_DEPTH`).
     pub fn open_locked(&mut self, key: TipId, anchor: Rect, depth: usize) {
+        self.triggered_this_frame = true;
         self.open_at(key, anchor, depth, true, Instant::now());
     }
 
@@ -385,9 +386,11 @@ impl ParadoxTooltipState {
                 theme.border_strong
             };
 
+            let tip_w = TOOLTIP_WIDTH.min((screen.width() - 24.0).max(220.0));
             let area_response = Area::new(Id::unique(("harutal_paradox_tip", depth as u64)))
                 .order(Order::Tooltip)
                 .fixed_pos(pos)
+                .default_width(tip_w)
                 .interactable(true)
                 .show(ctx, |ui| {
                     let frame = egui::Frame::new()
@@ -396,12 +399,11 @@ impl ParadoxTooltipState {
                         .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
                         .inner_margin(Margin::ZERO);
                     frame.show(ui, |ui| {
-                        ui.set_width(TOOLTIP_WIDTH.min((screen.width() - 24.0).max(220.0)));
-                        // Top 2 px dwell progress bar (zero decorative left border).
-                        let (bar_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 2.0),
-                            Sense::hover(),
-                        );
+                        ui.set_min_width(tip_w);
+                        ui.set_max_width(tip_w);
+                        // Top 2 px dwell progress bar (strictly bounded to `tip_w`).
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(tip_w, 2.0), Sense::hover());
                         if dwell_fraction > 0.0 {
                             let filled = Rect::from_min_size(
                                 bar_rect.min,
@@ -410,36 +412,81 @@ impl ParadoxTooltipState {
                             ui.painter().rect_filled(filled, 0.0, theme.accent);
                         }
 
-                        // Header: title left, live summary value + close button right.
+                        // Header: title left, compact readout + close button right; long identifiers
+                        // (e.g. full model paths) sit on a clean subtitle line below so they never overlap.
+                        let inline_value = content
+                            .value
+                            .as_deref()
+                            .filter(|val| val.chars().count() <= 18);
+                        let subtitle_value = content
+                            .value
+                            .as_deref()
+                            .filter(|val| val.chars().count() > 18);
                         egui::Frame::new()
-                            .inner_margin(Margin::symmetric(11, 6))
+                            .inner_margin(Margin::symmetric(11, 7))
                             .show(ui, |ui| {
+                                ui.set_min_width(tip_w - 22.0);
+                                ui.set_max_width(tip_w - 22.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&content.title).strong().color(theme.tip_fg),
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let right_reserve = if layer.locked { 28.0 } else { 0.0 }
+                                        + if inline_value.is_some() { 108.0 } else { 0.0 };
+                                    let title_w = (ui.available_width() - right_reserve).max(96.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(title_w, 22.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&content.title)
+                                                        .strong()
+                                                        .color(theme.tip_fg),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if layer.locked
                                                 && ui
-                                                    .add(theme.quiet_button("×", false))
-                                                    .on_hover_text("Close tooltip")
+                                                    .add(
+                                                        theme
+                                                            .quiet_button("×", false)
+                                                            .min_size(egui::vec2(22.0, 22.0)),
+                                                    )
+                                                    .on_hover_text("Close")
                                                     .clicked()
                                             {
                                                 close_from = Some(depth);
                                             }
-                                            if let Some(val) = &content.value {
-                                                ui.label(
-                                                    RichText::new(val)
-                                                        .monospace()
-                                                        .small()
-                                                        .color(theme.fg_muted),
+                                            if let Some(val) = inline_value {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(val)
+                                                            .monospace()
+                                                            .small()
+                                                            .color(theme.fg_muted),
+                                                    )
+                                                    .truncate(),
                                                 );
                                             }
                                         },
                                     );
                                 });
+                                if let Some(subtitle) = subtitle_value {
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(subtitle)
+                                                .monospace()
+                                                .small()
+                                                .color(theme.fg_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             });
                         paint_hairline(ui, theme.hairline);
 
@@ -447,6 +494,8 @@ impl ParadoxTooltipState {
                         egui::Frame::new()
                             .inner_margin(Margin::symmetric(11, 8))
                             .show(ui, |ui| {
+                                ui.set_min_width(tip_w - 22.0);
+                                ui.set_max_width(tip_w - 22.0);
                                 ui.spacing_mut().item_spacing.y = 5.0;
                                 for row in &content.rows {
                                     ui.horizontal(|ui| {
@@ -480,11 +529,14 @@ impl ParadoxTooltipState {
                                                     }
                                                 }
                                                 None => {
-                                                    ui.label(
-                                                        RichText::new(&row.value)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(theme.tip_fg),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&row.value)
+                                                                .monospace()
+                                                                .small()
+                                                                .color(theme.tip_fg),
+                                                        )
+                                                        .truncate(),
                                                     );
                                                 }
                                             },
@@ -503,8 +555,9 @@ impl ParadoxTooltipState {
                                 );
 
                                 if content.settings_jump.is_some() || content.open_context_tab {
-                                    ui.add_space(2.0);
+                                    ui.add_space(4.0);
                                     ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         if let Some((tab, label)) = &content.settings_jump
                                             && ui
                                                 .add(theme.secondary_button(label.as_str()))
@@ -521,25 +574,6 @@ impl ParadoxTooltipState {
                                         }
                                     });
                                 }
-                            });
-
-                        paint_hairline(ui, theme.hairline);
-                        egui::Frame::new()
-                            .inner_margin(Margin::symmetric(11, 7))
-                            .show(ui, |ui| {
-                                let status = if layer.locked {
-                                    "Locked — hover underlined terms or press Esc"
-                                } else if self.mode == TooltipLockMode::DwellAndMiddleClick {
-                                    "Hold 450ms or middle-click to lock"
-                                } else {
-                                    "Click or middle-click to lock"
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(status).small().color(theme.fg_muted),
-                                    )
-                                    .wrap(),
-                                );
                             });
                     });
                 });
@@ -981,21 +1015,46 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>) -> TipContent {
 }
 
 fn render_child_link(ui: &mut Ui, text: &str, theme: &HarutalTheme) -> Response {
-    let response = ui.add(
-        egui::Label::new(RichText::new(text).monospace().small().color(theme.link))
-            .sense(Sense::click()),
-    );
-    let rect = response.rect;
-    // Dotted underline strictly inside opened tooltip layers.
-    let y = rect.bottom() + 1.0;
-    let mut x = rect.left();
-    while x < rect.right() {
-        let seg_end = (x + 2.0).min(rect.right());
-        ui.painter().line_segment(
-            [Pos2::new(x, y), Pos2::new(seg_end, y)],
+    let font = egui::FontId::monospace(theme.meta_px());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, theme.link);
+    let pad = egui::vec2(3.0, 1.0);
+    let size = galley.size() + pad * 2.0;
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, text));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(CORNER_RADIUS_PX),
+            theme.accent_soft,
+        );
+    }
+    painter.galley(rect.min + pad, galley, theme.link);
+    let y = rect.bottom() - 0.5;
+    if hovered {
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + pad.x, y),
+                Pos2::new(rect.right() - pad.x, y),
+            ],
             Stroke::new(1.2, theme.accent),
         );
-        x += 4.5;
+    } else {
+        // Dotted underline at rest strictly inside opened tooltip layers.
+        let mut x = rect.left() + pad.x;
+        let right = rect.right() - pad.x;
+        while x < right {
+            let seg_end = (x + 2.0).min(right);
+            painter.line_segment(
+                [Pos2::new(x, y), Pos2::new(seg_end, y)],
+                Stroke::new(1.2, theme.accent),
+            );
+            x += 4.5;
+        }
     }
     response
 }
