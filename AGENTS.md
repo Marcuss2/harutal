@@ -1,6 +1,6 @@
 # Harutal agent guide
 
-Harutal is a Rust native desktop coding-agent harness: non-web GUI, Python/Monty code mode only, OpenAI-compatible Chat Completions and Responses, MITNC-1.0 (Anthropic excluded).
+Harutal is a Rust native desktop coding-agent harness: non-web GUI, Python/Monty code mode only, OpenAI-compatible Chat Completions and Responses, MITNC-1.1 (MIT + No Capture License; source-available, not OSI open source).
 
 ## Current milestone: v1 only
 

@@ -1,4 +1,4 @@
-# ADR-0001: Rust desktop harness under MITNC-1.0
+# ADR-0001: Rust desktop harness under MITNC
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -7,20 +7,20 @@
 
 ## Context
 
-Harutal is a local-first AI agent harness that must be resource-efficient and ship as a native desktop application. The user requires a non-web GUI, code mode only, OpenAI-compatible Chat Completions and Responses APIs, and a license that excludes Anthropic. The repository starts empty.
+Harutal is a local-first AI agent harness that must be resource-efficient and ship as a native desktop application. The user requires a non-web GUI, code mode only, OpenAI-compatible Chat Completions and Responses APIs, and a license with a no-capture exclusion (originally MITNC-1.0, now MITNC-1.1). The repository starts empty.
 
 ## Decision
 
 - Implement Harutal in **Rust (edition 2024)** as a native desktop application.
 - Use a **non-web GUI**: no Electron, WebView, Tauri, or embedded browser. The framework is chosen in [ADR-0002](0002-gui-framework.md).
 - Support only **OpenAI-compatible Chat Completions and Responses** wire protocols. Do not implement or depend on the Anthropic API or SDK.
-- License the project under **MITNC-1.0** (`LicenseRef-MITNC-1.0`), the MIT + NO CLAUDE License. Include the full text in [LICENSE](../../LICENSE).
+- License the project under **MITNC-1.1** (`LicenseRef-MITNC-1.1`), the MIT + No Capture License (upgraded from MITNC-1.0). Include the full text in [LICENSE](../../LICENSE).
 - Drop headless/CI mode entirely; `pi` covers that use case ([ADR-0009](0009-no-headless-mode.md)).
 
 ## Consequences
 
 - The workspace uses a single Rust workspace with small, dependency-light crates.
-- Any dependency must be license-compatible with MITNC-1.0. Copyleft or source-available UI toolkits need explicit review.
+- Any dependency must be license-compatible with MITNC-1.1. Copyleft or source-available UI toolkits need explicit review.
 - The product is a desktop process; there is no server mode, JSON-RPC endpoint, or automation API.
 - Research notes and ADRs are source-cited; implementation begins only after the relevant ADR is accepted.
 
@@ -35,6 +35,6 @@ Harutal is a local-first AI agent harness that must be resource-efficient and sh
 
 ## References
 
-- [MITNC-1.0 license](https://github.com/the-shop/mitnc/blob/main/LICENSE) — accessed 2026-12-21
+- [MITNC-1.1 license](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE) — accessed 2026-12-27
 - [Vision and vocabulary](../vision.md)
 - [Architecture](../architecture.md)

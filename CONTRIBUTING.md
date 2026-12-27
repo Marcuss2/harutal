@@ -6,7 +6,7 @@ Harutal's v1 scope is fixed ([ADR 0017](docs/adr/0017-v1-bootstrap-scope.md)) an
 
 - Check [docs/open-questions.md](docs/open-questions.md) for decisions that need the user.
 - Read the owning ADR/spec for the area you are changing. If none exists, write the decision first.
-- Keep the scope explicit: v1 is a single-agent Linux desktop coding harness with text and user-attached image input; desktop GUI only, code mode only, OpenAI-compatible APIs only, MITNC-1.0. Post-v1 features (MCP, skills, plugins/hooks, memory, web, audio/video and other non-image media, image output/tools, named agents/RLM/teams, OS sandboxing) must not enter the v1 milestones.
+- Keep the scope explicit: v1 is a single-agent Linux desktop coding harness with text and user-attached image input; desktop GUI only, code mode only, OpenAI-compatible APIs only, MITNC-1.1. Post-v1 features (MCP, skills, plugins/hooks, memory, web, audio/video and other non-image media, image output/tools, named agents/RLM/teams, OS sandboxing) must not enter the v1 milestones.
 
 ## Development
 
@@ -18,7 +18,7 @@ mise run hooks    # installs pre-commit and pre-push hooks from prek.toml
 mise run check    # runs mise-fmt, fmt, typos, clippy, test, doc, deny, machete
 ```
 
-The workspace's only direct dependencies for `harutal-llm` are `reqwest` and `serde_json` (own wire layer; ADR 0019). When adding a dependency, justify it and check its license against MITNC-1.0. Never add any crate/SDK that includes Anthropic API code or provider wire modules/extensions; Harutal owns its API-only wire layer.
+The workspace's only direct dependencies for `harutal-llm` are `reqwest` and `serde_json` (own wire layer; ADR 0019). When adding a dependency, justify it and check its license against MITNC-1.1. Never add any crate/SDK that includes Anthropic API code or provider wire modules/extensions; Harutal owns its API-only wire layer.
 
 ## Pull requests
 
@@ -30,4 +30,4 @@ The workspace's only direct dependencies for `harutal-llm` are `reqwest` and `se
 
 ## License
 
-By contributing, you agree that your contribution is licensed under [MITNC-1.0](LICENSE).
+By contributing, you agree that your contribution is licensed under [MITNC-1.1](LICENSE).

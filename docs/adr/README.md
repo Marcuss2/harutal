@@ -6,7 +6,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 
 | ADR | Title | Status | V1 role |
 |---|---|---|---|
-| [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.0 | Accepted | Core |
+| [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.1 | Accepted | Core |
 | [0002](0002-gui-framework.md) | Native GUI framework | Accepted (egui/eframe 0.38.x) | Core (minimal shell) |
 | [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker; amended by ADR 0020, ADR 0029) | Core |
 | [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028) | Core subset (ADR 0017–ADR 0019, ADR 0025, ADR 0026, ADR 0028) |

@@ -67,7 +67,7 @@
     3. **Permissions:** mode selector with explicit confirmation dialog & warning for `danger-full-access`.
     4. **Compaction:** `auto`, strict-ordered ratios, `retain_ratio`, `safety_margin_tokens`, `max_summary_chars` (128k default), recomputed threshold preview.
     5. **Limits:** program/shell/image limits (no `image_token_estimate`).
-    6. **Data & About:** resolved XDG paths, workspace session count, app version, MITNC-1.0, Open logs button (zero telemetry/update checks).
+    6. **Data & About:** resolved XDG paths, workspace session count, app version, MITNC-1.1, Open logs button (zero telemetry/update checks).
   - Mid-session confirmation dialog (**Switch anyway / Cancel**) when changing provider, model, protocol, `response_state`, or compaction ratios (explaining cache, `ProviderItem`, and stateful chain invalidation).
 - **Tests:** Schema-to-form rendering, provenance badge & reset-to-default removal, inline validation error keeps config intact, `stateful` disabled on Chat, credential write-only mask & fallback warning, mid-session switch warning dialog.
 

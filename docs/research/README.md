@@ -40,7 +40,7 @@ The user asked for additional research points beyond the initial list. These wer
 - **Audio/video support**: researched in [media-support.md](media-support.md); post-v1 target: audio input, microphone capture, Chat audio output playback, and video frame sampling (ADR 0015); not in v1.
 - **Model catalog**: resolved as live discovery only — no bundled presets or catalog lookup; provider metadata prefills, the user fills missing details, and overrides win (ADR 0004).
 - **Cross-platform sandbox maturity**: Windows MXC, macOS sandbox-exec deprecation, Linux user namespaces/AppArmor.
-- **License compatibility**: MITNC-1.0 and third-party dependencies (e.g., Monty MIT, Slint royalty-free terms, reqwest/serde_json MIT & Apache-2.0); provider frameworks with Anthropic support are excluded.
+- **License compatibility**: MITNC-1.1 and third-party dependencies (e.g., Monty MIT, Slint royalty-free terms, reqwest/serde_json MIT & Apache-2.0); provider frameworks with Anthropic support are excluded.
 - **LLM wire crate lifecycle**: third-party provider SDKs/frameworks are rejected as runtime dependencies; Harutal owns the API-only wire crate `harutal-llm` (ADR 0019) and uses typed clients only as schema/fixture references.
 - **Interoperability**: A2A vocabulary for future export, .agents skill sharing, AGENTS.md, MCP.
 

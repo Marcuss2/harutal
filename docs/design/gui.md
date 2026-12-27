@@ -74,7 +74,7 @@ Sections:
 3. **Permissions** — `mode` (`read-only` / `workspace-write` / `danger-full-access`) with clear warning for `danger-full-access`.
 4. **Compaction** — `auto`, `reminder_ratio`, `hard_push_ratio`, `enforce_ratio`, `complete_ratio`, `retain_ratio`, `safety_margin_tokens`, `max_summary_chars` (`128,000` default), `reminder_interval_tokens` (`50,000` default), visual threshold bar preview, sub-1M window warning, and recomputed exact token thresholds.
 5. **Limits** — program timeout/max timeout, max output bytes, memory, tool calls, shell timeout, shell output cap, `max_image_bytes`, `max_images_per_message`, `max_message_image_bytes`.
-6. **Data & About** — **Desktop appearance (OS / Qt)** palette & font provenance with **Reload OS theme** and Paradox tooltip lock-mode toggle, plus resolved XDG paths, workspace session count, app version, MITNC-1.0 license, and **Open logs**. No telemetry/update checks in v1.
+6. **Data & About** — **Desktop appearance (OS / Qt)** palette & font provenance with **Reload OS theme** and Paradox tooltip lock-mode toggle, plus resolved XDG paths, workspace session count, app version, MITNC-1.1 license, and **Open logs**. No telemetry/update checks in v1.
 
 Changing provider/model/protocol/`response_state` or compaction ratios mid-session opens a confirmation modal warning that the prompt cache/prefix, opaque reasoning items from the old origin, and any stateful Responses chain are invalidated (**Switch anyway** / **Cancel**). Settings changes never abort an in-flight request.
 

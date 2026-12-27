@@ -265,7 +265,7 @@ Offscreen benchmarks and screenshots only need the binary.
   window opens at 1600×1000 directly.
 - `measurements.json` records the median-of-runs; raw per-run arrays (240 frames each) are kept
   in `artifacts/gpui/bench/`. The binary hash recorded was the binary measured; rebuilds change it.
-- Licences: all crates used are Apache-2.0 or MIT/Apache-2.0 (MITNC-1.0 compatible); fonts are
+- Licences: all crates used are Apache-2.0 or MIT/Apache-2.0 (MITNC-1.1 compatible); fonts are
   OFL with their licence files in `../common/fonts/`.
 
 ## Source layout

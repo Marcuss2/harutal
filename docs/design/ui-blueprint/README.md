@@ -164,7 +164,7 @@ Opens cleanly inside `CentralPanel` (preserving the full-height left sidebar so 
 - **Compaction highlights:**
   - Live visual preview bar showing the 4 ordered ratio ticks (`0 < reminder < hard_push < enforce < complete < 1`), `max_summary_chars`, `reminder_interval_tokens`, and sub-1M recomputed warning when applicable.
 - **Data & About highlights:**
-  - Resolved XDG paths, workspace session count, MITNC-1.0 license, `Open logs folder`, **plus a read-only "Desktop Appearance (OS/Qt)" provenance card** showing which theme source (`kdeglobals` / `qt6ct` / `xdg-portal`) and OS fonts (`UI` + `Mono` + sizes) Harutal detected, with a `Reload OS theme` button and the Paradox tooltip lock mode toggle.
+  - Resolved XDG paths, workspace session count, MITNC-1.1 license, `Open logs folder`, **plus a read-only "Desktop Appearance (OS/Qt)" provenance card** showing which theme source (`kdeglobals` / `qt6ct` / `xdg-portal`) and OS fonts (`UI` + `Mono` + sizes) Harutal detected, with a `Reload OS theme` button and the Paradox tooltip lock mode toggle.
 - **Mid-Session Confirmation Modal:** Changing provider/model/protocol/`response_state` or compaction ratios during an active session opens a centered focus-trapped dialog warning about prompt cache, opaque reasoning items, and stateful chain invalidation (`Switch anyway` / `Cancel`).
 
 ---

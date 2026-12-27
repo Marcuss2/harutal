@@ -99,4 +99,4 @@ See [AGENTS.md](AGENTS.md) for the rules that apply to coding agents and contrib
 
 ## License
 
-Harutal is licensed under **MITNC-1.0** (`LicenseRef-MITNC-1.0`), the MIT + NO CLAUDE License. See [LICENSE](LICENSE). It is a source-available license based on MIT with an exclusion for Anthropic and its affiliates; it is not an OSI-approved license.
+Harutal is licensed under **MITNC-1.1** (`LicenseRef-MITNC-1.1`), the MIT + No Capture License. See [LICENSE](LICENSE). It is a source-available license based on MIT with an exclusion for specified AI model providers and capture uses; it is not an OSI-approved license.

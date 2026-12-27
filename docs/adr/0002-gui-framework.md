@@ -8,7 +8,7 @@
 
 ## Context
 
-The GUI must be native (no web engine), cross-platform (Linux, macOS, Windows), and capable of a long streaming chat transcript, Markdown, syntax-highlighted code, images/video, virtualized lists, a settings form generated from config schema, CJK/IME input, accessibility, theming, and headless UI tests. The framework must be license-compatible with MITNC-1.0. The research is in [rust-gui-frameworks.md](../research/rust-gui-frameworks.md). Mockup comparison and measurements (2026-12-22): [experiments/gui-mockups/README.md](../../experiments/gui-mockups/README.md).
+The GUI must be native (no web engine), cross-platform (Linux, macOS, Windows), and capable of a long streaming chat transcript, Markdown, syntax-highlighted code, images/video, virtualized lists, a settings form generated from config schema, CJK/IME input, accessibility, theming, and headless UI tests. The framework must be license-compatible with MITNC-1.1. The research is in [rust-gui-frameworks.md](../research/rust-gui-frameworks.md). Mockup comparison and measurements (2026-12-22): [experiments/gui-mockups/README.md](../../experiments/gui-mockups/README.md).
 
 ## Decision
 
@@ -42,7 +42,7 @@ Use **egui / eframe 0.38.x** as the single primary GUI framework, with:
 |---|---|
 | GPUI 0.3 + gpui-component 1.1 | Closest alternative and stronger native text/editor/accessibility substrate, but the mockup measured ~3× binary size, ~29% more idle RSS, higher render cost, and pre-1.0 API churn; the component library still left most scene chrome custom. Not dual-maintained; contingency only. |
 | Iced 0.14 | Good architecture and built-in Markdown, but no AccessKit integration and slow release cadence; README calls it experimental. |
-| Slint 1.19 | Declarative DSL, no built-in Markdown/code editor, and royalty-free/GPL/commercial licensing needs legal review against MITNC-1.0. |
+| Slint 1.19 | Declarative DSL, no built-in Markdown/code editor, and royalty-free/GPL/commercial licensing needs legal review against MITNC-1.1. |
 | Dioxus desktop | Default renderer is a WebView (`wry`), violating the non-web rule; native Blitz is alpha/beta. |
 | Freya / Makepad | Too small or stale; IME/accessibility/Markdown stories are unproven. |
 | GTK/Qt bindings | Platform/licensing/weight tradeoffs; not a cross-platform native-first fit. |

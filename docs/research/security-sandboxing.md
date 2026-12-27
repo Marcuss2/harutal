@@ -367,7 +367,7 @@ For Windows, use `windows`/`windows-sys` with Job Objects; MXC if available. `pr
 | `cargo-cyclonedx` | 0.5.10 | Generate CycloneDX SBOM for Rust crates ([crates.io](https://crates.io/crates/cargo-cyclonedx)) |
 | SLSA | v1.2 (current) | Supply-chain levels and provenance attestations ([SLSA spec](https://slsa.dev/spec/v1.2/)) |
 
-Use `cargo deny check` (advisories, bans, licenses, sources) and `cargo audit` in CI; commit `Cargo.lock` and build with `--locked`; add `cargo vet` for a reviewed-dependency policy (it is designed to ratchet in gradually with deferred audits). `cargo-deny`'s license check should encode MITNC-1.0 compatibility and reject Anthropic-related SDKs. Generate an SBOM per release; publish provenance for release artifacts if the release process supports it. Keep the dependency surface small, as the repository instructions already require, and justify new dependencies in the PR/ADR.
+Use `cargo deny check` (advisories, bans, licenses, sources) and `cargo audit` in CI; commit `Cargo.lock` and build with `--locked`; add `cargo vet` for a reviewed-dependency policy (it is designed to ratchet in gradually with deferred audits). `cargo-deny`'s license check should encode MITNC-1.1 compatibility and reject Anthropic-related SDKs. Generate an SBOM per release; publish provenance for release artifacts if the release process supports it. Keep the dependency surface small, as the repository instructions already require, and justify new dependencies in the PR/ADR.
 
 **Runtime and MCP:**
 
@@ -533,7 +533,7 @@ Rules: `env_clear()` + explicit per-process env allowlist; no secrets in config,
 
 ### 6.9 Supply-chain policy
 
-- CI: `cargo fmt --check`, clippy, tests, `cargo deny check`, `cargo audit`, SBOM generation, license check (MITNC-1.0).
+- CI: `cargo fmt --check`, clippy, tests, `cargo deny check`, `cargo audit`, SBOM generation, license check (MITNC-1.1).
 - Releases: `--locked`, pinned toolchain, signed artifacts/provenance where feasible (SLSA v1.2).
 - MCP: pinned versions, consent (SEP-1024), tool-definition pinning, per-server env/credentials, sandbox, network policy, small roster.
 - Runtime bundle: pin/verify; treat updates as supply-chain events.

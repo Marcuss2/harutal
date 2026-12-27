@@ -4,7 +4,7 @@
 
 ## Question
 
-Which Rust GUI framework should render Harutal's desktop UI — a native (no Electron/WebView) chat/agent harness that needs streaming Markdown, syntax-highlighted code display and editing, images (and possibly video), long virtualized transcripts, a typed settings form generated from config schema, CJK/IME text input, accessibility, theming, and headless snapshot tests, under a license compatible with MITNC-1.0?
+Which Rust GUI framework should render Harutal's desktop UI — a native (no Electron/WebView) chat/agent harness that needs streaming Markdown, syntax-highlighted code display and editing, images (and possibly video), long virtualized transcripts, a typed settings form generated from config schema, CJK/IME text input, accessibility, theming, and headless snapshot tests, under a license compatible with MITNC-1.1?
 
 ## Bottom line
 
@@ -78,7 +78,7 @@ Which Rust GUI framework should render Harutal's desktop UI — a native (no Ele
 
 **Fit issues.** UI is written in the `.slint` DSL and compiled; Harutal's typed config schema would have to be mirrored in Slint properties/models. There is no built-in Markdown widget and `TextEdit` has no syntax highlighting, so a chat transcript and code view would need substantial custom rendering. Accessibility is opt-in via the `accessibility` feature (AccessKit) ([Cargo.toml](https://github.com/slint-ui/slint/blob/master/api/rs/slint/Cargo.toml)). Testing exists via the testing backend and `system-testing` feature; the documented "UI Testing" product is a licensed Python add-on ([UI Testing doc](https://docs.slint.dev/latest/docs/slint/guide/development/ui-testing/)).
 
-**License.** Three options: Royalty-free 2.0 (free for proprietary desktop/mobile/web apps), GPLv3, or commercial ([README](https://github.com/slint-ui/slint/blob/master/README.md)). This is not an OSI license; whether Slint's royalty-free terms are acceptable for a MITNC-1.0 project is a legal question, not a technical one. Treat as a blocker until reviewed.
+**License.** Three options: Royalty-free 2.0 (free for proprietary desktop/mobile/web apps), GPLv3, or commercial ([README](https://github.com/slint-ui/slint/blob/master/README.md)). This is not an OSI license; whether Slint's royalty-free terms are acceptable for a MITNC-1.1 project is a legal question, not a technical one. Treat as a blocker until reviewed.
 
 ### Dioxus desktop / native
 
@@ -136,5 +136,5 @@ With **GPUI**: timeline via `uniform_list`/`data_table`; Markdown, code editor (
 - **Linux accessibility:** egui's FAQ documents AccessKit native support for Windows and macOS; confirm AT-SPI behavior on the target Linux desktops, or plan for the experimental in-app screen reader.
 - **Video:** none of the frameworks has first-class video. If Harutal needs video playback, evaluate `egui-video`/`egui-sharkplayer` or `EmbeddedView` with a native player, and check codec/FFmpeg licensing and dependency weight.
 - **egui 0.x churn tolerance:** estimate the recurring upgrade cost across 0.38 → 0.39+; pin versions and upgrade deliberately.
-- **Slint license compatibility with MITNC-1.0:** legal question; do not adopt Slint without an answer.
+- **Slint license compatibility with MITNC-1.1:** legal question; do not adopt Slint without an answer.
 - **GPUI fallback trigger:** define the concrete condition (e.g., transcript frame time, editor requirements, visual polish) that would trigger a move from egui to GPUI, and keep the view-model boundary ready for it.

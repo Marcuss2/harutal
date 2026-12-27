@@ -46,7 +46,7 @@ use crate::paradox_tooltip::TooltipLockMode;
 /// Application version shown in the Data & About section.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// License identifier shown in the Data & About section.
-pub const LICENSE_NAME: &str = "MITNC-1.0";
+pub const LICENSE_NAME: &str = "MITNC-1.1";
 
 /// Top-level Settings section tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6485,7 +6485,7 @@ credential = "env:OPENAI_API_KEY"
         assert_eq!(about.sessions_dir, env.xdg.sessions_dir());
         assert_eq!(about.workspace_session_count, 2);
         assert_eq!(about.app_version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(about.license, "MITNC-1.0");
+        assert_eq!(about.license, "MITNC-1.1");
         assert!(!about.telemetry_enabled());
         assert!(!about.update_checks_enabled());
         state.request_open_logs();

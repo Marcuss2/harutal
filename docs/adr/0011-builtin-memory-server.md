@@ -13,7 +13,7 @@
 
 ## Context
 
-Harutal needs built-in memory tools so the model can preserve durable facts, preferences, decisions, and constraints across compaction and across sessions. The user requires modes `off`, `session`, `project`, and `shared` (shared memory between projects), with a per-session override, and requires that during enforced compaction the model may write memory before compacting. The memory service must work with OpenAI-compatible APIs only, code mode, the append-only session log, and MITNC-1.0; no Anthropic API/SDK and no provider-side memory.
+Harutal needs built-in memory tools so the model can preserve durable facts, preferences, decisions, and constraints across compaction and across sessions. The user requires modes `off`, `session`, `project`, and `shared` (shared memory between projects), with a per-session override, and requires that during enforced compaction the model may write memory before compacting. The memory service must work with OpenAI-compatible APIs only, code mode, the append-only session log, and MITNC-1.1; no Anthropic API/SDK and no provider-side memory.
 
 Research compared the official MCP memory server, Mem0, Zep/Graphiti, Letta/MemGPT/MemFS, the Claude memory tool (ideas only), OpenAI/ChatGPT memory, Basic Memory, LangMem, Cognee, and SQLite FTS5/vector options. The high-recall systems are LLM-extraction pipelines with Python/Node services and external vector/graph stores; the official MCP memory server is a minimal JSONL graph without scopes, ranking, or provenance; Basic Memory is AGPL-3.0; SQLite FTS5 is the only fully offline, permissive, in-process retrieval stack that fits a Rust desktop app.
 
@@ -43,7 +43,7 @@ Research compared the official MCP memory server, Mem0, Zep/Graphiti, Letta/MemG
 |---|---|
 | Reuse the official MCP memory server as the built-in store | JSONL graph with no scopes, ranking, provenance, or history; cannot satisfy session/project/shared isolation or audit. |
 | Bundle Mem0, Graphiti, Cognee, or LangMem | Python/Node services, external vector/graph stores, mandatory LLM extraction calls, cost/latency, and a larger poisoning surface; none is an embeddable Rust crate. |
-| Basic Memory | AGPL-3.0 is not allowed in `deny.toml` and is incompatible with MITNC-1.0 bundling; borrow file-first ideas only. |
+| Basic Memory | AGPL-3.0 is not allowed in `deny.toml` and is incompatible with MITNC-1.1 bundling; borrow file-first ideas only. |
 | Markdown files as the only store | Good for portability, but weak for transactional updates, FTS ranking, provenance, and scope isolation; export to Markdown instead. |
 | Automatic LLM extraction in v1 | Extra model calls, non-determinism, and memory poisoning; defer until evals show model-driven writes are insufficient. |
 | Provider embeddings / vector search in v1 | Sends memory content off-device or requires a local model download; `sqlite-vec` is pre-v1. Defer as opt-in. |
