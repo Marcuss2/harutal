@@ -130,7 +130,56 @@ These are coding-harness tasks, not personal-assistant or OS-development tasks. 
 - Should the benchmark live in a new `harutal-eval` crate or in `harutal-agent` tests?
 - Is a local-only eval harness compatible with ADR 0009 (no headless production mode)? Likely yes as a development/ignored-test tool run from the GUI or dev commands, never a production automation endpoint.
 
-## 8. Sources
+## 8. Existing benchmarks that can be used (surveyed 2026-12-28)
+
+No public benchmark is a perfect Harutal-shaped memory-efficacy suite, but several can be used now for parts of the question. The best split is: Compact-Bench for compaction survival, VibeMemBench for cross-session memory efficacy on coding tasks, SWE-ContextBench for related-vs-unrelated experience controls, and AFTER for skills/procedural transfer. Each still needs a thin Harutal runner that supplies the session/project memory surface and reports Harutal's own cost/trace fields.
+
+### 8.1 Best matches
+
+| Benchmark | What it measures | Tasks and scoring | How it would plug into Harutal | Limits |
+|---|---|---|---|---|
+| [Compact-Bench][b-compact-bench] ([site][b-compact-bench-hf]) | Does an agent keep working correctly after long session history is compacted or summarized? | 35 SWE-bench repairs, 146 sessions, 106 production chains; tracks task preservation, recurring-detail retention, and production-chain retention; repository tests score. | Closest fit for Harutal's existing compaction system. Add `memory.session` survival as an extra tracked failure family; run deterministic fake-provider first, live-provider on `#[ignore]` runs. | Apache-2.0, Python stdlib harness, but needs Docker and live model API for real runs. |
+| [VibeMemBench][b-vibemembench] | Does memory improve a coding agent's success on the same task with memory on vs off? | 111 real SWE-rebench targets from 90 repos, 3,634 history trajectories; same task, agent, tools, sandbox and budget; verified prior experience; memory-on vs memory-off; executable tests score; pluggable `MemorySystem` with `add`/`search`. | Best conceptual match for cross-session memory efficacy. Drive the Harutal adapter through a `MemorySystem` that reads/writes `memory.session` (and later project memory), with Harutal supplying traces/costs. | Uses mini-swe-agent pinned `bc85a456`; needs Docker and API keys. Not Harutal-native; adapter work required. |
+| [SWE-ContextBench][b-swe-context] | Does reused experience help or hurt on related coding tasks, with negative controls? | 1,007 base + 362 related tasks from SWE-Bench Lite/Verified/Multilingual, 53 repos, 9 languages; accuracy and cost of reused experience; negative-control settings. | Good companion to VibeMemBench for the `sham`/irrelevant-memory control. Use its related/unrelated task split to build Harutal's `full`/`sham`/`stale` arms. | GitHub repo has no license file shown; dataset is MIT on HF. |
+| [AFTER][b-after] | Does a learned procedure carry across tasks, roles and models? | 382 enterprise tasks, 6 roles, 22 procedural skills in `SKILL.md` format; tests local improvement, cross-task/role/model transfer. | Best match for Harutal skills/procedural transfer. Map Harutal `.agents` skills to `SKILL.md` skillets, compare skill-on vs no-skill vs raw-trajectory. | Enterprise tasks, not pure coding; skill format differs from `.agents`. |
+
+### 8.2 Compaction-focused alternatives
+
+| Benchmark | What it measures | Tasks and scoring | Use / limit |
+|---|---|---|---|
+| [CompactBench][b-compactbench] | Whether repeated compaction lets a model drift or lose critical details across cycles. | Adversarial ~32K-token conversations over 4 drift cycles; 8 failure families; mechanical scoring, no LLM judge; oracle/null/truncate-last-n controls; public practice/drills plus hidden Elite. | Apache-2.0, PyPI, synthetic conversations. Narrow to compaction robustness, not real coding memory efficacy. |
+| [CompAct-Bench][b-compact-bench2] | Where in a long horizon compaction helps or hurts. | Inserts compaction at stages of successful long-horizon agent trajectories (BrowseComp, SWE-bench, CompanyBench) with controlled retention ratios. | Public repo is only a landing page/PDF so far; not runnable yet. Useful method reference. |
+| [SWE-Bench-CL][b-swebench-cl] | Continual-learning code tasks across repo sequences. | SWE-Bench Verified tasks in 8 repo sequences; MIT. | Good for multi-session project memory/forgetting, not single-session compaction. |
+
+### 8.3 Conversation-memory benchmarks worth borrowing from, but not primary
+
+| Benchmark | What it measures | Tasks and scoring | Use / limit |
+|---|---|---|---|
+| [LongMemEval][b-longmem] | Long-term conversational memory across 5 abilities. | 500 questions over long chat histories; MIT. | Good task/ablation patterns, but conversational, not coding. |
+| [LongMemEval-V2][b-longmem2] | Long-term memory over web-agent trajectories. | 451 questions over trajectories up to 115M tokens; Apache-2.0. | Web trajectories not repos; heavy CUDA setup. |
+| [MemoryAgentBench][b-mabench] | Incremental memory over multi-turn chunks (AR, TTL, LRU, CR). | QA over injected chunks; MIT. | Its conflict-resolution split is criticized as largely solvable by a frozen last-write resolver. |
+| [LoCoMo][b-locomo] | Long conversational QA. | Dialogues and QA. | Not coding; repository license not asserted. |
+| [Procedural Memory Benchmark][b-procbench] | Retrieval of procedures isolated from execution. | 40 queries, 336 ALFWorld trajectories; Apache-2.0. | Isolates retrieval; not coding, not end-to-end efficacy. |
+| [MemDev-Bench][b-memdev] | Memory over time in software-development conversations. | 555 base + 4,869 historical tasks, relevance-annotated histories. | No public code/data link found. |
+| [MINTEval / LongMINT][b-minteval] | Multi-target interference. | Memory interference tasks. | No license shown; syntax/source data still to verify. |
+
+### 8.4 Metric references without a public harness
+
+| Paper | Contribution | Why it matters here |
+|---|---|---|
+| [Harness the Memory][b-harness] | 26 performance/efficiency metrics across 11 memory substrates, 3 models, 4 suites. | Metric vocabulary; found no single substrate dominates and excessive retrieval can harm. No public code link found. |
+| [SkillEvolBench][b-skillevol] | 180 tasks, six environments, skill library evolution vs no-skill/raw-trajectory controls. | Procedural-skill efficacy design; gains unstable under frozen deployment; no code link found. |
+| [AMA-Bench][b-amabench] | Long-horizon agentic memory. | Reference for agent-memory metrics; not a Harutal runner. |
+
+### 8.5 Practical recommendation
+
+1. **Start with Compact-Bench or CompactBench inside Harutal's existing compaction tests** as soon as `memory.session` exists. Add `memory.session` retention as a Harutal-specific tracked family; this directly answers 'does memory survive compaction and does the agent keep using it?'. Keep the deterministic tier offline; Docker/live-model runs stay `#[ignore]`.
+2. **Adopt VibeMemBench's protocol as the main cross-session metric.** Write a Harutal `MemorySystem` adapter, run the same task with memory on/off, and report VibeMemBench's success delta plus Harutal tokens/steps/cost. Do not wait for a new benchmark; the protocol is already well matched to coding agents.
+3. **Use SWE-ContextBench for related/unrelated controls** and AFTER for skills/procedural transfer. Do not try to force one benchmark to cover both memory and procedural transfer.
+4. **Keep LongMemEval/LoCoMo/MemoryAgentBench as secondary** for conversational-memory design ideas. They do not exercise Harutal's code-mode session log or repository work.
+5. **Build the thin Harutal wrapper, not a benchmark from scratch.** The wrapper needs: a task repo/workspace, a hidden scorer, a fixed model/config, the ablation matrix (`none`/`full`/`drop-one`/`sham`/`stale`/`compacted`), and a report that keeps deterministic and live results separate. This is consistent with ADR 0009 if it remains a local dev/eval tool like the current live tests, not a production automation server.
+
+## 9. Sources
 
 All sources accessed 2026-12-28. SentientOS source links point to [Zombinator85/SentientOS][s-repo] at inspected commit `559d2fd6dd44f2088f82136ac3b74356bb6ac9a8`.
 
@@ -187,3 +236,21 @@ All sources accessed 2026-12-28. SentientOS source links point to [Zombinator85/
 [x-procbench]: https://arxiv.org/abs/2511.21730
 [x-praxis]: https://arxiv.org/abs/2610.20022
 [x-ama]: https://arxiv.org/abs/2602.22769
+[b-compact-bench]: https://arxiv.org/abs/2610.31710
+[b-compact-bench-hf]: https://huggingface.co/datasets/caijanfeng/compact-bench
+[b-vibemembench]: https://arxiv.org/abs/2609.23570
+[b-swe-context]: https://arxiv.org/abs/2602.08316
+[b-after]: https://arxiv.org/abs/2606.23127
+[b-compactbench]: https://github.com/compactbench/compactbench
+[b-compact-bench2]: https://arxiv.org/abs/2611.25673
+[b-swebench-cl]: https://arxiv.org/abs/2507.00014
+[b-longmem]: https://arxiv.org/abs/2410.10813
+[b-longmem2]: https://arxiv.org/abs/2605.12493
+[b-mabench]: https://arxiv.org/abs/2507.05257
+[b-locomo]: https://arxiv.org/abs/2402.17753
+[b-procbench]: https://arxiv.org/abs/2511.21730
+[b-memdev]: https://arxiv.org/abs/2610.27524
+[b-minteval]: https://arxiv.org/abs/2605.18565
+[b-harness]: https://arxiv.org/abs/2608.15008
+[b-skillevol]: https://arxiv.org/abs/2605.24117
+[b-amabench]: https://arxiv.org/abs/2602.22769
