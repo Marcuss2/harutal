@@ -152,7 +152,7 @@ pub(super) fn render_program_card(
         .iter()
         .map(|(text, color)| (text.as_str(), *color))
         .collect();
-    let job = row_atoms_with_label_color("run_code", theme.fg_sec, &detail_refs);
+    let job = row_atoms_with_label_color("prompt", theme.fg_sec, &detail_refs);
     let state_id = egui::Id::unique(("harutal_program_row", session_id, call_id.to_string()));
     caretless_block(ui, state_id, block, false, None, job, |ui| {
         ui.add_space(4.0);
@@ -205,7 +205,7 @@ pub(super) fn render_running_program_row(
         },
     );
     job.append(
-        "Running run_code",
+        "Running prompt",
         8.0,
         egui::TextFormat {
             font_id: egui::FontId::proportional(11.5),

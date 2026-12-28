@@ -5,6 +5,7 @@
 //! comments that stage onto the composer dock.
 
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
+use egui_phosphor::regular as icon;
 use harutal_core::ids::BlockId;
 
 use crate::inspector::{ChangeScope, SessionFileChange};
@@ -276,9 +277,10 @@ fn render_review_diff_main(
                                                     .add(
                                                         theme
                                                             .quiet_button(
-                                                                format!("block {} ↗", bid.as_u64()),
+                                                                format!("block {}", bid.as_u64()),
                                                                 false,
                                                             )
+                                                            .with_icon(icon::ARROW_UP_RIGHT)
                                                             .min_size(egui::vec2(0.0, 24.0)),
                                                     )
                                                     .on_hover_text(
@@ -520,7 +522,14 @@ fn render_inline_comment_editor(
                 if ui.add(theme.quiet_button("Cancel", false)).clicked() {
                     state.cancel_comment();
                 }
-                if (ui.add(theme.primary_button("Attach to prompt")).clicked() || enter)
+                if (ui
+                    .add(
+                        theme
+                            .primary_button("Attach to prompt")
+                            .with_icon(icon::PLUS),
+                    )
+                    .clicked()
+                    || enter)
                     && !state.comment_draft.trim().is_empty()
                 {
                     let note = state.comment_draft.trim().to_owned();

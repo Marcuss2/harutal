@@ -11,19 +11,21 @@ use std::fmt;
 use std::io::{Cursor, Read as _};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{
-    ColorImage, Context, CornerRadius, Event, ImeEvent, Key, Margin, Modifiers, RichText, Sense,
-    Stroke, Ui,
+    Color32, ColorImage, Context, CornerRadius, Event, ImeEvent, Key, Margin, Modifiers, RichText,
+    Sense, Stroke, Ui,
 };
 use egui_phosphor::regular as icon;
 use harutal_agent::{SessionStatus, UserImageAttachment};
 use harutal_config::schema::LimitsConfig;
 use harutal_core::content::ImageMediaType;
 use harutal_core::error::ImageError;
-use harutal_core::ids::Sha256Digest;
+use harutal_core::ids::{SessionId, Sha256Digest};
 use harutal_core::policy::PermissionMode;
 use harutal_store::blobs::{BlobLimits, DEFAULT_MAX_PIXELS, ImageMetadata, validate_image};
+use image::ImageEncoder as _;
 
 use crate::context_meter::{
     ContextMeterAction, ContextMeterModel, ContextMeterState, show_compact_context_meter,
@@ -37,6 +39,17 @@ const PREVIEW_MAX_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 pub const PREVIEW_MAX_EDGE: u32 = 256;
 /// Maximum characters of an untrusted attachment name shown in the composer.
 const MAX_DISPLAY_NAME_CHARS: usize = 64;
+/// Pixel count at or below which a clipboard paste is PNG-encoded on the UI thread.
+///
+/// PNG encoding is the expensive step (hundreds of milliseconds for a screenshot without
+/// optimizations), so only trivially small pastes run inline. Larger pastes are encoded on a
+/// worker thread while the composer shows an `Encoding image…` chip and holds Send.
+const SYNC_PASTE_MAX_PIXELS: u64 = 1_000_000;
+/// Pixel count at or below which a staged attachment decodes its thumbnail on the UI thread.
+///
+/// Larger attachments decode their 256 px preview on a worker thread while the chip shows
+/// `Decoding preview…`, so attaching a 4K screenshot never stalls a frame.
+const INLINE_PREVIEW_MAX_PIXELS: u64 = 1_000_000;
 
 /// Reason shown when the active model does not accept image input.
 pub const IMAGE_INPUT_DISABLED_REASON: &str =
@@ -320,15 +333,26 @@ pub struct PendingImage {
     name: Option<String>,
     bytes: Vec<u8>,
     metadata: ImageMetadata,
+    /// Content digest computed once at attach time and reused for preview cache keys, so no
+    /// frame re-hashes the image bytes.
+    digest: Sha256Digest,
 }
 
 impl PendingImage {
     fn new(name: Option<String>, bytes: Vec<u8>, metadata: ImageMetadata) -> Self {
+        let digest = Sha256Digest::from_bytes(&bytes);
         Self {
             name,
             bytes,
             metadata,
+            digest,
         }
+    }
+
+    /// Returns the content digest of the validated image bytes.
+    #[must_use]
+    pub fn digest(&self) -> Sha256Digest {
+        self.digest
     }
 
     /// Returns the untrusted display-only filename, if one was supplied.
@@ -599,15 +623,13 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
             "RGBA buffer length does not match the image dimensions",
         ));
     }
-    let buffer = image::RgbaImage::from_raw(width, height, rgba.to_vec())
-        .ok_or_else(|| invalid_image("image dimensions do not match the RGBA buffer"))?;
-    let mut cursor = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(buffer)
-        .write_to(&mut cursor, image::ImageFormat::Png)
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|error| {
             ComposerError::Unreadable(format!("could not encode image as PNG: {error}"))
         })?;
-    Ok(cursor.into_inner())
+    Ok(png)
 }
 
 /// Encodes an egui [`ColorImage`] (clipboard paste event) as PNG bytes within `limits`.
@@ -661,6 +683,104 @@ pub fn decode_preview(bytes: &[u8]) -> Option<ColorImage> {
         resolution,
         rgba.as_raw(),
     ))
+}
+
+/// Downsamples a clipboard [`ColorImage`] to a bounded preview without encoding or decoding.
+///
+/// A paste event already carries decoded pixels, so the composer preview never has to decode
+/// the PNG it just encoded. Each destination pixel averages a bounded strided sample of the
+/// source rect, keeping the work small even for a 4K screenshot.
+#[must_use]
+pub fn preview_from_color_image(image: &ColorImage) -> ColorImage {
+    let [width, height] = image.resolution();
+    if width == 0 || height == 0 {
+        return image.clone();
+    }
+    let max_edge = usize::try_from(PREVIEW_MAX_EDGE).unwrap_or(usize::MAX);
+    if width <= max_edge && height <= max_edge {
+        return image.clone();
+    }
+    let scale = (max_edge as f32 / width as f32).min(max_edge as f32 / height as f32);
+    let target_w = ((width as f32 * scale).round() as usize).clamp(1, max_edge);
+    let target_h = ((height as f32 * scale).round() as usize).clamp(1, max_edge);
+    let source = image.pixels();
+    let mut pixels = Vec::with_capacity(target_w * target_h);
+    for ty in 0..target_h {
+        let y0 = ty * height / target_h;
+        let y1 = (((ty + 1) * height / target_h).max(y0 + 1)).min(height);
+        let step_y = ((y1 - y0) / 4).max(1);
+        for tx in 0..target_w {
+            let x0 = tx * width / target_w;
+            let x1 = (((tx + 1) * width / target_w).max(x0 + 1)).min(width);
+            let step_x = ((x1 - x0) / 4).max(1);
+            let mut red = 0u32;
+            let mut green = 0u32;
+            let mut blue = 0u32;
+            let mut alpha = 0u32;
+            let mut count = 0u32;
+            for y in (y0..y1).step_by(step_y) {
+                let row = y * width;
+                for x in (x0..x1).step_by(step_x) {
+                    let [r, g, b, a] = source[row + x].to_srgba_unmultiplied();
+                    red += u32::from(r);
+                    green += u32::from(g);
+                    blue += u32::from(b);
+                    alpha += u32::from(a);
+                    count += 1;
+                }
+            }
+            let count = count.max(1);
+            pixels.push(Color32::from_rgba_unmultiplied(
+                u8::try_from(red / count).unwrap_or(u8::MAX),
+                u8::try_from(green / count).unwrap_or(u8::MAX),
+                u8::try_from(blue / count).unwrap_or(u8::MAX),
+                u8::try_from(alpha / count).unwrap_or(u8::MAX),
+            ));
+        }
+    }
+    ColorImage::new([target_w, target_h], pixels)
+}
+
+/// Stages a clipboard-pasted image, encoding large images on a worker thread.
+///
+/// Small images (under [`SYNC_PASTE_MAX_PIXELS`]) encode in microseconds and attach inline so
+/// the chip appears in the same frame; screenshots and other large pastes go to a worker so the
+/// UI thread never blocks on PNG encoding.
+fn attach_pasted_image(
+    services: &mut ComposerServices,
+    state: &mut ComposerState,
+    env: &ComposerEnvironment,
+    owner: Option<SessionId>,
+    image: &Arc<ColorImage>,
+    context: &Context,
+) {
+    let [width, height] = image.resolution();
+    let pixels = u64::try_from(width.saturating_mul(height)).unwrap_or(u64::MAX);
+    if pixels <= SYNC_PASTE_MAX_PIXELS {
+        let before = state.attachments().len();
+        let _outcome = state.attach_paste_image(image, env);
+        if state.attachments().len() > before
+            && let Some(attachment) = state.attachments().last()
+        {
+            services.prime_preview(attachment.digest(), preview_from_color_image(image));
+        }
+        return;
+    }
+    if let Err(error) = state.ensure_stageable(env) {
+        state.record_error(&error);
+        return;
+    }
+    services.start_paste_encode(context, owner, Arc::clone(image), env.limits);
+}
+
+/// PNG-encodes a clipboard image and builds its thumbnail (worker-thread body).
+fn prepare_paste(
+    image: &ColorImage,
+    limits: &ComposerImageLimits,
+) -> Result<PreparedPaste, ComposerError> {
+    let preview = preview_from_color_image(image);
+    let bytes = encode_color_image_png(image, limits)?;
+    Ok(PreparedPaste { bytes, preview })
 }
 
 /// Picks local image files chosen by the user.
@@ -977,6 +1097,20 @@ impl ComposerState {
         self.attach_candidates(vec![candidate], env)
     }
 
+    /// Rejects an attachment before any expensive work when capability, work state, or the
+    /// per-message image count already rule it out.
+    fn ensure_stageable(&self, env: &ComposerEnvironment) -> Result<(), ComposerError> {
+        ensure_can_attach(env)?;
+        let max_images = env.limits.max_images();
+        if self.attachments.len() >= max_images {
+            return Err(ComposerError::Image(ImageError::TooMany {
+                count: self.attachments.len().saturating_add(1),
+                max_count: max_images,
+            }));
+        }
+        Ok(())
+    }
+
     /// Re-validates capability, image count, per-image limits, and total bytes, then returns
     /// the message payload and clears the composer on success.
     ///
@@ -1122,11 +1256,49 @@ fn validate_for_send(
     Ok(())
 }
 
+/// Result of PNG-encoding a clipboard paste on a worker thread.
+struct PreparedPaste {
+    /// Encoded PNG bytes ready for validation and staging.
+    bytes: Vec<u8>,
+    /// Thumbnail built straight from the clipboard pixels, so the chip never decodes the PNG.
+    preview: ColorImage,
+}
+
+/// Outcome slot shared with the paste-encoding worker thread.
+type PasteSlot = Arc<Mutex<Option<Result<PreparedPaste, ComposerError>>>>;
+
+/// Outcome slot shared with a thumbnail-decoding worker thread.
+type PreviewSlot = Arc<Mutex<Option<Option<ColorImage>>>>;
+
+/// What the composer can show for one staged attachment's thumbnail this frame.
+enum PreviewState {
+    /// The decoded thumbnail is uploaded and ready to draw.
+    Ready(egui::TextureHandle),
+    /// A worker thread is still decoding the thumbnail.
+    Pending,
+    /// The image could not be decoded within the preview budget.
+    Unavailable,
+}
+
+/// One clipboard paste whose encoding is still running on a worker thread.
+struct PendingPaste {
+    /// Composer it was pasted into; results are dropped when another composer renders.
+    owner: Option<SessionId>,
+    /// Slot the worker fills when the encode finishes.
+    slot: PasteSlot,
+}
+
 /// Injected OS services and cached preview textures for the composer panel.
 pub struct ComposerServices {
     picker: Box<dyn ImagePicker>,
     previews: BTreeMap<Sha256Digest, egui::TextureHandle>,
     preview_failures: BTreeSet<Sha256Digest>,
+    /// Decoded previews supplied by a source that already had the pixels (clipboard paste).
+    primed_previews: BTreeMap<Sha256Digest, ColorImage>,
+    /// Clipboard pastes still being encoded off the UI thread.
+    pending_pastes: Vec<PendingPaste>,
+    /// Thumbnail decodes running on worker threads, keyed by image digest.
+    pending_previews: BTreeMap<Sha256Digest, PreviewSlot>,
 }
 
 impl ComposerServices {
@@ -1137,6 +1309,9 @@ impl ComposerServices {
             picker,
             previews: BTreeMap::new(),
             preview_failures: BTreeSet::new(),
+            primed_previews: BTreeMap::new(),
+            pending_pastes: Vec::new(),
+            pending_previews: BTreeMap::new(),
         }
     }
 
@@ -1146,38 +1321,173 @@ impl ComposerServices {
         Self::new(Box::new(RfdImagePicker::new(runtime.clone())))
     }
 
-    fn preview_texture(
-        &mut self,
-        context: &Context,
-        attachment: &PendingImage,
-    ) -> Option<egui::TextureHandle> {
-        let digest = Sha256Digest::from_bytes(&attachment.bytes);
+    /// Returns the thumbnail state for one staged attachment, decoding large images on a
+    /// worker thread instead of blocking the frame.
+    fn preview_state(&mut self, context: &Context, attachment: &PendingImage) -> PreviewState {
+        let digest = attachment.digest();
         if let Some(texture) = self.previews.get(&digest) {
-            return Some(texture.clone());
+            return PreviewState::Ready(texture.clone());
         }
         if self.preview_failures.contains(&digest) {
-            return None;
+            return PreviewState::Unavailable;
         }
-        let Some(preview) = decode_preview(&attachment.bytes) else {
+        if let Some(preview) = self.primed_previews.remove(&digest) {
+            return self.upload_preview(context, digest, preview);
+        }
+        if let Some(slot) = self.pending_previews.get(&digest) {
+            let ready = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            return match ready {
+                None => PreviewState::Pending,
+                Some(Some(preview)) => {
+                    self.pending_previews.remove(&digest);
+                    self.upload_preview(context, digest, preview)
+                }
+                Some(None) => {
+                    self.pending_previews.remove(&digest);
+                    self.preview_failures.insert(digest);
+                    PreviewState::Unavailable
+                }
+            };
+        }
+        let pixels = u64::from(attachment.width().get()) * u64::from(attachment.height().get());
+        if pixels > INLINE_PREVIEW_MAX_PIXELS {
+            self.start_preview_decode(context, digest, attachment.bytes.clone());
+            return PreviewState::Pending;
+        }
+        if let Some(preview) = decode_preview(&attachment.bytes) {
+            self.upload_preview(context, digest, preview)
+        } else {
             self.preview_failures.insert(digest);
-            return None;
-        };
+            PreviewState::Unavailable
+        }
+    }
+
+    fn upload_preview(
+        &mut self,
+        context: &Context,
+        digest: Sha256Digest,
+        preview: ColorImage,
+    ) -> PreviewState {
         let texture = context.load_texture(
             format!("harutal-composer-preview-{digest}"),
             preview,
             egui::TextureOptions::LINEAR,
         );
         self.previews.insert(digest, texture.clone());
-        Some(texture)
+        PreviewState::Ready(texture)
+    }
+
+    fn start_preview_decode(&mut self, context: &Context, digest: Sha256Digest, bytes: Vec<u8>) {
+        let slot: PreviewSlot = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        let worker_context = context.clone();
+        std::thread::spawn(move || {
+            let decoded = decode_preview(&bytes);
+            *worker_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(decoded);
+            worker_context.request_repaint();
+        });
+        self.pending_previews.insert(digest, slot);
     }
 
     fn retain_previews(&mut self, attachments: &[PendingImage]) {
-        let live: BTreeSet<Sha256Digest> = attachments
-            .iter()
-            .map(|attachment| Sha256Digest::from_bytes(&attachment.bytes))
-            .collect();
+        let live: BTreeSet<Sha256Digest> = attachments.iter().map(PendingImage::digest).collect();
         self.previews.retain(|digest, _| live.contains(digest));
         self.preview_failures.retain(|digest| live.contains(digest));
+        self.primed_previews
+            .retain(|digest, _| live.contains(digest));
+        self.pending_previews
+            .retain(|digest, _| live.contains(digest));
+    }
+
+    /// Stores an already-decoded preview for a staged image so the next frame uploads a texture
+    /// without decoding the encoded bytes again (clipboard paste already holds the pixels).
+    fn prime_preview(&mut self, digest: Sha256Digest, preview: ColorImage) {
+        self.primed_previews.insert(digest, preview);
+    }
+
+    /// Starts PNG-encoding a large clipboard paste on a worker thread.
+    ///
+    /// The worker writes the encoded bytes and thumbnail into a slot and requests a repaint;
+    /// the next frame's [`Self::poll_paste_results`] stages the attachment.
+    fn start_paste_encode(
+        &mut self,
+        context: &Context,
+        owner: Option<SessionId>,
+        image: Arc<ColorImage>,
+        limits: ComposerImageLimits,
+    ) {
+        let slot: PasteSlot = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        let worker_context = context.clone();
+        std::thread::spawn(move || {
+            let outcome = prepare_paste(&image, &limits);
+            *worker_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+            worker_context.request_repaint();
+        });
+        self.pending_pastes.push(PendingPaste { owner, slot });
+    }
+
+    /// Stages every finished background paste for `owner` and returns how many are still
+    /// encoding.
+    ///
+    /// Pastes that were started for a different composer are discarded: the session they
+    /// belonged to is no longer on screen, and attaching them here would leak an image into
+    /// the wrong draft.
+    fn poll_paste_results(
+        &mut self,
+        owner: Option<SessionId>,
+        state: &mut ComposerState,
+        env: &ComposerEnvironment,
+    ) -> usize {
+        let mut still_pending = Vec::new();
+        for job in std::mem::take(&mut self.pending_pastes) {
+            if job.owner != owner {
+                continue;
+            }
+            let ready = job
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            match ready {
+                None => still_pending.push(job),
+                Some(Ok(prepared)) => {
+                    let digest = Sha256Digest::from_bytes(&prepared.bytes);
+                    if state
+                        .attach_candidates(
+                            vec![LocalImageCandidate::from_encoded(None, prepared.bytes)],
+                            env,
+                        )
+                        .is_ok()
+                    {
+                        self.primed_previews.insert(digest, prepared.preview);
+                    }
+                }
+                Some(Err(error)) => state.record_error(&error),
+            }
+        }
+        self.pending_pastes = still_pending;
+        self.pending_pastes.len()
+    }
+
+    /// Returns whether a background paste encode is still in flight for this composer.
+    #[must_use]
+    pub fn has_pending_paste(&self) -> bool {
+        !self.pending_pastes.is_empty()
+    }
+
+    /// Returns how many background paste encodes are in flight.
+    fn pending_count(&self) -> usize {
+        self.pending_pastes.len()
+    }
+
+    /// Registers an unfinished paste job with no worker thread (tests only).
+    #[cfg(test)]
+    fn push_pending_for_test(&mut self, owner: Option<SessionId>) {
+        self.pending_pastes.push(PendingPaste {
+            owner,
+            slot: Arc::new(Mutex::new(None)),
+        });
     }
 }
 
@@ -1290,19 +1600,25 @@ pub fn show(
     env: &ComposerEnvironment,
     services: &mut ComposerServices,
 ) -> ComposerOutput {
-    show_with_footer(ui, state, env, services, None)
+    show_with_footer(ui, state, env, None, services, None)
 }
 
 /// Renders the unified blueprint composer card with optional integrated instrument footer.
+///
+/// `owner` is the session whose composer is being rendered. Background image encodes are
+/// matched against it so a paste that finishes after the user switched sessions never lands in
+/// the wrong draft.
 pub fn show_with_footer(
     ui: &mut Ui,
     state: &mut ComposerState,
     env: &ComposerEnvironment,
+    owner: Option<SessionId>,
     services: &mut ComposerServices,
     mut footer: Option<ComposerFooterControls<'_>>,
 ) -> ComposerOutput {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut output = ComposerOutput::default();
+    let pending_pastes = services.poll_paste_results(owner, state, env);
     let frame_events: Vec<Event> = ui.input(|input| input.events.clone());
     for event in &frame_events {
         state.observe_ime(event);
@@ -1384,7 +1700,7 @@ pub fn show_with_footer(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
 
-                    if !state.attachments.is_empty() {
+                    if !state.attachments.is_empty() || pending_pastes > 0 {
                         let mut remove_index: Option<usize> = None;
                         let mut preview_attachment: Option<PendingImage> = None;
                         ui.horizontal_wrapped(|ui| {
@@ -1397,39 +1713,51 @@ pub fn show_with_footer(
                                     .inner_margin(Margin::symmetric(8, 6))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            if let Some(texture) =
-                                                services.preview_texture(&context, attachment)
-                                            {
-                                                let size = texture.resolution_vec2();
-                                                let max_edge = 44.0_f32;
-                                                let scale = (max_edge / size.x.max(1.0))
-                                                    .min(max_edge / size.y.max(1.0))
-                                                    .min(1.0);
-                                                let display_size = size * scale;
-                                                let image_response = ui
-                                                    .add(
-                                                        egui::Image::from_texture(
-                                                            egui::load::SizedTexture::new(
-                                                                texture.id(),
-                                                                display_size,
-                                                            ),
+                                            match services.preview_state(&context, attachment) {
+                                                PreviewState::Ready(texture) => {
+                                                    let size = texture.resolution_vec2();
+                                                    let max_edge = 44.0_f32;
+                                                    let scale = (max_edge / size.x.max(1.0))
+                                                        .min(max_edge / size.y.max(1.0))
+                                                        .min(1.0);
+                                                    let display_size = size * scale;
+                                                    let image_response = ui
+                                                        .add(
+                                                            egui::Image::from_texture(
+                                                                egui::load::SizedTexture::new(
+                                                                    texture.id(),
+                                                                    display_size,
+                                                                ),
+                                                            )
+                                                            .sense(Sense::click())
+                                                            .alt_text("Inspect attached image"),
                                                         )
-                                                        .sense(Sense::click())
-                                                        .alt_text("Inspect attached image"),
-                                                    )
-                                                    .on_hover_text("Click to inspect full image")
-                                                    .on_hover_cursor(
-                                                        egui::CursorIcon::PointingHand,
-                                                    );
-                                                if image_response.clicked() {
-                                                    preview_attachment = Some(attachment.clone());
+                                                        .on_hover_text(
+                                                            "Click to inspect full image",
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    if image_response.clicked() {
+                                                        preview_attachment =
+                                                            Some(attachment.clone());
+                                                    }
                                                 }
-                                            } else {
-                                                ui.label(
-                                                    RichText::new("Preview unavailable")
-                                                        .small()
-                                                        .italics(),
-                                                );
+                                                PreviewState::Pending => {
+                                                    ui.label(
+                                                        RichText::new("Decoding preview…")
+                                                            .small()
+                                                            .italics()
+                                                            .color(theme.fg_muted),
+                                                    );
+                                                }
+                                                PreviewState::Unavailable => {
+                                                    ui.label(
+                                                        RichText::new("Preview unavailable")
+                                                            .small()
+                                                            .italics(),
+                                                    );
+                                                }
                                             }
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -1476,6 +1804,20 @@ pub fn show_with_footer(
                                                 remove_index = Some(index);
                                             }
                                         });
+                                    });
+                            }
+                            for _ in 0..pending_pastes {
+                                egui::Frame::new()
+                                    .fill(theme.view_alt)
+                                    .stroke(Stroke::new(1.0, theme.border))
+                                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("Encoding image…")
+                                                .small()
+                                                .color(theme.fg_muted),
+                                        );
                                     });
                             }
                         });
@@ -1531,7 +1873,13 @@ pub fn show_with_footer(
                     if send_enabled && has_focus {
                         for event in &frame_events {
                             if let Event::PasteImage(image) = event {
-                                let _outcome = state.attach_paste_image(image, env);
+                                let before = services.pending_count();
+                                attach_pasted_image(services, state, env, owner, image, &context);
+                                if services.pending_count() > before {
+                                    // Repaint so the `Encoding image…` chip appears right away
+                                    // instead of only when the worker finishes.
+                                    ui.ctx().request_repaint();
+                                }
                             }
                         }
                     }
@@ -1549,7 +1897,13 @@ pub fn show_with_footer(
                                 && state.shortcut_action(ComposerKey::Enter, env)
                                     == ComposerKeyAction::Send
                                 && consume_plain_key(ui, Key::Enter);
-                            if enter_pressed && let Ok(request) = state.submit(env) {
+                            // A pasted image still encoding is part of the message the user
+                            // just composed, so Enter waits for it instead of sending without.
+                            let send_blocked = pending_pastes > 0 || services.has_pending_paste();
+                            if enter_pressed
+                                && !send_blocked
+                                && let Ok(request) = state.submit(env)
+                            {
                                 output.send = Some(request);
                             }
                         }
@@ -1606,6 +1960,8 @@ pub fn show_with_footer(
                     ui.set_min_width(footer_w);
                     ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
                     let gate_enabled = matches!(gate, ImageAttachGate::Enabled);
+                    // A paste that is still encoding is part of the message being composed.
+                    let send_blocked = pending_pastes > 0 || services.has_pending_paste();
                     let wide_perm = footer.as_ref().is_some_and(|controls| {
                         controls.permission_mode == PermissionMode::DangerFullAccess
                     });
@@ -1643,6 +1999,7 @@ pub fn show_with_footer(
                                         mode,
                                         state,
                                         env,
+                                        send_blocked,
                                         &mut output,
                                     );
                                 },
@@ -1678,6 +2035,7 @@ pub fn show_with_footer(
                                             mode,
                                             state,
                                             env,
+                                            send_blocked,
                                             &mut output,
                                         );
                                         if let Some(controls) = footer.as_mut() {
@@ -2054,11 +2412,12 @@ fn render_composer_primary_button(
     mode: ComposerMode,
     state: &mut ComposerState,
     env: &ComposerEnvironment,
+    send_blocked: bool,
     output: &mut ComposerOutput,
 ) {
     match mode {
         ComposerMode::Send => {
-            let can_send = state.has_content();
+            let can_send = state.has_content() && !send_blocked;
             let btn = if can_send {
                 theme.primary_button("Send")
             } else {

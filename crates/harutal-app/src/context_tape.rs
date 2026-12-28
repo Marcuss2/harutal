@@ -8,9 +8,10 @@ use std::collections::BTreeSet;
 
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_phosphor::regular as icon;
-use harutal_core::ids::BlockId;
+use harutal_core::ids::{BlockId, Seq};
+use harutal_store::projection::{UiCompactionSummary, UiTimelineItem};
 
-use crate::context_meter::{ContextMeterModel, format_count, percent_text};
+use crate::context_meter::{ContextMeterModel, estimated_tokens, format_count, percent_text};
 use crate::inspector::SessionFileChange;
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, mix_color};
 use crate::view_model::{BlockSummary, SessionViewModel};
@@ -76,6 +77,8 @@ impl ContextTapeState {
 pub enum ContextTapeAction {
     /// Scroll the timeline to the selected block.
     JumpToBlock(BlockId),
+    /// Scroll the timeline to the compaction card holding this live summary.
+    JumpToSummary(Seq),
     /// Open the full Context view (for exact metrics and compaction controls).
     OpenContextView,
     /// Open Settings directly on the Agent tab to edit `system_prompt`.
@@ -94,7 +97,15 @@ struct PrefixSection {
 #[derive(Clone)]
 enum TapeSegKind {
     Prefix(PrefixPromptKind),
+    /// One live compaction summary, jumped to on click by its `compaction/summary` event seq.
     Summary {
+        seq: Seq,
+        from: u64,
+        to: u64,
+        chars: u64,
+    },
+    /// Older blocks folded into one display segment when the session has many blocks.
+    FoldedBlocks {
         from: u64,
         to: u64,
         chars: u64,
@@ -235,7 +246,7 @@ pub fn show_context_tape(
 
                 let total_weight = segments.iter().map(|s| s.weight).sum::<f32>().max(1.0);
                 let mut x = track_rect.left();
-                let mut hovered_info: Option<(Rect, String, String, String, String)> = None;
+                let mut hovered_info: Option<SegmentTooltip> = None;
 
                 let used_fraction = meter
                     .and_then(|m| {
@@ -250,7 +261,7 @@ pub fn show_context_tape(
                     let raw_w = (seg.weight / total_weight) * fill_w;
                     let min_w = match seg.kind {
                         TapeSegKind::Prefix(_) => 14.0,
-                        TapeSegKind::Summary { .. } => 18.0,
+                        TapeSegKind::Summary { .. } | TapeSegKind::FoldedBlocks { .. } => 18.0,
                         TapeSegKind::Block { .. } => 8.0,
                     };
                     let seg_w = raw_w.max(min_w).min((track_rect.right() - x).max(0.0));
@@ -275,7 +286,9 @@ pub fn show_context_tape(
                             };
                             (c, state.open_prefix == Some(*kind))
                         }
-                        TapeSegKind::Summary { .. } => (summary_col, false),
+                        TapeSegKind::Summary { .. } | TapeSegKind::FoldedBlocks { .. } => {
+                            (summary_col, false)
+                        }
                         TapeSegKind::Block {
                             id, active_tail, ..
                         } => {
@@ -294,8 +307,11 @@ pub fn show_context_tape(
                     };
                     ui.painter().rect_filled(seg_rect, 0.0, fill);
 
-                    // Diagonal hatch stripe cue for compacted summaries.
-                    if matches!(seg.kind, TapeSegKind::Summary { .. }) {
+                    // Diagonal hatch stripe cue for compacted summaries and folded blocks.
+                    if matches!(
+                        seg.kind,
+                        TapeSegKind::Summary { .. } | TapeSegKind::FoldedBlocks { .. }
+                    ) {
                         let clipped = ui.painter().with_clip_rect(seg_rect);
                         let mut hx = seg_rect.left() - seg_rect.height();
                         let stroke = Stroke::new(1.0, Color32::from_black_alpha(64));
@@ -351,9 +367,15 @@ pub fn show_context_tape(
                                 };
                                 state.clear_selection();
                             }
-                            TapeSegKind::Summary { .. } => {
+                            TapeSegKind::Summary { seq, .. } => {
                                 state.open_prefix = None;
-                                actions.push(ContextTapeAction::OpenContextView);
+                                state.clear_selection();
+                                actions.push(ContextTapeAction::JumpToSummary(*seq));
+                            }
+                            TapeSegKind::FoldedBlocks { from, .. } => {
+                                state.open_prefix = None;
+                                state.clear_selection();
+                                actions.push(ContextTapeAction::JumpToBlock(BlockId(*from)));
                             }
                             TapeSegKind::Block { id, .. } => {
                                 state.open_prefix = None;
@@ -405,10 +427,10 @@ pub fn show_context_tape(
                 );
 
                 // Hover tooltip popover below the hovered segment.
-                if let Some((seg_rect, title, ref_label, size_label, detail)) = hovered_info {
+                if let Some(tip) = hovered_info {
                     let pop_pos = Pos2::new(
-                        (seg_rect.left()).min((ui.ctx().content_rect().right() - 310.0).max(8.0)),
-                        seg_rect.bottom() + 6.0,
+                        (tip.rect.left()).min((ui.ctx().content_rect().right() - 310.0).max(8.0)),
+                        tip.rect.bottom() + 6.0,
                     );
                     egui::Area::new(egui::Id::unique("harutal_tape_popover"))
                         .order(egui::Order::Tooltip)
@@ -427,7 +449,7 @@ pub fn show_context_tape(
                                         ui,
                                         |ui| {
                                             ui.label(
-                                                RichText::new(title)
+                                                RichText::new(tip.title)
                                                     .monospace()
                                                     .strong()
                                                     .small()
@@ -436,22 +458,35 @@ pub fn show_context_tape(
                                         },
                                         |ui| {
                                             ui.label(
-                                                RichText::new(ref_label)
+                                                RichText::new(tip.reference)
                                                     .monospace()
                                                     .small()
                                                     .color(theme.fg_muted),
                                             );
                                         },
                                     );
-                                    ui.label(
-                                        RichText::new(size_label)
-                                            .monospace()
-                                            .small()
-                                            .color(theme.fg_sec),
+                                    egui::Sides::new().spacing(8.0).shrink_left().show(
+                                        ui,
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(tip.chars_label)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(theme.fg_sec),
+                                            );
+                                        },
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(tip.tokens_label)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(theme.fg_muted),
+                                            );
+                                        },
                                     );
-                                    if !detail.is_empty() {
+                                    if !tip.detail.is_empty() {
                                         ui.label(
-                                            RichText::new(detail).small().color(theme.fg_muted),
+                                            RichText::new(tip.detail).small().color(theme.fg_muted),
                                         );
                                     }
                                 });
@@ -608,6 +643,7 @@ fn render_prefix_viewer(
                         .add(
                             theme
                                 .quiet_button("Copy", false)
+                                .with_icon(icon::COPY)
                                 .min_size(egui::vec2(0.0, 24.0)),
                         )
                         .clicked()
@@ -619,6 +655,7 @@ fn render_prefix_viewer(
                             .add(
                                 theme
                                     .quiet_button("Edit in Settings", false)
+                                    .with_icon(icon::ARROW_SQUARE_OUT)
                                     .min_size(egui::vec2(0.0, 24.0)),
                             )
                             .clicked()
@@ -645,9 +682,17 @@ fn render_prefix_viewer(
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    // Size the reading window to the viewport so the harness prompt and
+                    // AGENTS.md are readable without a tiny three-line peephole. The tape sits
+                    // in a top panel whose centered column reports zero available height, so
+                    // `min_scrolled_height` is what actually lets the window grow: short prompts
+                    // still shrink to their content, long ones fill the bounded window.
+                    let viewport_height = ui.ctx().content_rect().height();
+                    let max_height = (viewport_height * 0.5).clamp(260.0, 680.0);
                     ScrollArea::vertical()
                         .id_salt(("harutal_prefix_viewer", active.kind as u8))
-                        .max_height(210.0)
+                        .max_height(max_height)
+                        .min_scrolled_height(max_height)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let body = if active.content.is_empty() {
@@ -708,13 +753,24 @@ fn render_selection_action_bar(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
-                            .add(theme.secondary_button("Context & compact"))
+                            .add(
+                                theme
+                                    .secondary_button("Context & compact")
+                                    .with_icon(icon::SLIDERS_HORIZONTAL),
+                            )
                             .clicked()
                         {
                             state.clear_selection();
                             actions.push(ContextTapeAction::OpenContextView);
                         }
-                        if ui.add(theme.secondary_button("Stage recall")).clicked() {
+                        if ui
+                            .add(
+                                theme
+                                    .secondary_button("Stage recall")
+                                    .with_icon(icon::ARROW_BEND_UP_LEFT),
+                            )
+                            .clicked()
+                        {
                             actions.push(ContextTapeAction::StageRecall(format!(
                                 "context.recall(\"block {first}\")"
                             )));
@@ -807,15 +863,15 @@ fn build_segments(
             weight,
         });
     }
-    if session.projection.context.summaries.count > 0 {
-        let chars = session.projection.context.summaries.chars;
+    for summary in live_summaries(session) {
         segs.push(TapeSegment {
             kind: TapeSegKind::Summary {
-                from: 0,
-                to: 0,
-                chars,
+                seq: summary.seq,
+                from: summary.block_range.from.as_u64(),
+                to: summary.block_range.to.as_u64(),
+                chars: summary.chars,
             },
-            weight: (chars as f32).clamp(2_000.0, 40_000.0),
+            weight: (summary.chars as f32).clamp(2_000.0, 40_000.0),
         });
     }
     let blocks: Vec<&BlockSummary> = session.block_summaries.values().collect();
@@ -827,7 +883,7 @@ fn build_segments(
         let from = earlier.first().map_or(0, |b| b.block_id.as_u64());
         let to = earlier.last().map_or(0, |b| b.block_id.as_u64());
         segs.push(TapeSegment {
-            kind: TapeSegKind::Summary { from, to, chars },
+            kind: TapeSegKind::FoldedBlocks { from, to, chars },
             weight: (chars as f32).clamp(2_500.0, 40_000.0),
         });
     }
@@ -848,34 +904,84 @@ fn build_segments(
     segs
 }
 
-fn describe_segment(
-    seg: &TapeSegment,
-    prefixes: &[PrefixSection],
+/// Live compaction summaries in projected order, each owning one Context Tape segment.
+fn live_summaries(session: &SessionViewModel) -> Vec<&UiCompactionSummary> {
+    let mut summaries: Vec<&UiCompactionSummary> = session
+        .projection
+        .timeline
+        .iter()
+        .filter_map(|item| match item {
+            UiTimelineItem::Compaction(card) => Some(card),
+            _ => None,
+        })
+        .flat_map(|card| card.summaries.iter())
+        .filter(|summary| summary.active)
+        .collect();
+    summaries.sort_by_key(|summary| (summary.anchor_seq, summary.seq));
+    summaries
+}
+
+/// Hover card shown under one Context Tape segment.
+struct SegmentTooltip {
+    /// Tape rectangle the card hangs below.
     rect: Rect,
-) -> (Rect, String, String, String, String) {
+    /// Segment name (`block 14`, `[summary block 0–39]`, `Harness prompt`).
+    title: String,
+    /// Short right-aligned reference (`completed`, `summary`, `before block 0`).
+    reference: String,
+    /// Exact projected character count.
+    chars_label: String,
+    /// Approximate token count derived from the character count.
+    tokens_label: String,
+    /// Preview or click hint.
+    detail: String,
+}
+
+fn describe_segment(seg: &TapeSegment, prefixes: &[PrefixSection], rect: Rect) -> SegmentTooltip {
+    let sizes = |chars: u64| {
+        (
+            format!("{} chars (exact)", format_count(chars)),
+            format!("≈ {} tokens", format_count(estimated_tokens(chars))),
+        )
+    };
     match &seg.kind {
         TapeSegKind::Prefix(kind) => {
             let p = prefixes.iter().find(|p| p.kind == *kind);
             let chars = p.map_or(0, |p| p.chars as u64);
-            (
+            let (chars_label, tokens_label) = sizes(chars);
+            SegmentTooltip {
                 rect,
-                kind.full_label().to_owned(),
-                "before block 0".to_owned(),
-                format!("{} chars (exact)", format_count(chars)),
-                "Click to toggle verbatim prompt".to_owned(),
-            )
+                title: kind.full_label().to_owned(),
+                reference: "before block 0".to_owned(),
+                chars_label,
+                tokens_label,
+                detail: "Click to toggle verbatim prompt".to_owned(),
+            }
         }
-        TapeSegKind::Summary { from, to, chars } => (
-            rect,
-            if from == to && *from == 0 {
-                "Compacted summary".to_owned()
-            } else {
-                format!("blocks {from}–{to}")
-            },
-            "summary".to_owned(),
-            format!("{} chars (exact)", format_count(*chars)),
-            "Click to open full Context view".to_owned(),
-        ),
+        TapeSegKind::Summary {
+            from, to, chars, ..
+        } => {
+            let (chars_label, tokens_label) = sizes(*chars);
+            SegmentTooltip {
+                rect,
+                title: format!("[summary block {from}–{to}]"),
+                reference: "summary".to_owned(),
+                chars_label,
+                tokens_label,
+                detail: "Click to jump to this summary".to_owned(),
+            }
+        }
+        TapeSegKind::FoldedBlocks { from, to, chars } => {
+            let (chars_label, tokens_label) = sizes(*chars);
+            SegmentTooltip {
+                rect,
+                title: format!("blocks {from}–{to}"),
+                reference: "folded".to_owned(),
+                chars_label,
+                tokens_label,
+                detail: format!("Click to jump to block {from}"),
+            }
+        }
         TapeSegKind::Block {
             id,
             chars,
@@ -883,18 +989,306 @@ fn describe_segment(
             preview,
             ..
         } => {
+            let (chars_label, tokens_label) = sizes(*chars);
             let note = if *has_edit {
                 format!("Edited files. {preview}")
             } else {
                 preview.clone()
             };
-            (
+            SegmentTooltip {
                 rect,
-                format!("block {}", id.as_u64()),
-                if *has_edit { "edit" } else { "completed" }.to_owned(),
-                format!("{} chars (exact)", format_count(*chars)),
-                note,
-            )
+                title: format!("block {}", id.as_u64()),
+                reference: if *has_edit { "edit" } else { "completed" }.to_owned(),
+                chars_label,
+                tokens_label,
+                detail: note,
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use harutal_core::events::{CompactionStatus, EventEnvelope, SessionEvent};
+    use harutal_core::ids::{BlockRange, CompactionId, Seq, SessionId};
+    use harutal_store::projection::UiTimelineItem;
+
+    use super::*;
+    use crate::view_model::SessionViewModel;
+
+    fn ts() -> jiff::Timestamp {
+        jiff::Timestamp::from_second(1_800_000_000).unwrap()
+    }
+
+    fn env(seq: u64, event: SessionEvent) -> EventEnvelope {
+        EventEnvelope::new(Seq(seq), ts(), event)
+    }
+
+    fn compaction_id(seconds: u64) -> CompactionId {
+        CompactionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, seconds, 0))
+    }
+
+    fn session_with_two_live_summaries() -> SessionViewModel {
+        let first = compaction_id(10);
+        let second = compaction_id(11);
+        let events = [
+            env(
+                0,
+                SessionEvent::CompactionStart {
+                    compaction_id: first,
+                    trigger: harutal_core::events::CompactionTrigger::Threshold,
+                },
+            ),
+            env(
+                1,
+                SessionEvent::CompactionSummary {
+                    compaction_id: first,
+                    block_range: BlockRange::new(BlockId::new(0), BlockId::new(3)).unwrap(),
+                    anchor_seq: Seq(1),
+                    shadowed_seqs: vec![Seq(0)],
+                    text: "first summary".to_owned(),
+                    chars: 13,
+                    chars_freed: Some(500),
+                    model: None,
+                },
+            ),
+            env(
+                2,
+                SessionEvent::CompactionEnd {
+                    compaction_id: first,
+                    status: CompactionStatus::Ok,
+                },
+            ),
+            env(
+                3,
+                SessionEvent::CompactionStart {
+                    compaction_id: second,
+                    trigger: harutal_core::events::CompactionTrigger::ManualComplete,
+                },
+            ),
+            env(
+                4,
+                SessionEvent::CompactionSummary {
+                    compaction_id: second,
+                    block_range: BlockRange::new(BlockId::new(7), BlockId::new(9)).unwrap(),
+                    anchor_seq: Seq(4),
+                    shadowed_seqs: vec![Seq(3)],
+                    text: "second summary".to_owned(),
+                    chars: 14,
+                    chars_freed: Some(700),
+                    model: None,
+                },
+            ),
+            env(
+                5,
+                SessionEvent::CompactionEnd {
+                    compaction_id: second,
+                    status: CompactionStatus::Ok,
+                },
+            ),
+        ];
+        let session_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+        SessionViewModel::from_events(session_id, std::path::PathBuf::from("/workspace"), &events)
+    }
+
+    #[test]
+    fn prefix_viewer_uses_a_tall_reading_window() {
+        let text = "line of AGENTS.md guidance\n".repeat(400);
+        let events = [env(
+            0,
+            SessionEvent::InstructionsSnapshot {
+                sha256: harutal_core::ids::Sha256Digest::from_bytes(text.as_bytes()),
+                files: vec![std::path::PathBuf::from("/workspace/AGENTS.md")],
+                text,
+            },
+        )];
+        let session_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+        let session = SessionViewModel::from_events(
+            session_id,
+            std::path::PathBuf::from("/workspace"),
+            &events,
+        );
+        let mut state = ContextTapeState {
+            open_prefix: Some(PrefixPromptKind::AgentsMd),
+            ..ContextTapeState::default()
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(egui::vec2(1440.0, 900.0))
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+                let _ =
+                    show_context_tape(ui, &mut state, &theme, &session, None, "", &[], 800.0, 16.0);
+            });
+        harness.run();
+        let theme = HarutalTheme::from_ctx_arc(&harness.ctx);
+        let mut tallest_well: f32 = 0.0;
+        for clipped in &harness.output().shapes {
+            collect_rects(&clipped.shape, theme.code_bg, &mut tallest_well);
+        }
+        assert!(
+            tallest_well >= 400.0,
+            "the verbatim viewer should use half the window height, got {tallest_well} px"
+        );
+    }
+
+    fn collect_rects(shape: &egui::epaint::Shape, fill: egui::Color32, tallest: &mut f32) {
+        match shape {
+            egui::epaint::Shape::Rect(rect) => {
+                if rect.fill == fill {
+                    *tallest = tallest.max(rect.rect.height());
+                }
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_rects(shape, fill, tallest);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn hover_card_reports_exact_chars_and_estimated_tokens() {
+        let session = session_with_two_live_summaries();
+        let segments = build_segments(&[], &session, &BTreeSet::new());
+        let summary = segments
+            .iter()
+            .find(|segment| matches!(segment.kind, TapeSegKind::Summary { .. }))
+            .expect("a live summary segment");
+        let tip = describe_segment(summary, &[], Rect::ZERO);
+        assert_eq!(tip.title, "[summary block 0–3]");
+        assert_eq!(tip.chars_label, "13 chars (exact)");
+        assert_eq!(tip.tokens_label, "≈ 4 tokens");
+
+        let block = TapeSegment {
+            kind: TapeSegKind::Block {
+                id: BlockId(14),
+                chars: 19_968,
+                has_edit: false,
+                preview: "edited src/lib.rs".to_owned(),
+                active_tail: true,
+            },
+            weight: 19_968.0,
+        };
+        let tip = describe_segment(&block, &[], Rect::ZERO);
+        assert_eq!(tip.chars_label, "19,968 chars (exact)");
+        assert_eq!(tip.tokens_label, "≈ 4,992 tokens");
+    }
+
+    #[test]
+    fn hovering_a_segment_paints_chars_and_tokens_in_the_popover() {
+        let session = session_with_two_live_summaries();
+        let mut state = ContextTapeState::default();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(egui::vec2(900.0, 400.0))
+            .allow_missing_glyphs()
+            .build_ui(|ui| {
+                let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+                let _ =
+                    show_context_tape(ui, &mut state, &theme, &session, None, "", &[], 800.0, 16.0);
+            });
+        harness.run();
+        let theme = HarutalTheme::from_ctx_arc(&harness.ctx);
+        let mut track: Option<Rect> = None;
+        for clipped in &harness.output().shapes {
+            collect_track_rect(&clipped.shape, theme.code_bg, &mut track);
+        }
+        let track = track.expect("the context tape track is painted");
+        // Segments fill the first 65% of the track; the last one is the second summary.
+        let hover_x = track.left() + track.width() * 0.65 - 12.0;
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(
+                hover_x,
+                track.center().y,
+            )));
+        harness.step();
+        harness.step();
+        let painted = collect_painted_text(&harness.output().shapes);
+        assert!(
+            painted.contains("[summary block 7–9]"),
+            "hovering the last summary segment shows its card: {painted}"
+        );
+        assert!(
+            painted.contains("14 chars (exact)"),
+            "hover card keeps the exact character count: {painted}"
+        );
+        assert!(
+            painted.contains("≈ 4 tokens"),
+            "hover card adds the estimated token count: {painted}"
+        );
+    }
+
+    fn collect_track_rect(
+        shape: &egui::epaint::Shape,
+        fill: egui::Color32,
+        track: &mut Option<Rect>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Rect(rect) => {
+                if rect.fill == fill && (rect.rect.height() - 18.0).abs() < 0.5 {
+                    *track = Some(rect.rect);
+                }
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_track_rect(shape, fill, track);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_painted_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        fn walk(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn each_live_summary_owns_a_jumpable_tape_segment() {
+        let session = session_with_two_live_summaries();
+        assert_eq!(live_summaries(&session).len(), 2);
+        let segments = build_segments(&[], &session, &BTreeSet::new());
+        let summaries: Vec<(Seq, u64, u64, u64)> = segments
+            .iter()
+            .filter_map(|segment| match segment.kind {
+                TapeSegKind::Summary {
+                    seq,
+                    from,
+                    to,
+                    chars,
+                } => Some((seq, from, to, chars)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries, vec![(Seq(1), 0, 3, 13), (Seq(4), 7, 9, 14)]);
+        assert!(
+            session
+                .projection
+                .timeline
+                .iter()
+                .any(|item| matches!(item, UiTimelineItem::Compaction(_)))
+        );
     }
 }

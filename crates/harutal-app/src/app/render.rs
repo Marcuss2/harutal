@@ -205,6 +205,7 @@ impl eframe::App for HarutalApp {
                                                 ui,
                                                 composer,
                                                 &env,
+                                                Some(session_id),
                                                 services,
                                                 Some(ComposerFooterControls {
                                                     permission_mode: perm_mode,
@@ -436,6 +437,11 @@ impl eframe::App for HarutalApp {
                 ContextTapeAction::JumpToBlock(block_id) => {
                     if let Some(session_id) = self.view.active_session_id {
                         request_block_jump(&ctx, session_id, block_id);
+                    }
+                }
+                ContextTapeAction::JumpToSummary(summary_seq) => {
+                    if let Some(session_id) = self.view.active_session_id {
+                        request_summary_jump(&ctx, session_id, summary_seq);
                     }
                 }
                 ContextTapeAction::OpenContextView => {

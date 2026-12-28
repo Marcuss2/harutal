@@ -139,6 +139,10 @@ fn prompt_sections_follow_fixed_order() {
         "[summary block 0–39]",
         "from == \"block 0\"",
         "Protected content",
+        "no JS runtime",
+        "waits for user approval",
+        "Batch independent reads and searches",
+        "tools.context.stats(range=...)",
         "(C1)",
         "(C2)",
         "(C3)",
@@ -150,6 +154,29 @@ fn prompt_sections_follow_fixed_order() {
             "prompt missing required rule: {needle}"
         );
     }
+}
+
+#[test]
+fn runtime_notes_name_the_workspace_root() {
+    let fixture = Fixture::new();
+    let config = test_config(AGENT_SENTINEL);
+    let descriptors = test_descriptors();
+    let manager = fixture.manager(&config, &descriptors);
+    let prompt = manager.system_prompt();
+
+    let root = fixture.workspace.display().to_string();
+    assert!(
+        prompt.contains(&format!("Workspace root: `{root}`")),
+        "runtime notes must name the workspace root"
+    );
+    assert!(
+        prompt.contains("Relative `tools.fs.*` paths resolve against it"),
+        "runtime notes must state how relative paths resolve"
+    );
+    assert!(
+        !prompt.contains("the working directory is `/`"),
+        "runtime notes must not claim `/` is the working directory"
+    );
 }
 
 #[test]

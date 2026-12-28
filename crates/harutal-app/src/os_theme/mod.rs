@@ -278,15 +278,21 @@ impl HarutalTheme {
     }
 
     /// Resolves the theme from the live Linux environment with an optional XDG Desktop Portal
-    /// appearance snapshot (`kdeglobals` → `qt6ct` → `qt5ct` → XDG Portal → Breeze fallback).
+    /// appearance snapshot. Honors `QT_QPA_PLATFORMTHEME` (`qt6ct` / `qt5ct`) before `kdeglobals`.
     #[must_use]
     pub fn detect_from_env_with_portal(
         prefer_light: bool,
         portal: Option<PortalAppearance>,
     ) -> Self {
         let config_home = xdg_config_home();
+        let platform_theme = std::env::var("QT_QPA_PLATFORMTHEME").ok();
         if let Some(dir) = config_home.as_deref() {
-            return Self::detect_from_config_dir_with_portal(dir, prefer_light, portal);
+            return Self::detect_from_config_dir_with_platform_theme(
+                dir,
+                prefer_light,
+                portal,
+                platform_theme.as_deref(),
+            );
         }
         Self::fallback_with_portal(prefer_light, portal)
     }
@@ -304,21 +310,69 @@ impl HarutalTheme {
         prefer_light: bool,
         portal: Option<PortalAppearance>,
     ) -> Self {
-        let kdeglobals = config_dir.join("kdeglobals");
-        if let Ok(content) = fs::read_to_string(&kdeglobals)
-            && let Some(theme) = Self::parse_kdeglobals(&content)
-        {
-            return theme;
-        }
-        for qt_dir in ["qt6ct", "qt5ct"] {
-            let conf_path = config_dir.join(qt_dir).join(format!("{qt_dir}.conf"));
-            if let Ok(content) = fs::read_to_string(&conf_path)
-                && let Some(theme) = Self::parse_qtct_conf(&content, config_dir, qt_dir)
-            {
-                return theme;
+        Self::detect_from_config_dir_with_platform_theme(config_dir, prefer_light, portal, None)
+    }
+
+    /// Resolves the theme honoring an explicit `QT_QPA_PLATFORMTHEME` value (`qt6ct` / `qt5ct`).
+    #[must_use]
+    pub fn detect_from_config_dir_with_platform_theme(
+        config_dir: &Path,
+        prefer_light: bool,
+        portal: Option<PortalAppearance>,
+        platform_theme: Option<&str>,
+    ) -> Self {
+        let qt_order: &[&str] = match platform_theme.map(str::trim) {
+            Some("qt6ct") => &["qt6ct", "kdeglobals", "qt5ct"],
+            Some("qt5ct") => &["qt5ct", "kdeglobals", "qt6ct"],
+            _ => &["kdeglobals", "qt6ct", "qt5ct"],
+        };
+        let mut fallback_fonts: Option<QtFonts> = None;
+        for source in qt_order {
+            if *source == "kdeglobals" {
+                let kdeglobals = config_dir.join("kdeglobals");
+                if let Ok(content) = fs::read_to_string(&kdeglobals)
+                    && let Some(mut theme) = Self::parse_kdeglobals(&content)
+                {
+                    if let Some(fonts) = &fallback_fonts {
+                        if theme.ui_font_family.is_none() && fonts.ui_family.is_some() {
+                            theme.ui_font_family.clone_from(&fonts.ui_family);
+                            theme.ui_font_label.clone_from(&fonts.ui_label);
+                            theme.ui_pt = fonts.ui_pt.clamp(8.5, 16.0);
+                        }
+                        if theme.mono_font_family.is_none() && fonts.mono_family.is_some() {
+                            theme.mono_font_family.clone_from(&fonts.mono_family);
+                            theme.mono_font_label.clone_from(&fonts.mono_label);
+                            theme.mono_pt = fonts.mono_pt.clamp(8.0, 15.0);
+                        }
+                    }
+                    return theme;
+                }
+            } else {
+                let conf_path = config_dir.join(source).join(format!("{source}.conf"));
+                if let Ok(content) = fs::read_to_string(&conf_path) {
+                    if let Some(theme) = Self::parse_qtct_conf(&content, config_dir, source) {
+                        return theme;
+                    }
+                    if fallback_fonts.is_none() {
+                        fallback_fonts = Some(parse_qtct_fonts(&content));
+                    }
+                }
             }
         }
-        Self::fallback_with_portal(prefer_light, portal)
+        let mut theme = Self::fallback_with_portal(prefer_light, portal);
+        if let Some(fonts) = fallback_fonts {
+            if fonts.ui_family.is_some() {
+                theme.ui_font_family = fonts.ui_family;
+                theme.ui_font_label = fonts.ui_label;
+                theme.ui_pt = fonts.ui_pt.clamp(8.5, 16.0);
+            }
+            if fonts.mono_family.is_some() {
+                theme.mono_font_family = fonts.mono_family;
+                theme.mono_font_label = fonts.mono_label;
+                theme.mono_pt = fonts.mono_pt.clamp(8.0, 15.0);
+            }
+        }
+        theme
     }
 
     /// Builds a contrast-guarded theme from an XDG Desktop Portal appearance snapshot.
@@ -473,32 +527,20 @@ impl HarutalTheme {
     #[must_use]
     pub fn parse_qtct_conf(content: &str, config_dir: &Path, source_tag: &str) -> Option<Self> {
         let ini = parse_ini(content);
-        let (ui_font_family, ui_font_label, ui_pt) = ini_str(&ini, "Fonts", "general")
-            .and_then(parse_qt_font)
-            .map_or_else(
-                || {
-                    (
-                        None,
-                        "Noto Sans 10 pt (fallback)".to_owned(),
-                        FALLBACK_UI_PT,
-                    )
-                },
-                |(fam, label, pt)| (Some(fam), label, pt),
-            );
-        let (mono_font_family, mono_font_label, mono_pt) = ini_str(&ini, "Fonts", "fixed")
-            .and_then(parse_qt_font)
-            .map_or_else(
-                || {
-                    (
-                        None,
-                        "Source Code Pro 9.5 pt (fallback)".to_owned(),
-                        FALLBACK_MONO_PT,
-                    )
-                },
-                |(fam, label, pt)| (Some(fam), label, pt),
-            );
-        let scheme_raw = ini_str(&ini, "Appearance", "color_scheme_path")?;
-        let scheme_path = expand_qt_path(scheme_raw, config_dir);
+        if ini_str(&ini, "Appearance", "custom_palette")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
+        {
+            return None;
+        }
+        let fonts = parse_qtct_fonts(content);
+        let (ui_font_family, ui_font_label, ui_pt) = (fonts.ui_family, fonts.ui_label, fonts.ui_pt);
+        let (mono_font_family, mono_font_label, mono_pt) =
+            (fonts.mono_family, fonts.mono_label, fonts.mono_pt);
+        let scheme_raw = ini_str(&ini, "Appearance", "color_scheme_path")?.trim();
+        if scheme_raw.is_empty() {
+            return None;
+        }
+        let scheme_path = resolve_qtct_scheme_path(scheme_raw, config_dir, source_tag)?;
         let scheme_content = fs::read_to_string(&scheme_path).ok()?;
         let scheme_ini = parse_ini(&scheme_content);
         let active_list = ini_str(&scheme_ini, "ColorScheme", "active_colors")?;
@@ -506,9 +548,9 @@ impl HarutalTheme {
             .split(',')
             .filter_map(|token| parse_hex_argb(token.trim()))
             .collect();
-        // QPalette::ColorRole order:
+        // QPalette::ColorRole order (Qt 6.6+):
         // 0 WindowText, 1 Button, 9 Base, 10 Window, 12 Highlight, 13 HighlightedText,
-        // 14 Link, 16 AlternateBase, 18 ToolTipBase, 19 ToolTipText.
+        // 14 Link, 16 AlternateBase, 18 ToolTipBase, 19 ToolTipText, 20 PlaceholderText, 21 Accent.
         let win_bg = *colors.get(10)?;
         let is_dark = relative_luminance(win_bg) < 0.25;
         let base = if is_dark {
@@ -519,7 +561,11 @@ impl HarutalTheme {
         let fg = colors.first().copied().unwrap_or(base.fg);
         let btn_bg = colors.get(1).copied().unwrap_or(base.btn_bg);
         let view_bg = colors.get(9).copied().unwrap_or(base.view_bg);
-        let accent = colors.get(12).copied().unwrap_or(base.accent);
+        let accent = colors
+            .get(21)
+            .or_else(|| colors.get(12))
+            .copied()
+            .unwrap_or(base.accent);
         let accent_fg = colors.get(13).copied().unwrap_or(base.accent_fg);
         let link = colors.get(14).copied().unwrap_or(accent);
         let view_alt = colors
@@ -530,9 +576,13 @@ impl HarutalTheme {
         let tip_fg = colors.get(19).copied().unwrap_or(fg);
         let win_alt = recess_color(win_bg, is_dark, 0.04);
         let disabled_list = ini_str(&scheme_ini, "ColorScheme", "disabled_colors");
-        let fg_muted = disabled_list
+        let disabled_first = disabled_list
             .and_then(|list| list.split(',').next())
-            .and_then(|token| parse_hex_argb(token.trim()))
+            .and_then(|token| parse_hex_argb(token.trim()));
+        let fg_muted = colors
+            .get(20)
+            .copied()
+            .or(disabled_first)
             .unwrap_or(base.fg_muted);
         let name = scheme_path
             .file_stem()
@@ -600,7 +650,7 @@ impl HarutalTheme {
         };
         let view_bg = {
             let delta = (relative_luminance(roles.view_bg) - win_lum).abs();
-            if delta > 0.08 {
+            if delta > 0.14 {
                 elevate_color(win_bg, is_dark, 0.05)
             } else {
                 roles.view_bg
@@ -609,7 +659,7 @@ impl HarutalTheme {
         let view_lum = relative_luminance(view_bg);
         let view_alt = {
             let delta = (relative_luminance(roles.view_alt) - view_lum).abs();
-            if delta > 0.035 || delta < 0.002 {
+            if delta > 0.06 || delta < 0.002 {
                 if is_dark {
                     mix_color(view_bg, Color32::WHITE, 0.04)
                 } else {
@@ -1053,6 +1103,70 @@ pub use icons_fonts::*;
 pub use palette::*;
 pub use widgets::*;
 
+struct QtFonts {
+    ui_family: Option<String>,
+    ui_label: String,
+    ui_pt: f32,
+    mono_family: Option<String>,
+    mono_label: String,
+    mono_pt: f32,
+}
+
+fn parse_qtct_fonts(content: &str) -> QtFonts {
+    let ini = parse_ini(content);
+    let (ui_family, ui_label, ui_pt) = ini_str(&ini, "Fonts", "general")
+        .and_then(parse_qt_font)
+        .map_or_else(
+            || {
+                (
+                    None,
+                    "Noto Sans 10 pt (fallback)".to_owned(),
+                    FALLBACK_UI_PT,
+                )
+            },
+            |(fam, label, pt)| (Some(fam), label, pt),
+        );
+    let (mono_family, mono_label, mono_pt) = ini_str(&ini, "Fonts", "fixed")
+        .and_then(parse_qt_font)
+        .map_or_else(
+            || {
+                (
+                    None,
+                    "Source Code Pro 9.5 pt (fallback)".to_owned(),
+                    FALLBACK_MONO_PT,
+                )
+            },
+            |(fam, label, pt)| (Some(fam), label, pt),
+        );
+    QtFonts {
+        ui_family,
+        ui_label,
+        ui_pt,
+        mono_family,
+        mono_label,
+        mono_pt,
+    }
+}
+
+fn resolve_qtct_scheme_path(raw: &str, config_dir: &Path, source_tag: &str) -> Option<PathBuf> {
+    let direct = expand_qt_path(raw, config_dir);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let user_colors = config_dir.join(source_tag).join("colors").join(raw);
+    if user_colors.is_file() {
+        return Some(user_colors);
+    }
+    let sys_colors = Path::new("/usr/share")
+        .join(source_tag)
+        .join("colors")
+        .join(raw);
+    if sys_colors.is_file() {
+        return Some(sys_colors);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1243,5 +1357,51 @@ ForegroundNormal=29,32,33
             "kdeglobals scheme name preserved: {}",
             from_kde.source_label
         );
+    }
+
+    #[test]
+    fn qt_platform_theme_prioritizes_qt6ct_and_preserves_fonts_when_palette_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("kdeglobals"), BREEZE_LIGHT_INI).expect("write kdeglobals");
+        let qt_dir = dir.path().join("qt6ct");
+        let colors_dir = qt_dir.join("colors");
+        fs::create_dir_all(&colors_dir).expect("mkdir");
+        fs::write(
+            colors_dir.join("custom.conf"),
+            "[ColorScheme]\nactive_colors=#ffcdd6f4,#ff2a2b3d,#ff34354b,#ff313244,#ff181825,#ff232336,#ffcdd6f4,#ffffffff,#ffcdd6f4,#ff232336,#ff1e1e2e,#ff11111b,#ff445566,#ff11111b,#ff89dceb,#fff5c2e7,#ff28283d,#ff1e1e2e,#ff26273a,#ffcdd6f4,#ff7f849c,#ff89b4fa\n",
+        )
+        .expect("write scheme");
+        fs::write(
+            qt_dir.join("qt6ct.conf"),
+            "[Appearance]\ncustom_palette=true\ncolor_scheme_path=custom.conf\n[Fonts]\ngeneral=\"Inter,11,-1,5,400\"\nfixed=\"JetBrains Mono,10,-1,5,400\"\n",
+        )
+        .expect("write qt6ct");
+
+        // When QT_QPA_PLATFORMTHEME=qt6ct, qt6ct wins over kdeglobals and uses Qt 6.6 Accent [21].
+        let theme = HarutalTheme::detect_from_config_dir_with_platform_theme(
+            dir.path(),
+            false,
+            None,
+            Some("qt6ct"),
+        );
+        assert!(theme.is_dark, "qt6ct dark theme wins over light kdeglobals");
+        assert_eq!(theme.accent, Color32::from_rgb(0x89, 0xb4, 0xfa));
+        assert_eq!(theme.ui_font_label, "Inter 11 pt");
+
+        // When custom_palette=false, fonts are still preserved onto the fallback theme.
+        fs::write(
+            qt_dir.join("qt6ct.conf"),
+            "[Appearance]\ncustom_palette=false\ncolor_scheme_path=custom.conf\n[Fonts]\ngeneral=\"Inter,11,-1,5,400\"\nfixed=\"JetBrains Mono,10,-1,5,400\"\n",
+        )
+        .expect("rewrite qt6ct");
+        fs::remove_file(dir.path().join("kdeglobals")).expect("remove kdeglobals");
+        let fonts_only = HarutalTheme::detect_from_config_dir_with_platform_theme(
+            dir.path(),
+            false,
+            None,
+            Some("qt6ct"),
+        );
+        assert_eq!(fonts_only.ui_font_label, "Inter 11 pt");
+        assert_eq!(fonts_only.mono_font_label, "JetBrains Mono 10 pt");
     }
 }

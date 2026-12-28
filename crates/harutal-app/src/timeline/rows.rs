@@ -116,7 +116,7 @@ impl ClusterStep {
         let timeline = session.timeline();
         match self {
             Self::Program { program, .. } => match timeline.get(*program) {
-                Some(UiTimelineItem::Program { outcome: None, .. }) => Some("run_code".to_owned()),
+                Some(UiTimelineItem::Program { outcome: None, .. }) => Some("prompt".to_owned()),
                 _ => None,
             },
             Self::HostTool { index } => match timeline.get(*index) {

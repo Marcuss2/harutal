@@ -54,6 +54,9 @@ const SIDEBAR_PREVIEW_CHARS: usize = 120;
 /// Bytes read from the end of the log by the sidebar summary tail scan.
 const SIDEBAR_TAIL_SCAN_BYTES: u64 = 256 * 1024;
 
+/// Bytes read from the start of the log when the tail window does not cover the session opener.
+const SIDEBAR_PREFIX_SCAN_BYTES: u64 = 256 * 1024;
+
 /// Truncates an outer `run_code` result to the model-visible 64 KiB cap.
 ///
 /// Content that already fits is returned unchanged. Larger content is reduced to a 1/3 head and

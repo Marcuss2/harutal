@@ -69,7 +69,15 @@ pub(super) fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
             let state_id = ui
                 .make_persistent_id("compaction-card")
                 .with(("compaction", card.compaction_id.to_string()));
-            caretless_block(ui, state_id, None, false, None, header_job, |ui| {
+            let open_requested = take_compaction_open(ui.ctx(), card.compaction_id);
+            caretless_block(
+                ui,
+                state_id,
+                None,
+                open_requested,
+                open_requested.then_some(true),
+                header_job,
+                |ui| {
                 ui.label(
                     RichText::new(format!("Status: {status_short}"))
                         .strong()
@@ -112,7 +120,8 @@ pub(super) fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
                     .small()
                     .color(theme.fg_muted),
                 );
-            });
+                },
+            );
         });
 }
 

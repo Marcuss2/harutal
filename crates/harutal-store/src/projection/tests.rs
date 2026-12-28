@@ -1972,6 +1972,43 @@ fn sidebar_summary_falls_back_for_long_logs_beyond_tail_window() {
 }
 
 #[test]
+fn sidebar_summary_stays_bounded_for_logs_far_larger_than_the_scan_windows() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = SessionDir::new(temp.path());
+    let log = JsonlLog::for_session(&dir);
+    let header = SessionHeader::new(session_id(), ts(), PathBuf::from("/workspace"), "0.0.0");
+    log.create(&header).unwrap();
+    let mut events = LogBuilder::new();
+    events.push(SessionEvent::TurnStart { turn_id: turn_id() });
+    events.push(user_message(turn_id(), "first prompt"));
+    events.push(SessionEvent::TurnEnd {
+        turn_id: turn_id(),
+        reason: TurnEndReason::Complete,
+    });
+    // Over 1 MiB of mid-session output: the opener sits far outside the tail window and the
+    // bounded prefix scan must still recover it without replaying the whole log.
+    let big = "y".repeat(1_500);
+    for index in 0..900 {
+        events.push(SessionEvent::ProgramOutput {
+            call_id: call_id("call_big"),
+            stream: OutputStream::Stdout,
+            text: format!("{index}:{big}"),
+        });
+    }
+    log.append_batch(&events.envelopes()).unwrap();
+    assert!(
+        std::fs::metadata(log.path()).unwrap().len() > 1_000_000,
+        "test log is far larger than the bounded scan windows"
+    );
+    let summary = read_session_summary(&log).unwrap();
+    assert!(!summary.running, "the turn closed before the long output");
+    let first = summary.last_message.unwrap();
+    assert_eq!(first.role, SummaryMessageRole::User);
+    assert_eq!(first.preview, "first prompt");
+    assert_eq!(summary.last_seq, Some(Seq(902)));
+}
+
+#[test]
 fn sidebar_summary_uses_first_user_message_and_falls_back_to_assistant() {
     let temp = tempfile::tempdir().unwrap();
     let dir = SessionDir::new(temp.path());

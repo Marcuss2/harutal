@@ -299,10 +299,16 @@ fn render_session_tile(
                             });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if ui.add(theme.primary_button("Allow once")).clicked() {
+                            if ui
+                                .add(theme.primary_button("Allow once").with_icon(icon::CHECK))
+                                .clicked()
+                            {
                                 inline_decision = Some(ApprovalDecision::Once);
                             }
-                            if ui.add(theme.danger_outline_button("Deny")).clicked() {
+                            if ui
+                                .add(theme.danger_outline_button("Deny").with_icon(icon::X))
+                                .clicked()
+                            {
                                 inline_decision = Some(ApprovalDecision::Deny);
                             }
                         });

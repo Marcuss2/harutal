@@ -20,7 +20,7 @@ use harutal_core::events::{
     ApprovalActor, CompactionTrigger, EventEnvelope, OutputStream, ProgramOutcome, PruneAction,
     ReminderTier, ResetReason, ToolOutcome, ToolResultPayload,
 };
-use harutal_core::ids::{BlockId, CallId, Seq, SessionId, Sha256Digest, ToolName};
+use harutal_core::ids::{BlockId, CallId, CompactionId, Seq, SessionId, Sha256Digest, ToolName};
 use harutal_core::llm::ProviderErrorSummary;
 use harutal_core::policy::ApprovalDecision;
 use harutal_core::tools::{
@@ -137,6 +137,25 @@ pub enum TimelineAction {
 pub fn request_block_jump(ctx: &egui::Context, session_id: SessionId, block_id: BlockId) {
     let key = egui::Id::unique(("harutal_block_jump", session_id));
     ctx.data_mut(|data| data.insert_temp(key, block_id));
+}
+
+/// Queues a one-shot timeline scroll jump to the compaction card holding the live summary
+/// recorded by `summary_seq`, expanding that card so the summary text is readable.
+pub fn request_summary_jump(ctx: &egui::Context, session_id: SessionId, summary_seq: Seq) {
+    let key = egui::Id::unique(("harutal_summary_jump", session_id));
+    ctx.data_mut(|data| data.insert_temp(key, summary_seq));
+}
+
+/// One-shot request to expand the compaction card with this id on its next render.
+fn request_compaction_open(ctx: &egui::Context, compaction_id: CompactionId) {
+    let key = egui::Id::unique(("harutal_compaction_open", compaction_id.to_string()));
+    ctx.data_mut(|data| data.insert_temp(key, true));
+}
+
+/// Consumes the one-shot expand request for a compaction card, if any.
+pub(super) fn take_compaction_open(ctx: &egui::Context, compaction_id: CompactionId) -> bool {
+    let key = egui::Id::unique(("harutal_compaction_open", compaction_id.to_string()));
+    ctx.data_mut(|data| data.remove_temp::<bool>(key).unwrap_or(false))
 }
 
 /// Display options controlling inline chrome that moves into the Inspector in the full app shell.
@@ -340,6 +359,36 @@ fn render_session_timeline(
                 Some(RowBlock::PreB0) | None => false,
             })
     {
+        state.jump = Some(MinimapJump::Row(target_row));
+        state.following = false;
+    }
+    let summary_jump_key = egui::Id::unique(("harutal_summary_jump", session.session_id));
+    if let Some(target_summary) = ui.ctx().data_mut(|d| {
+        let val = d.get_temp::<Seq>(summary_jump_key);
+        if val.is_some() {
+            d.remove::<Seq>(summary_jump_key);
+        }
+        val
+    }) && let Some((target_row, compaction_id)) =
+        rows.iter().enumerate().find_map(|(index, row)| {
+            let RowKind::Item(item_index) = row else {
+                return None;
+            };
+            match session.timeline().get(*item_index) {
+                Some(UiTimelineItem::Compaction(card))
+                    if card
+                        .summaries
+                        .iter()
+                        .any(|summary| summary.seq == target_summary) =>
+                {
+                    Some((index, card.compaction_id))
+                }
+                _ => None,
+            }
+        })
+    {
+        // Expand the compaction card so the chosen summary text is visible on arrival.
+        request_compaction_open(ui.ctx(), compaction_id);
         state.jump = Some(MinimapJump::Row(target_row));
         state.following = false;
     }

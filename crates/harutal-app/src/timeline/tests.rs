@@ -799,8 +799,8 @@ fn program_card_renders_source_outputs_duration_result_footer_and_nested_tools()
         "program, nested tools, and edits fold into one quiet activity cluster: {text}"
     );
     assert!(
-        !text.contains("run_code"),
-        "nested run_code step stays hidden until the cluster is clicked: {text}"
+        !text.contains("prompt"),
+        "nested prompt step stays hidden until the cluster is clicked: {text}"
     );
     assert!(
         !text.contains("print('hi')"),
@@ -835,7 +835,7 @@ fn program_card_renders_source_outputs_duration_result_footer_and_nested_tools()
     harness.get_by_label_contains("Ran commands").click();
     harness.run();
     let revealed = collect_shape_text(&harness.output().shapes);
-    assert!(revealed.contains("run_code"), "{revealed}");
+    assert!(revealed.contains("prompt"), "{revealed}");
     assert!(revealed.contains("ok"), "{revealed}");
     assert!(revealed.contains("1.5 s"), "{revealed}");
     assert!(
@@ -854,7 +854,7 @@ fn program_card_renders_source_outputs_duration_result_footer_and_nested_tools()
         "nested tool details stay collapsed until opened: {revealed}"
     );
 
-    harness.get_by_label_contains("run_code").click();
+    harness.get_by_label_contains("prompt").click();
     harness.run();
     let expanded = collect_shape_text(&harness.output().shapes);
     assert!(expanded.contains("print('hi')"), "{expanded}");
@@ -1833,7 +1833,7 @@ fn reasoning_settles_to_think_without_auto_open_or_close() {
     assert!(text.contains("first line of thought"), "{text}");
     assert!(text.contains("final answer"), "{text}");
     assert!(
-        text.contains("Running run_code"),
+        text.contains("Running prompt"),
         "the next running step is a quiet >_ Running row: {text}"
     );
     assert!(
@@ -1944,7 +1944,7 @@ fn manually_expanded_streaming_reasoning_stays_open_across_commit_and_next_step(
         "the expanded streaming reasoning stays open after it commits: {committed_text}"
     );
     assert!(
-        committed_text.contains("Running run_code"),
+        committed_text.contains("Running prompt"),
         "the next step's running run_code row is present: {committed_text}"
     );
 
@@ -2680,8 +2680,8 @@ fn consecutive_read_only_probe_steps_group_with_pagination_and_hide_null_result(
         "pagination button hidden while collapsed: {collapsed}"
     );
     assert!(
-        !collapsed.contains("run_code"),
-        "nested run_code steps stay hidden until clicked: {collapsed}"
+        !collapsed.contains("prompt"),
+        "nested prompt steps stay hidden until clicked: {collapsed}"
     );
     harness
         .get_by_label_contains("Read files and ran code")
@@ -2705,7 +2705,7 @@ fn consecutive_read_only_probe_steps_group_with_pagination_and_hide_null_result(
         "expanding >8 steps initially reveals 8 + pagination control: {expanded_eight}"
     );
     assert_eq!(
-        expanded_eight.matches("run_code").count(),
+        expanded_eight.matches("prompt").count(),
         8,
         "first 8 nested steps render: {expanded_eight}"
     );
@@ -2726,7 +2726,7 @@ fn consecutive_read_only_probe_steps_group_with_pagination_and_hide_null_result(
     harness.run();
     let expanded_all = collect_shape_text(&harness.output().shapes);
     assert_eq!(
-        expanded_all.matches("run_code").count(),
+        expanded_all.matches("prompt").count(),
         10,
         "clicking pagination reveals remaining steps: {expanded_all}"
     );
@@ -2872,7 +2872,7 @@ fn timeline_disclosure_rows_render_without_expand_carets() {
         !collapsed.contains('▸') && !collapsed.contains('▾'),
         "{collapsed}"
     );
-    for label in ["Ran commands", "Think", "run_code", "Edited"] {
+    for label in ["Ran commands", "Think", "prompt", "Edited"] {
         harness.get_by_label_contains(label).click();
         for _ in 0..4 {
             harness.step();
@@ -2910,7 +2910,7 @@ fn consecutive_reasoning_tool_and_edit_steps_collapse_into_one_cluster() {
         "{collapsed}"
     );
     assert!(!collapsed.contains("hidden reasoning head"), "{collapsed}");
-    assert!(!collapsed.contains("run_code"), "{collapsed}");
+    assert!(!collapsed.contains("prompt"), "{collapsed}");
     assert!(!collapsed.contains("Edited"), "{collapsed}");
     assert!(collapsed.contains("Final DSH answer."), "{collapsed}");
 
@@ -2921,7 +2921,7 @@ fn consecutive_reasoning_tool_and_edit_steps_collapse_into_one_cluster() {
     let revealed = collect_shape_text(&harness.output().shapes);
     assert!(revealed.contains("Think"), "{revealed}");
     assert!(revealed.contains("hidden reasoning head"), "{revealed}");
-    assert!(revealed.contains("run_code"), "{revealed}");
+    assert!(revealed.contains("prompt"), "{revealed}");
     assert!(revealed.contains("Edited"), "{revealed}");
     assert!(revealed.contains("src/lib.rs"), "{revealed}");
     assert!(revealed.contains("+1 -1"), "{revealed}");
@@ -2943,7 +2943,7 @@ fn consecutive_reasoning_tool_and_edit_steps_collapse_into_one_cluster() {
     let think = collect_shape_text(&harness.output().shapes);
     assert!(think.contains("second reasoning line"), "{think}");
 
-    harness.get_by_label_contains("run_code").click();
+    harness.get_by_label_contains("prompt").click();
     harness.run();
     let program = collect_shape_text(&harness.output().shapes);
     assert!(program.contains("await tools.shell.exec"), "{program}");
@@ -3069,7 +3069,7 @@ fn hovering_a_cluster_exposes_right_aligned_block_label_and_clicking_copies_with
     );
     let after = collect_shape_text(&harness.output().shapes);
     assert!(
-        !after.contains("Think") && !after.contains("run_code"),
+        !after.contains("Think") && !after.contains("prompt"),
         "clicking the block label must not toggle the cluster open: {after}"
     );
 }
@@ -3293,5 +3293,101 @@ fn turn_header_warning_count_pluralizes_and_includes_provider_drops() {
     assert!(
         details.contains("block 12 · seq 2 · 2 reasoning · shadowed"),
         "expanding the grouped drop warning lists its records: {details}"
+    );
+}
+
+#[test]
+fn summary_jump_opens_the_compaction_card_holding_the_chosen_summary() {
+    let first = compaction_id(30);
+    let second = compaction_id(31);
+    let events = [
+        env(
+            0,
+            SessionEvent::CompactionStart {
+                compaction_id: first,
+                trigger: CompactionTrigger::Threshold,
+            },
+        ),
+        env(
+            1,
+            SessionEvent::CompactionSummary {
+                compaction_id: first,
+                block_range: BlockRange::new(BlockId::new(0), BlockId::new(1)).unwrap(),
+                anchor_seq: Seq(1),
+                shadowed_seqs: vec![Seq(0)],
+                text: "first summary body".to_owned(),
+                chars: 18,
+                chars_freed: Some(100),
+                model: None,
+            },
+        ),
+        env(
+            2,
+            SessionEvent::CompactionEnd {
+                compaction_id: first,
+                status: CompactionStatus::Ok,
+            },
+        ),
+        env(
+            3,
+            SessionEvent::CompactionStart {
+                compaction_id: second,
+                trigger: CompactionTrigger::ManualComplete,
+            },
+        ),
+        env(
+            4,
+            SessionEvent::CompactionSummary {
+                compaction_id: second,
+                block_range: BlockRange::new(BlockId::new(2), BlockId::new(3)).unwrap(),
+                anchor_seq: Seq(4),
+                shadowed_seqs: vec![Seq(3)],
+                text: "second summary body".to_owned(),
+                chars: 19,
+                chars_freed: Some(200),
+                model: None,
+            },
+        ),
+        env(
+            5,
+            SessionEvent::CompactionEnd {
+                compaction_id: second,
+                status: CompactionStatus::Ok,
+            },
+        ),
+    ];
+    let session_id = session_id();
+    let session = SessionViewModel::from_events(session_id, workspace(), &events);
+    let app = app_with(session);
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(1000.0, 1400.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    let collapsed = collect_shape_text(&harness.output().shapes);
+    assert!(
+        !collapsed.contains("second summary body"),
+        "compaction cards stay collapsed by default: {collapsed}"
+    );
+
+    // The Context Tape's summary segment requests a jump to the chosen summary's card.
+    request_summary_jump(&harness.ctx, session_id, Seq(4));
+    harness.run();
+    harness.run();
+    let expanded = collect_shape_text(&harness.output().shapes);
+    assert!(
+        expanded.contains("second summary body"),
+        "jumping to a summary expands its compaction card: {expanded}"
+    );
+    assert!(
+        expanded.contains("[summary block 2–3]"),
+        "the expanded card shows the chosen summary tag: {expanded}"
+    );
+    assert!(
+        !expanded.contains("first summary body"),
+        "only the chosen summary's card opens: {expanded}"
     );
 }

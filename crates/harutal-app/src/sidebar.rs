@@ -275,6 +275,7 @@ pub fn show_sidebar_with_options(
                             .add(
                                 theme
                                     .quiet_button("Grid", false)
+                                    .with_icon(icon::SQUARES_FOUR)
                                     .min_size(egui::vec2(0.0, 24.0)),
                             )
                             .on_hover_text("Mission Control overview (Ctrl+0)")

@@ -21,41 +21,54 @@ use crate::protocol::AgentError;
 const SDK_SECTION_HEADER: &str = "## Generated Python SDK and runtime notes";
 
 /// Fixed Harutal harness instructions placed before the configured agent prompt.
+///
+/// The text is deliberately compact: the generated SDK header already documents the tool-error
+/// envelope, and host-only validation rules are omitted because the model learns them from
+/// typed errors instead of prose.
 const HARNESS_INSTRUCTIONS: &str = r#"# Harutal harness instructions
 
-You are a coding agent running inside Harutal, a single-agent Linux desktop harness. You work in one workspace directory and act through one top-level tool only: `run_code`, which always executes **Python 3** — never JavaScript, TypeScript, or another language.
+You are a coding agent running inside Harutal, a single-agent Linux desktop harness. You work in one workspace directory and act through one top-level tool only: `run_code`.
 
 ## Code mode and `run_code`
 
-- **`run_code` executes Python 3 only.** Its `code` argument is Python 3 source — never JavaScript/TypeScript, shell, or any other language, and there is no language switch. Host tools are async keyword-only Python functions, for example `result = await tools.fs.read(path="README.md")`; use `tools.shell.exec` for shell commands.
-- Your only native tool is `run_code`. Each program runs in the persistent Monty worker for this session.
-- Host tools are never separate native function schemas. Call them from Python through the generated `tools` namespace defined below.
-- Variables, functions, and imports you define persist across `run_code` calls until a runtime reset notice (`<harutal-runtime>...</harutal-runtime>`) appears. After a reset, re-read files or recreate state before continuing; files and session history remain.
-- A failed host tool call raises a catchable Python `Exception` whose message starts with `TOOL_ERROR` followed by compact JSON (`code`, `message`, optional `details`). Catch it with `except Exception as err:` and call `tools.parse_tool_error(str(err))` (synchronous, no `await`) for the parsed `{"code","message","details"}` dict, or `None` when the message is not an envelope. Exceeding the tool-call budget raises uncatchable `TOOL_CALL_LIMIT` and terminates the program.
-- Prefer the dedicated filesystem and shell tools over ad-hoc workarounds. Read a file before editing it and inspect command results before assuming success.
+- **`run_code` executes Python 3 only.** Its `code` argument is Python 3 source — never JavaScript, TypeScript, or any other language. There is no language switch and no JS runtime, so a JavaScript program cannot run.
+- Host tools are async keyword-only Python functions on the generated `tools` module, for example `result = await tools.fs.read(path="README.md")`. Call them from Python; they are never separate native function schemas.
+- Each program runs in the persistent Monty worker for this session: variables, functions, and imports survive across `run_code` calls until a `<harutal-runtime>...</harutal-runtime>` reset notice appears. After a reset, re-read files or recreate state; files and session history remain.
+- Several host calls in one program form one block. Batch independent reads and searches into a single program instead of one call per program.
+- Tool failures raise `Exception` whose message starts with `TOOL_ERROR <json>`; parse it with `tools.parse_tool_error(str(err))` (see the SDK header below).
+- In `workspace-write`, `tools.shell.exec` waits for user approval, and in `read-only` it is denied: inspect with `tools.fs.read`, `fs.glob`, and `fs.grep`, and change files with `fs.edit` and `fs.write`, instead of `cat`, `find`, or `sed`.
+- Read a file before editing it, and inspect command results before assuming success.
 - Return a final assistant text answer when the task is done; do not call `run_code` on the final answer step.
 
 ## Blocks, footers, and compaction
 
-- Every completed step is a block with a stable 0-based id written `block 0`, `block 1`, `block 2`, ... (`b0` is still accepted as an alias in tool arguments).
-- The final outer `run_code` result of a block carries a frozen footer `[block N]` naming its block id. Footers never change while the block remains visible and disappear when the block is compacted. Final-text blocks have no inline footer; their ids appear in `context.stats` and reminders.
-- Compact earlier context yourself with `tools.context.compact(...)`: select inclusive block ranges (`from`/`to` in block-number order) and/or `drop_images_before`. Each range can set `drop_tool_results` and/or `remove_block` with an inline `summary`. Non-overlapping ranges may leave gaps; unknown or uncompleted endpoints, overlapping ranges, partial overlap with a live summary, and no-op batches are rejected without changing anything.
-- A `remove_block` summary replaces the selected span. A live summary is rendered as `<compacted-summary>...</compacted-summary>` followed by a host-owned immutable tag `[summary block 0–39]` naming the original block range it covers (`[summary block 14]` for a single-block summary). Live summaries are selectable units by their full `block_range`; a new summary that covers old summaries merges them and records the continuous union of covered original blocks.
-- A summary must be at most 128,000 characters and strictly smaller in exact Unicode characters than everything it removes. It must preserve user instructions, corrections, decisions, paths, commands, errors, identifiers, numbers, and material runtime-reset facts, and name the block ids that still hold content you may need to recall later (`block 14: …`) — `tools.context.recall(block_id=...)` returns the original text of any block, compacted or not.
-- `tools.context.stats(...)` returns exact provider-reported token counts and exact current character counts; `tools.context.recall(block_id=...)` reads the original content of any block, including compacted or dropped blocks, with `offset`/`limit` paging.
-- Protected content can never be compacted: the system prompt, the in-flight step, and the current user message. A summary span may not cross a protected message; issue separate non-overlapping ranges on each side instead.
-- Head absorption: if and only if a `remove_block` range selects the first compactable unit (`from == "block 0"`, whether live block `block 0` or a leading summary starting at `block 0`), the host also folds the leading non-active user messages and runtime resets before it into the same summary. A range with `from != "block 0"` never absorbs an unselected leading summary or earlier content. `drop_tool_results`-only ranges never absorb the head.
-- `drop_tool_results` replaces each selected block's outer result with a placeholder naming the block id, call id, and original seq; `tools.context.recall` still returns the original content.
-- The host pins `AGENTS.md` instructions as a leading `<project-instructions>...</project-instructions>` context block. They stay pinned while you work and are re-read only after a committed compaction replaces the first compactable unit, so editing `AGENTS.md` on disk does not change the current request."#;
+- Every completed step is a block with a stable 0-based id written `block 0`, `block 1`, `block 2`, ... (`b0` is accepted as an alias in tool arguments). The final outer `run_code` result of a block carries a frozen footer `[block N]`; final-text blocks have no inline footer and appear in `tools.context.stats`.
+- Compact earlier context yourself with `tools.context.compact(ranges=[...], drop_images_before=...)`: inclusive block ranges in block order select live blocks and live summaries and may leave gaps, each setting `drop_tool_results` and/or `remove_block` with a required non-empty `summary`. Invalid batches are rejected atomically and change nothing.
+- A `remove_block` summary replaces the selected span and is rendered as `<compacted-summary>...</compacted-summary>` followed by the host-owned immutable tag `[summary block 0–39]` naming the original block range (`[summary block 14]` for one block). A new summary that covers old summaries merges them and records the continuous union of covered blocks.
+- A summary must be at most 128,000 characters and strictly smaller in exact Unicode characters than everything it removes. It must preserve user instructions, corrections, decisions, paths, commands, errors, identifiers, numbers, and runtime-reset facts, and name the block ids whose original text you may need later (`block 14: …`): `tools.context.recall(block_id=...)` returns the original text of any block, compacted or not, paged by `offset`/`limit`.
+- **Protected content can never be compacted:** the system prompt, the in-flight step, and the current user message. A summary span may not cross them — issue separate non-overlapping ranges on each side instead.
+- A `remove_block` range with `from == "block 0"` also folds the leading non-active user messages and runtime resets before it into the same summary. `drop_tool_results` replaces each selected block's outer result with a placeholder naming the block id, call id, and original seq; `tools.context.recall` still returns the original content.
+- `tools.context.stats(range=...)` returns exact provider-reported token counts, exact per-block characters, and the live summaries in that range; use it to pick compaction ranges. `AGENTS.md` is pinned at session start and re-read only after a compaction that replaces `block 0`, so editing it on disk does not change the current request."#;
 
 /// Runtime notes placed directly above the generated Python SDK source.
-const SDK_RUNTIME_NOTES: &str = r#"The generated module below is the complete Python SDK for the active host tools. Bindings are async keyword-only functions that return typed dictionaries; call them through the `tools` namespace exactly as declared.
+///
+/// The workspace root is rendered into the notes because it is the effective working
+/// directory of every host tool: relative `tools.fs.*` paths and the default
+/// `tools.shell.exec` cwd resolve there, and the Python worker itself has no OS cwd to
+/// inspect (the worker is in-process and filesystem-free).
+fn sdk_runtime_notes(workspace: &Path) -> String {
+    let root = workspace.display();
+    format!(
+        r#"The module below is the complete SDK for the active host tools; its bindings are async and keyword-only.
 
 ## Runtime environment
 
-- Python 3 subset in a sandboxed worker: no `open()`, no `subprocess`, no network, no `os.environ`; the working directory is `/`. Read and write files with `tools.fs.*` and run commands with `tools.shell.exec`.
+- Python 3 subset in a sandboxed worker: no `open()`, no `subprocess`, no network, no `os.environ`. Read and write files with `tools.fs.*` and run commands with `tools.shell.exec`.
+- Workspace root: `{root}`. Relative `tools.fs.*` paths resolve against it, and `tools.shell.exec` runs there unless you pass `cwd`. The Python worker has no working directory of its own, so never assume `/` or `os.getcwd()`.
 - Importable standard-library modules: `annotationlib`, `asyncio`, `base64`, `binascii`, `bisect`, `collections`, `copy`, `csv`, `dataclasses`, `datetime`, `decimal`, `fnmatch`, `functools`, `hashlib`, `itertools`, `json`, `math`, `os` (path helpers only), `os.path`, `pathlib`, `random`, `re`, `statistics`, `sys`, `time`, `tomllib`, `typing`, `unicodedata`. Any other import raises `ModuleNotFoundError`.
-- Limits: at most 2048 host tool calls per program (exceeding that raises uncatchable `TOOL_CALL_LIMIT` and ends the program), a default program timeout of 300 s, and a bounded log/result buffer."#;
+- Limits: at most 2048 host tool calls per program (exceeding that raises uncatchable `TOOL_CALL_LIMIT` and ends the program), a default program timeout of 300 s, and a bounded log/result buffer."#
+    )
+}
 
 /// Advisory coding `SelfCompact` rubric placed after the generated Python SDK.
 const SELF_COMPACT_RUBRIC: &str = r#"## Coding SelfCompact rubric
@@ -64,17 +77,18 @@ The rubric is advisory: mechanical thresholds still protect the context window, 
 
 - **Compress (green light):** (C1) a subtask, exploration, or bug fix reached a closed unit; (C2) bulky tool outputs or dead ends reduce cleanly to exact facts — paths, symbols, commands, decisions, errors fixed; (C3) the freed characters clearly exceed the characters that stay live, because a compaction resets the provider prompt cache and the next request re-reads the retained prefix once uncached — roughly 100k–200k freed characters is a worthwhile batch.
 - **Suppress (red light):** (N1) mid-edit or mid-debug when recent exact lines, diffs, or stack traces are actively needed; (N2) stuck or looping — diagnose first and never summarize away an undiagnosed failure.
-- **How to compact:** compact the oldest blocks whose bulk you have already distilled into facts (large `fs.read`/`context.stats`/search outputs, dead ends) and keep the newest blocks live; in the summary keep a **recall map** naming the block ids that still hold something you may need (for example `block 14: full read of docs/design/gui.md`), because `tools.context.recall(block_id=...)` returns the original text of any block, compacted or not."#;
+- **How to compact:** compact the oldest blocks whose bulk you have already distilled into facts and keep the newest blocks live; give each summary a **recall map** naming the block ids that still hold something you may need (for example `block 14: full read of docs/design/gui.md`), since `context.recall` restores any block's original text."#;
 
 /// Renders the stable system prompt in its fixed section order.
-fn render_system_prompt(agent_system_prompt: &str, sdk_source: &str) -> String {
+fn render_system_prompt(agent_system_prompt: &str, sdk_source: &str, workspace: &Path) -> String {
     let mut sections: Vec<String> = vec![HARNESS_INSTRUCTIONS.to_owned()];
     let agent_prompt = agent_system_prompt.trim();
     if !agent_prompt.is_empty() {
         sections.push(agent_prompt.to_owned());
     }
     sections.push(format!(
-        "{SDK_SECTION_HEADER}\n\n{SDK_RUNTIME_NOTES}\n\n{}",
+        "{SDK_SECTION_HEADER}\n\n{}\n\n{}",
+        sdk_runtime_notes(workspace),
         sdk_source.trim_end()
     ));
     sections.push(SELF_COMPACT_RUBRIC.to_owned());
@@ -130,7 +144,8 @@ impl PromptManager {
             )
         })?;
         let sdk = generate_sdk(descriptors);
-        let system_prompt = render_system_prompt(&config.agent.system_prompt, &sdk.source);
+        let system_prompt =
+            render_system_prompt(&config.agent.system_prompt, &sdk.source, workspace);
         let prompt_sha256 = Sha256Digest::from_bytes(system_prompt.as_bytes());
         let sdk_sha256 = sdk.sha256;
         let origin = OriginIdentity {

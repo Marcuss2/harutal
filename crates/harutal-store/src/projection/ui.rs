@@ -1,5 +1,7 @@
 //! UI projection and session summary derivation.
 
+use std::io::{BufRead as _, BufReader};
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -830,18 +832,22 @@ pub struct SessionSummary {
     pub running: bool,
 }
 
-/// Reads sidebar metadata for a session from line 1 and a tail scan of the log.
+/// Reads sidebar metadata for a session from line 1 and a bounded tail scan of the log.
 ///
 /// The scan never writes the log. Trailing malformed bytes are tolerated (they are crash
-/// artifacts); if the tail is truncated, the reader falls back to a full scan of the valid
-/// prefix to recover the first user message, missing turn state, and latest title event.
+/// artifacts). When the log is larger than the tail window, the reader also folds a bounded
+/// prefix window to recover the first user message, missing turn state, and latest title event.
+/// The prefix window stops as soon as the session opener is known, so the cost of a summary
+/// stays bounded instead of scanning the whole log (which made every sidebar refresh linear in
+/// session size).
 ///
 /// # Errors
 ///
 /// Returns a store error when the log cannot be opened or line 1 is not a valid header.
 pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError> {
     let header = log.read_header()?;
-    let (tail_events, tail_truncated) = read_tail_events(log.path(), header.checksum().is_some())?;
+    let require_checksum = header.checksum().is_some();
+    let (tail_events, tail_starts_mid_file) = read_tail_events(log.path(), require_checksum)?;
     let mut updated_at = header.created_at;
     let mut last_seq: Option<Seq> = None;
     let mut first_user_message: Option<SessionSummaryMessage> = None;
@@ -858,90 +864,42 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
     for env in &tail_events {
         updated_at = env.ts;
         last_seq = Some(env.seq);
-        match &env.event {
-            SessionEvent::UserMessage { content, .. } => {
-                if first_user_message.is_none() {
-                    first_user_message = Some(SessionSummaryMessage {
-                        seq: env.seq,
-                        ts: env.ts,
-                        role: SummaryMessageRole::User,
-                        preview: user_preview(content),
-                    });
-                }
-            }
-            SessionEvent::AssistantMessage { content, .. } => {
-                if first_assistant_message.is_none() {
-                    first_assistant_message = Some(SessionSummaryMessage {
-                        seq: env.seq,
-                        ts: env.ts,
-                        role: SummaryMessageRole::Assistant,
-                        preview: assistant_preview(content),
-                    });
-                }
-            }
-            SessionEvent::TurnStart { .. } => turn_state = Some(true),
-            SessionEvent::TurnEnd { .. } => turn_state = Some(false),
-            SessionEvent::SessionRenamed { title: event_title }
-                if !has_title_cache && title_seq.is_none_or(|seq| env.seq > seq) =>
-            {
-                title_seq = Some(env.seq);
-                let trimmed = event_title.trim();
-                title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            }
-            _ => {}
-        }
+        fold_summary_event(
+            env,
+            has_title_cache,
+            &mut first_user_message,
+            &mut first_assistant_message,
+            &mut turn_state,
+            &mut title,
+            &mut title_seq,
+        );
     }
-    if tail_truncated && let Ok(prefix) = log.scan() {
-        let mut prefix_first_user: Option<SessionSummaryMessage> = None;
-        let mut prefix_first_assistant: Option<SessionSummaryMessage> = None;
-        let mut prefix_turn_state: Option<bool> = None;
-        for env in &prefix.events {
-            match &env.event {
-                SessionEvent::UserMessage { content, .. } => {
-                    if prefix_first_user.is_none() {
-                        prefix_first_user = Some(SessionSummaryMessage {
-                            seq: env.seq,
-                            ts: env.ts,
-                            role: SummaryMessageRole::User,
-                            preview: user_preview(content),
-                        });
-                    }
-                }
-                SessionEvent::AssistantMessage { content, .. } => {
-                    if prefix_first_assistant.is_none() {
-                        prefix_first_assistant = Some(SessionSummaryMessage {
-                            seq: env.seq,
-                            ts: env.ts,
-                            role: SummaryMessageRole::Assistant,
-                            preview: assistant_preview(content),
-                        });
-                    }
-                }
-                SessionEvent::TurnStart { .. } => prefix_turn_state = Some(true),
-                SessionEvent::TurnEnd { .. } => prefix_turn_state = Some(false),
-                SessionEvent::SessionRenamed { title: event_title }
-                    if !has_title_cache && title_seq.is_none_or(|seq| env.seq > seq) =>
-                {
-                    title_seq = Some(env.seq);
-                    let trimmed = event_title.trim();
-                    title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                }
-                _ => {}
-            }
-        }
+    if tail_starts_mid_file {
+        let prefix = fold_prefix_events(
+            log.path(),
+            require_checksum,
+            has_title_cache,
+            turn_state.is_none(),
+        );
         // The prefix starts at the beginning of the session, so its first message is the true
         // session opener even when the tail also contains messages.
-        if prefix_first_user.is_some() {
-            first_user_message = prefix_first_user;
+        if prefix.first_user_message.is_some() {
+            first_user_message = prefix.first_user_message;
         }
-        if prefix_first_assistant.is_some() {
-            first_assistant_message = prefix_first_assistant;
+        if prefix.first_assistant_message.is_some() {
+            first_assistant_message = prefix.first_assistant_message;
         }
         if turn_state.is_none() {
-            turn_state = prefix_turn_state;
+            turn_state = prefix.turn_state;
+        }
+        if prefix
+            .title_seq
+            .is_some_and(|prefix_seq| title_seq.is_none_or(|seq| prefix_seq > seq))
+        {
+            title = prefix.title;
         }
         if tail_events.is_empty()
-            && let Some(last) = prefix.events.last()
+            && let Some(last) = prefix.last_event
         {
             updated_at = last.ts;
             last_seq = Some(last.seq);
@@ -959,6 +917,115 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
         title,
         running: turn_state.unwrap_or(false),
     })
+}
+
+/// Folds one event into the sidebar summary fields (shared by the tail and prefix scans).
+fn fold_summary_event(
+    env: &EventEnvelope,
+    has_title_cache: bool,
+    first_user_message: &mut Option<SessionSummaryMessage>,
+    first_assistant_message: &mut Option<SessionSummaryMessage>,
+    turn_state: &mut Option<bool>,
+    title: &mut Option<String>,
+    title_seq: &mut Option<Seq>,
+) {
+    match &env.event {
+        SessionEvent::UserMessage { content, .. } => {
+            if first_user_message.is_none() {
+                *first_user_message = Some(SessionSummaryMessage {
+                    seq: env.seq,
+                    ts: env.ts,
+                    role: SummaryMessageRole::User,
+                    preview: user_preview(content),
+                });
+            }
+        }
+        SessionEvent::AssistantMessage { content, .. } => {
+            if first_assistant_message.is_none() {
+                *first_assistant_message = Some(SessionSummaryMessage {
+                    seq: env.seq,
+                    ts: env.ts,
+                    role: SummaryMessageRole::Assistant,
+                    preview: assistant_preview(content),
+                });
+            }
+        }
+        SessionEvent::TurnStart { .. } => *turn_state = Some(true),
+        SessionEvent::TurnEnd { .. } => *turn_state = Some(false),
+        SessionEvent::SessionRenamed { title: event_title }
+            if !has_title_cache && title_seq.is_none_or(|seq| env.seq > seq) =>
+        {
+            *title_seq = Some(env.seq);
+            let trimmed = event_title.trim();
+            *title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        _ => {}
+    }
+}
+
+/// Result of folding the bounded prefix window of a log larger than the tail window.
+#[derive(Default)]
+struct PrefixSummaryFold {
+    first_user_message: Option<SessionSummaryMessage>,
+    first_assistant_message: Option<SessionSummaryMessage>,
+    turn_state: Option<bool>,
+    title: Option<String>,
+    title_seq: Option<Seq>,
+    last_event: Option<EventEnvelope>,
+}
+
+/// Reads at most [`SIDEBAR_PREFIX_SCAN_BYTES`] from the start of the log and folds the sidebar
+/// summary fields.
+///
+/// The scan stops as soon as the session opener and (when requested) the initial turn state are
+/// known, so a long log costs a few parsed lines instead of a full replay. When the tail already
+/// carried the turn state the scan also stops at the first user message; otherwise it reads the
+/// whole bounded window to see the latest turn transition. Unparseable or partial lines inside
+/// the window are skipped: the sidebar summary is best-effort metadata.
+fn fold_prefix_events(
+    path: &Path,
+    require_checksum: bool,
+    has_title_cache: bool,
+    need_turn_state: bool,
+) -> PrefixSummaryFold {
+    let mut fold = PrefixSummaryFold::default();
+    let Ok(file) = File::open(path) else {
+        return fold;
+    };
+    let reader = BufReader::new(file.take(SIDEBAR_PREFIX_SCAN_BYTES));
+    let mut lines = reader.split(b'\n');
+    // Line 1 is the session header, which `read_header` already parsed.
+    if lines.next().is_none() {
+        return fold;
+    }
+    for line in lines {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(env) = crate::jsonl::parse_event_line(&line, require_checksum) else {
+            continue;
+        };
+        let mut turn_state = fold.turn_state;
+        fold_summary_event(
+            &env,
+            has_title_cache,
+            &mut fold.first_user_message,
+            &mut fold.first_assistant_message,
+            &mut turn_state,
+            &mut fold.title,
+            &mut fold.title_seq,
+        );
+        fold.turn_state = turn_state;
+        fold.last_event = Some(env);
+        let opener_known = fold.first_user_message.is_some();
+        if opener_known && !need_turn_state {
+            break;
+        }
+    }
+    fold
 }
 
 pub(super) fn read_tail_events(

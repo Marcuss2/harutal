@@ -802,6 +802,36 @@ fn preview_decode_bounds_thumbnail_and_rejects_garbage() {
 }
 
 #[test]
+fn preview_from_color_image_bounds_and_preserves_aspect() {
+    let small = ColorImage::from_rgba_unmultiplied([2, 1], &[255, 0, 0, 255, 0, 255, 0, 255]);
+    let preview = preview_from_color_image(&small);
+    assert_eq!(preview.resolution(), [2, 1]);
+
+    let large = ColorImage::from_rgba_unmultiplied([600, 360], &vec![128; 600 * 360 * 4]);
+    let preview = preview_from_color_image(&large);
+    let [width, height] = preview.resolution();
+    assert_eq!(width, 256);
+    assert!(
+        (153..=154).contains(&height),
+        "aspect ratio preserved: {height}"
+    );
+}
+
+#[test]
+fn pasted_attachment_carries_its_content_digest() {
+    let env = env();
+    let color = ColorImage::from_rgba_unmultiplied([2, 1], &[255, 0, 0, 255, 0, 255, 0, 255]);
+    let mut composer = ComposerState::new();
+    composer.attach_paste_image(&color, &env).unwrap();
+    let attachment = &composer.attachments()[0];
+    assert_eq!(
+        attachment.digest(),
+        Sha256Digest::from_bytes(attachment.bytes()),
+        "the staged digest matches the encoded bytes"
+    );
+}
+
+#[test]
 fn remove_attachment_by_index() {
     let env = env();
     let mut composer = ComposerState::new();
@@ -1040,6 +1070,7 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
                 ui,
                 &mut state.composer,
                 &state.env,
+                None,
                 &mut state.services,
                 Some(ComposerFooterControls {
                     permission_mode: PermissionMode::DangerFullAccess,
@@ -1165,6 +1196,7 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
                 ui,
                 &mut state.composer,
                 &state.env,
+                None,
                 &mut state.services,
                 Some(ComposerFooterControls {
                     permission_mode: PermissionMode::WorkspaceWrite,
@@ -1360,6 +1392,131 @@ fn paste_image_event_attaches_when_text_edit_focused() {
 }
 
 #[test]
+fn large_paste_is_encoded_off_thread_and_stages_when_ready() {
+    let env = env();
+    let mut state = ComposerState::new();
+    let mut services = test_services();
+    let ctx = egui::Context::default();
+    // Above the inline-encode threshold, so the encode runs on a worker thread.
+    let image = Arc::new(ColorImage::from_rgba_unmultiplied(
+        [1200, 1200],
+        &vec![90; 1200 * 1200 * 4],
+    ));
+    services.start_paste_encode(&ctx, None, Arc::clone(&image), env.limits);
+    assert!(services.has_pending_paste(), "the encode is in flight");
+    assert!(
+        state.attachments().is_empty(),
+        "nothing is staged until the worker finishes"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while services.has_pending_paste() && std::time::Instant::now() < deadline {
+        services.poll_paste_results(None, &mut state, &env);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!services.has_pending_paste(), "the worker finished");
+    assert_eq!(state.attachments().len(), 1);
+    assert_eq!(state.attachments()[0].width().get(), 1200);
+    assert_eq!(state.attachments()[0].height().get(), 1200);
+    assert_eq!(state.attachments()[0].media_type(), ImageMediaType::Png);
+    assert_eq!(state.attachments()[0].display_name(), "pasted image");
+    assert!(
+        services
+            .primed_previews
+            .contains_key(&state.attachments()[0].digest()),
+        "the worker's thumbnail is primed so the chip never decodes the PNG"
+    );
+}
+
+#[test]
+fn large_attachment_decodes_its_preview_off_the_ui_thread() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer
+        .attach_candidates(vec![candidate(encoded_png(1200, 1200), "shot.png")], &env)
+        .unwrap();
+    let mut services = test_services();
+    let ctx = egui::Context::default();
+    let first = services.preview_state(&ctx, &composer.attachments()[0]);
+    assert!(
+        matches!(first, PreviewState::Pending),
+        "a large attachment decodes its thumbnail on a worker thread"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if matches!(
+            services.preview_state(&ctx, &composer.attachments()[0]),
+            PreviewState::Ready(_)
+        ) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(ready, "the worker finishes and the thumbnail uploads");
+
+    // Small attachments keep decoding inline so the chip is complete on the first frame.
+    let mut small = ComposerState::new();
+    small
+        .attach_candidates(vec![candidate(encoded_png(2, 1), "tiny.png")], &env)
+        .unwrap();
+    assert!(matches!(
+        services.preview_state(&ctx, &small.attachments()[0]),
+        PreviewState::Ready(_)
+    ));
+}
+
+#[test]
+fn large_paste_event_attaches_after_the_background_encode() {
+    let mut app = TestApp::new(ComposerState::new(), env());
+    app.composer.request_focus();
+    let mut harness = harness(app);
+    harness.run();
+    let image = ColorImage::from_rgba_unmultiplied([1200, 1200], &vec![10; 1200 * 1200 * 4]);
+    harness.event(Event::PasteImage(Arc::new(image)));
+    harness.step();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while harness.state().composer.attachments().is_empty() && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        harness.step();
+    }
+    assert_eq!(harness.state().composer.attachments().len(), 1);
+    assert_eq!(
+        harness.state().composer.attachments()[0].width().get(),
+        1200
+    );
+    assert_eq!(
+        harness.state().composer.attachments()[0].media_type(),
+        ImageMediaType::Png
+    );
+}
+
+#[test]
+fn pending_paste_shows_encoding_chip_and_blocks_send() {
+    let mut app = TestApp::new(ComposerState::new(), env());
+    app.composer.set_draft("look at this screenshot");
+    app.services.push_pending_for_test(None);
+    let mut harness = harness(app);
+    harness.run();
+    assert!(
+        harness.query_by_label_contains("Encoding image").is_some(),
+        "a paste that is still encoding shows a chip"
+    );
+    harness.get_by_label("Send").click();
+    harness.run();
+    assert!(
+        last_send(harness.state()).is_none(),
+        "Send waits for the encoding image instead of dropping it"
+    );
+    assert_eq!(
+        harness.state().composer.draft(),
+        "look at this screenshot",
+        "the draft stays intact while the paste encodes"
+    );
+}
+
+#[test]
 fn dropped_files_in_raw_input_attach_once_without_bytes_call() {
     let bytes = encoded_png(2, 1);
     let (_temp, path) = temp_file(&bytes, "dropped.png");
@@ -1494,6 +1651,7 @@ fn composer_separates_inline_controls_inside_box_from_telemetry_below() {
                     ui,
                     &mut state.composer,
                     &state.env,
+                    None,
                     &mut state.services,
                     Some(ComposerFooterControls {
                         permission_mode: PermissionMode::WorkspaceWrite,

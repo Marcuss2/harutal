@@ -1,6 +1,6 @@
 //! Native eframe application shell and panel coordination.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,7 +32,7 @@ use harutal_llm::{HttpLlmClient, ModelDiscovery, ProviderResolver};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::{JsonlLog, JsonlWriter, LogCursor};
 use harutal_store::lock::SessionLock;
-use harutal_store::projection::read_session_summary;
+use harutal_store::projection::{SessionSummary, read_session_summary};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -71,7 +71,8 @@ use crate::sidebar::{
     show_sidebar_with_options, show_utility_top_bar, workspace_display_name,
 };
 use crate::timeline::{
-    TimelineAction, TimelineOptions, request_block_jump, show_timeline_with_options,
+    TimelineAction, TimelineOptions, request_block_jump, request_summary_jump,
+    show_timeline_with_options,
 };
 use crate::view_model::{
     AppViewModel, Notice, SessionListItem, SessionLoadError, SessionUiStatus, SessionViewModel,
@@ -282,6 +283,13 @@ struct FullCompactionTracking {
     drive_sent: bool,
 }
 
+/// Cached sidebar summary plus the log-file identity it was derived from.
+struct CachedSessionSummary {
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    summary: SessionSummary,
+}
+
 struct CachedFileChanges {
     session_id: SessionId,
     durable_revision: u64,
@@ -324,6 +332,9 @@ pub struct HarutalApp {
     full_compaction: BTreeMap<SessionId, FullCompactionTracking>,
     /// Where the GUI stopped reading each session log, so a reload reads only appended events.
     session_cursors: BTreeMap<SessionId, LogCursor>,
+    /// Sidebar summaries keyed by session, reused while the log file is unchanged so a list
+    /// refresh never re-parses every session log on the UI thread.
+    session_summaries: HashMap<SessionId, CachedSessionSummary>,
     /// Sessions whose appended events still need a durable reload, and whether the reload is
     /// forced past the reload interval (the session just went idle or ended a turn).
     pending_reloads: BTreeMap<SessionId, bool>,
@@ -445,6 +456,7 @@ impl HarutalApp {
             in_memory_sessions: BTreeMap::new(),
             full_compaction: BTreeMap::new(),
             session_cursors: BTreeMap::new(),
+            session_summaries: HashMap::new(),
             pending_reloads: BTreeMap::new(),
             last_reload_at: None,
             last_reload_cost: Duration::ZERO,
@@ -519,13 +531,37 @@ impl HarutalApp {
                         continue;
                     };
                     let events_path = path.join("events.jsonl");
-                    if !events_path.is_file() {
+                    let Ok(metadata) = fs::metadata(&events_path) else {
+                        continue;
+                    };
+                    if !metadata.is_file() {
                         continue;
                     }
-                    let log = JsonlLog::new(events_path);
-                    if let Ok(summary) = read_session_summary(&log)
-                        && canonicalize_or(summary.workspace.clone()) == workspace
-                    {
+                    let file_len = metadata.len();
+                    let modified = metadata.modified().ok();
+                    let summary = match self.session_summaries.get(&session_id) {
+                        Some(cached)
+                            if cached.file_len == file_len && cached.modified == modified =>
+                        {
+                            cached.summary.clone()
+                        }
+                        _ => {
+                            let log = JsonlLog::new(events_path);
+                            let Ok(summary) = read_session_summary(&log) else {
+                                continue;
+                            };
+                            self.session_summaries.insert(
+                                session_id,
+                                CachedSessionSummary {
+                                    file_len,
+                                    modified,
+                                    summary: summary.clone(),
+                                },
+                            );
+                            summary
+                        }
+                    };
+                    if canonicalize_or(summary.workspace.clone()) == workspace {
                         seen.insert(session_id);
                         items.push(SessionListItem::from(&summary));
                     }
@@ -838,6 +874,7 @@ impl HarutalApp {
         }
         self.composers.remove(&session_id);
         self.in_memory_sessions.remove(&session_id);
+        self.session_summaries.remove(&session_id);
         self.full_compaction.remove(&session_id);
         if self
             .cached_file_changes
