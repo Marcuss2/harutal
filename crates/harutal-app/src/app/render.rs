@@ -185,7 +185,14 @@ impl eframe::App for HarutalApp {
                         let services = &mut self.composer_services;
                         let tooltips = &mut self.tooltips;
                         let bg = self.theme.win_bg;
+                        // A bottom panel is as tall as its content, and the composer card hosts
+                        // a user-sized draft. Cap the panel so a large paste scrolls inside the
+                        // card instead of squeezing the timeline out of the central pane.
+                        let max_composer_h = (ui.available_height() * COMPOSER_MAX_HEIGHT_FRACTION)
+                            .max(COMPOSER_MAX_HEIGHT_FLOOR);
                         composer_output = egui::Panel::bottom("harutal_composer")
+                            .resizable(false)
+                            .size_range(0.0..=max_composer_h)
                             .show_separator_line(false)
                             .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
                                 left: 0,
@@ -219,7 +226,11 @@ impl eframe::App for HarutalApp {
                                 })
                             })
                             .inner;
-                        if let Some(composer) = self.composers.get(&session_id) {
+                        // Only copy the draft into the view model when it actually changed;
+                        // cloning a pasted document every frame is pure overhead.
+                        if composer_output.draft_changed
+                            && let Some(composer) = self.composers.get(&session_id)
+                        {
                             let draft = composer.draft().to_owned();
                             self.view.set_session_draft(session_id, draft);
                         }

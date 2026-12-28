@@ -51,6 +51,8 @@ const THUMBNAIL_MAX_HEIGHT: f32 = 240.0;
 /// Maximum characters kept from an untrusted image filename.
 const MAX_NAME_CHARS: usize = 80;
 const USER_MESSAGE_TOP_MARGIN: f32 = 12.0;
+/// Gap above an assistant prose block so its hover highlight never merges with the row above.
+const MESSAGE_BLOCK_TOP_MARGIN: f32 = 8.0;
 const CODE_BLOCK_MAX_HEIGHT: f32 = 420.0;
 const OUTPUT_MAX_HEIGHT: f32 = 420.0;
 const DIFF_MAX_HEIGHT: f32 = 520.0;
@@ -651,7 +653,7 @@ fn estimated_display_row_height(row: &RowKind, session: &SessionViewModel) -> f3
                         }
                     }
                 }
-                height.max(28.0)
+                (height + MESSAGE_BLOCK_TOP_MARGIN).max(28.0)
             }
             _ => estimated_row_height(row, session),
         },
@@ -1705,7 +1707,7 @@ fn render_user_message(
     if hovered_now {
         ui.painter().set(
             bg_idx,
-            egui::Shape::rect_filled(block_rect, CornerRadius::same(4), theme.hover_surface),
+            egui::Shape::rect_filled(block_rect, CornerRadius::same(4), theme.block_hover_surface),
         );
     }
     ui.ctx()

@@ -869,6 +869,65 @@ fn bounded_file_read_rejects_oversized_without_full_read() {
 }
 
 #[test]
+fn middle_click_paste_inserts_the_primary_selection_at_the_click() {
+    // X11/Wayland middle-click paste arrives as `Event::MiddleClickPaste` from the platform
+    // integration; the draft `TextEdit` must accept it at the click position like any paste.
+    let mut app = TestApp::new(ComposerState::new(), env());
+    app.composer.request_focus();
+    let mut harness = harness(app);
+    harness.run();
+    harness.event(Event::Text("hello world".to_owned()));
+    harness.run();
+    let click_pos = harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .rect()
+        .center();
+    harness.hover_at(click_pos);
+    harness.run();
+    harness.event(Event::MiddleClickPaste {
+        pos: click_pos,
+        text: "PRIMARY".to_owned(),
+    });
+    harness.run();
+    let draft = harness.state().composer.draft();
+    assert!(
+        draft.contains("PRIMARY"),
+        "middle-click paste must insert the primary selection: {draft:?}"
+    );
+    assert!(
+        draft.contains("hello world") || (draft.contains("hello") && draft.contains("world")),
+        "middle-click paste must keep the existing draft: {draft:?}"
+    );
+}
+
+#[test]
+fn large_draft_scrolls_inside_a_capped_composer_area() {
+    let mut app = TestApp::new(ComposerState::new(), env());
+    app.composer.set_draft(
+        (0..400)
+            .map(|index| format!("{index}. pasted prompt line\n"))
+            .collect::<String>(),
+    );
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(900.0, 700.0))
+        .allow_missing_glyphs()
+        .build_ui_state(
+            |ui, state: &mut TestApp| {
+                let output = show(ui, &mut state.composer, &state.env, &mut state.services);
+                state.outputs.push(output);
+            },
+            app,
+        );
+    crate::app::install_system_fonts(&harness.ctx);
+    harness.run();
+    let send = harness.get_by_label("Send").rect();
+    assert!(
+        send.bottom() <= 700.0,
+        "a large draft must not grow the composer past the viewport: {send:?}"
+    );
+}
+
+#[test]
 fn enter_key_sends_and_shift_enter_inserts_newline() {
     let mut app = TestApp::new(ComposerState::new(), env());
     app.composer.request_focus();

@@ -372,6 +372,53 @@ fn write_truncated_session_log(env: &TestEnv, tail: &[u8]) -> (SessionId, PathBu
 }
 
 #[test]
+fn sending_clears_the_view_model_draft_copy() {
+    // The shell only copies the composer draft into the view model when it changes, so the
+    // post-send clear must re-sync too: otherwise switching away and back would restore the
+    // already-sent text into the composer.
+    let env = TestEnv::new();
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_draft", "Draft cleared.", 120)),
+    );
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let session_id = harness.state().view.active_session_id.unwrap();
+    let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+    composer.request_focus();
+    harness.step();
+    harness.step();
+    harness.event(egui::Event::Text("send me".to_owned()));
+    harness.step();
+    assert_eq!(
+        harness.state().view.active_draft(),
+        "send me",
+        "typing syncs the draft into the view model"
+    );
+    click_button(&mut harness, "Send");
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        let Some(view) = app.view.active_session() else {
+            return false;
+        };
+        view.status == SessionUiStatus::Idle && timeline_has_text(view, "Draft cleared.")
+    });
+    assert!(
+        harness
+            .state()
+            .composers
+            .get(&session_id)
+            .is_some_and(|composer| composer.draft().is_empty()),
+        "the composer clears its draft after sending"
+    );
+    assert!(
+        harness.state().view.active_draft().is_empty(),
+        "the view-model draft copy must be re-synced after the send clears it"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
 fn headless_full_loop_open_attach_stream_approve_compact_stop_and_replay() {
     let env = TestEnv::new();
     let workspace = env.workspace.clone();

@@ -47,6 +47,16 @@ const SYNC_PASTE_MAX_PIXELS: u64 = 1_000_000;
 /// Larger attachments decode their 256 px preview on a worker thread while the chip shows
 /// `Decoding preview…`, so attaching a 4K screenshot never stalls a frame.
 const INLINE_PREVIEW_MAX_PIXELS: u64 = 1_000_000;
+/// Fraction of the viewport height the draft text area may grow to before it scrolls.
+///
+/// A pasted document must never size the composer card: the card lives in a bottom panel, so an
+/// unbounded `TextEdit` grows the panel past the central pane and pushes the timeline out of the
+/// window. The draft area therefore scrolls once it reaches this cap.
+const DRAFT_MAX_HEIGHT_FRACTION: f32 = 0.30;
+/// Smallest cap for the draft area so short viewports still show a usable number of rows.
+const DRAFT_MAX_HEIGHT_FLOOR: f32 = 120.0;
+/// Largest cap for the draft area so tall viewports do not devote the pane to the draft.
+const DRAFT_MAX_HEIGHT_CEILING: f32 = 320.0;
 
 /// Reason shown when the active model does not accept image input.
 pub const IMAGE_INPUT_DISABLED_REASON: &str =
@@ -1538,6 +1548,8 @@ pub struct ComposerOutput {
     pub reasoning_change: Option<Option<String>>,
     /// The user clicked an attached image thumbnail to inspect it full-size.
     pub preview_attachment: Option<PendingImage>,
+    /// The draft text changed this frame, so the shell must re-sync its per-session draft.
+    pub draft_changed: bool,
 }
 
 fn is_plain_key_press(event: &Event, key: Key) -> bool {
@@ -1828,22 +1840,36 @@ pub fn show_with_footer(
                     } else {
                         "Message Harutal… (Enter to send, Shift+Enter for new line)"
                     };
+                    // The draft area scrolls once it reaches its cap: an unbounded `TextEdit`
+                    // would grow the composer card (and with it the bottom panel) to the full
+                    // height of a pasted document and push the timeline out of the window.
+                    let draft_max_height = (context.content_rect().height()
+                        * DRAFT_MAX_HEIGHT_FRACTION)
+                        .clamp(DRAFT_MAX_HEIGHT_FLOOR, DRAFT_MAX_HEIGHT_CEILING);
                     let response = ui
                         .add_enabled_ui(draft_editable, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(state.draft_mut())
-                                    .id(text_edit_id)
-                                    .frame(egui::Frame::NONE)
-                                    .hint_text(hint)
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(2)
-                                    .return_key(egui::KeyboardShortcut::new(
-                                        Modifiers::SHIFT,
-                                        Key::Enter,
-                                    )),
-                            )
+                            egui::ScrollArea::vertical()
+                                .id_salt("harutal-composer-draft")
+                                .max_height(draft_max_height)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(state.draft_mut())
+                                            .id(text_edit_id)
+                                            .frame(egui::Frame::NONE)
+                                            .hint_text(hint)
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(2)
+                                            .return_key(egui::KeyboardShortcut::new(
+                                                Modifiers::SHIFT,
+                                                Key::Enter,
+                                            )),
+                                    )
+                                })
+                                .inner
                         })
                         .inner;
+                    output.draft_changed = response.changed();
                     if send_enabled && state.focus_requested {
                         response.request_focus();
                         state.focus_requested = false;
@@ -1885,6 +1911,8 @@ pub fn show_with_footer(
                                 && let Ok(request) = state.submit(env)
                             {
                                 output.send = Some(request);
+                                // `submit` cleared the draft; re-sync the shell's copy.
+                                output.draft_changed = true;
                             }
                         }
                         ComposerMode::Stop => {
@@ -2319,6 +2347,8 @@ fn render_composer_primary_button(
                 && let Ok(request) = state.submit(env)
             {
                 output.send = Some(request);
+                // `submit` cleared the draft; re-sync the shell's copy.
+                output.draft_changed = true;
             }
         }
         ComposerMode::Stop => {

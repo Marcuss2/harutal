@@ -496,7 +496,7 @@ where
     if hovered_now {
         ui.painter().set(
             bg_idx,
-            egui::Shape::rect_filled(block_rect, CornerRadius::same(4), theme.hover_surface),
+            egui::Shape::rect_filled(block_rect, CornerRadius::same(4), theme.block_hover_surface),
         );
     }
     ui.ctx()
@@ -531,6 +531,9 @@ pub(super) fn prose_block(ui: &mut Ui, block: Option<RowBlock>, add_content: imp
         0.0
     };
     let content_w = (full_width - reserve).max(40.0);
+    // Breathing room above the block so the whole-block hover band (and the resting response
+    // surface) reads as its own message instead of butting into the row above it.
+    ui.add_space(MESSAGE_BLOCK_TOP_MARGIN);
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let top = ui.cursor().top();
     let row_response = ui.allocate_ui_with_layout(
@@ -597,7 +600,7 @@ pub(super) fn prose_block(ui: &mut Ui, block: Option<RowBlock>, add_content: imp
         .pointer_interact_pos()
         .is_some_and(|pos| block_rect.contains(pos));
     let fill = if hovered_now {
-        theme.hover_surface
+        theme.block_hover_surface
     } else {
         theme.response_surface
     };

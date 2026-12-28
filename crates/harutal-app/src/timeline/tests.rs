@@ -2314,6 +2314,123 @@ fn hovering_a_message_paints_its_block_badge() {
 }
 
 #[test]
+fn block_hover_surface_recesses_below_the_canvas_instead_of_lifting_toward_the_ink() {
+    // Hovering a message must read as a quiet band. On dark schemes it steps *down* from the
+    // canvas toward the alternate window surface, never up toward the foreground where it
+    // competes with a user message bubble.
+    fn luminance(color: egui::Color32) -> f64 {
+        let channel = |value: u8| {
+            let c = f64::from(value) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+    let dark = HarutalTheme::breeze_dark();
+    assert!(
+        luminance(dark.block_hover_surface) < luminance(dark.win_bg),
+        "dark block hover must recess below the canvas: hover={:?} canvas={:?}",
+        dark.block_hover_surface,
+        dark.win_bg
+    );
+    assert_ne!(
+        dark.block_hover_surface, dark.hover_surface,
+        "the whole-block hover must not reuse the control hover surface"
+    );
+    assert!(
+        luminance(dark.block_hover_surface) > luminance(dark.win_alt),
+        "the block hover stays a step above the recessed sidebar surface"
+    );
+    let light = HarutalTheme::breeze_light();
+    assert!(
+        luminance(light.block_hover_surface) < luminance(light.win_bg),
+        "light block hover must also recess below the canvas"
+    );
+}
+
+#[test]
+fn hovering_a_response_block_paints_the_recessed_block_surface() {
+    let events = two_block_events();
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(900.0, 800.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    harness.get_by_label_contains("second answer").hover();
+    for _ in 0..4 {
+        harness.step();
+    }
+    let mut rects = Vec::new();
+    for clipped in &harness.output().shapes {
+        collect_one_rect(&clipped.shape, &mut rects);
+    }
+    let theme = HarutalTheme::breeze_dark();
+    assert!(
+        rects
+            .iter()
+            .any(|(_, fill)| *fill == theme.block_hover_surface),
+        "hovering an assistant response must paint the recessed block surface: {rects:?}"
+    );
+    assert!(
+        !rects
+            .iter()
+            .any(|(rect, fill)| *fill == theme.hover_surface && rect.width() > 800.0),
+        "the old full-width control hover surface must not paint behind a message block"
+    );
+}
+
+#[test]
+fn assistant_response_surface_keeps_a_top_margin_below_the_previous_row() {
+    let events = two_block_events();
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let ctx = egui::Context::default();
+    crate::app::install_system_fonts(&ctx);
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 800.0))),
+        ..Default::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    });
+    let mut rects = Vec::new();
+    for clipped in &output.shapes {
+        collect_one_rect(&clipped.shape, &mut rects);
+    }
+    output.drop_without_applying_deltas();
+    let theme = HarutalTheme::breeze_dark();
+    let bubble = rects
+        .iter()
+        .find(|(_, fill)| *fill == theme.view_alt)
+        .unwrap_or_else(|| panic!("user bubble missing: {rects:?}"));
+    let response = rects
+        .iter()
+        .filter(|(_, fill)| *fill == theme.response_surface)
+        .min_by(|a, b| {
+            a.0.top()
+                .partial_cmp(&b.0.top())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or_else(|| panic!("assistant response surface missing: {rects:?}"));
+    assert!(
+        response.0.top() - bubble.0.bottom() >= MESSAGE_BLOCK_TOP_MARGIN,
+        "the response block needs a top margin so its hover highlight never merges with the row above: bubble={:?} response={:?}",
+        bubble.0,
+        response.0
+    );
+}
+
+#[test]
 fn diff_stats_counts_added_and_removed_lines() {
     let diff = "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n-gone\n+added\n";
     assert_eq!(diff_stats(diff), (2, 2));

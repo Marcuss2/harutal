@@ -78,6 +78,14 @@ const RELOAD_MIN_INTERVAL: Duration = Duration::from_millis(120);
 /// long session cannot spend the whole UI thread re-deriving its projection.
 const RELOAD_COST_FACTOR: u32 = 4;
 
+/// Largest share of the central pane the composer bottom panel may occupy.
+///
+/// The panel is content-sized, so an unbounded draft would otherwise grow it past the viewport
+/// and leave the timeline with no height at all.
+const COMPOSER_MAX_HEIGHT_FRACTION: f32 = 0.45;
+/// Floor for the composer panel cap so short viewports still show a usable composer card.
+const COMPOSER_MAX_HEIGHT_FLOOR: f32 = 240.0;
+
 /// Installs Harutal's bundled OFL-1.1 brand & fallback fonts plus host system-font fallback
 /// (`egui_system_font_provider`) for native and headless contexts.
 pub fn install_system_fonts(context: &egui::Context) {

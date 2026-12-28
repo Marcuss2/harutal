@@ -2413,3 +2413,63 @@ fn visual_double_click_session_title_opens_inline_editor_and_renames() {
     );
     harness.state_mut().shutdown();
 }
+
+
+#[test]
+fn large_pasted_draft_scrolls_inside_a_capped_composer() {
+    // A pasted document must never size the composer: the card lives in a bottom panel, so an
+    // unbounded draft used to grow the panel to the full document height, push the composer
+    // thousands of pixels below the viewport, and squeeze the timeline out of the pane.
+    let env = TestEnv::new();
+    let session_id = build_rich_session(&env);
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.step();
+    let idle_send = harness
+        .query_by_label("Send")
+        .expect("composer Send button")
+        .rect();
+
+    let pasted = (0..400)
+        .map(|index| {
+            format!(
+                "{index}. Pasted prompt line with enough words to wrap once inside the composer column.\n"
+            )
+        })
+        .collect::<String>();
+    harness
+        .state_mut()
+        .composers
+        .get_mut(&session_id)
+        .expect("composer for the active session")
+        .set_draft(&pasted);
+    for _ in 0..4 {
+        harness.step();
+    }
+
+    let send = harness
+        .query_by_label("Send")
+        .expect("composer Send button")
+        .rect();
+    assert!(
+        send.bottom() <= 900.0,
+        "a large pasted draft pushed the composer out of the viewport: {send:?}"
+    );
+    assert!(
+        (send.top() - idle_send.top()).abs() <= 1.0,
+        "the capped composer must not grow with the draft: idle={idle_send:?}, pasted={send:?}"
+    );
+    // The timeline still has the rest of the pane: its first visible user message is laid out.
+    let timeline_message = harness
+        .query_all_by_label_contains("Audit the native Qt theme loader")
+        .next()
+        .expect("timeline still renders beside the capped composer")
+        .rect();
+    assert!(
+        timeline_message.bottom() <= idle_send.top(),
+        "timeline row {timeline_message:?} must stay above the composer panel {idle_send:?}"
+    );
+    harness.state_mut().shutdown();
+}

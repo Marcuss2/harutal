@@ -1077,7 +1077,9 @@ pub(super) fn estimated_row_height(row: &RowKind, session: &SessionViewModel) ->
         | RowKind::EmptyHint => 28.0,
         RowKind::AssistantText { item, part } => match session.timeline().get(*item) {
             Some(UiTimelineItem::AssistantMessage { content, .. }) => match content.get(*part) {
-                Some(AssistantPart::Text { text }) => 10.0 + estimated_markdown_lines(text) * 18.0,
+                Some(AssistantPart::Text { text }) => {
+                    MESSAGE_BLOCK_TOP_MARGIN + 10.0 + estimated_markdown_lines(text) * 18.0
+                }
                 _ => 28.0,
             },
             _ => DEFAULT_ROW_HEIGHT,
