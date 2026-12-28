@@ -1067,6 +1067,7 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
                 summaries_chars: 0,
                 provider: None,
                 model: None,
+                model_display: None,
                 reasoning: None,
                 stateful_responses: false,
                 agents_md_files: Vec::new(),
@@ -1151,11 +1152,13 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
                     provider: "mock".to_owned(),
                     provider_name: "Mock".to_owned(),
                     model: "model-a".to_owned(),
+                    display_name: "model-a".to_owned(),
                 },
                 ComposerModelOption {
                     provider: "mock".to_owned(),
                     provider_name: "Mock".to_owned(),
                     model: "model-b".to_owned(),
+                    display_name: "model-b".to_owned(),
                 },
             ];
             let _ = show_with_footer(
@@ -1189,6 +1192,7 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
                 summaries_chars: 0,
                 provider: Some("mock"),
                 model: Some("model-a"),
+                model_display: Some("model-a".to_owned()),
                 reasoning: None,
                 stateful_responses: false,
                 agents_md_files: Vec::new(),
@@ -1468,11 +1472,13 @@ fn composer_separates_inline_controls_inside_box_from_telemetry_below() {
                 provider: "fireworks-nexus".to_owned(),
                 provider_name: "Fireworks Nexus".to_owned(),
                 model: "accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned(),
+                display_name: "deepseek-v4p1-flash-1214".to_owned(),
             },
             ComposerModelOption {
                 provider: "fireworks-nexus".to_owned(),
                 provider_name: "Fireworks Nexus".to_owned(),
                 model: "accounts/fireworks/models/kimi-k3p1-pro".to_owned(),
+                display_name: "kimi-k3p1-pro".to_owned(),
             },
         ],
         reasoning_levels: vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],

@@ -135,7 +135,7 @@ impl SettingsState {
         let mut next_provider: Option<String> = None;
         let mut cancel_refresh = false;
         let mut start_refresh = false;
-        egui::Sides::new().shrink_left().show(
+        egui::Sides::new().shrink_left().truncate().show(
             ui,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -326,19 +326,25 @@ impl SettingsState {
                                 .sense(egui::Sense::click()),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let aliased = summary.display_name != model;
+                        let mut name_label = egui::Label::new(
+                            RichText::new(summary.display_name.as_str())
+                                .monospace()
+                                .color(if is_expanded { theme.fg } else { theme.fg_sec }),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::click());
+                        if aliased {
+                            name_label = name_label.show_tooltip_when_elided(false);
+                        }
                         let id_resp = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(model).monospace().color(if is_expanded {
-                                        theme.fg
-                                    } else {
-                                        theme.fg_sec
-                                    }),
-                                )
-                                .truncate()
-                                .sense(egui::Sense::click()),
-                            )
+                            .add(name_label)
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let id_resp = if aliased {
+                            id_resp.on_hover_text(format!("Wire model id: {model}"))
+                        } else {
+                            id_resp
+                        };
                         if summary.is_agent_model {
                             theme.paint_pill(
                                 ui,
@@ -404,6 +410,12 @@ impl SettingsState {
                 }
 
                 paint_settings_hairline(ui, theme.hairline);
+
+                // Local display alias (ADR 0004): never sent to the provider.
+                let alias_row = find("display_name").cloned();
+                if let Some(row) = &alias_row {
+                    self.render_model_alias_field(ui, theme, row, model, actions);
+                }
 
                 // Row 1: 2-column Context window & Max output tokens.
                 let ctx_row = find("context_window").cloned();
@@ -528,6 +540,127 @@ impl SettingsState {
                     );
                 }
             });
+    }
+
+    /// Renders the per-model display alias editor plus the exact wire id when they differ.
+    fn render_model_alias_field(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &HarutalTheme,
+        row: &SettingRow,
+        wire_id: &str,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let initial = match &row.control {
+            RowControl::Text { value, .. } => value.clone(),
+            _ => row.effective.clone(),
+        };
+        let path = row.path.clone();
+        if !self.dirty_drafts.contains(&path) {
+            self.drafts.insert(path.clone(), initial.clone());
+        }
+        let dirty = self.dirty_drafts.contains(&path);
+        let hint = wire_id
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .unwrap_or(wire_id)
+            .to_owned();
+
+        ui.spacing_mut().item_spacing.y = 4.0;
+        egui::Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new("Display name")
+                        .small()
+                        .strong()
+                        .color(theme.fg_sec),
+                );
+                render_provenance_pill(ui, theme, row.provenance);
+                render_help_hint(
+                    ui,
+                    theme,
+                    &format!("{}\nDefault: {}", row.help, row.default_text),
+                );
+            },
+            |ui| {
+                if row.can_reset
+                    && ui
+                        .add(
+                            theme
+                                .quiet_button("Reset", false)
+                                .with_accessible_label("Reset display name to default"),
+                        )
+                        .on_hover_text(format!("Reset to default ({})", row.default_text))
+                        .clicked()
+                {
+                    actions.push(UiAction::ResetField {
+                        segments: row.segments.clone(),
+                    });
+                }
+            },
+        );
+
+        let mut commit = false;
+        let apply_reserve = if dirty { 58.0 } else { 0.0 };
+        let input_w = (ui.available_width() - apply_reserve).max(96.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let draft = self
+                .drafts
+                .entry(path.clone())
+                .or_insert_with(|| initial.clone());
+            let resp = ui.add_enabled(
+                row.editable,
+                egui::TextEdit::singleline(draft)
+                    .hint_text(hint)
+                    .desired_width(input_w),
+            );
+            if resp.changed() {
+                self.dirty_drafts.insert(path.clone());
+            }
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (enter || resp.lost_focus()) && self.dirty_drafts.contains(&path) {
+                commit = true;
+            }
+            if dirty
+                && ui
+                    .add_enabled(row.editable, theme.secondary_button("Apply"))
+                    .clicked()
+            {
+                commit = true;
+            }
+        });
+        if commit {
+            let raw = self.drafts.get(&path).cloned().unwrap_or_default();
+            if raw.trim() != initial.trim() {
+                actions.push(UiAction::SetFieldText {
+                    segments: row.segments.clone(),
+                    raw,
+                });
+            } else {
+                self.dirty_drafts.remove(&path);
+            }
+        }
+        if row.effective != wire_id {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Wire model id").small().color(theme.fg_muted));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(wire_id)
+                            .monospace()
+                            .small()
+                            .color(theme.fg_sec),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
+            });
+        }
+        render_row_alerts(ui, theme, row);
     }
 
     fn render_compact_numeric_field(
@@ -844,12 +977,13 @@ impl SettingsState {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let draft = self.drafts.entry(new_key.clone()).or_default();
+            let field_w = (ui.available_width() - 140.0).clamp(200.0, 280.0);
             let resp = ui.add_enabled(
                 levels_row.editable,
                 egui::TextEdit::singleline(draft)
                     .font(egui::TextStyle::Monospace)
                     .hint_text("New level (e.g. max)")
-                    .desired_width(180.0),
+                    .desired_width(field_w),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let value = draft.trim().to_owned();
@@ -930,7 +1064,9 @@ impl SettingsState {
                     query_changed = true;
                 }
             });
-            ui.label(RichText::new(&status_text).small().color(theme.fg_muted));
+            if !status_text.is_empty() {
+                ui.label(RichText::new(&status_text).small().color(theme.fg_muted));
+            }
             if let Some(error) = &error_text {
                 ui.add(
                     egui::Label::new(RichText::new(error).small().color(theme.danger)).wrap(),
@@ -960,58 +1096,75 @@ impl SettingsState {
                                 egui::vec2(ui.available_width(), row_height),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                    if entry.added {
-                                        ui.label(
-                                            RichText::new("Added")
-                                                .small()
-                                                .color(theme.fg_muted),
+                                    egui::Sides::new()
+                                        .height(row_height)
+                                        .shrink_left()
+                                        .truncate()
+                                        .show(
+                                            ui,
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if entry.added {
+                                                    ui.label(
+                                                        RichText::new("Added")
+                                                            .small()
+                                                            .color(theme.fg_muted),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(entry.id.as_ref())
+                                                                .monospace()
+                                                                .color(theme.fg_sec),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                } else {
+                                                    let mut checked = entry.selected;
+                                                    if ui
+                                                        .add_enabled(
+                                                            editable,
+                                                            egui::Checkbox::new(
+                                                                &mut checked,
+                                                                entry.id.as_ref(),
+                                                            ),
+                                                        )
+                                                        .on_hover_text(entry.id.as_ref())
+                                                        .changed()
+                                                    {
+                                                        actions.push(UiAction::TogglePickerModel {
+                                                            model: entry.id.to_string(),
+                                                        });
+                                                    }
+                                                }
+                                            },
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                // `Sides` lays out the right slot right-to-left.
+                                                if entry.reasoning {
+                                                    render_model_spec_chip(ui, theme, "Reasoning");
+                                                }
+                                                if entry.image_input == Some(true) {
+                                                    render_model_spec_chip(ui, theme, "Image");
+                                                }
+                                                if let Some(output) = entry.max_output_tokens {
+                                                    render_model_spec_chip(
+                                                        ui,
+                                                        theme,
+                                                        &format!(
+                                                            "{} out",
+                                                            format_compact_tokens(output)
+                                                        ),
+                                                    );
+                                                }
+                                                if let Some(context) = entry.context_window {
+                                                    render_model_spec_chip(
+                                                        ui,
+                                                        theme,
+                                                        &format_compact_tokens(context),
+                                                    );
+                                                }
+                                            },
                                         );
-                                        ui.label(
-                                            RichText::new(entry.id.as_ref())
-                                                .monospace()
-                                                .color(theme.fg_sec),
-                                        );
-                                    } else {
-                                        let mut checked = entry.selected;
-                                        if ui
-                                            .add_enabled(
-                                                editable,
-                                                egui::Checkbox::new(
-                                                    &mut checked,
-                                                    entry.id.as_ref(),
-                                                ),
-                                            )
-                                            .changed()
-                                        {
-                                            actions.push(UiAction::TogglePickerModel {
-                                                model: entry.id.to_string(),
-                                            });
-                                        }
-                                    }
-                                    let mut meta = Vec::new();
-                                    if let Some(context) = entry.context_window {
-                                        meta.push(format_compact_tokens(context));
-                                    }
-                                    if let Some(output) = entry.max_output_tokens {
-                                        meta.push(format!(
-                                            "{} out",
-                                            format_compact_tokens(output)
-                                        ));
-                                    }
-                                    if entry.image_input == Some(true) {
-                                        meta.push("Image".to_owned());
-                                    }
-                                    if entry.reasoning {
-                                        meta.push("Reasoning".to_owned());
-                                    }
-                                    if !meta.is_empty() {
-                                        ui.label(
-                                            RichText::new(meta.join("  "))
-                                                .small()
-                                                .color(theme.fg_muted),
-                                        );
-                                    }
                                 },
                             );
                         }

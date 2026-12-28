@@ -262,6 +262,30 @@ impl SettingsState {
             let path = segments.join(".");
             let (provenance, control, effective, enabled, disabled_reason, warning) = match spec.key
             {
+                "display_name" => {
+                    let alias = config
+                        .providers
+                        .get(&provider_id)
+                        .and_then(|provider| provider.models.get(&model_id))
+                        .map(|model| model.display_name.clone())
+                        .unwrap_or_default();
+                    let effective = if alias.is_empty() {
+                        default_model_display_name(&model_id).to_owned()
+                    } else {
+                        alias.clone()
+                    };
+                    (
+                        self.provenance(&segments),
+                        RowControl::Text {
+                            value: alias,
+                            multiline: false,
+                        },
+                        effective,
+                        true,
+                        None,
+                        None,
+                    )
+                }
                 "context_window" => {
                     let value = capabilities.context_window.value.get();
                     let warning = if value < CONTEXT_WINDOW_BASELINE {
@@ -523,10 +547,15 @@ impl SettingsState {
         match spec.key {
             "provider" => {
                 let selected = config.agent.provider.to_string();
-                let mut options: Vec<String> =
-                    config.providers.keys().map(ToString::to_string).collect();
+                let mut options: Vec<String> = Vec::new();
+                let mut labels: Vec<String> = Vec::new();
+                for (id, provider) in &config.providers {
+                    options.push(id.to_string());
+                    labels.push(provider.effective_display_name(id).to_owned());
+                }
                 if !options.contains(&selected) {
                     options.push(selected.clone());
+                    labels.push(selected.clone());
                 }
                 let warning = if config.providers.contains_key(&config.agent.provider) {
                     None
@@ -539,6 +568,7 @@ impl SettingsState {
                 (
                     RowControl::Choice {
                         options,
+                        labels,
                         selected: selected.clone(),
                     },
                     selected,
@@ -554,13 +584,23 @@ impl SettingsState {
                     .as_ref()
                     .map(ToString::to_string)
                     .unwrap_or_default();
-                let mut options: Vec<String> = self
-                    .model_ids(&config.agent.provider)
+                let ids = self.model_ids(&config.agent.provider);
+                let provider = config.providers.get(&config.agent.provider);
+                let mut options: Vec<String> = ids.iter().map(ToString::to_string).collect();
+                let mut labels: Vec<String> = ids
                     .iter()
-                    .map(ToString::to_string)
+                    .map(|id| {
+                        provider
+                            .and_then(|provider| provider.models.get(id))
+                            .map_or_else(
+                                || default_model_display_name(id).to_owned(),
+                                |model| model.effective_display_name(id).to_owned(),
+                            )
+                    })
                     .collect();
                 if !selected.is_empty() && !options.contains(&selected) {
                     options.push(selected.clone());
+                    labels.push(selected.clone());
                 }
                 let effective = if selected.is_empty() {
                     "(none selected)".to_owned()
@@ -578,6 +618,7 @@ impl SettingsState {
                 (
                     RowControl::Choice {
                         options,
+                        labels,
                         selected: if selected.is_empty() {
                             "(none selected)".to_owned()
                         } else {

@@ -635,6 +635,9 @@ impl LimitsConfig {
 /// User overrides for one model's capability fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelConfig {
+    /// Optional local display alias shown in the GUI; never sent to the provider.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
     /// Context window `W` override; fallback 1,000,000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<NonZeroU64>,
@@ -653,6 +656,37 @@ pub struct ModelConfig {
     /// Reasoning-replay preflight requirement override; fallback none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_replay: Option<ReasoningReplayRequirement>,
+}
+
+impl ModelConfig {
+    /// Returns the local display alias, falling back to the compact wire-id tail.
+    #[must_use]
+    pub fn effective_display_name<'a>(&'a self, model: &'a ModelId) -> &'a str {
+        if self.display_name.is_empty() {
+            default_model_display_name(model)
+        } else {
+            &self.display_name
+        }
+    }
+}
+
+/// Returns the default display name for a wire model id: its final `/` segment.
+///
+/// Providers such as `Fireworks` and `OpenRouter` publish model ids with long slash-qualified
+/// prefixes (`accounts/fireworks/models/deepseek-v4p1`); the GUI shows the tail unless the
+/// user sets a local display alias.
+#[must_use]
+pub fn default_model_display_name(model: &ModelId) -> &str {
+    short_model_id(model.as_ref())
+}
+
+/// Returns the final `/` segment of a wire model id, falling back to the whole id.
+#[must_use]
+pub fn short_model_id(id: &str) -> &str {
+    id.rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or(id)
 }
 
 /// One configured OpenAI-compatible provider.

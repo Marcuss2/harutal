@@ -324,6 +324,8 @@ pub struct ProviderSummary {
 pub struct ModelSummary {
     /// Wire model id.
     pub id: ModelId,
+    /// Effective local display name: the user alias, else the wire-id tail.
+    pub display_name: String,
     /// Whether the user has a model override table in config.
     pub has_override: bool,
     /// Whether discovery metadata exists for the model.
@@ -453,6 +455,8 @@ pub enum RowControl {
     Choice {
         /// Available ids.
         options: Vec<String>,
+        /// Display labels parallel to `options`; an empty entry shows the id itself.
+        labels: Vec<String>,
         /// Selected id.
         selected: String,
     },

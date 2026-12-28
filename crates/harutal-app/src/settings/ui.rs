@@ -222,21 +222,11 @@ impl SettingsState {
 
     pub(super) fn refresh_status_text(&self) -> String {
         match &self.refresh {
-            RefreshState::Idle => {
-                "Model discovery is explicit; no automatic polling or network calls.".to_owned()
-            }
-            RefreshState::Running { provider, .. } => {
-                format!("Refreshing models for {provider}... (Stop cancels)")
-            }
-            RefreshState::Succeeded { provider, count } => {
-                format!("Discovered {count} model(s) for {provider}.")
-            }
-            RefreshState::Failed { provider, message } => {
-                format!("Model refresh failed for {provider}: {message}")
-            }
-            RefreshState::Cancelled { provider } => {
-                format!("Model refresh cancelled for {provider}.")
-            }
+            RefreshState::Idle => String::new(),
+            RefreshState::Running { .. } => "Refreshing models…".to_owned(),
+            RefreshState::Succeeded { count, .. } => format!("Discovered {count} model(s)"),
+            RefreshState::Failed { message, .. } => format!("Refresh failed: {message}"),
+            RefreshState::Cancelled { .. } => "Refresh cancelled".to_owned(),
         }
     }
 
@@ -698,15 +688,31 @@ impl SettingsState {
                     });
                 }
             }
-            RowControl::Choice { options, selected } => {
+            RowControl::Choice {
+                options,
+                labels,
+                selected,
+            } => {
                 let mut current = selected.clone();
+                let label_for = |value: &str| -> String {
+                    options
+                        .iter()
+                        .position(|option| option == value)
+                        .and_then(|index| labels.get(index))
+                        .filter(|label| !label.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| value.to_owned())
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.add_enabled_ui(row.editable, |ui| {
                         egui::ComboBox::from_id_salt(row.path.as_str())
-                            .selected_text(current.clone())
+                            .selected_text(label_for(&current))
                             .show_ui(ui, |ui| {
                                 for option in options {
-                                    if ui.selectable_label(&current == option, option).clicked() {
+                                    if ui
+                                        .selectable_label(&current == option, label_for(option))
+                                        .clicked()
+                                    {
                                         current = option.clone();
                                     }
                                 }

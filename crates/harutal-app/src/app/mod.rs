@@ -1238,6 +1238,7 @@ impl HarutalApp {
                     provider: provider.id.to_string(),
                     provider_name: provider.display_name.clone(),
                     model: model.id.to_string(),
+                    display_name: model.display_name.clone(),
                 });
             }
         }

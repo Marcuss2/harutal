@@ -1147,6 +1147,18 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.step();
     harness.step();
     assert!(!harness.state().settings.model_picker_open());
+    // Local display alias (ADR 0004): the Models card header and composer show the alias while
+    // the expanded card keeps the exact wire model id visible.
+    harness.state_mut().settings.set_text_field(
+        &[
+            "providers",
+            "mock",
+            "models",
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            "display_name",
+        ],
+        "DeepSeek V4.1 Flash",
+    );
     // Expand the DeepSeek model so the snapshot displays an expanded card with Reasoning levels ON
     // alongside collapsed sibling cards (`mock-model`, `o3-mini`).
     harness
@@ -1158,6 +1170,17 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     assert!(
         harness.query_by_label("Add level").is_some(),
         "expanded reasoning-enabled model shows compact level editor with Add level"
+    );
+    assert!(
+        harness
+            .query_all_by_label("DeepSeek V4.1 Flash")
+            .next()
+            .is_some(),
+        "model card header renders the local display alias"
+    );
+    assert!(
+        harness.query_by_label("Wire model id").is_some(),
+        "expanded aliased model card still shows the wire model id"
     );
     let img_model_params = harness.render().expect("wgpu render model parameters 1280");
     save_if_requested("23-settings-model-parameters-1280", &img_model_params);

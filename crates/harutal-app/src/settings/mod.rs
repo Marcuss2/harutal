@@ -18,7 +18,7 @@ use harutal_config::credentials::{
 };
 use harutal_config::schema::{
     self, ConfigDiagnostic, ConfigError, ConfigV1, ModelConfig, ProviderConfig, ResponseState,
-    SettingDefault, SettingSection, SettingSpec, SettingType,
+    SettingDefault, SettingSection, SettingSpec, SettingType, default_model_display_name,
 };
 use harutal_config::store::{ConfigStore, LoadedConfig};
 use harutal_config::xdg::XdgRoots;
@@ -288,11 +288,18 @@ impl SettingsState {
         };
         self.model_ids(&provider_id)
             .into_iter()
-            .map(|id| ModelSummary {
-                has_override: provider_config.models.contains_key(&id),
-                discovered: self.discovered_for(&provider_id, &id).is_some(),
-                is_agent_model: agent_model.as_ref() == Some(&id),
-                id,
+            .map(|id| {
+                let display_name = provider_config.models.get(&id).map_or_else(
+                    || default_model_display_name(&id).to_owned(),
+                    |model| model.effective_display_name(&id).to_owned(),
+                );
+                ModelSummary {
+                    has_override: provider_config.models.contains_key(&id),
+                    discovered: self.discovered_for(&provider_id, &id).is_some(),
+                    is_agent_model: agent_model.as_ref() == Some(&id),
+                    display_name,
+                    id,
+                }
             })
             .collect()
     }

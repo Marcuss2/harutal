@@ -439,6 +439,22 @@ pub(super) fn apply_model_input(
     };
     let model = provider.models.entry(model_id).or_default();
     match spec.key {
+        "display_name" => {
+            let raw = input_text(input)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                model.display_name.clear();
+                edits.push(DocEdit::Remove {
+                    segments: segments.to_vec(),
+                });
+            } else {
+                model.display_name = trimmed.to_owned();
+                edits.push(DocEdit::SetValue {
+                    segments: segments.to_vec(),
+                    value: Value::from(trimmed.to_owned()),
+                });
+            }
+        }
         "context_window" => {
             let value = input_u64(input)?;
             let nonzero =
@@ -712,6 +728,7 @@ pub(super) fn apply_reset(
                 return Ok(());
             };
             match spec.key {
+                "display_name" => model.display_name.clear(),
                 "context_window" => model.context_window = None,
                 "max_output_tokens" => model.max_output_tokens = None,
                 "tool_calling" => model.tool_calling = None,

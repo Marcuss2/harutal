@@ -610,6 +610,21 @@ pub(super) fn build_tooltip_data<'a>(
             },
         );
     let limits = &config.limits;
+    let model_display = top.model.as_deref().map(|wire_id| {
+        ModelId::try_new(wire_id.to_owned()).map_or_else(
+            |_| harutal_config::schema::short_model_id(wire_id).to_owned(),
+            |model_id| {
+                config
+                    .providers
+                    .get(&config.agent.provider)
+                    .and_then(|provider| provider.models.get(&model_id))
+                    .map_or_else(
+                        || harutal_config::schema::default_model_display_name(&model_id).to_owned(),
+                        |model| model.effective_display_name(&model_id).to_owned(),
+                    )
+            },
+        )
+    });
     TooltipData {
         last_input_tokens: top.last_input_tokens,
         last_cached_input_tokens: top.last_cached_input_tokens,
@@ -627,6 +642,7 @@ pub(super) fn build_tooltip_data<'a>(
         summaries_chars,
         provider: top.provider.as_deref(),
         model: top.model.as_deref(),
+        model_display,
         reasoning: top.reasoning.as_deref(),
         stateful_responses: top.stateful_responses,
         agents_md_files,

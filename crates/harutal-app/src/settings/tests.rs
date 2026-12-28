@@ -1604,6 +1604,94 @@ fn reasoning_replay_requirement_round_trips_through_settings() {
 }
 
 #[test]
+fn model_display_alias_round_trips_and_drives_the_model_list() {
+    let env = TestEnv::new(BASE_CONFIG);
+    let mut state = env.open();
+    assert_eq!(
+        state.add_model("openai", "hy4-flash"),
+        CommitOutcome::Applied
+    );
+    let summary = state
+        .models_for_provider("openai")
+        .into_iter()
+        .find(|model| model.id.as_ref() == "hy4-flash")
+        .unwrap();
+    assert_eq!(
+        summary.display_name, "hy4-flash",
+        "without an alias the model shows its wire id"
+    );
+    let row = |state: &SettingsState| {
+        state
+            .model_rows("openai", "hy4-flash")
+            .into_iter()
+            .find(|row| row.schema_path == "providers.<name>.models.<id>.display_name")
+            .unwrap()
+    };
+    let alias_row = row(&state);
+    assert_eq!(alias_row.provenance, Provenance::Default);
+    assert_eq!(alias_row.effective, "hy4-flash");
+    assert_eq!(alias_row.default_text, "last model id segment (computed)");
+    assert!(alias_row.editable);
+    assert!(!alias_row.can_reset);
+    assert!(matches!(
+        &alias_row.control,
+        RowControl::Text { value, multiline: false } if value.is_empty()
+    ));
+
+    assert_eq!(
+        state.set_text_field(
+            &["providers", "openai", "models", "hy4-flash", "display_name",],
+            "hy4.1 flash",
+        ),
+        CommitOutcome::Applied
+    );
+    assert!(env.config_text().contains("display_name = \"hy4.1 flash\""));
+    let alias_row = row(&state);
+    assert_eq!(alias_row.provenance, Provenance::User);
+    assert_eq!(alias_row.effective, "hy4.1 flash");
+    assert!(alias_row.can_reset);
+    let summary = state
+        .models_for_provider("openai")
+        .into_iter()
+        .find(|model| model.id.as_ref() == "hy4-flash")
+        .unwrap();
+    assert_eq!(summary.display_name, "hy4.1 flash");
+    assert_eq!(
+        summary.id.as_ref(),
+        "hy4-flash",
+        "the alias never rewrites the wire model id"
+    );
+
+    // Clearing the field removes the override and restores the derived default.
+    assert_eq!(
+        state.set_text_field(
+            &["providers", "openai", "models", "hy4-flash", "display_name",],
+            "   ",
+        ),
+        CommitOutcome::Applied
+    );
+    assert!(!env.config_text().contains("hy4.1 flash"));
+    let alias_row = row(&state);
+    assert_eq!(alias_row.provenance, Provenance::Default);
+    assert_eq!(alias_row.effective, "hy4-flash");
+
+    // Slash-qualified wire ids fall back to their final segment without any alias.
+    let long_id = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+    assert_eq!(state.add_model("openai", long_id), CommitOutcome::Applied);
+    let summary = state
+        .models_for_provider("openai")
+        .into_iter()
+        .find(|model| model.id.as_ref() == long_id)
+        .unwrap();
+    assert_eq!(summary.display_name, "deepseek-v4p1-flash-1214");
+    assert_eq!(
+        state.reset_field(&["providers", "openai", "models", long_id, "display_name",]),
+        CommitOutcome::Unchanged,
+        "nothing to reset while the alias is already the default"
+    );
+}
+
+#[test]
 fn model_picker_filters_and_adds_selected_models() {
     let env = TestEnv::new(BASE_CONFIG);
     env.keychain.insert_raw("openai", "sk-test-1234");
@@ -1840,6 +1928,77 @@ fn model_parameter_editor_renders_groups_and_updates_capabilities() {
         .find(|row| row.schema_path.ends_with(".reasoning.levels"))
         .unwrap();
     assert_eq!(levels.effective, "high, max");
+}
+
+#[test]
+fn models_tab_shows_display_aliases_and_keeps_header_status_inside_its_slot() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
+    let env = TestEnv::new(BASE_CONFIG);
+    env.keychain.insert_raw("openai", "sk-test-1234");
+    let mut state = env.open();
+    let long_id = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+    assert_eq!(state.add_model("openai", long_id), CommitOutcome::Applied);
+    assert_eq!(
+        state.set_text_field(
+            &["providers", "openai", "models", long_id, "display_name"],
+            "DeepSeek V4.1 Flash",
+        ),
+        CommitOutcome::Applied
+    );
+    state.select_tab(SettingsTab::Models);
+    state.select_model(long_id);
+    let job = state.prepare_model_refresh("openai").unwrap();
+    let discovered: Vec<DiscoveredModel> = (0..42)
+        .map(|index| {
+            let mut model = discovered_gpt52(1_000_000);
+            model.id = ModelId::try_new(format!("provider-model-{index}")).unwrap();
+            model
+        })
+        .collect();
+    assert!(state.finish_model_refresh(job.generation(), Ok(discovered)));
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1024.0, 900.0))
+        .with_accessibility_check(false)
+        .with_context_setup(|ctx| {
+            let theme = HarutalTheme::breeze_dark();
+            crate::os_theme::install_fonts_for_theme(ctx, &theme);
+            theme.apply_to_ctx(ctx);
+        })
+        .build_ui_state(
+            |ui, settings: &mut SettingsState| {
+                settings.ui(ui);
+            },
+            state,
+        );
+    harness.step();
+    harness.step();
+    assert!(
+        harness
+            .query_all_by_label("DeepSeek V4.1 Flash")
+            .next()
+            .is_some(),
+        "the model card header shows the local display alias"
+    );
+    assert!(harness.query_by_label("Display name").is_some());
+    assert!(harness.query_by_label("Wire model id").is_some());
+    assert!(
+        harness.query_all_by_label(long_id).next().is_some(),
+        "the expanded card still shows the exact wire model id"
+    );
+    let status = harness
+        .query_by_label("Discovered 42 model(s)")
+        .expect("refresh status renders inside the Models header");
+    let refresh = harness
+        .query_by_label("Refresh models")
+        .expect("Refresh models button renders");
+    assert!(
+        status.rect().right() <= refresh.rect().left() + 1.0,
+        "header status must not run under the Refresh models button: status={:?}, refresh={:?}",
+        status.rect(),
+        refresh.rect()
+    );
 }
 
 #[test]

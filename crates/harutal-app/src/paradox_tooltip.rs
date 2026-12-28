@@ -142,8 +142,10 @@ pub struct TooltipData<'a> {
     pub summaries_chars: u64,
     /// Active provider identifier.
     pub provider: Option<&'a str>,
-    /// Active model identifier.
+    /// Active model identifier (wire id).
     pub model: Option<&'a str>,
+    /// Effective local display name for the active model (alias or wire-id tail).
+    pub model_display: Option<String>,
     /// Active reasoning effort level.
     pub reasoning: Option<&'a str>,
     /// Whether Responses API stateful/autodetect mode is configured.
@@ -1343,11 +1345,12 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             settings_jump: Some((SettingsTab::Compaction, "Adjust thresholds ↗".to_owned())),
             open_context_tab: false,
         },
-        TipId::ResponseState => TipContent {
-            title: data.provider.unwrap_or("Provider").to_owned(),
-            value: data.model.map(str::to_owned),
-            context_hero: None,
-            rows: vec![
+        TipId::ResponseState => {
+            let display = data
+                .model_display
+                .clone()
+                .or_else(|| data.model.map(str::to_owned));
+            let mut rows = vec![
                 plain_row("Reasoning", data.reasoning.unwrap_or("default"), None),
                 plain_row(
                     "Responses state",
@@ -1358,15 +1361,26 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                     },
                     None,
                 ),
-            ],
-            note: "Configure endpoint, wire protocol, and response state in Provider settings."
-                .to_owned(),
-            settings_jump: Some((
-                SettingsTab::Providers,
-                "Provider settings ↗".to_owned(),
-            )),
-            open_context_tab: false,
-        },
+            ];
+            if let (Some(shown), Some(model)) = (display.as_deref(), data.model)
+                && shown != model
+            {
+                rows.push(plain_row("Wire model id", model, None));
+            }
+            TipContent {
+                title: data.provider.unwrap_or("Provider").to_owned(),
+                value: display,
+                context_hero: None,
+                rows,
+                note: "Configure endpoint, wire protocol, and response state in Provider settings."
+                    .to_owned(),
+                settings_jump: Some((
+                    SettingsTab::Providers,
+                    "Provider settings ↗".to_owned(),
+                )),
+                open_context_tab: false,
+            }
+        }
         TipId::AgentsMd => {
             let files = if data.agents_md_files.is_empty() {
                 "none".to_owned()
@@ -1652,6 +1666,7 @@ mod tests {
             summaries_chars: 23_095,
             provider: Some("mock"),
             model: Some("mock-model"),
+            model_display: Some("mock-model".to_owned()),
             reasoning: Some("default"),
             stateful_responses: true,
             agents_md_files: Vec::new(),

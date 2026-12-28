@@ -549,6 +549,61 @@ fn reasoning_replay_precedence_metadata_and_toml_override() {
 }
 
 #[test]
+fn model_display_alias_defaults_to_the_wire_id_tail_and_round_trips() {
+    let spec = setting_spec("providers.<name>.models.<id>.display_name").unwrap();
+    assert_eq!(spec.section, SettingSection::Model);
+    assert_eq!(spec.value_type, SettingType::String);
+    assert!(spec.user_editable);
+    assert_eq!(spec.restart, SettingRestart::Live);
+    assert!(
+        spec.help.contains("never sent"),
+        "help must state the alias stays local: {}",
+        spec.help
+    );
+
+    let default = ModelConfig::default();
+    assert_eq!(
+        default.effective_display_name(&model_id("hy4-flash")),
+        "hy4-flash"
+    );
+    assert_eq!(
+        default.effective_display_name(&model_id(
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        )),
+        "deepseek-v4p1-flash-1214",
+        "slash-qualified wire ids display their final segment by default"
+    );
+    assert_eq!(
+        default.effective_display_name(&model_id("trailing/")),
+        "trailing/"
+    );
+    let aliased = ModelConfig {
+        display_name: "hy4.1 flash".to_owned(),
+        ..ModelConfig::default()
+    };
+    assert_eq!(
+        aliased.effective_display_name(&model_id("hy4-flash")),
+        "hy4.1 flash"
+    );
+
+    let parsed: ConfigV1 = toml::from_str(
+        "version = 1\n[providers.p]\nbase_url = \"https://example.com/v1\"\ncredential = \"credential:p\"\n[providers.p.models.hy4-flash]\ndisplay_name = \"hy4.1 flash\"\n",
+    )
+    .unwrap();
+    let model = &parsed.providers[&provider_id("p")].models[&model_id("hy4-flash")];
+    assert_eq!(model.display_name, "hy4.1 flash");
+    assert_eq!(
+        model.effective_display_name(&model_id("hy4-flash")),
+        "hy4.1 flash"
+    );
+    // The alias is display-only and never participates in capability resolution.
+    let caps = parsed
+        .resolve_model_capabilities(&provider_id("p"), &model_id("hy4-flash"), None)
+        .unwrap();
+    assert_eq!(caps.context_window.provenance, Provenance::Default);
+}
+
+#[test]
 fn every_v1_setting_has_schema_metadata_with_help_and_default() {
     let specs = setting_specs();
     for required in [
@@ -587,6 +642,7 @@ fn every_v1_setting_has_schema_metadata_with_help_and_default() {
         "providers.<name>.timeout_ms",
         "providers.<name>.max_retries",
         "providers.<name>.prompt_cache_key",
+        "providers.<name>.models.<id>.display_name",
         "providers.<name>.models.<id>.context_window",
         "providers.<name>.models.<id>.max_output_tokens",
         "providers.<name>.models.<id>.tool_calling",

@@ -66,6 +66,7 @@ const PROVIDER_KEYS: &[&str] = &[
     "models",
 ];
 const MODEL_KEYS: &[&str] = &[
+    "display_name",
     "context_window",
     "max_output_tokens",
     "tool_calling",

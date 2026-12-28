@@ -1151,6 +1151,8 @@ pub struct ComposerModelOption {
     pub provider_name: String,
     /// Wire model id.
     pub model: String,
+    /// Effective local display name: the user alias, else the wire-id tail.
+    pub display_name: String,
 }
 
 /// Passive, read-only session telemetry displayed below the composer input box.
@@ -1727,8 +1729,25 @@ fn render_composer_model_combo(
 ) {
     let display_text = controls
         .active_model
-        .map(short_model_name)
-        .unwrap_or("Select model");
+        .and_then(|model| {
+            controls
+                .model_options
+                .iter()
+                .find(|option| {
+                    option.model == model
+                        && controls
+                            .active_provider
+                            .is_none_or(|provider| option.provider == provider)
+                })
+                .map(|option| option.display_name.clone())
+        })
+        .or_else(|| {
+            controls
+                .active_model
+                .map(short_model_name)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Select model".to_owned());
     let multi_provider = {
         let mut distinct = BTreeSet::new();
         for option in controls.model_options {
@@ -1739,7 +1758,7 @@ fn render_composer_model_combo(
     let text_w = ui
         .painter()
         .layout_no_wrap(
-            display_text.to_owned(),
+            display_text.clone(),
             egui::FontId::monospace(theme.meta_px()),
             theme.fg,
         )
@@ -1754,7 +1773,7 @@ fn render_composer_model_combo(
     let combo_resp = egui::ComboBox::from_id_salt("harutal_composer_model")
         .width(combo_w)
         .truncate()
-        .selected_text(RichText::new(display_text).monospace().small())
+        .selected_text(RichText::new(&display_text).monospace().small())
         .show_ui(ui, |ui| {
             if model_options.is_empty() {
                 ui.label(
@@ -1767,9 +1786,9 @@ fn render_composer_model_combo(
                     let is_selected = active_provider == Some(option.provider.as_str())
                         && active_model == Some(option.model.as_str());
                     let label = if multi_provider {
-                        format!("{} / {}", option.provider_name, option.model)
+                        format!("{} / {}", option.provider_name, option.display_name)
                     } else {
-                        option.model.clone()
+                        option.display_name.clone()
                     };
                     let option_resp =
                         ui.selectable_label(is_selected, RichText::new(label).monospace().small());
@@ -1926,11 +1945,7 @@ fn render_composer_telemetry_strip(
 }
 
 fn short_model_name(wire_id: &str) -> &str {
-    wire_id
-        .rsplit('/')
-        .next()
-        .filter(|segment| !segment.is_empty())
-        .unwrap_or(wire_id)
+    harutal_config::schema::short_model_id(wire_id)
 }
 
 fn format_compact_tokens(tokens: u64) -> String {

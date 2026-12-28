@@ -740,6 +740,18 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         user_editable: true,
     },
     SettingSpec {
+        path: "providers.<name>.models.<id>.display_name",
+        section: SettingSection::Model,
+        key: "display_name",
+        label: "Display name",
+        value_type: SettingType::String,
+        default: SettingDefault::Computed("last model id segment"),
+        help: "Local alias shown in Settings and the model selector; never sent to the provider. Defaults to the last `/` segment of the wire model id.",
+        validation: SettingValidation::ANY,
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
         path: "providers.<name>.models.<id>.context_window",
         section: SettingSection::Model,
         key: "context_window",
