@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Key, Margin, Modifiers, Order, Pos2, Rect, RichText, Sense, Stroke};
+use egui::{Color32, Key, Margin, Modifiers, Order, Rect, RichText, Sense, Stroke};
 use egui_phosphor::regular as icon;
 use harutal_agent::protocol::{SessionCommand, SessionStatus, UiEvent};
 use harutal_agent::tools::pipeline::{EventSink, ProgramClockPause};
@@ -48,26 +48,31 @@ use crate::context_meter::{
     ContextMeterAction, ContextMeterModel, ContextMeterState, FullCompactionOutcome,
     FullCompactionState,
 };
+use crate::context_tape::{ContextTapeAction, ContextTapeState, show_context_tape};
 use crate::inspector::{
     InspectorAction, InspectorState, InspectorTab, collect_session_file_changes_for_workspace,
-    show_inspector,
+    render_context_tab, render_log_tab,
 };
+use crate::mission::{MissionAction, show_mission_control};
 use crate::os_theme::{
-    BREAKPOINT_INSPECTOR_OVERLAY, BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, INSPECTOR_DEFAULT_WIDTH,
-    PortalAppearance, READING_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH, centered_column,
-    install_fonts_for_theme, paint_brand_wordmark, paint_pinch_h_logo, spawn_portal_theme_watcher,
+    BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, PortalAppearance, READING_MAX_WIDTH,
+    SIDEBAR_DEFAULT_WIDTH, centered_column, install_fonts_for_theme, paint_brand_wordmark,
+    paint_pinch_h_logo, spawn_portal_theme_watcher,
 };
 use crate::paradox_tooltip::{ParadoxTooltipState, TooltipAction, TooltipData};
+use crate::review::{ReviewAction, ReviewState, show_review};
 use crate::session_bridge::SessionBridge;
 use crate::settings::{
     CommitOutcome, ModelRefreshJob, ModelRefreshStatus, SettingsAction, SettingsState, SettingsTab,
 };
 use crate::sidebar::{
-    MAX_SESSION_TITLE_CHARS, SessionTopBarOptions, SidebarAction, TopBarAction,
+    MAX_SESSION_TITLE_CHARS, SessionTopBarOptions, SidebarAction, TopBarAction, WorkspaceMode,
     pick_workspace_folder, sanitize_untrusted_text, show_session_top_bar,
     show_sidebar_with_options, show_utility_top_bar, workspace_display_name,
 };
-use crate::timeline::{TimelineAction, TimelineOptions, show_timeline_with_options};
+use crate::timeline::{
+    TimelineAction, TimelineOptions, request_block_jump, show_timeline_with_options,
+};
 use crate::view_model::{
     AppViewModel, Notice, SessionListItem, SessionLoadError, SessionUiStatus, SessionViewModel,
 };
@@ -295,6 +300,10 @@ pub struct HarutalApp {
     settings_open: bool,
     inspector: InspectorState,
     inspector_pref: Option<bool>,
+    workspace_mode: WorkspaceMode,
+    sidebar_open: bool,
+    context_tape: ContextTapeState,
+    review: ReviewState,
     cached_file_changes: Option<CachedFileChanges>,
     sidebar_drawer_open: bool,
     lightbox_image: Option<LightboxPreview>,
@@ -413,6 +422,10 @@ impl HarutalApp {
             settings_open: false,
             inspector: InspectorState::default(),
             inspector_pref: None,
+            workspace_mode: WorkspaceMode::Session,
+            sidebar_open: true,
+            context_tape: ContextTapeState::default(),
+            review: ReviewState::default(),
             cached_file_changes: None,
             sidebar_drawer_open: false,
             lightbox_image: None,
@@ -1010,17 +1023,27 @@ impl HarutalApp {
         let Some(session_id) = self.view.active_session_id else {
             return;
         };
+        self.decide_approval_for_session(session_id, action.approval_id, action.decision, ctx);
+    }
+
+    fn decide_approval_for_session(
+        &mut self,
+        session_id: SessionId,
+        approval_id: harutal_core::ids::ApprovalId,
+        decision: ApprovalDecision,
+        ctx: &egui::Context,
+    ) {
         if let Some(view) = self.view.session_mut(session_id) {
             view.pending_approvals
-                .retain(|pending| pending.approval_id != Some(action.approval_id));
+                .retain(|pending| pending.approval_id != Some(approval_id));
         }
         self.view.apply_ui_event(
             session_id,
             &UiEvent::StatusChanged(SessionStatus::RunningTurn),
         );
         let command = SessionCommand::DecideApproval {
-            approval_id: action.approval_id,
-            decision: action.decision,
+            approval_id,
+            decision,
         };
         let failed = self
             .bridges
@@ -1619,11 +1642,15 @@ impl HarutalApp {
             SidebarAction::NewSession => {
                 self.sidebar_drawer_open = false;
                 self.settings_open = false;
+                self.workspace_mode = WorkspaceMode::Session;
                 self.new_session();
             }
             SidebarAction::SelectSession(session_id) => {
                 self.sidebar_drawer_open = false;
                 self.settings_open = false;
+                if self.workspace_mode == WorkspaceMode::Mission {
+                    self.workspace_mode = WorkspaceMode::Session;
+                }
                 self.select_session(*session_id);
             }
             SidebarAction::RenameSession(session_id, title) => {
@@ -1631,6 +1658,15 @@ impl HarutalApp {
             }
             SidebarAction::DeleteSession(session_id) => {
                 self.delete_session(*session_id);
+            }
+            SidebarAction::ToggleMission => {
+                self.sidebar_drawer_open = false;
+                self.settings_open = false;
+                self.workspace_mode = if self.workspace_mode == WorkspaceMode::Mission {
+                    WorkspaceMode::Session
+                } else {
+                    WorkspaceMode::Mission
+                };
             }
             SidebarAction::ToggleSettings => {
                 self.sidebar_drawer_open = false;
@@ -1672,10 +1708,13 @@ impl HarutalApp {
         changes
     }
 
-    fn toggle_inspector(&mut self, viewport_width: f32) {
-        let currently_open = self
-            .inspector_pref
-            .unwrap_or(viewport_width >= BREAKPOINT_INSPECTOR_OVERLAY);
+    fn toggle_inspector(&mut self, _viewport_width: f32) {
+        self.workspace_mode = if self.workspace_mode == WorkspaceMode::Context {
+            WorkspaceMode::Session
+        } else {
+            WorkspaceMode::Context
+        };
+        let currently_open = self.inspector_pref.unwrap_or(false);
         self.inspector_pref = Some(!currently_open);
     }
 
@@ -1712,10 +1751,16 @@ impl HarutalApp {
         let focus_composer = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::K));
         let toggle_settings =
             ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma));
+        let toggle_sidebar = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::B));
+        let toggle_mission =
+            ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Num0));
+        let toggle_review = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::D));
+        let open_project = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O));
         let toggle_inspector =
             ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I));
         if new_session {
             self.settings_open = false;
+            self.workspace_mode = WorkspaceMode::Session;
             self.new_session();
         }
         if focus_composer {
@@ -1728,6 +1773,31 @@ impl HarutalApp {
         }
         if toggle_settings {
             self.settings_open = !self.settings_open;
+        }
+        if toggle_sidebar {
+            if viewport_width < BREAKPOINT_SIDEBAR_DRAWER {
+                self.sidebar_drawer_open = !self.sidebar_drawer_open;
+            } else {
+                self.sidebar_open = !self.sidebar_open;
+            }
+        }
+        if toggle_mission {
+            self.settings_open = false;
+            self.workspace_mode = if self.workspace_mode == WorkspaceMode::Mission {
+                WorkspaceMode::Session
+            } else {
+                WorkspaceMode::Mission
+            };
+        }
+        if toggle_review && !self.settings_open && self.view.active_session_id.is_some() {
+            self.workspace_mode = if self.workspace_mode == WorkspaceMode::Review {
+                WorkspaceMode::Session
+            } else {
+                WorkspaceMode::Review
+            };
+        }
+        if open_project {
+            self.open_workspace_from_picker();
         }
         if toggle_inspector {
             self.toggle_inspector(viewport_width);

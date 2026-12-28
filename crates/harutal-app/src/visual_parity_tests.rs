@@ -577,8 +577,8 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     assert_pixel_near(
         &img_dark,
-        260,
-        200,
+        300,
+        220,
         dark.win_bg,
         8,
         "central canvas matches Breeze Dark win_bg",
@@ -587,18 +587,18 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         &img_dark,
         1420,
         860,
-        dark.win_alt,
+        dark.win_bg,
         8,
-        "inspector background matches Breeze Dark win_alt",
+        "full-width canvas extends to right edge without permanent right inspector",
     );
-    // Top-bar toggle must be a crisp centered button, never stretched to full 42px header height.
-    let changes_btn = harness
-        .query_by_label("Collapse")
-        .expect("top bar Collapse button");
+    // Top-bar mode switch button must be compact, never stretched vertically.
+    let session_btn = harness
+        .query_by_label("Session")
+        .expect("top bar Session mode button");
     assert!(
-        changes_btn.rect().height() <= 28.0,
-        "top bar Collapse toggle stretched vertically: {:?}",
-        changes_btn.rect()
+        session_btn.rect().height() <= 28.0,
+        "top bar Session toggle stretched vertically: {:?}",
+        session_btn.rect()
     );
     // Sidebar Settings footer button must sit cleanly inside the 900px viewport (never clipped).
     let settings_btn = harness
@@ -621,20 +621,6 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
             send_btn.rect()
         );
     }
-    // Full-width unified diff add/delete stripes must paint cleanly to the right of short lines.
-    if let Some(add_line) = harness.query_by_label_contains("+pub const CORNER_RADIUS_PX: u8 = 2;")
-    {
-        let sample_x = (add_line.rect().right() as u32 + 24).min(1415);
-        let sample_y = add_line.rect().center().y as u32;
-        assert_pixel_near(
-            &img_dark,
-            sample_x,
-            sample_y,
-            dark.diff_add_bg(),
-            10,
-            "full-width diff add stripe extends across diff well",
-        );
-    }
     save_if_requested("01-active-dark-1440", &img_dark);
     // Verify the enlarged 28x28 Pinch H logo in the sidebar header renders both chamfered rails symmetrically.
     assert_logo_horizontally_symmetric(
@@ -647,9 +633,51 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         "sidebar 28x28 Pinch H logo",
     );
 
-    // 2. Active session — Breeze Light, 1440x900, Inspector Context tab (AGENTS.md + blocks).
+    // 1b. Focus/Tape/Mission/Review snapshots: prefix viewer (AGENTS.md), full-width Review, Mission Control, Context, Log.
+    harness.state_mut().context_tape.open_prefix =
+        Some(crate::context_tape::PrefixPromptKind::AgentsMd);
+    harness.step();
+    harness.step();
+    save_if_requested(
+        "26-session-prefix-agents-1440",
+        &harness.render().expect("wgpu render prefix viewer 1440"),
+    );
+    harness.state_mut().context_tape.open_prefix = None;
+
+    harness.state_mut().workspace_mode = WorkspaceMode::Review;
+    harness.step();
+    harness.step();
+    let img_review = harness.render().expect("wgpu render review 1440");
+    save_if_requested("27-review-dark-1440", &img_review);
+
+    harness.state_mut().workspace_mode = WorkspaceMode::Mission;
+    harness.step();
+    harness.step();
+    save_if_requested(
+        "28-mission-dark-1440",
+        &harness.render().expect("wgpu render mission 1440"),
+    );
+
+    harness.state_mut().workspace_mode = WorkspaceMode::Context;
+    harness.step();
+    harness.step();
+    save_if_requested(
+        "29-context-full-1440",
+        &harness.render().expect("wgpu render context 1440"),
+    );
+
+    harness.state_mut().workspace_mode = WorkspaceMode::Log;
+    harness.step();
+    harness.step();
+    save_if_requested(
+        "30-log-full-1440",
+        &harness.render().expect("wgpu render log 1440"),
+    );
+    harness.state_mut().workspace_mode = WorkspaceMode::Session;
+    harness.step();
+
+    // 2. Active session — Breeze Light, 1440x900.
     apply_theme(&mut harness, light.clone());
-    harness.state_mut().inspector.tab = InspectorTab::Context;
     harness.step();
     harness.step();
     let img_light = harness.render().expect("wgpu render light 1440");
@@ -663,8 +691,8 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     assert_pixel_near(
         &img_light,
-        260,
-        200,
+        300,
+        220,
         light.win_bg,
         8,
         "central canvas matches Breeze Light win_bg",
@@ -717,7 +745,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         "Context",
         Some("13-hover-inspector-tab-1440"),
     );
-    assert_hover_changes_widget_pixels(&mut harness, "Collapse", None);
+    assert_hover_changes_widget_pixels(&mut harness, "Toggle sidebar", None);
     assert_hover_changes_widget_pixels(&mut harness, "+ New session", None);
     assert_hover_changes_widget_pixels(&mut harness, "Attach images", None);
     assert_hover_changes_widget_pixels(&mut harness, "Send", None);
@@ -793,8 +821,8 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.state_mut().tooltips.close_all();
     harness.step();
 
-    // 4b. Clicking Context meter directly toggles Inspector Context tab and never opens legacy popup.
-    harness.state_mut().inspector_pref = Some(false);
+    // 4b. Clicking Context meter flips directly to the full-width Context view.
+    harness.state_mut().workspace_mode = WorkspaceMode::Session;
     harness.step();
     let ctx_meter_btn = harness
         .query_by_label_contains("Context ")
@@ -803,19 +831,15 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.step();
     harness.step();
     assert_eq!(
-        harness.state().inspector_pref,
-        Some(true),
-        "clicking composer Context meter opens Inspector on Context tab"
-    );
-    assert_eq!(
-        harness.state().inspector.tab,
-        crate::inspector::InspectorTab::Context
+        harness.state().workspace_mode,
+        WorkspaceMode::Context,
+        "clicking composer Context meter opens full-width Context view"
     );
     assert!(
         harness.query_by_label("Context details").is_none(),
         "clicking Context meter must not open a second legacy Context details popup"
     );
-    harness.state_mut().inspector.tab = crate::inspector::InspectorTab::Changes;
+    harness.state_mut().workspace_mode = WorkspaceMode::Session;
     harness.step();
 
     // 4c. Long provider/model names in TipId::ResponseState must never overlap in header.
@@ -1236,7 +1260,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     save_if_requested("09-portrait-480", &img_portrait);
 
-    click_button(&mut harness, "☰");
+    click_button(&mut harness, "Toggle sidebar");
     harness
         .input_mut()
         .events
@@ -1514,6 +1538,7 @@ fn visual_parity_kde_dark_accent_many_files_and_danger_footer() {
         app.select_session(session_id);
         app.view.top_bar.permission_mode = PermissionMode::DangerFullAccess;
         app.view.top_bar.stateful_responses = true;
+        app.workspace_mode = WorkspaceMode::Review;
         app.inspector.tab = InspectorTab::Changes;
         if let Some(composer) = app.composers.get_mut(&session_id) {
             composer.set_draft("Follow up check");
@@ -2298,18 +2323,26 @@ fn visual_double_click_session_title_opens_inline_editor_and_renames() {
     harness.step();
     harness.step();
     let editor_rect = harness
-        .query_by_role(egui::accesskit::Role::TextInput)
+        .query(
+            By::new()
+                .role(egui::accesskit::Role::TextInput)
+                .value("Audit native Qt theme loader & spacing"),
+        )
         .expect("double-clicking the session title opens the inline editor")
         .rect();
     assert!(
-        editor_rect.left() >= 0.0 && editor_rect.right() <= 240.0,
+        editor_rect.left() >= 0.0 && editor_rect.right() <= 252.0,
         "inline title editor stays inside the sidebar: {editor_rect:?}"
     );
     let img = harness.render().expect("wgpu render inline session rename");
     save_if_requested("21-session-rename-inline-1440", &img);
 
     let editor = harness
-        .query_by_role(egui::accesskit::Role::TextInput)
+        .query(
+            By::new()
+                .role(egui::accesskit::Role::TextInput)
+                .value("Audit native Qt theme loader & spacing"),
+        )
         .expect("inline editor remains mounted");
     editor.set_text_value_accesskit("Release checklist");
     harness.step();

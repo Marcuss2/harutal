@@ -133,6 +133,12 @@ pub enum TimelineAction {
     OpenImageLightbox(ImageRef),
 }
 
+/// Queues a one-shot timeline scroll jump to the row containing `block_id`.
+pub fn request_block_jump(ctx: &egui::Context, session_id: SessionId, block_id: BlockId) {
+    let key = egui::Id::unique(("harutal_block_jump", session_id));
+    ctx.data_mut(|data| data.insert_temp(key, block_id));
+}
+
 /// Display options controlling inline chrome that moves into the Inspector in the full app shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelineOptions {
@@ -317,6 +323,27 @@ fn render_session_timeline(
     // area clamps it against the real content size and drops the "stuck to bottom" state.
     let mut jump_to_y: Option<f32> = None;
     let mut jump_to_latest = false;
+    let block_jump_key = egui::Id::unique(("harutal_block_jump", session.session_id));
+    if let Some(target_block) = ui.ctx().data_mut(|d| {
+        let val = d.get_temp::<BlockId>(block_jump_key);
+        if val.is_some() {
+            d.remove::<BlockId>(block_jump_key);
+        }
+        val
+    }) && let Some(target_row) =
+        rows.iter()
+            .position(|row| match rows::row_block(row, session) {
+                Some(RowBlock::Block(id)) => id == target_block,
+                Some(RowBlock::Blocks(lo, hi)) => {
+                    target_block.as_u64() >= lo.as_u64() && target_block.as_u64() <= hi.as_u64()
+                }
+                Some(RowBlock::PreB0) | None => false,
+            })
+    {
+        state.jump = Some(MinimapJump::Row(target_row));
+        state.following = false;
+    }
+
     if let Some(jump) = state.jump.take() {
         match jump {
             MinimapJump::Row(target) => {

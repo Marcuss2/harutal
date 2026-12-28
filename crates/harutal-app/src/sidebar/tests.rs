@@ -520,12 +520,17 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
                 narrow_sidebar: false,
                 inspector_open: true,
                 file_changes_count: 3,
+                mode: WorkspaceMode::Session,
+                diff_added: 12,
+                diff_removed: 4,
             },
         );
     });
     assert!(quiet.contains("Refactor theme"), "{quiet}");
-    assert!(quiet.contains("Collapse"), "{quiet}");
-    assert!(!quiet.contains("Changes 3"), "{quiet}");
+    assert!(quiet.contains("Session"), "{quiet}");
+    assert!(quiet.contains("Review +12 -4"), "{quiet}");
+    assert!(quiet.contains("Context"), "{quiet}");
+    assert!(quiet.contains("Log"), "{quiet}");
     assert!(!quiet.contains("Danger"), "{quiet}");
     assert!(!quiet.contains("Stateful"), "{quiet}");
     assert!(!quiet.contains("AGENTS.md"), "{quiet}");
@@ -539,11 +544,13 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
                 narrow_sidebar: false,
                 inspector_open: false,
                 file_changes_count: 3,
+                mode: WorkspaceMode::Review,
+                diff_added: 0,
+                diff_removed: 0,
             },
         );
     });
-    assert!(closed.contains("Changes 3"), "{closed}");
-    assert!(!closed.contains("Collapse"), "{closed}");
+    assert!(closed.contains("Review 3"), "{closed}");
 
     let mut noisy = sample_top_bar();
     noisy.permission_mode = PermissionMode::DangerFullAccess;
@@ -557,11 +564,14 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
                 narrow_sidebar: true,
                 inspector_open: false,
                 file_changes_count: 0,
+                mode: WorkspaceMode::Session,
+                diff_added: 0,
+                diff_removed: 0,
             },
         );
     });
     assert!(alerts.contains("Danger: Full Access"), "{alerts}");
-    assert!(alerts.contains("Inspector"), "{alerts}");
+    assert!(alerts.contains("Session"), "{alerts}");
     assert!(
         !alerts.contains("Stateful"),
         "the top bar never advertises provider-side response state: {alerts}"

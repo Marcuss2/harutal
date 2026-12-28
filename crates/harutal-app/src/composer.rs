@@ -727,11 +727,22 @@ pub struct SendRequest {
     pub images: Vec<UserImageAttachment>,
 }
 
-/// Mutable composer state: draft text, pending images, inline error, and IME state.
+/// A staged review comment or `context.recall` reference chip attached above the composer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedRef {
+    /// Short single-line label shown inside the chip.
+    pub label: String,
+    /// Verbatim text prepended to the outgoing message on send.
+    pub prompt_text: String,
+}
+
+/// Mutable composer state: draft text, pending images, staged refs, inline error, and IME state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComposerState {
     draft: String,
     attachments: Vec<PendingImage>,
+    /// Staged diff-review comments or recall snippets displayed as removable chips above the box.
+    pub staged_refs: Vec<StagedRef>,
     inline_error: Option<ComposerError>,
     ime_composing: bool,
     focus_requested: bool,
@@ -777,10 +788,20 @@ impl ComposerState {
         self.inline_error = None;
     }
 
-    /// Returns `true` when there is sendable text or at least one image.
+    /// Returns `true` when there is sendable text, a staged ref, or at least one image.
     #[must_use]
     pub fn has_content(&self) -> bool {
-        !self.draft.trim().is_empty() || !self.attachments.is_empty()
+        !self.draft.trim().is_empty()
+            || !self.attachments.is_empty()
+            || !self.staged_refs.is_empty()
+    }
+
+    /// Appends a staged chip (diff review comment or `context.recall` snippet) above the composer.
+    pub fn push_staged_ref(&mut self, label: impl Into<String>, prompt_text: impl Into<String>) {
+        self.staged_refs.push(StagedRef {
+            label: label.into(),
+            prompt_text: prompt_text.into(),
+        });
     }
 
     /// Requests keyboard focus for the text edit on the next frame.
@@ -981,8 +1002,25 @@ impl ComposerState {
             self.record_error(&error);
             return Err(error);
         }
+        let mut text = if self.staged_refs.is_empty() {
+            self.draft.clone()
+        } else {
+            let mut parts: Vec<String> = self
+                .staged_refs
+                .iter()
+                .map(|r| r.prompt_text.clone())
+                .collect();
+            let draft_trimmed = self.draft.trim();
+            if !draft_trimmed.is_empty() {
+                parts.push(draft_trimmed.to_owned());
+            }
+            parts.join("\n\n")
+        };
+        if text.is_empty() && !self.draft.is_empty() {
+            text = self.draft.clone();
+        }
         let request = SendRequest {
-            text: self.draft.clone(),
+            text,
             images: self
                 .attachments
                 .iter()
@@ -991,6 +1029,7 @@ impl ComposerState {
         };
         self.draft.clear();
         self.attachments.clear();
+        self.staged_refs.clear();
         self.inline_error = None;
         Ok(request)
     }
@@ -1288,6 +1327,47 @@ pub fn show_with_footer(
     } else {
         Stroke::new(1.0, theme.border_strong)
     };
+
+    // Staged review-comment / recall chips directly above the composer card.
+    if !state.staged_refs.is_empty() {
+        let mut remove_ref: Option<usize> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            for (idx, staged) in state.staged_refs.iter().enumerate() {
+                egui::Frame::new()
+                    .fill(theme.accent_soft)
+                    .stroke(Stroke::new(1.0, theme.accent))
+                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(
+                                RichText::new(&staged.label)
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg),
+                            );
+                            if ui
+                                .add(
+                                    theme
+                                        .quiet_button("×", false)
+                                        .with_accessible_label("Remove staged reference")
+                                        .min_size(egui::vec2(16.0, 16.0)),
+                                )
+                                .clicked()
+                            {
+                                remove_ref = Some(idx);
+                            }
+                        });
+                    });
+            }
+        });
+        if let Some(idx) = remove_ref {
+            state.staged_refs.remove(idx);
+        }
+        ui.add_space(5.0);
+    }
 
     egui::Frame::new()
         .fill(theme.view_bg)

@@ -15,28 +15,31 @@ The visual geometry, design tokens, and responsive breakpoints are owned by [doc
 
 ## Window layout
 
+Harutal uses the **A + B + D** workspace layout with **no permanent right Diffs/Inspector column**:
+
 ```text
-┌──────────────┬─────────────────────────────────────────┬──────────────────┐
-│ [H] Harutal  │ ■ Session title  [Alerts]  [Changes N]  │ Changes|Ctx|Log  │
-│ + New session├─────────────────────────────────────────┼──────────────────┤
-│ Needs attn   │  Full-width timeline (small margin)     │ Active Inspector │
-│ Active       │   user message (view_alt fill)          │  Changes: diffs  │
-│ Recent       │   assistant Markdown prose              │  Context: E,     │
-│              │   grouped read-only probes / edits      │   AGENTS.md,     │
-│              ├─────────────────────────────────────────┤   blocks table   │
-│              │  [Approval gate (2 px warn border)]     │  Log: verbatim   │
-│              ├─────────────────────────────────────────┤   events.jsonl   │
-│ Workspace    │  Unified Composer (<= 800 px)           │                  │
-│ Settings     │   Attach · Mode · Ctx · Send/■           │                  │
-└──────────────┴─────────────────────────────────────────┴──────────────────┘
+┌──────────────┬────────────────────────────────────────────────────────┐
+│ [H] Harutal  │ ◧ [workspace] Session title  [Session|Review|Ctx|Log]  │
+│ Grid (Ctrl+0)├────────────────────────────────────────────────────────┤
+│ + New session│ Context Tape: [Harness][AGENTS.md][System][blocks...]  │
+│ Filter…      ├────────────────────────────────────────────────────────┤
+│ Needs attn   │  Full-width stage (DSH Focus Canvas / Review /         │
+│ Active       │  Mission Control / Context / Log)                      │
+│ Recent       │                                                        │
+│              ├────────────────────────────────────────────────────────┤
+│              │  [Approval gate (2 px warn border)]                    │
+│              ├────────────────────────────────────────────────────────┤
+│ Workspace    │  Unified Composer (<= 800 px, staged review chips)     │
+│ Settings     │   Attach · Mode · Model · Reasoning · Send/■           │
+└──────────────┴────────────────────────────────────────────────────────┘
 ```
 
-- **Full-height Sidebar (`236 px` default):** `42 px` brand header with the Pinch H vector mark and `"Harutal"`, full-width `+ New session`, Herdr-style triage groups (**Needs attention**, **Active**, **Recent**) using uniform `1 px` borders (no decorative colored left borders), and a bottom-pinned workspace switcher + **Settings** control. At most one workspace is open at a time in v1. Every session row carries a red trash delete control at its top right: pressing and holding fills the control from the bottom with danger red, and the session is deleted only when the fill completes; releasing early cancels the hold. Double-clicking a session row's name opens an inline single-line title editor; `Enter` or focus loss commits the rename, `Escape` cancels, and clearing the field restores the derived preview/workspace title.
-- **Contextual `42 px` Top Bar (inside the central pane):** Displays only the status indicator, session title, active status pill (hidden when idle), exception-only alerts (`Danger: Full Access`, `<1M window`, `0 budget`, or clickable `Configure provider`), and the Inspector toggle (`Changes N` / `Inspector`). Loaded `AGENTS.md` instructions live in the Inspector **Context** tab rather than cluttering the top bar.
-- **Collapsible Right Inspector (`368 px` default):** Visible only on active session views (hidden completely on **Settings**, **No Workspace**, and **Load Error** screens). Three uniform underline tabs:
-  - **Changes:** Created/edited file list (`+A -R`) with a **Diff scope** choice: `This turn` (default; changes from the latest or active turn) or `Whole session` (all recorded edits). Selecting a file shows each contributing block's recorded unified diff at per-block granularity (`block N · +A -R`) in a horizontal-scroll, non-wrapping diff viewer; the session collection is cached and each diff body stays virtualized.
-  - **Context:** Provider-reported exact usage vs effective input budget `E`, calibrated threshold bar (`40/50/60/80%` ticks), latest-request cached prefix plus token-weighted session and since-compaction cache-hit rates, summary totals, loaded `AGENTS.md` instructions (with Paradox tooltip), **Run full compaction** / **Stop compaction** control, and tabular completed-block table (click block id to copy).
-  - **Log:** Verbatim read-only `events.jsonl` browser with filter pills (`All`, `Tool`, `Compaction`, `Error`) and JSON copy.
+- **Full-height collapsible Sidebar (`248 px` default; `Ctrl+B` toggles on desktop, overlay drawer `< 880 px`):** `40 px` brand header with the Pinch H vector mark, `"HARUTAL"`, and **`Grid`** toggle (`Ctrl+0`), full-width `+ New session`, session filter input (`Filter sessions…`), Herdr-style triage groups (**Needs attention**, **Active**, **Recent**) using uniform `1 px` borders (no decorative colored left borders), and a bottom-pinned workspace switcher + **Settings** control (`Ctrl+,`). At most one workspace is open at a time in v1. Every session row carries a red trash delete control at its top right: pressing and holding fills the control from the bottom with danger red, and the session is deleted only when the fill completes; releasing early cancels the hold. Double-clicking a session row's name opens an inline single-line title editor; `Enter` or focus loss commits the rename, `Escape` cancels, and clearing the field restores the derived preview/workspace title.
+- **Contextual `40 px` Top Bar (inside the central pane):** Displays the sidebar toggle (`◧` / `☰`), mono workspace pill, session title, active status pill (hidden when idle), exception-only alerts (`Danger: Full Access`, `<1M window`, `0 budget`, or clickable `Configure provider`), and the recessed 4-way segmented mode switch (**Session** | **Review +A -D** | **Context** | **Log**).
+- **Interactive Context Tape (`context_tape.rs`, Pillar D):** Mounted directly below the top bar on **Session** view (`<= 800 px`). Leading prefix segments before `block 0` (**Harness**, **AGENTS.md**, **System**) stay hidden by default and open a verbatim viewer panel on click (exact character counts, `Copy`, `Edit in Settings` for System prompt, `×`/`Esc` to hide). Followed by exact compacted summaries, completed `block N` segments (green edit top bar on edited blocks, `40/50/60/80%` threshold ticks), hover popover, click-to-jump (`request_block_jump`), and Shift-click range selection (`Context & compact` / `Stage recall`).
+- **Full-width Diff Review (`review.rs`, Pillar A, `Ctrl+D`):** Changed-files rail (`224 px`, virtualized via `show_rows`; horizontal strip `< 720 px`) beside a full-width non-wrapping unified diff card (`<= 980 px`) with provenance jump (`block N ↗`) and click-any-line inline review comments staged as removable chips above the composer (prepended on send).
+- **Mission Control grid (`mission.rs`, Pillar B, `Ctrl+0`):** Responsive grid of all workspace sessions with status dots, elapsed time, live previews, mini context strips, inline **Allow once** / **Deny** approval controls, and click-to-zoom.
+- **Full-width Context & Log views:** Centered (`<= 920 px`) views reusing exact provider usage/compaction controls (`Context`) and the verbatim read-only `events.jsonl` browser (`Log`).
 - **Center timeline:** Virtualized list spans the central pane width with a small horizontal margin (`16 px`; `8 px` below `560 px`), instead of a narrow centered reading column, and renders only visible items; streaming updates affect only the active item. It loads progressively: the newest rows are shown first (a bounded trailing window), and older rows load in chunks when the user scrolls to the top (or presses **Load earlier messages**), with the view anchored on the same row so nothing jumps; the chunk starts at 40 rows and grows with the loaded window (half the window, capped at 320). The scroll viewport stays pinned to the bottom ("following the conversation") until the user scrolls up. Reasoning and tool work stay hidden on quiet single-line rows until the user clicks to reveal them (no auto-opening or auto-closing flapping across steps). A narrow **turn minimap** strip at the left of the timeline (hidden below `560 px` width) draws one vertical guide line through one rounded marker per user message, highlights the turn at the viewport center, previews the message on hover, and jumps to that turn on click; the guide line ends in a teardrop marker at the bottom that jumps to the newest message and resumes following.
 
 ## Conversation timeline

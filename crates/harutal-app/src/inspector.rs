@@ -670,7 +670,7 @@ fn render_changes_tab(
     }
 }
 
-fn render_context_tab(
+pub(crate) fn render_context_tab(
     ui: &mut Ui,
     theme: &HarutalTheme,
     session: &SessionViewModel,
@@ -975,7 +975,7 @@ fn render_context_tab(
     action
 }
 
-fn render_log_tab(
+pub(crate) fn render_log_tab(
     ui: &mut Ui,
     state: &mut InspectorState,
     theme: &HarutalTheme,

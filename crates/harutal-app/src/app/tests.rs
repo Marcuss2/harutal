@@ -496,15 +496,14 @@ fn headless_full_loop_open_attach_stream_approve_compact_stop_and_replay() {
         "timeline shows the image caption"
     );
 
-    // Clicking the borderless composer context meter toggles the Inspector Context tab directly.
+    // Clicking the borderless composer context meter flips to the full-width Context view.
     click_button_contains(&mut harness, "Context ");
     harness.step();
     assert_eq!(
-        harness.state().inspector_pref,
-        Some(true),
-        "clicking composer context meter should open Inspector on Context tab"
+        harness.state().workspace_mode,
+        WorkspaceMode::Context,
+        "clicking composer context meter should open Context view"
     );
-    assert_eq!(harness.state().inspector.tab, InspectorTab::Context);
     harness.step();
     click_button(&mut harness, "Run full compaction");
     pump_until(&mut harness, Duration::from_secs(10), |app| {
@@ -534,6 +533,8 @@ fn headless_full_loop_open_attach_stream_approve_compact_stop_and_replay() {
             if card.summaries.iter().any(|summary| summary.text == "SUMMARY_MARKER")
     )));
 
+    click_button(&mut harness, "Session");
+    harness.step();
     let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
     composer.set_draft("Stream slowly");
     harness.step();
@@ -688,8 +689,8 @@ fn keyboard_shortcuts_settings_open_logs_and_model_refresh_stop() {
     harness.set_pixels_per_point(2.0);
     harness.step();
     assert_eq!(harness.output().pixels_per_point, 2.0);
-    // At 2x scale on a 1280px framebuffer (640 logical px < 880 px), sidebar collapses behind ☰.
-    click_button(&mut harness, "☰");
+    // At 2x scale on a 1280px framebuffer (640 logical px < 880 px), sidebar collapses behind toggle.
+    click_button(&mut harness, "Toggle sidebar");
     harness.step();
     assert!(
         harness.query_by_label("Harutal").is_some(),
@@ -1359,7 +1360,7 @@ fn blueprint_responsive_breakpoints_work_down_to_480px_portrait_floor() {
     let env = TestEnv::new();
     let mut harness = env.harness(true);
 
-    // 1280x800: sidebar docked, Inspector auto-collapsed (< 1320px).
+    // 1280x800: sidebar docked, top-bar mode switch stays visible (no permanent right column).
     harness.set_size(egui::Vec2::new(1280.0, 800.0));
     harness.step();
     harness.step();
@@ -1368,23 +1369,17 @@ fn blueprint_responsive_breakpoints_work_down_to_480px_portrait_floor() {
         "sidebar stays docked at 1280px"
     );
     assert!(
-        harness.query_by_label("Log").is_none(),
-        "Inspector auto-collapses below 1320px"
-    );
-    click_button(&mut harness, "Inspector");
-    harness.step();
-    assert!(
         harness.query_by_label("Log").is_some(),
-        "clicking Inspector opens overlay drawer at 1280px"
+        "top-bar Log mode button stays accessible at 1280px"
     );
-    harness.key_press(egui::Key::Escape);
+    click_button(&mut harness, "Context");
     harness.step();
-    assert!(
-        harness.query_by_label("Log").is_none(),
-        "Escape closes overlay Inspector drawer"
-    );
+    assert_eq!(harness.state().workspace_mode, WorkspaceMode::Context);
+    click_button(&mut harness, "Session");
+    harness.step();
+    assert_eq!(harness.state().workspace_mode, WorkspaceMode::Session);
 
-    // 768x900 and 480x800 (portrait side-monitor minimum floor): sidebar collapses behind ☰.
+    // 768x900 and 480x800 (portrait side-monitor minimum floor): sidebar collapses behind toggle.
     for width in [768.0_f32, 480.0_f32] {
         harness.set_size(egui::Vec2::new(width, 800.0));
         harness.step();
@@ -1397,7 +1392,7 @@ fn blueprint_responsive_breakpoints_work_down_to_480px_portrait_floor() {
             harness.query_by_label("Send").is_some(),
             "composer remains usable at {width}px"
         );
-        click_button(&mut harness, "☰");
+        click_button(&mut harness, "Toggle sidebar");
         harness.step();
         assert!(
             harness.query_by_label("Harutal").is_some(),

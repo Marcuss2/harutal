@@ -21,11 +21,27 @@ use harutal_core::ids::SessionId;
 use harutal_core::policy::PermissionMode;
 
 use crate::os_theme::{
-    CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT, paint_brand_wordmark, paint_pinch_h_logo,
-    phosphor_family,
+    CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT, mix_color, paint_brand_wordmark,
+    paint_pinch_h_logo, phosphor_family,
 };
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 use crate::view_model::{AppViewModel, SessionListItem, SessionUiStatus, TopBarView};
+
+/// Active primary stage mode displayed in the central workspace column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceMode {
+    /// Focus Canvas with Context Tape, DSH timeline, and composer dock.
+    #[default]
+    Session,
+    /// Full-width Diff Review flip with inline line comments.
+    Review,
+    /// Full-width Context usage, `AGENTS.md`, compaction controls, and block table.
+    Context,
+    /// Full-width verbatim `events.jsonl` browser.
+    Log,
+    /// Zoomable Mission Control grid across workspace sessions.
+    Mission,
+}
 
 /// User actions emitted by the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +56,8 @@ pub enum SidebarAction {
     RenameSession(SessionId, String),
     /// The user held the row's delete button until it filled; delete the session.
     DeleteSession(SessionId),
+    /// The user asked to toggle the Mission Control grid (`Ctrl+0`).
+    ToggleMission,
     /// The user asked to toggle the Settings panel.
     ToggleSettings,
     /// The user asked to close the narrow overlay sidebar drawer.
@@ -49,8 +67,10 @@ pub enum SidebarAction {
 /// User actions emitted by the contextual top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarAction {
-    /// Open or close the narrow overlay sidebar drawer (`< 880 px`).
+    /// Collapse/expand the sidebar (or open/close overlay drawer `< 880 px`).
     ToggleSidebarDrawer,
+    /// Switch the central stage between `Session`, `Review`, `Context`, and `Log`.
+    SetWorkspaceMode(WorkspaceMode),
     /// Open or close the right Inspector drawer.
     ToggleInspector,
     /// Return from Settings/recovery view to the active session.
@@ -68,6 +88,12 @@ pub struct SessionTopBarOptions {
     pub inspector_open: bool,
     /// Number of edited/created files in the active session (shown on the Inspector toggle).
     pub file_changes_count: usize,
+    /// Active stage mode highlighted in the top-bar segmented switch.
+    pub mode: WorkspaceMode,
+    /// Total added lines across edited files (shown in the `Review` segment).
+    pub diff_added: u32,
+    /// Total removed lines across edited files (shown in the `Review` segment).
+    pub diff_removed: u32,
 }
 
 /// Maximum characters kept in one-line session previews and untrusted captions.
@@ -229,23 +255,34 @@ pub fn show_sidebar_with_options(
                         egui::vec2(logo_side, logo_side),
                     );
                     paint_pinch_h_logo(ui.painter(), logo_paint_rect, theme.fg, theme.accent);
-                    paint_brand_wordmark(ui, 15.0, theme.fg);
-                    if show_close_button {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    paint_brand_wordmark(ui, 14.0, theme.fg);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if show_close_button {
                             if ui
                                 .add(
                                     theme
                                         .quiet_button("×", false)
                                         .icon_only(icon::X)
-                                        .min_size(egui::vec2(26.0, 26.0)),
+                                        .min_size(egui::vec2(26.0, 24.0)),
                                 )
                                 .on_hover_text("Close sidebar")
                                 .clicked()
                             {
                                 actions.push(SidebarAction::CloseDrawer);
                             }
-                        });
-                    }
+                        } else if ui
+                            .add(
+                                theme
+                                    .quiet_button("Grid", false)
+                                    .min_size(egui::vec2(0.0, 24.0)),
+                            )
+                            .on_hover_text("Mission Control overview (Ctrl+0)")
+                            .clicked()
+                        {
+                            actions.push(SidebarAction::ToggleMission);
+                        }
+                    });
                 },
             );
         });
@@ -256,9 +293,15 @@ pub fn show_sidebar_with_options(
         Stroke::new(1.0, theme.hairline),
     );
 
+    let filter_id = egui::Id::unique(("harutal_sidebar_filter", show_close_button));
+    let mut filter_text = ui
+        .ctx()
+        .data(|data| data.get_temp::<String>(filter_id).unwrap_or_default());
+
     egui::Frame::new()
-        .inner_margin(Margin::symmetric(12, 10))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             let can_create = app.workspace.is_some();
             let new_btn = ui
                 .add_enabled(
@@ -267,13 +310,23 @@ pub fn show_sidebar_with_options(
                         .secondary_button("New session")
                         .with_icon(icon::PLUS)
                         .with_accessible_label("+ New session")
-                        .min_size(egui::vec2(ui.available_width(), 30.0)),
+                        .min_size(egui::vec2(ui.available_width(), 28.0)),
                 )
                 .on_disabled_hover_text("Open a workspace before creating a session");
             if new_btn.clicked() {
                 actions.push(SidebarAction::NewSession);
             }
+            if app.sessions.len() > 1 || !filter_text.is_empty() {
+                ui.add(
+                    egui::TextEdit::singleline(&mut filter_text)
+                        .hint_text("Filter sessions…")
+                        .desired_width(ui.available_width()),
+                );
+            }
         });
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(filter_id, filter_text.clone()));
+    let filter_q = filter_text.trim().to_ascii_lowercase();
 
     // Bottom-pinned workspace switcher + Settings footer mounted via `Panel::bottom` so it
     // auto-sizes cleanly at any OS font size and never clips off the bottom edge.
@@ -450,7 +503,28 @@ pub fn show_sidebar_with_options(
                         );
                     } else {
                         let now = jiff::Timestamp::now();
+                        let matches_filter = |item: &SessionListItem| -> bool {
+                            if filter_q.is_empty() {
+                                return true;
+                            }
+                            let hay_title = item.title.as_deref().unwrap_or("");
+                            let hay_prev = item.preview.as_deref().unwrap_or("");
+                            hay_title.to_ascii_lowercase().contains(&filter_q)
+                                || hay_prev.to_ascii_lowercase().contains(&filter_q)
+                        };
                         let (attention, active_items, recent) = triage_sessions(app);
+                        let attention: Vec<_> = attention
+                            .into_iter()
+                            .filter(|(item, _)| matches_filter(item))
+                            .collect();
+                        let active_items: Vec<_> = active_items
+                            .into_iter()
+                            .filter(|item| matches_filter(item))
+                            .collect();
+                        let recent: Vec<_> = recent
+                            .into_iter()
+                            .filter(|item| matches_filter(item))
+                            .collect();
                         if !attention.is_empty() {
                             render_triage_group_header(ui, "Needs attention", theme.warn);
                             for (item, row_status) in attention {
@@ -926,19 +1000,39 @@ pub fn show_session_top_bar(
                             ui,
                             |ui| {
                                 let mut left_act = None;
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                if options.narrow_sidebar
-                                    && ui
-                                        .add(
-                                            theme
-                                                .quiet_button("☰", false)
-                                                .icon_only(icon::LIST)
-                                                .min_size(egui::vec2(26.0, 24.0)),
-                                        )
-                                        .on_hover_text("Open sessions sidebar")
-                                        .clicked()
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                if ui
+                                    .add(
+                                        theme
+                                            .quiet_button("☰", false)
+                                            .icon_only(if options.narrow_sidebar {
+                                                icon::LIST
+                                            } else {
+                                                icon::SIDEBAR_SIMPLE
+                                            })
+                                            .with_accessible_label("Toggle sidebar")
+                                            .min_size(egui::vec2(26.0, 24.0)),
+                                    )
+                                    .on_hover_text("Toggle sessions sidebar (Ctrl+B)")
+                                    .clicked()
                                 {
                                     left_act = Some(TopBarAction::ToggleSidebarDrawer);
+                                }
+
+                                if let Some(ws) = &top_bar.workspace {
+                                    let ws_name = workspace_display_name(ws);
+                                    egui::Frame::new()
+                                        .fill(theme.view_alt)
+                                        .corner_radius(CornerRadius::same(2))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(ws_name)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(theme.fg_sec),
+                                            );
+                                        });
                                 }
 
                                 paint_status_square(ui, 7.0, dot_color);
@@ -979,25 +1073,98 @@ pub fn show_session_top_bar(
                             |ui| {
                                 let mut right_acts = Vec::new();
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                let insp_label = if options.inspector_open {
-                                    "Collapse".to_owned()
-                                } else if options.file_changes_count > 0 {
-                                    format!("Changes {}", options.file_changes_count)
-                                } else {
-                                    "Inspector".to_owned()
-                                };
-                                if ui
-                                    .add(
-                                        theme
-                                            .quiet_button(insp_label, options.inspector_open)
-                                            .with_icon(icon::SIDEBAR_SIMPLE)
-                                            .min_size(egui::vec2(0.0, 24.0)),
-                                    )
-                                    .on_hover_text("Toggle Inspector drawer (Ctrl+Shift+I)")
-                                    .clicked()
-                                {
-                                    right_acts.push(TopBarAction::ToggleInspector);
-                                }
+
+                                // Segmented mode switch matching the A+B+D mockup (zero permanent right column).
+                                egui::Frame::new()
+                                    .fill(theme.view_bg)
+                                    .stroke(Stroke::new(1.0, theme.border))
+                                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                                    .inner_margin(Margin::same(2))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        let review_label = if options.diff_added > 0
+                                            || options.diff_removed > 0
+                                        {
+                                            format!(
+                                                "Review +{} -{}",
+                                                options.diff_added, options.diff_removed
+                                            )
+                                        } else if options.file_changes_count > 0 {
+                                            format!("Review {}", options.file_changes_count)
+                                        } else {
+                                            "Review".to_owned()
+                                        };
+                                        for (mode, label, tip) in [
+                                            (WorkspaceMode::Log, "Log".to_owned(), "Verbatim events.jsonl log"),
+                                            (WorkspaceMode::Context, "Context".to_owned(), "Exact context metrics & compaction"),
+                                            (WorkspaceMode::Review, review_label, "Full-width diff review (Ctrl+D)"),
+                                            (WorkspaceMode::Session, "Session".to_owned(), "Focus canvas & context tape"),
+                                        ] {
+                                            let active = options.mode == mode;
+                                            let desired = {
+                                                let font = egui::FontId::proportional(theme.meta_px());
+                                                let g = ui.painter().layout_no_wrap(
+                                                    label.clone(),
+                                                    font,
+                                                    theme.fg,
+                                                );
+                                                egui::vec2((g.size().x + 18.0).max(40.0), 22.0)
+                                            };
+                                            let (rect, resp) =
+                                                ui.allocate_exact_size(desired, Sense::click());
+                                            resp.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::Role::Button,
+                                                    true,
+                                                    &label,
+                                                )
+                                            });
+                                            let hovered = resp.hovered();
+                                            let bg = if active {
+                                                theme.view_alt
+                                            } else if hovered {
+                                                mix_color(theme.view_bg, theme.fg, 0.14)
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            let fg = if active || hovered {
+                                                theme.fg
+                                            } else {
+                                                theme.fg_muted
+                                            };
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(2),
+                                                bg,
+                                            );
+                                            if active {
+                                                ui.painter().rect_stroke(
+                                                    rect,
+                                                    CornerRadius::same(2),
+                                                    Stroke::new(1.0, theme.border),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
+                                            let font = egui::FontId::proportional(theme.meta_px());
+                                            let galley = ui
+                                                .painter()
+                                                .layout_no_wrap(label, font, fg);
+                                            ui.painter().galley(
+                                                Pos2::new(
+                                                    rect.center().x - galley.size().x * 0.5,
+                                                    rect.center().y - galley.size().y * 0.5,
+                                                ),
+                                                galley,
+                                                fg,
+                                            );
+                                            let resp = resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(tip);
+                                            if resp.clicked() {
+                                                right_acts.push(TopBarAction::SetWorkspaceMode(mode));
+                                            }
+                                        }
+                                    });
 
                                 // Exception-only alerts (zero noise in normal operation).
                                 if top_bar.danger_full_access() {

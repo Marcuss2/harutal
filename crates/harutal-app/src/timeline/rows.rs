@@ -445,7 +445,6 @@ pub(super) fn assistant_block(
 }
 
 /// Returns the block a timeline row belongs to, or the pre-block-0 header exception.
-#[cfg(test)]
 pub(super) fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<RowBlock> {
     let timeline = session.timeline();
     match row {

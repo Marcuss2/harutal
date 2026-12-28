@@ -1,4 +1,11 @@
 //! App event loop, screen rendering, and modal overlays.
+//!
+//! Transfers the A + B + D workspace layout:
+//! - Collapsible left session sidebar (`Ctrl+B`; overlay drawer `< 880 px`).
+//! - Zero permanent right Diffs/Inspector column: top-bar segmented mode switch flips the
+//!   full-width stage between `Session` (Context Tape + DSH Focus Canvas), `Review`
+//!   (full-width diff review with inline line comments), `Context` (exact usage & compaction),
+//!   and `Log` (verbatim `events.jsonl`), plus `Mission Control` (`Ctrl+0`).
 
 use super::*;
 
@@ -13,22 +20,15 @@ impl eframe::App for HarutalApp {
 
         let active_id = self.view.active_session_id;
         let meter_model = active_id.and_then(|id| self.context_meter_model_for(id));
-        let is_session_view = !self.settings_open
-            && self.view.workspace.is_some()
-            && self.view.session_load_error.is_none()
-            && active_id.is_some();
         let narrow_sidebar = viewport_width < BREAKPOINT_SIDEBAR_DRAWER;
         if !narrow_sidebar {
             self.sidebar_drawer_open = false;
         }
 
-        let inspector_open = is_session_view
-            && self
-                .inspector_pref
-                .unwrap_or(viewport_width >= BREAKPOINT_INSPECTOR_OVERLAY);
-        let docked_inspector = inspector_open && viewport_width >= BREAKPOINT_INSPECTOR_OVERLAY;
-
         let file_changes = self.cached_active_file_changes();
+        let (diff_added, diff_removed) = file_changes.iter().fold((0_u32, 0_u32), |(a, r), c| {
+            (a.saturating_add(c.added), r.saturating_add(c.removed))
+        });
 
         // Approval keyboard intercept runs first when the approval card holds focus.
         if let Some(data) = self.active_approval_data()
@@ -51,13 +51,13 @@ impl eframe::App for HarutalApp {
             }
         }
 
-        // 1. FIRST: Full-height left sidebar (`>= 880 px`; collapses to overlay drawer `< 880 px`).
+        // 1. Collapsible full-height left sidebar (`Ctrl+B` toggles desktop collapse; overlay `< 880 px`).
         let mut sidebar_actions = Vec::new();
-        if !narrow_sidebar {
+        if !narrow_sidebar && self.sidebar_open {
             let panel_actions = egui::Panel::left("harutal_sidebar")
                 .resizable(true)
                 .default_size(SIDEBAR_DEFAULT_WIDTH)
-                .size_range(190.0..=360.0)
+                .size_range(200.0..=360.0)
                 .show_separator_line(true)
                 .frame(
                     egui::Frame::new()
@@ -77,42 +77,17 @@ impl eframe::App for HarutalApp {
             sidebar_actions.extend(panel_actions);
         }
 
-        // 2. SECOND: Full-height right Inspector (`>= 1320 px` docked on session view only; hidden on Settings/Empty/Error).
-        let mut inspector_action =
-            if docked_inspector && let Some(session) = self.view.active_session() {
-                egui::Panel::right("harutal_inspector")
-                    .resizable(true)
-                    .default_size(INSPECTOR_DEFAULT_WIDTH)
-                    .size_range(280.0..=560.0)
-                    .show_separator_line(true)
-                    .frame(
-                        egui::Frame::new()
-                            .fill(self.theme.win_alt)
-                            .inner_margin(Margin::ZERO),
-                    )
-                    .show(ui, |ui| {
-                        show_inspector(
-                            ui,
-                            &mut self.inspector,
-                            &self.theme,
-                            session,
-                            meter_model.as_ref(),
-                            &file_changes,
-                            &mut self.tooltips,
-                        )
-                    })
-                    .inner
-            } else {
-                None
-            };
-
-        // 3. THIRD: Central workspace pane owning top bar, approval gate, unified composer, and timeline.
+        // 2. Full-width central workspace stage (no permanent right Diffs/Inspector column).
         let mut top_bar_actions: Vec<TopBarAction> = Vec::new();
         let mut composer_output = ComposerOutput::default();
         let mut approval_action: Option<ApprovalCardAction> = None;
         let mut open_workspace_clicked = false;
         let mut open_settings_clicked = false;
         let mut timeline_actions: Vec<TimelineAction> = Vec::new();
+        let mut tape_actions: Vec<ContextTapeAction> = Vec::new();
+        let mut review_actions: Vec<ReviewAction> = Vec::new();
+        let mut mission_actions: Vec<MissionAction> = Vec::new();
+        let mut inspector_action: Option<InspectorAction> = None;
 
         let central_frame = egui::Frame::new()
             .fill(self.theme.win_bg)
@@ -120,12 +95,13 @@ impl eframe::App for HarutalApp {
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ui, |ui| {
-                // Slim 42 px contextual top bar inside the workspace column.
                 let session_title = self.active_session_title();
                 let utility_title = if self.settings_open {
                     Some("Settings")
                 } else if self.view.workspace.is_none() {
                     Some("Workspace")
+                } else if self.workspace_mode == WorkspaceMode::Mission {
+                    Some("Mission Control")
                 } else if let Some(err) = &self.view.session_load_error {
                     Some(if err.repairable {
                         "Log recovery"
@@ -141,7 +117,11 @@ impl eframe::App for HarutalApp {
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
                         if let Some(title) = utility_title {
-                            let back = if self.settings_open && self.view.workspace.is_some() {
+                            let back = if (self.settings_open
+                                || self.workspace_mode == WorkspaceMode::Mission)
+                                && self.view.workspace.is_some()
+                                && self.view.active_session_id.is_some()
+                            {
                                 Some("Back to session")
                             } else {
                                 None
@@ -154,71 +134,28 @@ impl eframe::App for HarutalApp {
                                 &session_title,
                                 SessionTopBarOptions {
                                     narrow_sidebar,
-                                    inspector_open,
+                                    inspector_open: false,
                                     file_changes_count: file_changes.len(),
+                                    mode: self.workspace_mode,
+                                    diff_added,
+                                    diff_removed,
                                 },
                             );
                         }
                     });
 
                 if self.view.workspace.is_none() && !self.settings_open {
-                    // Centered No-Workspace welcome view with 64×64 Pinch H logo and brand wordmark.
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(64.0);
-                        let (logo_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(64.0, 64.0), Sense::hover());
-                        paint_pinch_h_logo(
-                            ui.painter(),
-                            logo_rect,
-                            self.theme.fg,
-                            self.theme.accent,
-                        );
-                        ui.add_space(10.0);
-                        paint_brand_wordmark(ui, 16.0, self.theme.fg_sec);
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("Open a workspace")
-                                .size(18.0)
-                                .strong()
-                                .color(self.theme.fg),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                "Choose a local project folder to begin a coding session.",
-                            )
-                            .color(self.theme.fg_muted),
-                        );
-                        ui.add_space(16.0);
-                        ui.horizontal(|ui| {
-                            let btn_row_w = 296.0_f32;
-                            let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
-                            ui.add_space(pad);
-                            if ui
-                                .add(
-                                    self.theme
-                                        .primary_button("Open workspace…")
-                                        .with_icon(icon::FOLDER),
-                                )
-                                .clicked()
-                            {
-                                open_workspace_clicked = true;
-                            }
-                            if ui
-                                .add(
-                                    self.theme
-                                        .secondary_button("Open Settings")
-                                        .with_icon(icon::GEAR),
-                                )
-                                .clicked()
-                            {
-                                open_settings_clicked = true;
-                            }
-                        });
-                    });
+                    render_no_workspace_welcome(
+                        ui,
+                        &self.theme,
+                        &mut open_workspace_clicked,
+                        &mut open_settings_clicked,
+                    );
                 } else if self.settings_open {
                     self.settings.refresh_detected_response_states();
                     self.settings.ui_with_tooltip_mode(ui, self.tooltips.mode);
+                } else if self.workspace_mode == WorkspaceMode::Mission {
+                    mission_actions = show_mission_control(ui, &self.view, &self.theme);
                 } else if self.view.session_load_error.is_some() {
                     let session_dir = active_session_dir(&self.xdg, self.view.active_session_id);
                     timeline_actions = show_timeline_with_options(
@@ -232,8 +169,12 @@ impl eframe::App for HarutalApp {
                     let central_w = ui.available_width();
                     let min_pad = if central_w < 560.0 { 8.0 } else { 16.0 };
 
-                    // Unified composer (user controls inside box) + passive telemetry strip below.
-                    if let Some(session_id) = active_id {
+                    // Show composer dock on Session and Review views so staged diff comments appear live.
+                    let show_composer_dock = matches!(
+                        self.workspace_mode,
+                        WorkspaceMode::Session | WorkspaceMode::Review
+                    );
+                    if show_composer_dock && let Some(session_id) = active_id {
                         let env = self.composer_environment(session_id);
                         let perm_mode = self.view.top_bar.permission_mode;
                         let active_provider = self.view.top_bar.provider.clone();
@@ -289,62 +230,140 @@ impl eframe::App for HarutalApp {
                         }
                     }
 
-                    // Approval gate directly above the composer when a host approval is pending.
-                    if let Some(data) = self.active_approval_data() {
-                        let bg = self.theme.win_bg;
-                        let max_approval_h = (ui.available_height() * 0.68).max(320.0);
-                        approval_action = egui::Panel::bottom("harutal_approval")
-                            .resizable(false)
-                            .size_range(0.0..=max_approval_h)
-                            .show_separator_line(false)
-                            .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
-                                left: 0,
-                                right: 0,
-                                top: 6,
-                                bottom: 4,
-                            }))
-                            .show(ui, |ui| {
-                                centered_column(ui, READING_MAX_WIDTH, min_pad, |ui| {
-                                    show_approval_card_with_tooltips(
-                                        ui,
-                                        &mut self.approval_state,
-                                        &data,
-                                        Some(&mut self.tooltips),
-                                    )
-                                })
-                            })
-                            .inner;
-                    }
+                    match self.workspace_mode {
+                        WorkspaceMode::Session => {
+                            // Pillar D: Interactive Context Tape + hidden-by-default prefix prompt viewer.
+                            if let Some(session) = self.view.active_session() {
+                                let configured_sys =
+                                    self.settings.config().agent.system_prompt.clone();
+                                let theme = self.theme.clone();
+                                let tape_state = &mut self.context_tape;
+                                tape_actions = egui::Panel::top("harutal_context_tape")
+                                    .show_separator_line(false)
+                                    .frame(egui::Frame::NONE)
+                                    .show(ui, |ui| {
+                                        show_context_tape(
+                                            ui,
+                                            tape_state,
+                                            &theme,
+                                            session,
+                                            meter_model.as_ref(),
+                                            &configured_sys,
+                                            &file_changes,
+                                            READING_MAX_WIDTH,
+                                            min_pad,
+                                        )
+                                    })
+                                    .inner;
+                            }
 
-                    // Main conversation timeline occupying remaining central space.
-                    let session_dir = active_session_dir(&self.xdg, self.view.active_session_id);
-                    timeline_actions = show_timeline_with_options(
-                        ui,
-                        &self.view,
-                        session_dir.as_deref(),
-                        &[],
-                        TimelineOptions::blueprint(),
-                    );
+                            // Approval gate directly above the composer when a host approval is pending.
+                            if let Some(data) = self.active_approval_data() {
+                                let bg = self.theme.win_bg;
+                                let max_approval_h = (ui.available_height() * 0.68).max(320.0);
+                                approval_action = egui::Panel::bottom("harutal_approval")
+                                    .resizable(false)
+                                    .size_range(0.0..=max_approval_h)
+                                    .show_separator_line(false)
+                                    .frame(egui::Frame::new().fill(bg).inner_margin(Margin {
+                                        left: 0,
+                                        right: 0,
+                                        top: 6,
+                                        bottom: 4,
+                                    }))
+                                    .show(ui, |ui| {
+                                        centered_column(ui, READING_MAX_WIDTH, min_pad, |ui| {
+                                            show_approval_card_with_tooltips(
+                                                ui,
+                                                &mut self.approval_state,
+                                                &data,
+                                                Some(&mut self.tooltips),
+                                            )
+                                        })
+                                    })
+                                    .inner;
+                            }
+
+                            // Main DSH Focus Canvas conversation timeline.
+                            let session_dir =
+                                active_session_dir(&self.xdg, self.view.active_session_id);
+                            timeline_actions = show_timeline_with_options(
+                                ui,
+                                &self.view,
+                                session_dir.as_deref(),
+                                &[],
+                                TimelineOptions::blueprint(),
+                            );
+                        }
+                        WorkspaceMode::Review => {
+                            review_actions =
+                                show_review(ui, &mut self.review, &self.theme, &file_changes);
+                        }
+                        WorkspaceMode::Context => {
+                            if let Some(session) = self.view.active_session() {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("harutal_full_context", session.session_id))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        centered_column(ui, 920.0, 20.0, |ui| {
+                                            ui.add_space(14.0);
+                                            inspector_action = render_context_tab(
+                                                ui,
+                                                &self.theme,
+                                                session,
+                                                meter_model.as_ref(),
+                                                &mut self.tooltips,
+                                            );
+                                            ui.add_space(24.0);
+                                        });
+                                    });
+                            }
+                        }
+                        WorkspaceMode::Log => {
+                            if let Some(session) = self.view.active_session() {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("harutal_full_log", session.session_id))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        centered_column(ui, 920.0, 20.0, |ui| {
+                                            ui.add_space(14.0);
+                                            render_log_tab(
+                                                ui,
+                                                &mut self.inspector,
+                                                &self.theme,
+                                                session,
+                                            );
+                                            ui.add_space(24.0);
+                                        });
+                                    });
+                            }
+                        }
+                        WorkspaceMode::Mission => {}
+                    }
                 }
             });
 
-        // Process top-bar drawer toggles immediately so overlay Areas begin mounting on the click frame.
+        // Process top-bar actions immediately.
         for action in top_bar_actions {
             match action {
                 TopBarAction::ToggleSidebarDrawer => {
-                    self.sidebar_drawer_open = !self.sidebar_drawer_open;
+                    if narrow_sidebar {
+                        self.sidebar_drawer_open = !self.sidebar_drawer_open;
+                    } else {
+                        self.sidebar_open = !self.sidebar_open;
+                    }
+                }
+                TopBarAction::SetWorkspaceMode(mode) => {
+                    self.workspace_mode = mode;
                 }
                 TopBarAction::ToggleInspector => self.toggle_inspector(viewport_width),
-                TopBarAction::BackToSession => self.settings_open = false,
+                TopBarAction::BackToSession => {
+                    self.settings_open = false;
+                    self.workspace_mode = WorkspaceMode::Session;
+                }
                 TopBarAction::OpenSettings => self.settings_open = true,
             }
         }
-        let inspector_open_now = is_session_view
-            && !self.settings_open
-            && self
-                .inspector_pref
-                .unwrap_or(viewport_width >= BREAKPOINT_INSPECTOR_OVERLAY);
-        let overlay_inspector = inspector_open_now && viewport_width < BREAKPOINT_INSPECTOR_OVERLAY;
 
         // Overlay Sidebar Drawer (< 880 px) with click-away dimmed scrim.
         if narrow_sidebar && self.sidebar_drawer_open {
@@ -380,52 +399,81 @@ impl eframe::App for HarutalApp {
             sidebar_actions.extend(drawer_actions);
         }
 
-        // Overlay Inspector Drawer (< 1320 px when toggled open) with click-away dimmed scrim.
-        if overlay_inspector && let Some(session) = self.view.active_session() {
-            if render_overlay_scrim(&ctx, "harutal_inspector_scrim", viewport_rect) {
-                self.inspector_pref = Some(false);
-            }
-            let drawer_w = INSPECTOR_DEFAULT_WIDTH.min((viewport_width - 32.0).max(260.0));
-            let drawer_size = egui::vec2(drawer_w, viewport_rect.height());
-            let x = (viewport_rect.right() - drawer_w).max(viewport_rect.left());
-            let overlay_act = egui::Area::new(egui::Id::unique("harutal_inspector_drawer"))
-                .order(Order::Foreground)
-                .fade_in(false)
-                .fixed_pos(Pos2::new(x, viewport_rect.top()))
-                .default_size(drawer_size)
-                .show(&ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(self.theme.win_alt)
-                        .stroke(Stroke::new(1.0, self.theme.border_strong))
-                        .inner_margin(Margin::ZERO)
-                        .show(ui, |ui| {
-                            ui.set_width(drawer_w);
-                            ui.set_height(viewport_rect.height());
-                            show_inspector(
-                                ui,
-                                &mut self.inspector,
-                                &self.theme,
-                                session,
-                                meter_model.as_ref(),
-                                &file_changes,
-                                &mut self.tooltips,
-                            )
-                        })
-                        .inner
-                })
-                .inner;
-            if overlay_act.is_some() {
-                inspector_action = overlay_act;
-            }
-        }
-
         // Dispatch emitted actions cleanly after panel layout completes.
         for action in &sidebar_actions {
             self.handle_sidebar_action(action);
         }
+        for action in mission_actions {
+            match action {
+                MissionAction::OpenSession(session_id) => {
+                    self.workspace_mode = WorkspaceMode::Session;
+                    self.select_session(session_id);
+                }
+                MissionAction::NewSession => {
+                    self.workspace_mode = WorkspaceMode::Session;
+                    self.new_session();
+                }
+                MissionAction::OpenWorkspace => {
+                    self.open_workspace_from_picker();
+                }
+                MissionAction::DecideApproval {
+                    session_id,
+                    decision,
+                } => {
+                    if let Some(approval_id) = self
+                        .view
+                        .session(session_id)
+                        .and_then(SessionViewModel::pending_approval)
+                        .and_then(|p| p.approval_id)
+                    {
+                        self.decide_approval_for_session(session_id, approval_id, decision, &ctx);
+                    }
+                }
+            }
+        }
+        for action in tape_actions {
+            match action {
+                ContextTapeAction::JumpToBlock(block_id) => {
+                    if let Some(session_id) = self.view.active_session_id {
+                        request_block_jump(&ctx, session_id, block_id);
+                    }
+                }
+                ContextTapeAction::OpenContextView => {
+                    self.workspace_mode = WorkspaceMode::Context;
+                }
+                ContextTapeAction::EditSystemPrompt => {
+                    self.settings.select_tab(SettingsTab::Agent);
+                    self.settings_open = true;
+                }
+                ContextTapeAction::StageRecall(snippet) => {
+                    if let Some(session_id) = self.view.active_session_id
+                        && let Some(composer) = self.composers.get_mut(&session_id)
+                    {
+                        composer.push_staged_ref(snippet.clone(), snippet);
+                    }
+                }
+            }
+        }
+        for action in review_actions {
+            match action {
+                ReviewAction::JumpToBlock(block_id) => {
+                    self.workspace_mode = WorkspaceMode::Session;
+                    if let Some(session_id) = self.view.active_session_id {
+                        request_block_jump(&ctx, session_id, block_id);
+                    }
+                }
+                ReviewAction::StageComment { label, prompt_text } => {
+                    if let Some(session_id) = self.view.active_session_id
+                        && let Some(composer) = self.composers.get_mut(&session_id)
+                    {
+                        composer.push_staged_ref(label, prompt_text);
+                    }
+                }
+            }
+        }
         if let Some(action) = inspector_action {
             match action {
-                InspectorAction::Close => self.inspector_pref = Some(false),
+                InspectorAction::Close => self.workspace_mode = WorkspaceMode::Session,
                 InspectorAction::RequestFullCompaction => self.request_full_compaction(&ctx),
                 InspectorAction::StopCompaction => self.request_stop(&ctx),
             }
@@ -438,14 +486,11 @@ impl eframe::App for HarutalApp {
                 ContextMeterAction::StopCompaction => self.request_stop(&ctx),
                 ContextMeterAction::ToggleInspectorContext => {
                     self.tooltips.close_all();
-                    let currently_open_on_context =
-                        inspector_open && self.inspector.tab == InspectorTab::Context;
-                    if currently_open_on_context {
-                        self.inspector_pref = Some(false);
+                    self.workspace_mode = if self.workspace_mode == WorkspaceMode::Context {
+                        WorkspaceMode::Session
                     } else {
-                        self.inspector.tab = InspectorTab::Context;
-                        self.inspector_pref = Some(true);
-                    }
+                        WorkspaceMode::Context
+                    };
                 }
             }
         }
@@ -462,6 +507,7 @@ impl eframe::App for HarutalApp {
             self.lightbox_image = Some(LightboxPreview::from_attachment(&attachment));
         }
         if let Some(request) = composer_output.send {
+            self.workspace_mode = WorkspaceMode::Session;
             self.dispatch_send(request, &ctx);
         }
         if composer_output.stop {
@@ -491,9 +537,10 @@ impl eframe::App for HarutalApp {
                     }
                 }
                 TimelineAction::OpenFileInInspector(path) => {
+                    self.review.selected_file = Some(path.clone());
                     self.inspector.tab = InspectorTab::Changes;
                     self.inspector.selected_file = Some(path);
-                    self.inspector_pref = Some(true);
+                    self.workspace_mode = WorkspaceMode::Review;
                 }
                 TimelineAction::OpenImageLightbox(image) => {
                     self.lightbox_image = Some(LightboxPreview::from_session(image));
@@ -506,7 +553,7 @@ impl eframe::App for HarutalApp {
             self.settings.render_pending_confirmation(&ctx);
         }
 
-        // In-app Image Lightbox modal (zoomed view of attached session image).
+        // In-app Image Lightbox modal.
         if let Some(preview) = self.lightbox_image.clone() {
             let session_dir = active_session_dir(&self.xdg, self.view.active_session_id);
             if render_image_lightbox(&ctx, &self.theme, session_dir.as_deref(), &preview) {
@@ -514,7 +561,7 @@ impl eframe::App for HarutalApp {
             }
         }
 
-        // Paradox nested lockable tooltips (rendered above all chrome, zero repaint when idle).
+        // Paradox nested lockable tooltips.
         let tooltip_action = {
             let data = build_tooltip_data(&self.view, self.settings.config(), meter_model.as_ref());
             self.tooltips.show(&ctx, &self.theme, &data)
@@ -526,15 +573,13 @@ impl eframe::App for HarutalApp {
                     self.settings_open = true;
                 }
                 TooltipAction::OpenInspectorContext => {
-                    self.inspector.tab = InspectorTab::Context;
-                    self.inspector_pref = Some(true);
+                    self.workspace_mode = WorkspaceMode::Context;
                 }
             }
             ctx.request_repaint();
         }
 
-        // Global Escape hierarchy (Lightbox -> Settings confirmation -> Model picker ->
-        // Paradox tooltip -> Overlay drawer -> Active model refresh -> Close Settings).
+        // Global Escape hierarchy.
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.lightbox_image.is_some() {
                 self.lightbox_image = None;
@@ -550,10 +595,12 @@ impl eframe::App for HarutalApp {
                 }
             } else if self.tooltips.pop_layer() {
                 // Popped one tooltip layer.
+            } else if self.context_tape.close_prefix() {
+                // Hid open prefix prompt viewer.
+            } else if self.review.cancel_comment() {
+                // Cancelled inline diff review comment.
             } else if self.sidebar_drawer_open {
                 self.sidebar_drawer_open = false;
-            } else if overlay_inspector {
-                self.inspector_pref = Some(false);
             } else if self.settings_open {
                 if matches!(
                     self.settings.model_refresh_status(),
@@ -563,6 +610,8 @@ impl eframe::App for HarutalApp {
                 } else {
                     self.settings_open = false;
                 }
+            } else if self.workspace_mode == WorkspaceMode::Mission {
+                self.workspace_mode = WorkspaceMode::Session;
             }
         }
 
@@ -578,6 +627,59 @@ impl eframe::App for HarutalApp {
     fn on_exit(&mut self) {
         self.shutdown();
     }
+}
+
+fn render_no_workspace_welcome(
+    ui: &mut egui::Ui,
+    theme: &HarutalTheme,
+    open_workspace_clicked: &mut bool,
+    open_settings_clicked: &mut bool,
+) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(64.0);
+        let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), Sense::hover());
+        paint_pinch_h_logo(ui.painter(), logo_rect, theme.fg, theme.accent);
+        ui.add_space(10.0);
+        paint_brand_wordmark(ui, 16.0, theme.fg_sec);
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Open a workspace")
+                .size(18.0)
+                .strong()
+                .color(theme.fg),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Choose a local project folder to begin a coding session.")
+                .color(theme.fg_muted),
+        );
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let btn_row_w = 296.0_f32;
+            let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
+            ui.add_space(pad);
+            if ui
+                .add(
+                    theme
+                        .primary_button("Open workspace…")
+                        .with_icon(icon::FOLDER),
+                )
+                .clicked()
+            {
+                *open_workspace_clicked = true;
+            }
+            if ui
+                .add(
+                    theme
+                        .secondary_button("Open Settings")
+                        .with_icon(icon::GEAR),
+                )
+                .clicked()
+            {
+                *open_settings_clicked = true;
+            }
+        });
+    });
 }
 
 pub(super) fn build_tooltip_data<'a>(

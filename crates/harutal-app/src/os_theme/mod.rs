@@ -58,7 +58,7 @@ pub enum VectorIcon {
 /// Default logical corner radius (`2 px`) for Swiss Technical Instrument geometry.
 pub const CORNER_RADIUS_PX: u8 = 2;
 /// Default left sidebar width in logical pixels (`ui-tokens.toml`).
-pub const SIDEBAR_DEFAULT_WIDTH: f32 = 236.0;
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 248.0;
 /// Minimum left sidebar width in logical pixels (`ui-tokens.toml`).
 pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
 /// Maximum left sidebar width in logical pixels (`ui-tokens.toml`).
@@ -74,7 +74,7 @@ pub const READING_MAX_WIDTH: f32 = 800.0;
 /// Maximum centered column width for hairline-divided Settings rows.
 pub const SETTINGS_MAX_WIDTH: f32 = 820.0;
 /// Slim top header bar height in logical pixels.
-pub const TOP_BAR_HEIGHT: f32 = 44.0;
+pub const TOP_BAR_HEIGHT: f32 = 40.0;
 /// Window width below which the right Inspector auto-collapses and opens as an overlay drawer.
 pub const BREAKPOINT_INSPECTOR_OVERLAY: f32 = 1320.0;
 /// Window width below which the left Sidebar collapses behind a top-bar drawer button.
@@ -210,21 +210,21 @@ impl HarutalTheme {
     pub fn breeze_dark() -> Self {
         let mut theme = Self::from_core_roles(
             CoreRoles {
-                win_bg: Color32::from_rgb(0x1b, 0x1e, 0x20),
-                win_alt: Color32::from_rgb(0x16, 0x19, 0x1b),
-                view_bg: Color32::from_rgb(0x20, 0x24, 0x27),
-                view_alt: Color32::from_rgb(0x25, 0x29, 0x2d),
-                btn_bg: Color32::from_rgb(0x26, 0x2a, 0x2e),
-                fg: Color32::from_rgb(0xef, 0xf0, 0xf1),
-                fg_muted: Color32::from_rgb(0x8a, 0x94, 0x9e),
+                win_bg: Color32::from_rgb(0x18, 0x1a, 0x1c),
+                win_alt: Color32::from_rgb(0x13, 0x15, 0x17),
+                view_bg: Color32::from_rgb(0x1f, 0x22, 0x26),
+                view_alt: Color32::from_rgb(0x25, 0x29, 0x2e),
+                btn_bg: Color32::from_rgb(0x26, 0x2a, 0x2f),
+                fg: Color32::from_rgb(0xec, 0xee, 0xef),
+                fg_muted: Color32::from_rgb(0x84, 0x8d, 0x97),
                 accent: Color32::from_rgb(0x3d, 0xae, 0xe9),
-                accent_fg: Color32::from_rgb(0x09, 0x13, 0x18),
+                accent_fg: Color32::from_rgb(0x08, 0x13, 0x19),
                 link: Color32::from_rgb(0x5b, 0xc0, 0xf3),
                 pos: Color32::from_rgb(0x2e, 0xcc, 0x71),
                 warn: Color32::from_rgb(0xf6, 0x74, 0x00),
                 danger: Color32::from_rgb(0xda, 0x44, 0x53),
-                tip_bg: Color32::from_rgb(0x24, 0x28, 0x2c),
-                tip_fg: Color32::from_rgb(0xef, 0xf0, 0xf1),
+                tip_bg: Color32::from_rgb(0x1f, 0x22, 0x26),
+                tip_fg: Color32::from_rgb(0xec, 0xee, 0xef),
             },
             "Breeze Dark (fallback)".to_owned(),
             "Noto Sans 10 pt (fallback)".to_owned(),
@@ -234,7 +234,7 @@ impl HarutalTheme {
             FALLBACK_UI_PT,
             FALLBACK_MONO_PT,
         );
-        theme.code_bg = Color32::from_rgb(0x13, 0x16, 0x18);
+        theme.code_bg = Color32::from_rgb(0x11, 0x13, 0x15);
         theme
     }
 
