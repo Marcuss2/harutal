@@ -25,7 +25,9 @@ use egui::{
 use egui_phosphor::regular as icon;
 use harutal_core::compaction::{CacheUsage, CompactionPolicy};
 
-use crate::context_meter::{cache_hit_percent_text, cache_usage_text, format_count};
+use crate::context_meter::{
+    FullCompactionState, cache_hit_percent_text, cache_usage_text, format_count,
+};
 use crate::inspector::{ContextBarData, paint_context_bar};
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme};
 use crate::settings::SettingsTab;
@@ -106,15 +108,27 @@ pub enum TipId {
     Workspace,
     /// Image attachment limits and privacy scope.
     ImageAttach,
+    /// Context Tape legend: built-in harness prompt segment.
+    TapeHarness,
+    /// Context Tape legend: user-configured system prompt segment.
+    TapeSystem,
+    /// Context Tape legend: live compaction summary segments.
+    TapeSummary,
+    /// Context Tape legend: blocks already served from the provider prompt cache.
+    TapeCached,
+    /// Context Tape legend: newest uncached block segments.
+    TapeRecent,
 }
 
-/// Navigation action emitted when the user clicks a deep-link inside a tooltip.
+/// Action emitted when the user clicks a button or deep-link inside a tooltip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TooltipAction {
     /// Open Settings directly on the target tab.
     OpenSettings(SettingsTab),
-    /// Open the right Inspector drawer on the Context tab.
-    OpenInspectorContext,
+    /// Start host complete compaction (`manual_complete`) from the Context card.
+    RequestFullCompaction,
+    /// Stop the in-progress compaction from the Context card.
+    StopCompaction,
 }
 
 /// Live session and configuration values rendered on Layer 1 tooltips.
@@ -136,6 +150,10 @@ pub struct TooltipData<'a> {
     pub output_limit_tokens: u64,
     /// Validated compaction policy.
     pub policy: CompactionPolicy,
+    /// Whether the session is idle, so host full compaction can start now.
+    pub idle: bool,
+    /// Progress or last typed outcome of a host full compaction request.
+    pub full_compaction: FullCompactionState,
     /// Active summary count.
     pub summaries_count: u32,
     /// Active summary character count.
@@ -645,7 +663,7 @@ impl ParadoxTooltipState {
                                     .wrap(),
                                 );
 
-                                if content.settings_jump.is_some() || content.open_context_tab {
+                                if content.settings_jump.is_some() || content.compaction.is_some() {
                                     ui.add_space(4.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -663,12 +681,30 @@ impl ParadoxTooltipState {
                                                 action = Some(TooltipAction::OpenSettings(*tab));
                                             }
                                         }
-                                        if content.open_context_tab
-                                            && ui
-                                                .add(theme.quiet_button("Open Context tab", false))
-                                                .clicked()
-                                        {
-                                            action = Some(TooltipAction::OpenInspectorContext);
+                                        match content.compaction {
+                                            Some(TipCompaction::Run { enabled }) => {
+                                                if ui
+                                                    .add_enabled(
+                                                        enabled,
+                                                        theme.secondary_button(
+                                                            "Run full compaction",
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        Some(TooltipAction::RequestFullCompaction);
+                                                }
+                                            }
+                                            Some(TipCompaction::Stop) => {
+                                                if ui
+                                                    .add(theme.danger_button("Stop compaction"))
+                                                    .clicked()
+                                                {
+                                                    action = Some(TooltipAction::StopCompaction);
+                                                }
+                                            }
+                                            None => {}
                                         }
                                     });
                                 }
@@ -907,6 +943,18 @@ struct TipRow {
     divider_before: bool,
 }
 
+/// Host full-compaction control offered by a Paradox card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TipCompaction {
+    /// Start host complete compaction (only while the session is idle).
+    Run {
+        /// Whether the session is idle and can compact now.
+        enabled: bool,
+    },
+    /// Stop the running compaction.
+    Stop,
+}
+
 struct TipContent {
     title: String,
     value: Option<String>,
@@ -914,7 +962,7 @@ struct TipContent {
     rows: Vec<TipRow>,
     note: String,
     settings_jump: Option<(SettingsTab, String)>,
-    open_context_tab: bool,
+    compaction: Option<TipCompaction>,
 }
 
 fn compute_tip_width(
@@ -1239,10 +1287,27 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                         divider_before: false,
                     },
                 ],
-                note: "Exact provider usage only. Click the meter to toggle the Context view."
-                    .to_owned(),
+                note: {
+                    let base = "Exact provider usage only.";
+                    match &data.full_compaction {
+                        FullCompactionState::Finished(outcome) => {
+                            format!("{base} {}", outcome.message())
+                        }
+                        FullCompactionState::InProgress => {
+                            format!("{base} Full compaction is running.")
+                        }
+                        FullCompactionState::Idle => base.to_owned(),
+                    }
+                },
                 settings_jump: Some((SettingsTab::Compaction, "Compaction settings ↗".to_owned())),
-                open_context_tab: false,
+                compaction: Some(match &data.full_compaction {
+                    FullCompactionState::InProgress => TipCompaction::Stop,
+                    FullCompactionState::Idle | FullCompactionState::Finished(_) => {
+                        TipCompaction::Run {
+                            enabled: data.idle,
+                        }
+                    }
+                }),
             }
         }
         TipId::EffectiveBudget => TipContent {
@@ -1270,7 +1335,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             note: "Context usage and % thresholds count toward W (1,000,000 baseline); resolved thresholds cap at E."
                 .to_owned(),
             settings_jump: Some((SettingsTab::Compaction, "Edit limits ↗".to_owned())),
-            open_context_tab: false,
+            compaction: None,
         },
         TipId::CacheHit => {
             let session_pct = cache_hit_percent_text(&data.session_cache);
@@ -1322,7 +1387,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                     SettingsTab::Providers,
                     "Provider settings ↗".to_owned(),
                 )),
-                open_context_tab: false,
+                compaction: None,
             }
         }
         TipId::CompactionTiers => TipContent {
@@ -1354,7 +1419,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             note: "Accepts % of native context W or exact token counts. Resolved triggers cap at live budget E."
                 .to_owned(),
             settings_jump: Some((SettingsTab::Compaction, "Adjust thresholds ↗".to_owned())),
-            open_context_tab: false,
+            compaction: None,
         },
         TipId::ResponseState => {
             let display = data
@@ -1389,7 +1454,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                     SettingsTab::Providers,
                     "Provider settings ↗".to_owned(),
                 )),
-                open_context_tab: false,
+                compaction: None,
             }
         }
         TipId::AgentsMd => {
@@ -1409,7 +1474,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                 note: "Pinned after the system prompt and re-checked automatically if block 0 is compacted."
                     .to_owned(),
                 settings_jump: Some((SettingsTab::Agent, "Agent settings ↗".to_owned())),
-                open_context_tab: false,
+                compaction: None,
             }
         }
         TipId::HeadAbsorption => TipContent {
@@ -1427,7 +1492,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             note: "Originals remain intact in events.jsonl and readable through context.recall."
                 .to_owned(),
             settings_jump: None,
-            open_context_tab: true,
+            compaction: None,
         },
         TipId::ProtectedBoundary => TipContent {
             title: "Protected boundary".to_owned(),
@@ -1440,7 +1505,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             note: "Rejections name the exact split so earlier and later spans can compact separately."
                 .to_owned(),
             settings_jump: None,
-            open_context_tab: false,
+            compaction: None,
         },
         TipId::ExactGrant => TipContent {
             title: "Session approval scope".to_owned(),
@@ -1456,7 +1521,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                 SettingsTab::Permissions,
                 "Permission settings ↗".to_owned(),
             )),
-            open_context_tab: false,
+            compaction: None,
         },
         TipId::DangerMode => TipContent {
             title: "danger-full-access".to_owned(),
@@ -1470,7 +1535,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             note: "Every tool call runs without an approval prompt. Use only in isolated workspaces."
                 .to_owned(),
             settings_jump: None,
-            open_context_tab: false,
+            compaction: None,
         },
         TipId::Workspace => TipContent {
             title: "Workspace".to_owned(),
@@ -1485,7 +1550,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             note: "Click to open another project directory through the system folder picker."
                 .to_owned(),
             settings_jump: Some((SettingsTab::DataAbout, "Storage & data ↗".to_owned())),
-            open_context_tab: false,
+            compaction: None,
         },
         TipId::ImageAttach => TipContent {
             title: "Attach images".to_owned(),
@@ -1510,7 +1575,83 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             note: "Images are validated when attached; oversized or unsupported files are rejected before sending."
                 .to_owned(),
             settings_jump: Some((SettingsTab::Limits, "Media limits ↗".to_owned())),
-            open_context_tab: false,
+            compaction: None,
+        },
+        TipId::TapeHarness => TipContent {
+            title: "Harness prompt".to_owned(),
+            value: Some("before block 0".to_owned()),
+            context_hero: None,
+            rows: vec![
+                plain_row("Contents", "Harness instructions + Python SDK", None),
+                plain_row("Origin", "harutal-agent", None),
+                plain_row("Read verbatim", "Click the Harness legend", None),
+            ],
+            note: "Generated in the first system message of every request and never compacted away."
+                .to_owned(),
+            settings_jump: None,
+            compaction: None,
+        },
+        TipId::TapeSystem => TipContent {
+            title: "System prompt".to_owned(),
+            value: Some("agent.system_prompt".to_owned()),
+            context_hero: None,
+            rows: vec![
+                plain_row("Contents", "Your own instructions", None),
+                plain_row("Placement", "After the workspace instructions", None),
+                plain_row("Read verbatim", "Click the System legend", None),
+            ],
+            note: "Optional prompt stored in config; empty until you write one in Agent settings."
+                .to_owned(),
+            settings_jump: Some((SettingsTab::Agent, "Agent settings ↗".to_owned())),
+            compaction: None,
+        },
+        TipId::TapeSummary => TipContent {
+            title: "Compaction summary".to_owned(),
+            value: Some(format!("{} live", data.summaries_count)),
+            context_hero: None,
+            rows: vec![
+                plain_row("Replaces", "Compacted blocks", None),
+                plain_row("Stays in prompt", format!("{} chars", format_count(data.summaries_chars)), None),
+                plain_row("Jump", "Click a hatched segment", None),
+            ],
+            note: "Summaries are new log events that shadow the blocks they replaced; originals stay readable through context.recall."
+                .to_owned(),
+            settings_jump: Some((SettingsTab::Compaction, "Compaction settings ↗".to_owned())),
+            compaction: None,
+        },
+        TipId::TapeCached => TipContent {
+            title: "Cached prefix".to_owned(),
+            value: Some(
+                cache_hit_percent_text(&data.session_cache).unwrap_or_else(|| "—".to_owned()),
+            ),
+            context_hero: None,
+            rows: vec![
+                plain_row("Blocks", "Already in the provider cache", None),
+                plain_row(
+                    "Session cache",
+                    cache_hit_percent_text(&data.session_cache).unwrap_or_else(|| "—".to_owned()),
+                    Some(TipId::CacheHit),
+                ),
+                plain_row("Jump", "Click a segment", None),
+            ],
+            note: "Cached blocks are re-read cheaply; a compaction or model switch resets the cached prefix."
+                .to_owned(),
+            settings_jump: Some((SettingsTab::Providers, "Provider settings ↗".to_owned())),
+            compaction: None,
+        },
+        TipId::TapeRecent => TipContent {
+            title: "Uncached tail".to_owned(),
+            value: Some("newest blocks".to_owned()),
+            context_hero: None,
+            rows: vec![
+                plain_row("Blocks", "Added since the last cache reset", None),
+                plain_row("Cost", "Re-read uncached every request", None),
+                plain_row("Jump", "Click a segment", None),
+            ],
+            note: "The newest blocks are not cached yet; they become part of the cached prefix on the next request."
+                .to_owned(),
+            settings_jump: None,
+            compaction: None,
         },
     }
 }
@@ -1673,6 +1814,8 @@ mod tests {
             context_window: 1_000_000,
             output_limit_tokens: 128_000,
             policy,
+            idle: true,
+            full_compaction: FullCompactionState::Idle,
             summaries_count: 2,
             summaries_chars: 23_095,
             provider: Some("mock"),
@@ -1960,7 +2103,17 @@ mod tests {
             })
             .build_ui(move |ui| {
                 let data = sample_data(policy);
-                for key in [TipId::CacheHit, TipId::CompactionTiers, TipId::AgentsMd] {
+                for key in [
+                    TipId::ContextMeter,
+                    TipId::CacheHit,
+                    TipId::CompactionTiers,
+                    TipId::AgentsMd,
+                    TipId::TapeHarness,
+                    TipId::TapeSystem,
+                    TipId::TapeSummary,
+                    TipId::TapeCached,
+                    TipId::TapeRecent,
+                ] {
                     let content = build_tip_content(key, &data, &theme);
                     let tip_w = compute_tip_width(ui.ctx(), &theme, &content, 1200.0);
                     let title_w = ui.ctx().fonts_mut(|f| {
@@ -1992,6 +2145,88 @@ mod tests {
                 }
             });
         harness.step();
+    }
+
+    #[test]
+    fn context_tape_legend_cards_explain_each_segment() {
+        let theme = HarutalTheme::breeze_dark();
+        let data = sample_data(CompactionPolicy::default());
+        for (key, title) in [
+            (TipId::TapeHarness, "Harness prompt"),
+            (TipId::AgentsMd, "Workspace instructions"),
+            (TipId::TapeSystem, "System prompt"),
+            (TipId::TapeSummary, "Compaction summary"),
+            (TipId::TapeCached, "Cached prefix"),
+            (TipId::TapeRecent, "Uncached tail"),
+        ] {
+            let content = build_tip_content(key, &data, &theme);
+            assert_eq!(content.title, title, "legend card title for {key:?}");
+            assert!(
+                !content.note.is_empty(),
+                "legend card {key:?} must explain the segment in one sentence"
+            );
+            assert!(
+                content
+                    .rows
+                    .iter()
+                    .any(|row| !row.label.is_empty() && !row.value.is_empty()),
+                "legend card {key:?} must carry at least one live/meaning row"
+            );
+        }
+        // The `Cached` legend links straight into the cache detail layer.
+        let cached = build_tip_content(TipId::TapeCached, &data, &theme);
+        assert!(
+            cached
+                .rows
+                .iter()
+                .any(|row| row.child_tip == Some(TipId::CacheHit)),
+            "the Cached legend must disclose the cache detail layer progressively"
+        );
+        // Live numbers stay on Layer 1.
+        let summary = build_tip_content(TipId::TapeSummary, &data, &theme);
+        assert_eq!(summary.value.as_deref(), Some("2 live"));
+    }
+
+    #[test]
+    fn context_card_offers_host_full_compaction_with_its_outcome() {
+        let theme = HarutalTheme::breeze_dark();
+        let policy = CompactionPolicy::default();
+
+        let idle = build_tip_content(TipId::ContextMeter, &sample_data(policy), &theme);
+        assert_eq!(idle.compaction, Some(TipCompaction::Run { enabled: true }));
+
+        let mut busy = sample_data(policy);
+        busy.idle = false;
+        let busy_card = build_tip_content(TipId::ContextMeter, &busy, &theme);
+        assert_eq!(
+            busy_card.compaction,
+            Some(TipCompaction::Run { enabled: false }),
+            "full compaction is only offered while the session is idle"
+        );
+
+        let mut running = sample_data(policy);
+        running.full_compaction = FullCompactionState::InProgress;
+        let running_card = build_tip_content(TipId::ContextMeter, &running, &theme);
+        assert_eq!(running_card.compaction, Some(TipCompaction::Stop));
+        assert!(running_card.note.contains("Full compaction is running."));
+
+        let mut failed = sample_data(policy);
+        failed.full_compaction =
+            FullCompactionState::Finished(crate::context_meter::FullCompactionOutcome::Error {
+                message: "provider failed".to_owned(),
+            });
+        let failed_card = build_tip_content(TipId::ContextMeter, &failed, &theme);
+        assert_eq!(
+            failed_card.compaction,
+            Some(TipCompaction::Run { enabled: true })
+        );
+        assert!(
+            failed_card
+                .note
+                .contains("Full compaction failed: provider failed"),
+            "the card reports the typed outcome: {}",
+            failed_card.note
+        );
     }
 
     #[test]

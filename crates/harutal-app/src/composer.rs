@@ -27,9 +27,6 @@ use harutal_core::policy::PermissionMode;
 use harutal_store::blobs::{BlobLimits, DEFAULT_MAX_PIXELS, ImageMetadata, validate_image};
 use image::ImageEncoder as _;
 
-use crate::context_meter::{
-    ContextMeterAction, ContextMeterModel, ContextMeterState, show_compact_context_meter,
-};
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, VectorIcon};
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 
@@ -1504,16 +1501,7 @@ pub struct ComposerModelOption {
     pub display_name: String,
 }
 
-/// Passive, read-only session telemetry displayed below the composer input box.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ComposerTelemetry {
-    /// Exact count of user turns recorded in the active session.
-    pub turns: usize,
-    /// Exact count of completed top-level blocks in the active session.
-    pub blocks: usize,
-}
-
-/// Optional integrated footer controls (inside the composer box) and passive telemetry (below it).
+/// Optional integrated footer controls rendered inside the composer box.
 pub struct ComposerFooterControls<'a> {
     /// Active session permission mode.
     pub permission_mode: PermissionMode,
@@ -1527,12 +1515,6 @@ pub struct ComposerFooterControls<'a> {
     pub active_reasoning: Option<&'a str>,
     /// Supported reasoning effort levels for the active model (empty hides the selector).
     pub reasoning_levels: &'a [String],
-    /// Persistent context meter popover state.
-    pub meter_state: &'a mut ContextMeterState,
-    /// Exact context meter model for the active session, when available.
-    pub meter_model: Option<&'a ContextMeterModel>,
-    /// Exact session turn/block counts shown in the read-only strip below the box.
-    pub telemetry: ComposerTelemetry,
     /// Paradox nested tooltip controller.
     pub tooltips: Option<&'a mut ParadoxTooltipState>,
 }
@@ -1556,8 +1538,6 @@ pub struct ComposerOutput {
     pub reasoning_change: Option<Option<String>>,
     /// The user clicked an attached image thumbnail to inspect it full-size.
     pub preview_attachment: Option<PendingImage>,
-    /// Action emitted by the context meter in the telemetry strip below the box.
-    pub meter_action: Option<ContextMeterAction>,
 }
 
 fn is_plain_key_press(event: &Event, key: Key) -> bool {
@@ -2054,12 +2034,6 @@ pub fn show_with_footer(
                 });
         });
 
-    // Passive telemetry strip directly BELOW the composer box (things the user observes,
-    // not controls): exact turn/block counts, exact input tokens, and context/cache gauge.
-    if let Some(controls) = footer.as_mut() {
-        render_composer_telemetry_strip(ui, &theme, controls, &mut output);
-    }
-
     output
 }
 
@@ -2315,95 +2289,8 @@ fn render_composer_reasoning_combo(
     });
 }
 
-/// Renders the quiet passive telemetry bar directly below the composer input box.
-fn render_composer_telemetry_strip(
-    ui: &mut Ui,
-    theme: &HarutalTheme,
-    controls: &mut ComposerFooterControls<'_>,
-    output: &mut ComposerOutput,
-) {
-    let has_activity = controls.telemetry.turns > 0 || controls.telemetry.blocks > 0;
-    let has_meter = controls.meter_model.is_some();
-    if !has_activity && !has_meter {
-        return;
-    }
-    ui.add_space(5.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 14.0;
-        ui.spacing_mut().item_spacing.y = 2.0;
-        if has_activity {
-            let turn_word = if controls.telemetry.turns == 1 {
-                "turn"
-            } else {
-                "turns"
-            };
-            let block_word = if controls.telemetry.blocks == 1 {
-                "block"
-            } else {
-                "blocks"
-            };
-            let activity = if controls.telemetry.blocks > 0 {
-                format!(
-                    "{} {turn_word}  {} {block_word}",
-                    controls.telemetry.turns, controls.telemetry.blocks
-                )
-            } else {
-                format!("{} {turn_word}", controls.telemetry.turns)
-            };
-            ui.label(
-                RichText::new(activity)
-                    .size(theme.meta_px())
-                    .color(theme.fg_muted),
-            );
-        }
-        if let Some(model) = controls.meter_model {
-            if let Some(input) = model.stats.last_input_tokens {
-                let tok_text = format!(
-                    "{} / {} tok",
-                    format_compact_tokens(input),
-                    format_compact_tokens(model.stats.context_window.get())
-                );
-                ui.label(
-                    RichText::new(tok_text)
-                        .monospace()
-                        .size(theme.meta_px())
-                        .color(theme.fg_muted),
-                );
-            }
-            if let Some(action) = show_compact_context_meter(
-                ui,
-                controls.meter_state,
-                model,
-                controls.tooltips.as_deref_mut(),
-            ) {
-                output.meter_action = Some(action);
-            }
-        }
-    });
-}
-
 fn short_model_name(wire_id: &str) -> &str {
     harutal_config::schema::short_model_id(wire_id)
-}
-
-fn format_compact_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        let m = tokens as f64 / 1_000_000.0;
-        if (m - m.round()).abs() < 0.005 {
-            format!("{}M", m.round() as u64)
-        } else {
-            format!("{m:.1}M")
-        }
-    } else if tokens >= 1_000 {
-        let k = tokens as f64 / 1_000.0;
-        if (k - k.round()).abs() < 0.05 {
-            format!("{}K", k.round() as u64)
-        } else {
-            format!("{k:.1}K")
-        }
-    } else {
-        tokens.to_string()
-    }
 }
 
 fn render_composer_primary_button(

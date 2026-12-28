@@ -134,6 +134,9 @@ pub struct HarutalTheme {
     pub btn_hover: Color32,
     /// Subtle hue-harmonized hover surface for quiet controls, tabs, and list rows.
     pub hover_surface: Color32,
+    /// Calm resting surface behind assistant responses — half a step from the canvas toward
+    /// `view_bg` so agent prose reads as a quiet panel instead of a bright highlight.
+    pub response_surface: Color32,
 
     /// Primary foreground ink (`Colors:Window.ForegroundNormal`).
     pub fg: Color32,
@@ -683,6 +686,7 @@ impl HarutalTheme {
         };
         let btn_hover = mix_color(btn_bg, fg, if is_dark { 0.12 } else { 0.08 });
         let hover_surface = mix_color(win_bg, fg, if is_dark { 0.09 } else { 0.06 });
+        let response_surface = mix_color(win_bg, view_bg, 0.5);
         let code_bg = {
             let darker_surface = if win_lum <= view_lum { win_bg } else { view_bg };
             if is_dark {
@@ -751,6 +755,7 @@ impl HarutalTheme {
             btn_bg,
             btn_hover,
             hover_surface,
+            response_surface,
             fg,
             fg_sec,
             fg_muted,

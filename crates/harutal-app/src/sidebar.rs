@@ -35,10 +35,6 @@ pub enum WorkspaceMode {
     Session,
     /// Full-width Diff Review flip with inline line comments.
     Review,
-    /// Full-width Context usage, `AGENTS.md`, compaction controls, and block table.
-    Context,
-    /// Full-width verbatim `events.jsonl` browser.
-    Log,
     /// Zoomable Mission Control grid across workspace sessions.
     Mission,
 }
@@ -69,10 +65,8 @@ pub enum SidebarAction {
 pub enum TopBarAction {
     /// Collapse/expand the sidebar (or open/close overlay drawer `< 880 px`).
     ToggleSidebarDrawer,
-    /// Switch the central stage between `Session`, `Review`, `Context`, and `Log`.
+    /// Switch the central stage between `Session` and `Review`.
     SetWorkspaceMode(WorkspaceMode),
-    /// Open or close the right Inspector drawer.
-    ToggleInspector,
     /// Return from Settings/recovery view to the active session.
     BackToSession,
     /// Open Settings (for example from an unconfigured-provider alert).
@@ -84,8 +78,6 @@ pub enum TopBarAction {
 pub struct SessionTopBarOptions {
     /// Whether the sidebar is collapsed into an overlay drawer (`width < 880 px`).
     pub narrow_sidebar: bool,
-    /// Whether the right Inspector is currently visible.
-    pub inspector_open: bool,
     /// Number of edited/created files in the active session (shown on the Inspector toggle).
     pub file_changes_count: usize,
     /// Active stage mode highlighted in the top-bar segmented switch.
@@ -1096,8 +1088,6 @@ pub fn show_session_top_bar(
                                             "Review".to_owned()
                                         };
                                         for (mode, label, tip) in [
-                                            (WorkspaceMode::Log, "Log".to_owned(), "Verbatim events.jsonl log"),
-                                            (WorkspaceMode::Context, "Context".to_owned(), "Exact context metrics & compaction"),
                                             (WorkspaceMode::Review, review_label, "Full-width diff review (Ctrl+D)"),
                                             (WorkspaceMode::Session, "Session".to_owned(), "Focus canvas & context tape"),
                                         ] {

@@ -599,7 +599,7 @@ pub(super) fn prose_block(ui: &mut Ui, block: Option<RowBlock>, add_content: imp
     let fill = if hovered_now {
         theme.hover_surface
     } else {
-        theme.view_bg
+        theme.response_surface
     };
     ui.painter().set(
         bg_idx,

@@ -41,18 +41,12 @@ use crate::approval_card::{
 };
 use crate::composer::{
     ComposerEnvironment, ComposerFooterControls, ComposerImageLimits, ComposerModelOption,
-    ComposerOutput, ComposerServices, ComposerState, ComposerTelemetry, PendingImage, SendRequest,
-    WorkState, show_with_footer as show_composer,
+    ComposerOutput, ComposerServices, ComposerState, PendingImage, SendRequest, WorkState,
+    show_with_footer as show_composer,
 };
-use crate::context_meter::{
-    ContextMeterAction, ContextMeterModel, ContextMeterState, FullCompactionOutcome,
-    FullCompactionState,
-};
+use crate::context_meter::{ContextMeterModel, FullCompactionOutcome, FullCompactionState};
 use crate::context_tape::{ContextTapeAction, ContextTapeState, show_context_tape};
-use crate::inspector::{
-    InspectorAction, InspectorState, InspectorTab, collect_session_file_changes_for_workspace,
-    render_context_tab, render_log_tab,
-};
+use crate::inspector::collect_session_file_changes_for_workspace;
 use crate::mission::{MissionAction, show_mission_control};
 use crate::os_theme::{
     BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, PortalAppearance, READING_MAX_WIDTH,
@@ -306,8 +300,6 @@ pub struct HarutalApp {
     view: AppViewModel,
     settings: SettingsState,
     settings_open: bool,
-    inspector: InspectorState,
-    inspector_pref: Option<bool>,
     workspace_mode: WorkspaceMode,
     sidebar_open: bool,
     context_tape: ContextTapeState,
@@ -319,7 +311,6 @@ pub struct HarutalApp {
     composer_services: ComposerServices,
     composers: BTreeMap<SessionId, ComposerState>,
     approval_state: ApprovalCardState,
-    context_meter_state: ContextMeterState,
     runtime: tokio::runtime::Handle,
     owned_runtime: Option<tokio::runtime::Runtime>,
     worker_binary: PathBuf,
@@ -431,8 +422,6 @@ impl HarutalApp {
             view,
             settings,
             settings_open: false,
-            inspector: InspectorState::default(),
-            inspector_pref: None,
             workspace_mode: WorkspaceMode::Session,
             sidebar_open: true,
             context_tape: ContextTapeState::default(),
@@ -444,7 +433,6 @@ impl HarutalApp {
             composer_services: ComposerServices::native(&runtime),
             composers: BTreeMap::new(),
             approval_state: ApprovalCardState::default(),
-            context_meter_state: ContextMeterState::default(),
             runtime,
             owned_runtime,
             worker_binary,
@@ -1230,7 +1218,6 @@ impl HarutalApp {
         let session = self.view.session(session_id)?;
         let budget = self.view.config_summary().context_budget();
         let stats = session.context_stats(&budget);
-        let tier = session.projection.context.active_reminder_tier;
         let idle = session.status == SessionUiStatus::Idle;
         let full_compaction = self
             .full_compaction
@@ -1239,7 +1226,6 @@ impl HarutalApp {
         Some(ContextMeterModel::new(
             stats,
             budget.policy,
-            tier,
             idle,
             full_compaction,
         ))
@@ -1315,26 +1301,6 @@ impl HarutalApp {
             .iter()
             .map(ToString::to_string)
             .collect()
-    }
-
-    fn composer_telemetry(&self, session_id: SessionId) -> ComposerTelemetry {
-        let Some(session) = self.view.session(session_id) else {
-            return ComposerTelemetry::default();
-        };
-        let turns = session
-            .timeline()
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    harutal_store::projection::UiTimelineItem::UserMessage { .. }
-                )
-            })
-            .count();
-        ComposerTelemetry {
-            turns,
-            blocks: session.block_summaries.len(),
-        }
     }
 
     fn process_settings_effects(&mut self, ctx: &egui::Context) {
@@ -1745,16 +1711,6 @@ impl HarutalApp {
         changes
     }
 
-    fn toggle_inspector(&mut self, _viewport_width: f32) {
-        self.workspace_mode = if self.workspace_mode == WorkspaceMode::Context {
-            WorkspaceMode::Session
-        } else {
-            WorkspaceMode::Context
-        };
-        let currently_open = self.inspector_pref.unwrap_or(false);
-        self.inspector_pref = Some(!currently_open);
-    }
-
     fn active_session_title(&self) -> String {
         if let Some(active_id) = self.view.active_session_id
             && let Some(item) = self
@@ -1793,8 +1749,6 @@ impl HarutalApp {
             ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Num0));
         let toggle_review = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::D));
         let open_project = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O));
-        let toggle_inspector =
-            ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I));
         if new_session {
             self.settings_open = false;
             self.workspace_mode = WorkspaceMode::Session;
@@ -1835,9 +1789,6 @@ impl HarutalApp {
         }
         if open_project {
             self.open_workspace_from_picker();
-        }
-        if toggle_inspector {
-            self.toggle_inspector(viewport_width);
         }
     }
 }

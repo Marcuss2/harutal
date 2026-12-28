@@ -294,17 +294,6 @@ fn click_button(harness: &mut Harness<'_, HarutalApp>, label: &str) {
     harness.step();
 }
 
-fn click_button_contains(harness: &mut Harness<'_, HarutalApp>, label: &str) {
-    harness
-        .get(
-            By::new()
-                .role(egui::accesskit::Role::Button)
-                .label_contains(label),
-        )
-        .click_accesskit();
-    harness.step();
-}
-
 fn pump_until(
     harness: &mut Harness<'_, HarutalApp>,
     timeout: Duration,
@@ -496,14 +485,13 @@ fn headless_full_loop_open_attach_stream_approve_compact_stop_and_replay() {
         "timeline shows the image caption"
     );
 
-    // Clicking the borderless composer context meter flips to the full-width Context view.
-    click_button_contains(&mut harness, "Context ");
-    harness.step();
-    assert_eq!(
-        harness.state().workspace_mode,
-        WorkspaceMode::Context,
-        "clicking composer context meter should open Context view"
+    // Host full compaction is offered by the Context card behind the top-bar tape readout.
+    harness.state_mut().tooltips.open_locked(
+        crate::paradox_tooltip::TipId::ContextMeter,
+        egui::Rect::from_min_size(egui::pos2(980.0, 60.0), egui::vec2(120.0, 22.0)),
+        0,
     );
+    harness.step();
     harness.step();
     click_button(&mut harness, "Run full compaction");
     pump_until(&mut harness, Duration::from_secs(10), |app| {
@@ -1330,7 +1318,7 @@ fn blueprint_layout_geometry_keeps_composer_inside_central_pane_and_docks_inspec
     let settings_rect = harness.get_by_label("Settings").rect();
     let attach_rect = harness.get_by_label("Attach images").rect();
     let send_rect = harness.get_by_label("Send").rect();
-    let inspector_log_rect = harness.get_by_label("Log").rect();
+    let session_mode_rect = harness.get_by_label("Session").rect();
 
     assert!(
         brand_rect.top() < 42.0 && settings_rect.bottom() > 820.0,
@@ -1341,16 +1329,21 @@ fn blueprint_layout_geometry_keeps_composer_inside_central_pane_and_docks_inspec
         "composer must stay inside CentralPanel to the right of sidebar: attach={attach_rect:?}, sidebar_settings={settings_rect:?}"
     );
     assert!(
-        send_rect.right() < inspector_log_rect.left(),
-        "composer must stay to the left of docked Inspector: send={send_rect:?}, inspector_log={inspector_log_rect:?}"
+        send_rect.right() < session_mode_rect.left(),
+        "composer must stay to the left of the top-bar mode switch: send={send_rect:?}, mode={session_mode_rect:?}"
     );
 
-    // Inspector Context tab owns AGENTS.md instructions readout (not the top bar).
-    click_button(&mut harness, "Context");
+    // The Context card owns the workspace instructions readout (there is no Context stage).
+    harness.state_mut().tooltips.open_locked(
+        crate::paradox_tooltip::TipId::ContextMeter,
+        egui::Rect::from_min_size(egui::pos2(980.0, 60.0), egui::vec2(120.0, 22.0)),
+        0,
+    );
+    harness.step();
     harness.step();
     assert!(
-        harness.query_by_label("Instructions").is_some(),
-        "Inspector Context tab shows Instructions row"
+        harness.query_by_label_contains("Instructions").is_some(),
+        "the Context card shows the Instructions row"
     );
     harness.state_mut().shutdown();
 }
@@ -1369,12 +1362,17 @@ fn blueprint_responsive_breakpoints_work_down_to_480px_portrait_floor() {
         "sidebar stays docked at 1280px"
     );
     assert!(
-        harness.query_by_label("Log").is_some(),
-        "top-bar Log mode button stays accessible at 1280px"
+        harness.query_by_label("Context").is_none() && harness.query_by_label("Log").is_none(),
+        "context telemetry lives in the top-bar Context card, so no Context/Log stage buttons exist"
     );
-    click_button(&mut harness, "Context");
+    assert!(
+        harness.query_by_label("Review").is_some()
+            || harness.query_by_label_contains("Review ").is_some(),
+        "the mode switch keeps Session and Review"
+    );
+    click_button(&mut harness, "Review");
     harness.step();
-    assert_eq!(harness.state().workspace_mode, WorkspaceMode::Context);
+    assert_eq!(harness.state().workspace_mode, WorkspaceMode::Review);
     click_button(&mut harness, "Session");
     harness.step();
     assert_eq!(harness.state().workspace_mode, WorkspaceMode::Session);

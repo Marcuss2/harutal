@@ -47,6 +47,15 @@ impl PrefixPromptKind {
             Self::System => "System prompt",
         }
     }
+
+    /// Paradox card explaining this prefix segment on the Context Tape legend.
+    const fn legend_tip(self) -> TipId {
+        match self {
+            Self::Harness => TipId::TapeHarness,
+            Self::AgentsMd => TipId::AgentsMd,
+            Self::System => TipId::TapeSystem,
+        }
+    }
 }
 
 /// Persistent UI state for the interactive Context Tape.
@@ -80,8 +89,6 @@ pub enum ContextTapeAction {
     JumpToBlock(BlockId),
     /// Scroll the timeline to the compaction card holding this live summary.
     JumpToSummary(Seq),
-    /// Open the full Context view (for exact metrics and compaction controls).
-    OpenContextView,
     /// Open Settings directly on the Agent tab to edit `system_prompt`.
     EditSystemPrompt,
     /// Stage a `context.recall` reference chip onto the composer.
@@ -127,9 +134,9 @@ struct TapeSegment {
 
 /// Renders the Context Tape bar directly below the session top bar.
 ///
-/// The right-aligned `% cache` readout is a Paradox `ContextMeter` trigger (progressive live
-/// numbers, cache, budget, threshold, and instruction layers); clicking it opens the full
-/// Context view.
+/// Every legend entry is a Paradox trigger explaining its segment, and the right-aligned
+/// `% cache` readout is the `ContextMeter` trigger (progressive live numbers, cache, budget,
+/// threshold, instruction, and full-compaction layers).
 #[expect(
     clippy::too_many_arguments,
     reason = "Passes real projection, meter, tooltip state, configured system prompt, and file-change edit markers without wrapper structs."
@@ -179,7 +186,10 @@ pub fn show_context_tape(
             crate::os_theme::centered_column(ui, max_width, min_pad, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
 
-                // Legend & exact right-side usage button.
+                // Legend & exact right-side usage readout. Every legend entry explains its tape
+                // segment through a Paradox card; the readout opens the layered Context card.
+                let mut legend_triggers: Vec<(egui::Response, TipId)> = Vec::new();
+                let mut readout_trigger: Option<egui::Response> = None;
                 egui::Sides::new().spacing(8.0).shrink_left().show(
                     ui,
                     |ui| {
@@ -198,49 +208,41 @@ pub fn show_context_tape(
                                     p.kind.short_label(),
                                     swatch,
                                     active,
-                                )
-                                .on_hover_text(format!(
-                                    "{} ({} chars) — click to toggle verbatim view",
-                                    p.kind.full_label(),
-                                    format_count(p.chars as u64)
-                                ));
+                                );
                                 if btn.clicked() {
                                     state.open_prefix = if active { None } else { Some(p.kind) };
                                     state.clear_selection();
                                 }
+                                legend_triggers.push((btn, p.kind.legend_tip()));
                             }
-                            legend_swatch(ui, theme, "Summary", summary_col);
-                            legend_swatch(ui, theme, "Cached", cached_col);
-                            legend_swatch(ui, theme, "Recent", uncached_col);
+                            for (label, color, tip) in [
+                                ("Summary", summary_col, TipId::TapeSummary),
+                                ("Cached", cached_col, TipId::TapeCached),
+                                ("Recent", uncached_col, TipId::TapeRecent),
+                            ] {
+                                legend_triggers.push((legend_swatch(ui, theme, label, color), tip));
+                            }
                         });
                     },
                     |ui| {
-                        let readout = meter.map_or_else(
-                            || "Context".to_owned(),
-                            |m| {
-                                let pct = percent_text(&m.stats);
-                                if let Some(rate) = crate::context_meter::cache_hit_percent_text(
-                                    &m.stats.session_cache,
-                                ) {
-                                    format!("{pct}  cache {rate}")
-                                } else {
-                                    pct
-                                }
-                            },
-                        );
-                        let readout_response = ui.add(
-                            theme
-                                .quiet_button(readout, false)
-                                .min_size(egui::vec2(0.0, 22.0)),
-                        );
-                        if readout_response.clicked() {
-                            actions.push(ContextTapeAction::OpenContextView);
-                        }
-                        if let Some(tips) = tooltips {
-                            tips.register_trigger(&readout_response, TipId::ContextMeter);
+                        if let Some(m) = meter {
+                            let pct = percent_text(&m.stats);
+                            let readout = crate::context_meter::cache_hit_percent_text(
+                                &m.stats.session_cache,
+                            )
+                            .map_or_else(|| pct.clone(), |rate| format!("{pct}  cache {rate}"));
+                            readout_trigger = Some(legend_readout(ui, theme, &readout));
                         }
                     },
                 );
+                if let Some(tips) = tooltips {
+                    for (response, tip) in &legend_triggers {
+                        tips.register_trigger(response, *tip);
+                    }
+                    if let Some(readout) = &readout_trigger {
+                        tips.register_trigger(readout, TipId::ContextMeter);
+                    }
+                }
 
                 // Horizontal Context Tape bar (18 px).
                 let track_w = ui.available_width().max(120.0);
@@ -572,13 +574,21 @@ fn prefix_legend_button(
     resp
 }
 
-fn legend_swatch(ui: &mut Ui, theme: &HarutalTheme, label: &str, color: Color32) {
+fn legend_swatch(ui: &mut Ui, theme: &HarutalTheme, label: &str, color: Color32) -> egui::Response {
     let font = egui::FontId::proportional(theme.meta_px());
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, theme.fg_muted);
-    let (rect, _) =
+    let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(galley.size().x + 17.0, 20.0), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(CORNER_RADIUS_PX),
+            theme.hover_surface,
+        );
+    }
     let sw = Rect::from_center_size(
         Pos2::new(rect.left() + 4.0, rect.center().y),
         egui::vec2(8.0, 8.0),
@@ -589,6 +599,34 @@ fn legend_swatch(ui: &mut Ui, theme: &HarutalTheme, label: &str, color: Color32)
         galley,
         theme.fg_muted,
     );
+    resp
+}
+
+/// Right-aligned exact usage readout, sized and highlighted exactly like the legend items.
+fn legend_readout(ui: &mut Ui, theme: &HarutalTheme, text: &str) -> egui::Response {
+    let font = egui::FontId::monospace(theme.meta_px());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, theme.fg_sec);
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(galley.size().x + 20.0, 20.0), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(CORNER_RADIUS_PX),
+            theme.hover_surface,
+        );
+    }
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        theme.fg_sec,
+    );
+    resp
 }
 
 fn render_prefix_viewer(
@@ -758,17 +796,6 @@ fn render_selection_action_bar(
                 |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui
-                            .add(
-                                theme
-                                    .secondary_button("Context & compact")
-                                    .with_icon(icon::SLIDERS_HORIZONTAL),
-                            )
-                            .clicked()
-                        {
-                            state.clear_selection();
-                            actions.push(ContextTapeAction::OpenContextView);
-                        }
                         if ui
                             .add(
                                 theme
@@ -1334,7 +1361,6 @@ mod tests {
                 chars_freed: None,
             },
             policy,
-            None,
             true,
             crate::context_meter::FullCompactionState::Idle,
         )
@@ -1364,6 +1390,8 @@ mod tests {
                 context_window: stats.context_window.get(),
                 output_limit_tokens: stats.output_limit_tokens.get(),
                 policy: meter.policy,
+                idle: meter.idle,
+                full_compaction: meter.full_compaction.clone(),
                 summaries_count: stats.summaries.count,
                 summaries_chars: stats.summaries.chars,
                 provider: Some("mock"),
@@ -1425,6 +1453,43 @@ mod tests {
             }
             panic!("condition not reached");
         };
+
+        // The readout matches the legend items in height so the row reads as one typographic line.
+        let legend_h = harness.get_by_label("Summary").rect().height();
+        let readout_h = harness.get_by_label_contains("cache 93.3%").rect().height();
+        assert!(
+            (readout_h - legend_h).abs() < 0.5,
+            "readout height {readout_h} must match the legend item height {legend_h}"
+        );
+
+        // Hovering a legend entry explains its tape segment (here the hatched `Summary` segments).
+        harness.get_by_label("Summary").hover();
+        pump(&mut harness, &|app| app.tips.is_open());
+        harness.step();
+        harness.step();
+        let painted = collect_painted_text(&harness.output().shapes);
+        assert!(
+            painted.contains("Compaction summary") && painted.contains("Replaces"),
+            "the Summary legend explains what the hatched segments are: {painted}"
+        );
+
+        // Leaving the legend dismisses the chain so the readout can open its own card.
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(880.0, 580.0)));
+        harness.step();
+        for _ in 0..40 {
+            harness.step();
+            if !harness.state().tips.is_open() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(
+            !harness.state().tips.is_open(),
+            "leaving the legend dismisses its card"
+        );
 
         // Hovering the top-bar `% cache` readout opens the Paradox Context card (Layer 1).
         harness.get_by_label_contains("cache 93.3%").hover();

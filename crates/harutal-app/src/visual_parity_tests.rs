@@ -31,7 +31,6 @@ use harutal_store::jsonl::JsonlLog;
 use image::RgbaImage;
 
 use super::*;
-use crate::inspector::InspectorTab;
 use crate::os_theme::{HarutalTheme, contrast_ratio};
 use crate::paradox_tooltip::TipId;
 use crate::settings::SettingsTab;
@@ -131,6 +130,35 @@ fn assert_hover_changes_widget_pixels(
     label: &str,
     snapshot_name: Option<&str>,
 ) {
+    assert_hover_changes_widget_pixels_by(
+        harness,
+        By::new().role(egui::accesskit::Role::Button).label(label),
+        label,
+        snapshot_name,
+    );
+}
+
+fn assert_hover_changes_widget_pixels_containing(
+    harness: &mut Harness<'_, HarutalApp>,
+    label_contains: &str,
+    snapshot_name: Option<&str>,
+) {
+    assert_hover_changes_widget_pixels_by(
+        harness,
+        By::new()
+            .role(egui::accesskit::Role::Button)
+            .label_contains(label_contains),
+        label_contains,
+        snapshot_name,
+    );
+}
+
+fn assert_hover_changes_widget_pixels_by(
+    harness: &mut Harness<'_, HarutalApp>,
+    query: By<'_>,
+    label: &str,
+    snapshot_name: Option<&str>,
+) {
     // Park pointer in neutral corner for clean rest render.
     harness
         .input_mut()
@@ -141,7 +169,7 @@ fn assert_hover_changes_widget_pixels(
     let rest_img = harness.render().expect("wgpu rest render");
 
     let node = harness
-        .query(By::new().role(egui::accesskit::Role::Button).label(label))
+        .query(query)
         .unwrap_or_else(|| panic!("expected interactive button '{label}'"));
     let rect = node.rect();
     harness
@@ -559,7 +587,6 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     apply_theme(&mut harness, dark.clone());
     seed_sidebar_triage_sessions(&mut harness, session_id);
     harness.state_mut().select_session(session_id);
-    harness.state_mut().inspector.tab = InspectorTab::Changes;
     harness.step();
     harness.step();
     harness.step();
@@ -658,21 +685,6 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         &harness.render().expect("wgpu render mission 1440"),
     );
 
-    harness.state_mut().workspace_mode = WorkspaceMode::Context;
-    harness.step();
-    harness.step();
-    save_if_requested(
-        "29-context-full-1440",
-        &harness.render().expect("wgpu render context 1440"),
-    );
-
-    harness.state_mut().workspace_mode = WorkspaceMode::Log;
-    harness.step();
-    harness.step();
-    save_if_requested(
-        "30-log-full-1440",
-        &harness.render().expect("wgpu render log 1440"),
-    );
     harness.state_mut().workspace_mode = WorkspaceMode::Session;
     harness.step();
 
@@ -701,7 +713,6 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
 
     // 3. Hover highlights — Breeze Dark, 1440x900 (verify sidebar hover fill changes pixels).
     apply_theme(&mut harness, dark.clone());
-    harness.state_mut().inspector.tab = InspectorTab::Changes;
     harness.step();
     let mut hovered_row_sample: Option<(u32, u32)> = None;
     if let Some(node) = harness.query_by_label_contains("Run workspace clippy") {
@@ -740,9 +751,9 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         }
     }
     harness.step();
-    assert_hover_changes_widget_pixels(
+    assert_hover_changes_widget_pixels_containing(
         &mut harness,
-        "Context",
+        "Review",
         Some("13-hover-inspector-tab-1440"),
     );
     assert_hover_changes_widget_pixels(&mut harness, "Toggle sidebar", None);
@@ -821,30 +832,23 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.state_mut().tooltips.close_all();
     harness.step();
 
-    // 4b. Clicking Context meter flips directly to the full-width Context view.
+    // 4b. There is no composer telemetry bar or Context stage: context telemetry lives on the
+    // top-bar Context Tape readout, whose Paradox card carries the Context rows.
     harness.state_mut().workspace_mode = WorkspaceMode::Session;
     harness.step();
-    let ctx_meter_btn = harness
-        .query_by_label_contains("Context ")
-        .expect("composer context meter button");
-    ctx_meter_btn.click();
-    harness.step();
-    harness.step();
-    assert_eq!(
-        harness.state().workspace_mode,
-        WorkspaceMode::Context,
-        "clicking composer Context meter opens full-width Context view"
+    assert!(
+        harness.query_by_label_contains("Context ").is_none(),
+        "composer must render no bottom context meter"
     );
     assert!(
-        harness.query_by_label("Context details").is_none(),
-        "clicking Context meter must not open a second legacy Context details popup"
+        harness
+            .query(By::new().role(egui::accesskit::Role::Button).label("Context"))
+            .is_none()
+            && harness
+                .query(By::new().role(egui::accesskit::Role::Button).label("Log"))
+                .is_none(),
+        "top bar mode switch must not offer Context or Log stages"
     );
-    harness.state_mut().workspace_mode = WorkspaceMode::Session;
-    harness.step();
-
-    // 4b2. The top-bar Context Tape `% cache` readout is a Paradox Context trigger: its card
-    // opens below the readout and carries the Context view rows (including Instructions).
-    // Park the pointer away from the composer meter clicked in 4b so it never steals the anchor.
     harness
         .input_mut()
         .events
@@ -919,7 +923,6 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
 
     // 5. Approval gate — Breeze Dark, 1280x800 (auto-collapsed Inspector + pending shell.exec).
     harness.set_size(Vec2::new(1280.0, 800.0));
-    harness.state_mut().inspector_pref = None;
     let approval_session_id = {
         let aid = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
         let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &aid);
@@ -1577,7 +1580,6 @@ fn visual_parity_kde_dark_accent_many_files_and_danger_footer() {
         app.view.top_bar.permission_mode = PermissionMode::DangerFullAccess;
         app.view.top_bar.stateful_responses = true;
         app.workspace_mode = WorkspaceMode::Review;
-        app.inspector.tab = InspectorTab::Changes;
         if let Some(composer) = app.composers.get_mut(&session_id) {
             composer.set_draft("Follow up check");
         }
@@ -1832,7 +1834,6 @@ fn scroll_frame_budget_stays_fast_with_100_files_and_1200_line_diff() {
     harness.set_size(Vec2::new(1440.0, 900.0));
     apply_theme(&mut harness, HarutalTheme::breeze_dark());
     harness.state_mut().select_session(session_id);
-    harness.state_mut().inspector.tab = InspectorTab::Changes;
     for _ in 0..4 {
         harness.step();
     }

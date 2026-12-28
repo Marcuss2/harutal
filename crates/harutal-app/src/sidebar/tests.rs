@@ -518,7 +518,6 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
             "Refactor theme",
             SessionTopBarOptions {
                 narrow_sidebar: false,
-                inspector_open: true,
                 file_changes_count: 3,
                 mode: WorkspaceMode::Session,
                 diff_added: 12,
@@ -529,8 +528,10 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
     assert!(quiet.contains("Refactor theme"), "{quiet}");
     assert!(quiet.contains("Session"), "{quiet}");
     assert!(quiet.contains("Review +12 -4"), "{quiet}");
-    assert!(quiet.contains("Context"), "{quiet}");
-    assert!(quiet.contains("Log"), "{quiet}");
+    assert!(
+        !quiet.contains("Context") && !quiet.contains("Log"),
+        "context telemetry lives in the top-bar Context card, so no Context/Log stage buttons: {quiet}"
+    );
     assert!(!quiet.contains("Danger"), "{quiet}");
     assert!(!quiet.contains("Stateful"), "{quiet}");
     assert!(!quiet.contains("AGENTS.md"), "{quiet}");
@@ -542,7 +543,6 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
             "Refactor theme",
             SessionTopBarOptions {
                 narrow_sidebar: false,
-                inspector_open: false,
                 file_changes_count: 3,
                 mode: WorkspaceMode::Review,
                 diff_added: 0,
@@ -562,7 +562,6 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
             "Refactor theme",
             SessionTopBarOptions {
                 narrow_sidebar: true,
-                inspector_open: false,
                 file_changes_count: 0,
                 mode: WorkspaceMode::Session,
                 diff_added: 0,

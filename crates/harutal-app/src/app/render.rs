@@ -2,10 +2,11 @@
 //!
 //! Transfers the A + B + D workspace layout:
 //! - Collapsible left session sidebar (`Ctrl+B`; overlay drawer `< 880 px`).
-//! - Zero permanent right Diffs/Inspector column: top-bar segmented mode switch flips the
-//!   full-width stage between `Session` (Context Tape + DSH Focus Canvas), `Review`
-//!   (full-width diff review with inline line comments), `Context` (exact usage & compaction),
-//!   and `Log` (verbatim `events.jsonl`), plus `Mission Control` (`Ctrl+0`).
+//! - Zero permanent right Diffs/Inspector column: the top-bar segmented mode switch flips the
+//!   full-width stage between `Session` (Context Tape + DSH Focus Canvas) and `Review`
+//!   (full-width diff review with inline line comments), plus `Mission Control` (`Ctrl+0`).
+//!   Context telemetry lives in the Context Tape readout's Paradox card, so there is no separate
+//!   Context or Log stage and no bottom telemetry bar.
 
 use super::*;
 
@@ -87,7 +88,6 @@ impl eframe::App for HarutalApp {
         let mut tape_actions: Vec<ContextTapeAction> = Vec::new();
         let mut review_actions: Vec<ReviewAction> = Vec::new();
         let mut mission_actions: Vec<MissionAction> = Vec::new();
-        let mut inspector_action: Option<InspectorAction> = None;
 
         let central_frame = egui::Frame::new()
             .fill(self.theme.win_bg)
@@ -134,7 +134,6 @@ impl eframe::App for HarutalApp {
                                 &session_title,
                                 SessionTopBarOptions {
                                     narrow_sidebar,
-                                    inspector_open: false,
                                     file_changes_count: file_changes.len(),
                                     mode: self.workspace_mode,
                                     diff_added,
@@ -182,10 +181,8 @@ impl eframe::App for HarutalApp {
                         let active_reasoning = self.view.top_bar.reasoning.clone();
                         let model_options = self.composer_model_options();
                         let reasoning_levels = self.composer_reasoning_levels();
-                        let telemetry = self.composer_telemetry(session_id);
                         let composers = &mut self.composers;
                         let services = &mut self.composer_services;
-                        let meter_state = &mut self.context_meter_state;
                         let tooltips = &mut self.tooltips;
                         let bg = self.theme.win_bg;
                         composer_output = egui::Panel::bottom("harutal_composer")
@@ -214,9 +211,6 @@ impl eframe::App for HarutalApp {
                                                     model_options: &model_options,
                                                     active_reasoning: active_reasoning.as_deref(),
                                                     reasoning_levels: &reasoning_levels,
-                                                    meter_state,
-                                                    meter_model: meter_model.as_ref(),
-                                                    telemetry,
                                                     tooltips: Some(tooltips),
                                                 }),
                                             )
@@ -302,45 +296,6 @@ impl eframe::App for HarutalApp {
                             review_actions =
                                 show_review(ui, &mut self.review, &self.theme, &file_changes);
                         }
-                        WorkspaceMode::Context => {
-                            if let Some(session) = self.view.active_session() {
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("harutal_full_context", session.session_id))
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        centered_column(ui, 920.0, 20.0, |ui| {
-                                            ui.add_space(14.0);
-                                            inspector_action = render_context_tab(
-                                                ui,
-                                                &self.theme,
-                                                session,
-                                                meter_model.as_ref(),
-                                                &mut self.tooltips,
-                                            );
-                                            ui.add_space(24.0);
-                                        });
-                                    });
-                            }
-                        }
-                        WorkspaceMode::Log => {
-                            if let Some(session) = self.view.active_session() {
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("harutal_full_log", session.session_id))
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        centered_column(ui, 920.0, 20.0, |ui| {
-                                            ui.add_space(14.0);
-                                            render_log_tab(
-                                                ui,
-                                                &mut self.inspector,
-                                                &self.theme,
-                                                session,
-                                            );
-                                            ui.add_space(24.0);
-                                        });
-                                    });
-                            }
-                        }
                         WorkspaceMode::Mission => {}
                     }
                 }
@@ -359,7 +314,6 @@ impl eframe::App for HarutalApp {
                 TopBarAction::SetWorkspaceMode(mode) => {
                     self.workspace_mode = mode;
                 }
-                TopBarAction::ToggleInspector => self.toggle_inspector(viewport_width),
                 TopBarAction::BackToSession => {
                     self.settings_open = false;
                     self.workspace_mode = WorkspaceMode::Session;
@@ -446,10 +400,6 @@ impl eframe::App for HarutalApp {
                         request_summary_jump(&ctx, session_id, summary_seq);
                     }
                 }
-                ContextTapeAction::OpenContextView => {
-                    self.tooltips.close_all();
-                    self.workspace_mode = WorkspaceMode::Context;
-                }
                 ContextTapeAction::EditSystemPrompt => {
                     self.settings.select_tab(SettingsTab::Agent);
                     self.settings_open = true;
@@ -477,29 +427,6 @@ impl eframe::App for HarutalApp {
                     {
                         composer.push_staged_ref(label, prompt_text);
                     }
-                }
-            }
-        }
-        if let Some(action) = inspector_action {
-            match action {
-                InspectorAction::Close => self.workspace_mode = WorkspaceMode::Session,
-                InspectorAction::RequestFullCompaction => self.request_full_compaction(&ctx),
-                InspectorAction::StopCompaction => self.request_stop(&ctx),
-            }
-        }
-        if let Some(action) = composer_output.meter_action {
-            match action {
-                ContextMeterAction::RequestFullCompaction => {
-                    self.request_full_compaction(&ctx);
-                }
-                ContextMeterAction::StopCompaction => self.request_stop(&ctx),
-                ContextMeterAction::ToggleInspectorContext => {
-                    self.tooltips.close_all();
-                    self.workspace_mode = if self.workspace_mode == WorkspaceMode::Context {
-                        WorkspaceMode::Session
-                    } else {
-                        WorkspaceMode::Context
-                    };
                 }
             }
         }
@@ -546,9 +473,7 @@ impl eframe::App for HarutalApp {
                     }
                 }
                 TimelineAction::OpenFileInInspector(path) => {
-                    self.review.selected_file = Some(path.clone());
-                    self.inspector.tab = InspectorTab::Changes;
-                    self.inspector.selected_file = Some(path);
+                    self.review.selected_file = Some(path);
                     self.workspace_mode = WorkspaceMode::Review;
                 }
                 TimelineAction::OpenImageLightbox(image) => {
@@ -581,9 +506,8 @@ impl eframe::App for HarutalApp {
                     self.settings.select_tab(tab);
                     self.settings_open = true;
                 }
-                TooltipAction::OpenInspectorContext => {
-                    self.workspace_mode = WorkspaceMode::Context;
-                }
+                TooltipAction::RequestFullCompaction => self.request_full_compaction(&ctx),
+                TooltipAction::StopCompaction => self.request_stop(&ctx),
             }
             ctx.request_repaint();
         }
@@ -737,6 +661,9 @@ pub(super) fn build_tooltip_data<'a>(
         )
     });
     TooltipData {
+        idle: meter_model.is_some_and(|m| m.idle),
+        full_compaction: meter_model
+            .map_or(FullCompactionState::Idle, |m| m.full_compaction.clone()),
         last_input_tokens: top.last_input_tokens,
         last_cached_input_tokens: top.last_cached_input_tokens,
         session_cache: view

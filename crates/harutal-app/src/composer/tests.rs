@@ -1052,7 +1052,6 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
         composer: ComposerState,
         env: ComposerEnvironment,
         services: ComposerServices,
-        meter: ContextMeterState,
         tips: ParadoxTooltipState,
     }
 
@@ -1060,7 +1059,6 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
         composer: ComposerState::new(),
         env: env(),
         services: test_services(),
-        meter: ContextMeterState::default(),
         tips: ParadoxTooltipState::default(),
     };
     let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
@@ -1079,9 +1077,6 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
                     model_options: &[],
                     active_reasoning: None,
                     reasoning_levels: &[],
-                    meter_state: &mut state.meter,
-                    meter_model: None,
-                    telemetry: ComposerTelemetry::default(),
                     tooltips: Some(&mut state.tips),
                 }),
             );
@@ -1094,6 +1089,8 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
                 context_window: 1_000_000,
                 output_limit_tokens: 128_000,
                 policy: harutal_core::compaction::CompactionPolicy::default(),
+                idle: true,
+                full_compaction: crate::context_meter::FullCompactionState::Idle,
                 summaries_count: 0,
                 summaries_chars: 0,
                 provider: None,
@@ -1164,7 +1161,6 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
         composer: ComposerState,
         env: ComposerEnvironment,
         services: ComposerServices,
-        meter: ContextMeterState,
         tips: ParadoxTooltipState,
     }
 
@@ -1172,7 +1168,6 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
         composer: ComposerState::new(),
         env: env(),
         services: test_services(),
-        meter: ContextMeterState::default(),
         tips: ParadoxTooltipState::default(),
     };
     let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
@@ -1205,9 +1200,6 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
                     model_options: &options,
                     active_reasoning: None,
                     reasoning_levels: &[],
-                    meter_state: &mut state.meter,
-                    meter_model: None,
-                    telemetry: ComposerTelemetry::default(),
                     tooltips: Some(&mut state.tips),
                 }),
             );
@@ -1220,6 +1212,8 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
                 context_window: 1_000_000,
                 output_limit_tokens: 128_000,
                 policy: harutal_core::compaction::CompactionPolicy::default(),
+                idle: true,
+                full_compaction: crate::context_meter::FullCompactionState::Idle,
                 summaries_count: 0,
                 summaries_chars: 0,
                 provider: Some("mock"),
@@ -1566,64 +1560,22 @@ fn remove_button_removes_attachment_and_clears_preview_cache() {
 }
 
 #[test]
-fn composer_separates_inline_controls_inside_box_from_telemetry_below() {
-    use crate::context_meter::{ContextMeterModel, ContextMeterState, FullCompactionState};
-    use harutal_core::compaction::{
-        CacheUsage, CompactableAggregate, CompactionPolicy, ContextStats, ImageAggregate,
-        SummaryAggregate,
-    };
+fn composer_keeps_inline_controls_inside_the_box_without_a_bottom_telemetry_bar() {
+    use harutal_core::compaction::CompactionPolicy;
 
     struct LayoutApp {
         composer: ComposerState,
         env: ComposerEnvironment,
         services: ComposerServices,
-        meter_state: ContextMeterState,
-        meter_model: ContextMeterModel,
         options: Vec<ComposerModelOption>,
         reasoning_levels: Vec<String>,
         last_output: ComposerOutput,
     }
 
-    let policy = CompactionPolicy::default();
-    let window = NonZeroU64::new(1_000_000).unwrap();
-    let output_limit = NonZeroU64::new(128_000).unwrap();
-    let e = policy.effective_input_budget(window, output_limit);
-    let w = window.get();
-    let stats = ContextStats {
-        last_input_tokens: Some(264_569),
-        last_cached_input_tokens: Some(243_400),
-        session_cache: CacheUsage {
-            input_tokens: 264_569,
-            cached_input_tokens: 243_400,
-            requests: 1,
-        },
-        since_compaction_cache: CacheUsage {
-            input_tokens: 264_569,
-            cached_input_tokens: 243_400,
-            requests: 1,
-        },
-        protected_user_seq: None,
-        context_window: window,
-        output_limit_tokens: output_limit,
-        effective_input_tokens: e,
-        reminder_ratio: policy.thresholds.reminder.as_ratio_of(w),
-        hard_push_ratio: policy.thresholds.hard_push.as_ratio_of(w),
-        enforce_ratio: policy.thresholds.enforce.as_ratio_of(w),
-        complete_ratio: policy.thresholds.complete.as_ratio_of(w),
-        tier_thresholds: Some(policy.thresholds.tier_thresholds(w, e)),
-        images: ImageAggregate::default(),
-        compactable: CompactableAggregate::default(),
-        summaries: SummaryAggregate::default(),
-        range: None,
-        chars_freed: None,
-    };
-
     let app = LayoutApp {
         composer: ComposerState::new(),
         env: env(),
         services: test_services(),
-        meter_state: ContextMeterState::default(),
-        meter_model: ContextMeterModel::new(stats, policy, None, true, FullCompactionState::Idle),
         options: vec![
             ComposerModelOption {
                 provider: "fireworks-nexus".to_owned(),
@@ -1641,6 +1593,7 @@ fn composer_separates_inline_controls_inside_box_from_telemetry_below() {
         reasoning_levels: vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],
         last_output: ComposerOutput::default(),
     };
+    let _ = CompactionPolicy::default();
 
     let mut harness = Harness::builder()
         .with_size(egui::vec2(820.0, 260.0))
@@ -1660,12 +1613,6 @@ fn composer_separates_inline_controls_inside_box_from_telemetry_below() {
                         model_options: &state.options,
                         active_reasoning: Some("high"),
                         reasoning_levels: &state.reasoning_levels,
-                        meter_state: &mut state.meter_state,
-                        meter_model: Some(&state.meter_model),
-                        telemetry: ComposerTelemetry {
-                            turns: 2,
-                            blocks: 7,
-                        },
                         tooltips: None,
                     }),
                 );
@@ -1681,8 +1628,6 @@ fn composer_separates_inline_controls_inside_box_from_telemetry_below() {
         .get_by_label("Model: fireworks-nexus / accounts/fireworks/models/deepseek-v4p1-flash-1214")
         .rect();
     let reasoning_rect = harness.get_by_label("Reasoning: high").rect();
-    let meter_rect = harness.get_by_label_contains("Context 26.5%").rect();
-    let turns_rect = harness.get_by_label_contains("2 turns").rect();
 
     assert!(
         model_rect.right() <= reasoning_rect.left() + 1.0
@@ -1690,7 +1635,8 @@ fn composer_separates_inline_controls_inside_box_from_telemetry_below() {
         "model and reasoning selectors must sit cleanly to the left of Send: model={model_rect:?}, reasoning={reasoning_rect:?}, send={send_rect:?}"
     );
     assert!(
-        meter_rect.top() >= send_rect.bottom() && turns_rect.top() >= send_rect.bottom(),
-        "passive telemetry must render below the composer box: send={send_rect:?}, meter={meter_rect:?}, turns={turns_rect:?}"
+        harness.query_by_label_contains("Context ").is_none()
+            && harness.query_by_label_contains("turns").is_none(),
+        "the composer renders no bottom telemetry bar: context telemetry lives on the top Context Tape"
     );
 }

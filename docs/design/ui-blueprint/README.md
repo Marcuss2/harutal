@@ -29,7 +29,7 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
 │ RECENT            │ COMPOSER (spans CentralPanel width)          │                           │
 │                   │ [+]  Message Harutal…              [■ STOP]  │                           │
 │ ───────────────── │ ──────────────────────────────────────────── │                           │
-│ [Workspace ▾] [⚙] │ [mode ▾]  ▓▓▓▓░░ 26.2% · 91% hit  model      │                           │
+│ [Workspace ▾] [⚙] │ [mode ▾]                              model  │                           │
 └───────────────────┴──────────────────────────────────────────────┴───────────────────────────┘
 ```
 
@@ -42,11 +42,12 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
     3. **Recent** *(idle sessions sorted by `updated_at` desc, showing relative time + sanitized 1-line preview)*
   - **Footer (pinned to bottom of sidebar):** Current workspace chip (`harutal`, hover tooltip shows full path + click opens folder picker) + `Settings` toggle button (`Ctrl+,`).
 - **Contextual Top Header Bar (inside `CentralPanel`, `42 px` height, exception-only):**
-  - On session screens: active session title + quiet status dot on the left; exception-only alerts (`Danger: Full Access` or `<1M window`) and `Changes 3` Inspector toggle on the right. Provider-side response state is not advertised as a top-bar pill; the Paradox card on a hovered model option in the composer model picker states `stateful / autodetect` vs `stateless` beside the menu. Loaded workspace instructions (`AGENTS.md`, Paradox-hoverable) live in the Inspector `Context` tab to keep the top bar sparse.
-  - On Settings and States & Recovery screens: hides session-specific chrome and Right Inspector, displaying the view title and `Back to session`.
+  - On session screens: active session title + quiet status dot on the left; exception-only alerts (`Danger: Full Access` or `<1M window`) and the two-way `Session` | `Review` mode switch on the right. Provider-side response state is not advertised as a top-bar pill; the Paradox card on a hovered model option in the composer model picker states `stateful / autodetect` vs `stateless` beside the menu. Loaded workspace instructions (`AGENTS.md`) live in the Context Tape legend and its Paradox card, and the Context Tape readout carries every context number, so the top bar stays sparse and no Context/Log stage exists.
+  - On Settings and States & Recovery screens: hides session-specific chrome, displaying the view title and `Back to session`.
   - Below `880 px` (portrait monitors & narrow tiling splits down to `480 px` minimum window width): exposes a `☰` button to slide the sidebar over without crushing central content.
 - **Unified Composer Footer (directly inside the composer card — replaces two stacked bottom bars):**
-  - Single horizontal instrument row: `+ Image` · quiet borderless permission selector (`read-only` / `workspace-write` / `danger-full-access`) · **Calibrated mini context gauge** (`72×5 px` bar with `40/50/60/80%` ticks + `26%`; the cache rate lives on the top-bar Context Tape readout and its Paradox card) · muted model summary (`deepseek-v4p1-flash · high`; hovering an option in the model picker opens its Paradox protocol & `autodetect` card beside the menu) · **`■ Stop`** (solid danger) or **`Send ↵`** (accent).
+  - Single horizontal instrument row: `+ Image` · quiet borderless permission selector (`read-only` / `workspace-write` / `danger-full-access`) · muted model summary (`deepseek-v4p1-flash · high`; hovering an option in the model picker opens its Paradox protocol & `autodetect` card beside the menu) · **`■ Stop`** (solid danger) or **`Send ↵`** (accent).
+  - **No bottom telemetry bar:** there is no context gauge, token readout, or turn/block counter underneath the composer card. Context telemetry lives on the Context Tape readout above the timeline and in its Paradox card, so the numbers are never duplicated.
 
 ---
 
@@ -57,7 +58,7 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
 - Keep quiet rows **borderless**: `↑ Load earlier messages` (quiet link), `── ▸ Compacted blocks 0–1408  612k chars freed ──` (horizontal hairline divider), `▸ Explored 11 steps` (full-width clickable disclosure with `"Show more"` pagination for long runs), the `Turn Minimap` (floating borderless rail), and the active step (separated by a hairline top rule).
 - **Never soft-wrap code or unified diffs** — `.diff-well` and `.code-well` use `white-space: pre` with horizontal scroll so syntax never breaks mid-expression.
 - **Zero layout shift on selection:** Tabs and selectable rows never change `font-weight` between active and inactive states. Numeric table columns right-align with `tabular-nums`.
-- **Demote internal plumbing out of the reading flow:** `response/chain-reset` diagnostics and `Context reminder` audit rows live cleanly in the Inspector (`Context` / `Log`) and Context Meter tooltip instead of interrupting the conversation with boxed banners.
+- **Demote internal plumbing out of the reading flow:** `response/chain-reset` diagnostics and `Context reminder` audit rows live cleanly in the Context Tape readout's Paradox card and the timeline's collapsed clusters instead of interrupting the conversation with boxed banners.
 - **Clean-at-rest Paradox tooltips:** Never paint permanent dotted underlines across resting main chrome (they create visual static). Reveal a subtle tonal highlight on hover, and show dotted recursive links **inside** opened tooltip layers.
 - **Crafted Settings:** Dedicated **Providers** and **Models** tabs alongside Agent, Permissions, Compaction, Limits, and Data & About. Providers use hairline-divided typographic rows (no per-setting card boxes) with **human-readable units** (`10 MiB`, `300 sec`, `128k chars`, `1.05M tok`, `40%`) and **override-only provenance tags** (`discovered` and `user`; defaults stay quiet). Models use stacked collapsible **accordion model cards** (card headers show the local **Display name** alias, defaulting to the wire id's final `/` segment, with the exact wire id shown when expanded and different; 2-column Context window / Max output tokens, compact inline Input types & Capabilities with `?` hover tooltips, and a DeepSeek-style Reasoning levels toggle switch that reveals editable levels only when enabled).
 
@@ -65,7 +66,7 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
 
 1. **Human & Assistant Prose:**
    - **User message:** Right-aligned `View.BackgroundAlternate` tonal bubble, clean Markdown body, and bounded image thumbnails (`≤ 240 px` tall, caption shows untrusted filename + size + dimensions; **clicking a thumbnail opens the Image Lightbox** with zoom, SHA-256, and dimensions).
-   - **Assistant prose:** Subtle `View.BackgroundNormal` response surface with modest padding and a `2 px` radius (no "Assistant" heading boilerplate), clearly distinct from the canvas and the user bubble; crisp Markdown + monospace code blocks; trailing `streaming…` hint when live. Code/output/result windows scroll only after a larger bounded height (`420 px`; diffs `520 px`; reasoning `360 px`).
+   - **Assistant prose:** Subtle `response_surface` (half a step from the canvas toward `View.BackgroundNormal`, so agent prose reads as a quiet panel instead of a bright highlight) with modest padding and a `2 px` radius (no "Assistant" heading boilerplate), clearly distinct from the canvas and the user bubble; crisp Markdown + monospace code blocks; trailing `streaming…` hint when live. Code/output/result windows scroll only after a larger bounded height (`420 px`; diffs `520 px`; reasoning `360 px`).
 2. **Tier A — Auto-Grouped Exploration Runs (Quiet Hairline Fold):**
    - Any streak of `≥ 2` consecutive completed `run_code` blocks whose nested calls are purely read/probe operations (`fs.read`, `fs.list`, `fs.glob`, `fs.grep`, `context.stats`, `context.recall`, or `shell.exec` with `exit_code == 0` and no file edits/errors/assistant text) collapses into **one compact row**:
      - `▸ Explored · 11 steps (block 1409–1419) · 11 shell.exec · 82 ms`
@@ -108,19 +109,13 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
 
 ---
 
-## 4. Collapsible Right Inspector Drawer (`UI-03`, `UI-04`)
+## 4. No Right Inspector Drawer (`UI-03`, `UI-04`)
 
-Reclaims ultrawide dead space and adapts cleanly on smaller displays (auto-hidden `< 1320 px`, toggleable via top-bar button or `Ctrl+Shift+I`). Built as a clean **tabbed panel host** so post-v1 panels (file tree, git graph, subagent tree, memory browser) plug in without layout rewrites.
+There is no permanent or collapsible right Inspector column, and no Context or Log stage. The A + B + D transfer folded that surface into three places:
 
-Three v1 tabs:
-1. **`Changes`** *(Codex + `DSH-better-sidebar` inspired):*
-   - `Diff scope` toggle: `This turn` (default; latest/active turn) or `Whole session`, filtering the aggregated file list (`M turn_sync.rs +210 -0`, `M actor.rs +42 -8`, `M projection.rs +18 -3`) derived purely from committed `fs.write`/`fs.edit` events in the session projection.
-   - Clicking any file shows the unified diff for each contributing block (`block N · +A -R`) with syntax-tinted `+`/`-`/`@@` hunk lines and a `Jump to block ↗` link; per-block diffs are grouped from the recorded edit events and cached/virtualized.
-2. **`Context & Blocks`:**
-   - Live exact budget panel (`last_input_tokens`, `last_cached_input_tokens` + cache hit %, effective budget `E = W - O - M`, active tier, live summaries count/chars, staged/projected image bytes) + idle **`Run full compaction`** button.
-   - Filterable table of live & shadowed blocks (`block 0`..`block 1424`) showing `measured_tokens`, `chars`, tool summary, turn boundary separator (`── protected current turn ──`), and click-to-copy block ID.
-3. **`Raw Events`** *(replaces the top-of-timeline `Raw events · 20072` dump):*
-   - Structured `.jsonl` card list (`seq`, UTC timestamp, event kind badge, expandable pretty JSON, quick filter by `all` / `compaction` / `errors` / `tools`) + `Open session folder` button.
+- **Context numbers** → the Context Tape readout and its Paradox Context card (context bar, exact cached/uncached prefix, live context available, output + margin reserve, SelfCompact thresholds, summaries, loaded instructions, and the idle **`Run full compaction`** / **`Stop compaction`** action).
+- **File diffs** → the full-width **Review** stage (`review.rs`) with per-file scoped diffs and inline review comments.
+- **Raw `events.jsonl`** → stays on disk; **Settings → Data & About → Open logs** opens the folder.
 
 ---
 
@@ -141,10 +136,10 @@ Implements CK3 / Victoria 3's progressive disclosure while explicitly avoiding *
 4. **Direct Settings Deep-Links:** Locked tooltips include a `[Settings → <Section> · <Field> ↗]` action button that opens Settings directly on that tab and flashes/focuses that exact control.
 
 ### Primary Wired Targets
-- Context meter and top-bar Context Tape `% cache` readout (`26.2%` / `91% cache`) → thresholds, effective budget $E$, progressive cache-reset explanation (`CacheHit` child layer), instructions, `[Settings → Compaction ↗]`
-- Top-bar badges (`STATEFUL`, `AUTODETECT`, `DANGER`, `AGENTS.md`, `<1M WINDOW`) → live details + `[Settings → Provider/Permissions ↗]`
-- Settings provenance chips (`default` / `discovered` / `user`) → full resolution chain + `[Reset]`
-- Timeline error/compaction chips (`PROTECTED_BOUNDARY`, `[summary block I–J]`, `block N`) → rule explanation + `[Open in Inspector ↗]`
+- Context Tape readout (`26.2%` / `cache 91%`) → thresholds, effective budget $E$, progressive cache-reset explanation (`CacheHit` child layer), instructions, host full compaction, `[Settings → Compaction ↗]`
+- Context Tape legend (`Harness`, `AGENTS.md`, `System`, `Summary`, `Cached`, `Recent`) → what each segment of the tape means, with live counts where they exist
+- Composer model picker options (`ResponseState`) and the `danger-full-access` option (`DangerMode`) → protocol/state and mode explanation beside the menu
+- Workspace switcher, exact session grants (`ExactGrant`), image attach limits (`ImageAttach`) → live details + the owning Settings tab
 
 ---
 
@@ -195,11 +190,11 @@ Agents implementing or revising the GUI MUST pass **both** programmatic layout/g
 
 | ID | Scenario & Fixture | Viewport | Mandatory `egui_kittest` Geometry & Behavioral Assertions |
 |---|---|---|---|
-| **UI-01** | Active run (`b1424`, 11 probe steps + 1 edit + 1 compaction + 1 streaming block, Breeze Dark) | `1440×900` | `composer.left() >= sidebar.right()`; `composer.width() >= central.width() * 0.85`; `sidebar.height() == window.height()`; timeline content spans the central width minus its small horizontal margin; assistant responses use the distinct `View.BackgroundNormal` surface; user messages use the right-aligned `View.BackgroundAlternate` bubble; 11 consecutive probe blocks render as **1** collapsed macro-row (`Explored · 11 steps`); `Edited · 1 file · +210 -0` visible without expanding; no `Result: null` or default `timeout 300.0 s`; `Raw events` NOT pinned above timeline; `Stop` button enabled. |
+| **UI-01** | Active run (`b1424`, 11 probe steps + 1 edit + 1 compaction + 1 streaming block, Breeze Dark) | `1440×900` | `composer.left() >= sidebar.right()`; `composer.width() >= central.width() * 0.85`; `sidebar.height() == window.height()`; timeline content spans the central width minus its small horizontal margin; assistant responses use the calmer `response_surface` (half a step from the canvas toward `View.BackgroundNormal`); user messages use the right-aligned `View.BackgroundAlternate` bubble; 11 consecutive probe blocks render as **1** collapsed macro-row (`Explored · 11 steps`); `Edited · 1 file · +210 -0` visible without expanding; no `Result: null` or default `timeout 300.0 s`; `Raw events` NOT pinned above timeline; `Stop` button enabled. |
 | **UI-02** | Pending Approval Gate (`shell.exec`, Breeze Dark) | `1280×800` | Approval card pinned above Composer inside `CentralPanel`; `approval.left() >= sidebar.right()`; displays full command, cwd, exact-call session-grant note; sidebar shows `NEEDS YOU (1)` above `ACTIVE`; `Enter` triggers `Allow once`, `Esc` triggers `Deny`. |
-| **UI-03** | Right Inspector open — `Changes` & `Context & Blocks` tabs | `1600×900` | `inspector.right() == window.right()`; `inspector.left() >= central.right()`; clicking file row renders unified diff; `Context & Blocks` shows exact `u64` `last_input_tokens` and `last_cached_input_tokens` (zero estimates). |
-| **UI-04** | Responsive auto-collapse on portrait / narrow split window | `480×800` & `900×600` | Inspector auto-collapsed `<1320px`; sidebar collapsed behind `☰` overlay drawer `<880px`; no horizontal overflow or clipped buttons in top bar or composer; all controls remain clickable down to `480px`. |
-| **UI-05** | Paradox Nested Lockable Tooltip stack | `1280×800` | Hovering Context Meter opens Layer 1 with live numbers first; middle-click locks Layer 1; hovering child term opens Layer 2 without dismissing Layer 1; depth capped at 3; clicking `[Settings → Compaction ↗]` navigates to Compaction tab and closes tooltip stack; `Esc` pops one layer. |
+| **UI-03** | No right Inspector; Context Tape + Context card | `1600×900` | no permanent or collapsible Inspector column and no Context/Log stage button; the Context Tape readout's Paradox card shows exact `u64` `last_input_tokens` and `last_cached_input_tokens` (zero estimates) and owns `Run full compaction`; the composer renders no bottom telemetry bar. |
+| **UI-04** | Responsive collapse on portrait / narrow split window | `480×800` & `900×600` | sidebar collapsed behind `☰` overlay drawer `<880px`; no horizontal overflow or clipped buttons in top bar or composer; all controls remain clickable down to `480px`. |
+| **UI-05** | Paradox Nested Lockable Tooltip stack | `1280×800` | Hovering the Context Tape readout opens Layer 1 with live numbers first; middle-click locks Layer 1; hovering a child term (or a legend entry) opens its card without dismissing Layer 1; depth capped at 3; clicking `[Settings → Compaction ↗]` navigates to Compaction tab and closes tooltip stack; `Esc` pops one layer. |
 | **UI-06** | Settings (all 6 tabs + mid-session modal) | `1280×800` | All 6 tabs render cleanly inside `CentralPanel` while sidebar stays visible; provenance badges (`default`/`discovered`/`user`) + validation errors render inline; mid-session protocol switch opens confirmation modal with focus trap; `Data & About` displays detected OS/Qt theme source & fonts. |
 | **UI-07** | Empty, No-Provider, Truncated-Tail Repair, Fatal Corruption | `1280×800` | No-workspace shows welcome CTA; no-provider shows direct Settings link; truncated-tail shows `Repair truncated log` + `events.jsonl.truncated` explanation; fatal mid-log error shows `Open logs` and NO repair button. |
 | **UI-08** | Native Qt Palette Parity (synthetic `kdeglobals` fixtures: Breeze Dark, Breeze Light, Gruvbox Dark) | `1280×800` | `os_theme` loads exact RGB values from synthetic `kdeglobals` & `qt6ct.conf`; light mode sets `visuals.dark_mode = false`; contrast ratio `>= 4.5:1` for primary text on all 3 fixtures; `Pinch H` logo renders with `Selection` accent. |

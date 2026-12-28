@@ -2209,7 +2209,7 @@ fn timeline_uses_full_width_with_message_and_response_surfaces() {
     let theme = HarutalTheme::breeze_dark();
     let response = rects
         .iter()
-        .filter(|(_, fill)| *fill == theme.view_bg)
+        .filter(|(_, fill)| *fill == theme.response_surface)
         .max_by(|a, b| {
             a.0.width()
                 .partial_cmp(&b.0.width())
@@ -2225,7 +2225,11 @@ fn timeline_uses_full_width_with_message_and_response_surfaces() {
         rects.iter().any(|(_, fill)| *fill == theme.view_alt),
         "user message bubble surface missing: {rects:?}"
     );
-    assert_ne!(theme.view_bg, theme.win_bg);
+    assert_ne!(theme.response_surface, theme.win_bg);
+    assert_ne!(
+        theme.response_surface, theme.view_bg,
+        "the assistant response surface must stay a calmer step than full `view_bg`"
+    );
 }
 
 #[test]
