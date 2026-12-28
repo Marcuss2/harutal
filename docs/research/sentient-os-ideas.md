@@ -91,7 +91,7 @@ Consequences for Sentient OS ideas:
 
 **Reject.** Markdown as the primary store, the constellation graph as a core feature, and personal-life notes.
 
-**Priority.** Medium; it rides on the post-v1 memory feature.
+**Priority.** Medium; it rides on the post-v1 memory feature. The separate question of whether persisted memory actually improves later task performance is covered in [memory-efficacy-benchmark.md](memory-efficacy-benchmark.md).
 
 ### 3.3 Proactive intelligence
 

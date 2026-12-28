@@ -69,7 +69,7 @@ The projection renders a reset notice as `<harutal-runtime>…</harutal-runtime>
 
 Recovery only appends and is idempotent on repeated opens. Nested program-only calls do not get synthetic results; only model-visible outer calls need wire balance. Crash-recovered blocks drop opaque `provider_items` (per ADR 0025), and if a partial tail ever leaves an `assistant/message` with empty content and zero committed outer `tool/call`s, projection omits that empty assistant wire item. Read-only viewers show the interrupted state without writing; the writer repairs before the next request.
 
-## Session memory
+## Session memory (ADR 0042; implementation pending)
 
 `memory.session` is a session-scoped JSON dict injected into every program as a worker global (a `memory` module whose `session` attribute is a plain `dict`), committed to the log and restored on every worker start (ADR 0042). It is a core capability, always present, with no mode setting.
 
