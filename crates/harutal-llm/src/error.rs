@@ -589,6 +589,28 @@ fn is_stateful_unsupported_fields(fields: &ErrorFields) -> bool {
             "unknown field",
             "unexpected field",
             "not allowed",
+            // Gateways that translate Responses to another API family, or that keep no
+            // provider-side state, reject `store`/`previous_response_id` explicitly and tell
+            // the client to resend the full conversation instead.
+            "doesn't store",
+            "does not store",
+            "do not store",
+            "doesn't retain",
+            "does not retain",
+            "doesn't persist",
+            "does not persist",
+            "never stores",
+            "never stored",
+            "not stored",
+            "no stored responses",
+            "requires a native responses target",
+            "portable routing requires the full conversation",
+            "include earlier output",
+            "send prior output items",
+            "use store=false",
+            "store=false",
+            "store: false",
+            "store = false",
         ],
     );
     mentions_stateful_parameter && unsupported
@@ -862,11 +884,10 @@ fn classify_http_kind(
                 ProviderErrorKind::NotFound
             } else if is_rate_limit(fields) {
                 ProviderErrorKind::RateLimit { retry_after }
-            } else if is_overload(fields) {
-                ProviderErrorKind::Overload
-            } else if is_server(fields) {
-                ProviderErrorKind::Server
             } else {
+                // A 4xx status is a client rejection even when the body's error type claims a
+                // server or overload error (OpenCode answers an unknown model with HTTP 400 and
+                // `type: server_error`); classifying it as transient would retry a doomed request.
                 ProviderErrorKind::InvalidRequest
             }
         }

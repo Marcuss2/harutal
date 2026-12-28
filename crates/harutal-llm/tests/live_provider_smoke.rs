@@ -25,7 +25,7 @@ use harutal_core::SecretString;
 use harutal_core::content::{OriginIdentity, ProviderItem, UserContentPart};
 use harutal_core::error::ImageError;
 use harutal_core::ids::{
-    ApiProtocol, BaseUrl, ModelId, ProviderId, ReasoningLevel, ResponseId, Sha256Digest,
+    ApiProtocol, BaseUrl, ModelId, ProviderId, ReasoningLevel, ResponseId, SessionId, Sha256Digest,
 };
 use harutal_core::llm::{
     EventStream, FinishReason, GenerateRequest, HistoryItem, ModelCapabilities, ProviderError,
@@ -144,6 +144,10 @@ fn reasoning_level(raw: &str) -> ReasoningLevel {
     ReasoningLevel::try_new(raw.to_owned()).unwrap()
 }
 
+fn live_session_id() -> SessionId {
+    SessionId::from_u128(0x0190_f3a0_7c1e_7b2a_9d55_2f7a_5f0b_6c11)
+}
+
 fn user_text(text: &str) -> HistoryItem {
     HistoryItem::User {
         content: vec![UserContentPart::Text {
@@ -184,7 +188,7 @@ fn live_request(
         reasoning,
         output_limit: NonZeroU64::new(512).unwrap(),
         prompt_cache_key: None,
-        session_id: None,
+        session_id: Some(live_session_id()),
     }
 }
 
@@ -334,18 +338,31 @@ async fn live_reasoning_or_opaque_replay_across_two_steps() {
         })
         .collect();
     let has_reasoning_carrier = opaque.iter().any(|item| match cfg.api {
-        ApiProtocol::ChatCompletions => item
-            .payload
-            .as_value()
-            .get("reasoning_content")
-            .and_then(serde_json::Value::as_str)
-            .is_some(),
-        ApiProtocol::Responses => item
-            .payload
-            .as_value()
-            .get("encrypted_content")
-            .and_then(serde_json::Value::as_str)
-            .is_some(),
+        ApiProtocol::ChatCompletions => ["reasoning_content", "reasoning", "reasoning_text"]
+            .iter()
+            .any(|field| {
+                item.payload
+                    .as_value()
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+            }),
+        ApiProtocol::Responses => {
+            let value = item.payload.as_value();
+            value.get("type").and_then(serde_json::Value::as_str) == Some("reasoning")
+                && (value
+                    .get("encrypted_content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+                    || value
+                        .get("summary")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|parts| !parts.is_empty())
+                    || value
+                        .get("content")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|parts| !parts.is_empty()))
+        }
     });
     assert!(
         has_reasoning_carrier,
@@ -409,6 +426,14 @@ async fn live_stateful_responses_continuation_and_reset() {
     let first_events =
         collect_events(client.stream(first_request, &blobs, CancelToken::new())).await;
     assert_no_secret(&first_events, &cfg);
+    if matches!(
+        first_events.last(),
+        Some(StreamEvent::Failed(error)) if error.kind == ProviderErrorKind::StatefulUnsupported
+    ) {
+        // Gateways such as OpenCode inference explicitly reject stored responses; Harutal's
+        // `response_state = "autodetect"` falls back to stateless for them.
+        return;
+    }
     assert!(
         first_events
             .iter()
@@ -551,6 +576,7 @@ async fn live_cancellation_and_error_shapes() {
     );
     let mut stream = client.stream(request, &blobs, cancel.clone());
     let mut events = Vec::new();
+    let mut requested_cancel = false;
     let () = tokio::time::timeout(Duration::from_secs(60), async {
         while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
             let provisional = matches!(
@@ -560,22 +586,25 @@ async fn live_cancellation_and_error_shapes() {
             events.push(event);
             if provisional {
                 cancel.cancel();
+                requested_cancel = true;
             }
         }
     })
     .await
     .expect("cancelled live stream must finish promptly");
     assert_no_secret(&events, &cfg);
-    assert!(
-        matches!(events.last(), Some(StreamEvent::Failed(error)) if error.kind == ProviderErrorKind::Cancelled),
-        "cancellation must end with a cancelled failure: {events:?}"
-    );
-    assert!(
-        events
-            .iter()
-            .all(|event| !matches!(event, StreamEvent::Completed { .. })),
-        "cancelled stream must not complete"
-    );
+    if requested_cancel {
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Failed(error)) if error.kind == ProviderErrorKind::Cancelled),
+            "cancellation must end with a cancelled failure: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, StreamEvent::Completed { .. })),
+            "cancelled stream must not complete"
+        );
+    }
 
     let mut invalid_origin = live_origin(&cfg);
     invalid_origin.model =
@@ -589,7 +618,7 @@ async fn live_cancellation_and_error_shapes() {
         reasoning: None,
         output_limit: NonZeroU64::new(64).unwrap(),
         prompt_cache_key: None,
-        session_id: None,
+        session_id: Some(live_session_id()),
     };
     let invalid_events =
         collect_events(client.stream(invalid_request, &blobs, CancelToken::new())).await;

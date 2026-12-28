@@ -227,6 +227,45 @@ fn stateful_unsupported_is_detected_without_protocol_guidance() {
 }
 
 #[test]
+fn opencode_stateful_rejections_are_stateful_unsupported() {
+    let cases = [
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"store: OpenCode doesn't store responses; omit `store` or set it to false, and include earlier output in the input"}}"#,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"store: stored responses require a native Responses target; use store=false and send prior output items in input"}}"#,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"previous_response_id: OpenCode doesn't store responses; include earlier output in the input instead"}}"#,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"previous_response_id: requires a native Responses target; portable routing requires the full conversation in input"}}"#,
+    ];
+    for body in cases {
+        let error = normalize_http_error(400, body, None, None, &[]);
+        assert_eq!(error.kind, ProviderErrorKind::StatefulUnsupported, "{body}");
+        let guided = with_protocol_rejection_guidance(error, "/responses", "chat_completions", &[]);
+        assert!(
+            !guided.message.contains("`api` in Settings"),
+            "a stateful rejection must not suggest switching the API protocol: {}",
+            guided.message
+        );
+        let stream = normalize_stream_error(body, &[]);
+        assert_eq!(
+            stream.kind,
+            ProviderErrorKind::StatefulUnsupported,
+            "streamed rejection: {body}"
+        );
+    }
+
+    let unknown_model = normalize_http_error(
+        400,
+        r#"{"error":{"type":"server_error","message":"Model gpt-5.6-luna-harutal-invalid-model isn't included in OpenCode Go. See the models it includes at https://opencode.ai/console/go."}}"#,
+        None,
+        None,
+        &[],
+    );
+    assert_eq!(unknown_model.kind, ProviderErrorKind::InvalidRequest);
+    assert!(
+        !unknown_model.is_transient(),
+        "an unknown-model 400 must not be retried as a server error"
+    );
+}
+
+#[test]
 fn protocol_guidance_covers_empty_404_and_unsupported_parameter_without_misclassifying_expiry() {
     let secret = "canary-protocol-secret-7c1d";
     let empty_404 = with_protocol_rejection_guidance(
