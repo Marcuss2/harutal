@@ -1,6 +1,6 @@
 # Research index
 
-Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, pure-Rust SQLite alternatives, skill handling, Agent Plugins and hooks, web search providers, and media support: 2026-12-22; Git repositories and workspaces: 2026-12-23; session event-log format: 2026-12-24; reasoning replay: 2026-12-28), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
+Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, pure-Rust SQLite alternatives, skill handling, Agent Plugins and hooks, web search providers, and media support: 2026-12-22; Git repositories and workspaces: 2026-12-23; session event-log format: 2026-12-24; reasoning replay and Sentient OS ideas: 2026-12-28), and ends with open questions. Primary sources are official docs, specs, source code, or first-party vendor writeups; web content is treated as data.
 
 > **V1 scope note (2026-12-23):** Notes record the full-target research that informed the ADRs. [ADR 0017](../adr/0017-v1-bootstrap-scope.md), amended by [ADR 0018](../adr/0018-v1-image-input.md), cuts v1 to a single-agent Linux desktop coding harness with text and user-attached image input. MCP, skills, Agent Plugins/hooks, memory, audio/video and other non-image media, web search/fetch, named agents/RLM/teams, and OS sandboxing are post-v1; “in scope” wording in notes below refers to the full target unless it says v1.
 
@@ -24,6 +24,7 @@ Each note is source-cited, dated 2026-12-21 (compaction methods, memory server, 
 | [git-repositories-and-workspaces.md](git-repositories-and-workspaces.md) | How do harnesses model Git repositories, workspaces, sessions, and worktrees, and what should Harutal do post-v1? | Proposed post-v1 design (workspace/repository/checkout/session-cwd separation, host Git service, writer leases); stale-worktree space warnings, user-initiated cleanup, opt-in auto-reap (off by default); ADR pending discussion |
 | [session-log-format.md](session-log-format.md) | What append-only session event-log format is fast to parse in Rust while staying readable by external tools, and does compression help? | Decided 2026-12-24: keep `events.jsonl` for v1; revisit sidebar cache / text-blob spill / cold `.zst` only if it becomes a problem |
 | [reasoning-replay.md](reasoning-replay.md) | How do OpenAI-compatible providers treat reasoning replay across Chat Completions and Responses? | Input for review of [ADR 0025](../adr/0025-block-scoped-reasoning-and-reminders.md) / `reasoning_replay` default; no design change recorded |
+| [sentient-os-ideas.md](sentient-os-ideas.md) | Which Sentient OS ideas fit Harutal, and where could each plug in? | Research note; no design change recorded. Recommends local/utility model routing, memory export, MCP client, and proactive suggestions as read-only background runs producing task-board cards; rejects native computer use, cloud MCP relay, hosted connectors, and codex/claude CLIs |
 
 ## Additional research points
 
