@@ -2164,10 +2164,14 @@ fn visual_settled_dsh_turn_collapsed_clusters_and_hovered_block() {
         .clamp(0.0, img.height() as f32 - 1.0) as u32;
     let hover_pixel = pixel_at(&img, sample_x, sample_y);
     assert!(
-        color_distance(hover_pixel, dark.hover_surface) <= 18
-            || color_distance(hover_pixel, dark.win_bg) > 6,
-        "hovered cluster paints the subtle whole-block highlight at ({sample_x},{sample_y}): got {hover_pixel:?}, hover={:?}, bg={:?}",
-        dark.hover_surface,
+        color_distance(hover_pixel, dark.block_hover_surface) <= 18,
+        "hovered cluster paints the recessed whole-block highlight at ({sample_x},{sample_y}): got {hover_pixel:?}, block hover={:?}, bg={:?}",
+        dark.block_hover_surface,
+        dark.win_bg
+    );
+    assert!(
+        color_distance(hover_pixel, dark.win_bg) >= 24,
+        "the hovered block band must be visibly distinct from the canvas at ({sample_x},{sample_y}): got {hover_pixel:?}, bg={:?}",
         dark.win_bg
     );
     save_if_requested("25-dsh-settled-turn-hovered-block-1440", &img);

@@ -136,9 +136,12 @@ pub struct HarutalTheme {
     pub hover_surface: Color32,
     /// Recessed hover surface behind a whole timeline message block.
     ///
-    /// One quiet step *down* from the canvas toward `win_alt`: hovering a message must read as a
-    /// calm band, never as a second user bubble, so it stays darker than the canvas on dark
-    /// schemes instead of mixing up toward the foreground.
+    /// A visible step *down* from the canvas: hovering a message must read as a calm band, never
+    /// as a second user bubble, so it stays darker than the canvas on dark schemes instead of
+    /// mixing up toward the foreground. The step is taken from `win_bg` itself (not from
+    /// `win_alt`), because Qt schemes routinely place `Window.BackgroundAlternate` a hair below
+    /// `Window.BackgroundNormal`, which would make any mix toward it indistinguishable from the
+    /// canvas.
     pub block_hover_surface: Color32,
     /// Calm resting surface behind assistant responses — half a step from the canvas toward
     /// `view_bg` so agent prose reads as a quiet panel instead of a bright highlight.
@@ -692,9 +695,11 @@ impl HarutalTheme {
         };
         let btn_hover = mix_color(btn_bg, fg, if is_dark { 0.12 } else { 0.08 });
         let hover_surface = mix_color(win_bg, fg, if is_dark { 0.09 } else { 0.06 });
-        // Whole-block message hover: recess toward the alternate window surface instead of
-        // lifting toward the foreground, so it never competes with a user message bubble.
-        let block_hover_surface = mix_color(win_bg, win_alt, if is_dark { 0.85 } else { 0.55 });
+        // Whole-block message hover: a fixed recess below the canvas instead of a lift toward
+        // the foreground, so it never competes with a user message bubble and never depends on
+        // how far the palette's alternate window surface happens to sit below `win_bg`.
+        let block_hover_surface =
+            mix_color(win_bg, Color32::BLACK, if is_dark { 0.45 } else { 0.06 });
         let response_surface = mix_color(win_bg, view_bg, 0.5);
         let code_bg = {
             let darker_surface = if win_lum <= view_lum { win_bg } else { view_bg };
@@ -1316,6 +1321,61 @@ ForegroundNormal=29,32,33
         assert!(
             contrast_ratio(theme.fg_muted, theme.win_bg) >= MIN_TEXT_CONTRAST,
             "muted ink contrast guarded"
+        );
+    }
+
+    #[test]
+    fn detected_qt_scheme_block_hover_stays_visible_against_the_canvas() {
+        // Qt colour schemes routinely place `Window.BackgroundAlternate` a hair below
+        // `Window.BackgroundNormal` (here #202326 vs #1f2224). A whole-block hover mixed toward that
+        // alternate surface then lands *on* the canvas and the highlight disappears, so the block
+        // hover must step down from `win_bg` itself and stay visibly distinct from both the canvas
+        // and the resting assistant response surface.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let qt_dir = dir.path().join("qt6ct");
+        let colors_dir = qt_dir.join("colors");
+        fs::create_dir_all(&colors_dir).expect("mkdir");
+        let scheme = colors_dir.join("BreezeDark.conf");
+        fs::write(
+        &scheme,
+        "[ColorScheme]\nactive_colors=#fffcfcfc, #ff292c30, #ff393e43, #ff2e3337, #ff131516, #ff1c1f21, #fffcfcfc, #ffffffff, #fffcfcfc, #ff141618, #ff202326, #ff0e0f10, #ff3daee9, #fffcfcfc, #ff1d99f3, #ff9b59b6, #ff1d1f22, #ff000000, #ff292c30, #fffcfcfc, #ffa1a9b1, #ff3daee9\n",
+    )
+    .expect("write scheme");
+        fs::write(
+            qt_dir.join("qt6ct.conf"),
+            format!(
+                "[Appearance]\ncustom_palette=true\ncolor_scheme_path={}\n",
+                scheme.display()
+            ),
+        )
+        .expect("write qt6ct");
+
+        let theme = HarutalTheme::detect_from_config_dir(dir.path(), false);
+        assert_eq!(theme.win_bg, Color32::from_rgb(0x20, 0x23, 0x26));
+        let channel_distance = |a: Color32, b: Color32| {
+            u32::from(a.r().abs_diff(b.r()))
+                + u32::from(a.g().abs_diff(b.g()))
+                + u32::from(a.b().abs_diff(b.b()))
+        };
+        assert!(
+            channel_distance(theme.win_alt, theme.win_bg) <= 12,
+            "this palette is the trap the guard exists for: win_alt sits a hair below win_bg"
+        );
+        assert!(
+            channel_distance(theme.block_hover_surface, theme.win_bg) >= 24,
+            "block hover must be visibly distinct from the canvas: hover={:?} canvas={:?}",
+            theme.block_hover_surface,
+            theme.win_bg
+        );
+        assert!(
+            channel_distance(theme.block_hover_surface, theme.response_surface) >= 24,
+            "block hover must be visibly distinct from the resting response surface: hover={:?} response={:?}",
+            theme.block_hover_surface,
+            theme.response_surface
+        );
+        assert!(
+            relative_luminance(theme.block_hover_surface) < relative_luminance(theme.win_bg),
+            "block hover recesses below the canvas on dark schemes"
         );
     }
 

@@ -2315,9 +2315,10 @@ fn hovering_a_message_paints_its_block_badge() {
 
 #[test]
 fn block_hover_surface_recesses_below_the_canvas_instead_of_lifting_toward_the_ink() {
-    // Hovering a message must read as a quiet band. On dark schemes it steps *down* from the
-    // canvas toward the alternate window surface, never up toward the foreground where it
-    // competes with a user message bubble.
+    // Hovering a message must read as a quiet *and visible* band. On dark schemes it steps down
+    // from the canvas, never up toward the foreground where it competes with a user bubble —
+    // and it must stay far enough from both the canvas and the resting response surface that
+    // the band is actually perceptible.
     fn luminance(color: egui::Color32) -> f64 {
         let channel = |value: u8| {
             let c = f64::from(value) / 255.0;
@@ -2328,6 +2329,11 @@ fn block_hover_surface_recesses_below_the_canvas_instead_of_lifting_toward_the_i
             }
         };
         0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+    fn channel_distance(a: egui::Color32, b: egui::Color32) -> u32 {
+        u32::from(a.r().abs_diff(b.r()))
+            + u32::from(a.g().abs_diff(b.g()))
+            + u32::from(a.b().abs_diff(b.b()))
     }
     let dark = HarutalTheme::breeze_dark();
     assert!(
@@ -2341,13 +2347,31 @@ fn block_hover_surface_recesses_below_the_canvas_instead_of_lifting_toward_the_i
         "the whole-block hover must not reuse the control hover surface"
     );
     assert!(
-        luminance(dark.block_hover_surface) > luminance(dark.win_alt),
-        "the block hover stays a step above the recessed sidebar surface"
+        channel_distance(dark.block_hover_surface, dark.win_bg) >= 24,
+        "the block hover must be visibly distinct from the canvas: hover={:?} canvas={:?}",
+        dark.block_hover_surface,
+        dark.win_bg
+    );
+    assert!(
+        channel_distance(dark.block_hover_surface, dark.response_surface) >= 24,
+        "the block hover must be visibly distinct from the resting response surface: hover={:?} response={:?}",
+        dark.block_hover_surface,
+        dark.response_surface
     );
     let light = HarutalTheme::breeze_light();
     assert!(
         luminance(light.block_hover_surface) < luminance(light.win_bg),
         "light block hover must also recess below the canvas"
+    );
+    assert!(
+        channel_distance(light.block_hover_surface, light.win_bg) >= 24,
+        "light block hover must be visibly distinct from the canvas: hover={:?} canvas={:?}",
+        light.block_hover_surface,
+        light.win_bg
+    );
+    assert!(
+        channel_distance(light.block_hover_surface, light.response_surface) >= 24,
+        "light block hover must be visibly distinct from the resting response surface"
     );
 }
 
