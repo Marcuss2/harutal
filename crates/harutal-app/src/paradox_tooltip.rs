@@ -1644,7 +1644,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             value: Some("newest blocks".to_owned()),
             context_hero: None,
             rows: vec![
-                plain_row("Blocks", "Added since the last cache reset", None),
+                plain_row("Blocks", "Newest completed blocks", None),
                 plain_row("Cost", "Re-read uncached every request", None),
                 plain_row("Jump", "Click a segment", None),
             ],
