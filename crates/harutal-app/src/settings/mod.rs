@@ -845,6 +845,98 @@ impl SettingsState {
         self.commit_edits(&path, &edits, refresh)
     }
 
+    /// Switches the active agent provider and model as one atomic configuration write.
+    ///
+    /// The composer model picker changes both fields at once. Writing them as two separate
+    /// settings edits leaves the old model paired with the new provider whenever the first edit
+    /// needs mid-session confirmation, which resolves the active model to fallback capabilities
+    /// (for example `image_input = false`) and never selects the requested model.
+    pub fn set_agent_model(&mut self, provider: &str, model: &str) -> CommitOutcome {
+        let path = "agent.model".to_owned();
+        if let Some(reason) = self.writes_blocked_reason() {
+            return CommitOutcome::Rejected(reason);
+        }
+        let provider_segments = ["agent", "provider"];
+        let model_segments = ["agent", "model"];
+        let Some(provider_spec) = spec_for_segments(&provider_segments) else {
+            return self.reject_at("agent.provider", "unknown setting `agent.provider`");
+        };
+        let Some(model_spec) = spec_for_segments(&model_segments) else {
+            return self.reject_at(&path, "unknown setting `agent.model`");
+        };
+        self.field_errors.remove("agent.provider");
+        self.field_errors.remove(&path);
+        let current = self.config().clone();
+        let mut proposed = current.clone();
+        let mut edits = Vec::new();
+        let mut refresh = ProviderRefresh::None;
+        if proposed.agent.provider.as_ref() != provider {
+            let segments: Vec<String> = provider_segments
+                .iter()
+                .map(|segment| (*segment).to_owned())
+                .collect();
+            if let Err(message) = apply_input(
+                &mut proposed,
+                provider_spec,
+                &segments,
+                SettingInput::Text(provider.to_owned()),
+                &mut edits,
+                &mut refresh,
+                None,
+            ) {
+                return self.reject_at("agent.provider", &message);
+            }
+        }
+        if proposed.agent.model.as_ref().map(|id| id.as_ref()) != Some(model) {
+            let segments: Vec<String> = model_segments
+                .iter()
+                .map(|segment| (*segment).to_owned())
+                .collect();
+            if let Err(message) = apply_input(
+                &mut proposed,
+                model_spec,
+                &segments,
+                SettingInput::Text(model.to_owned()),
+                &mut edits,
+                &mut refresh,
+                None,
+            ) {
+                return self.reject_at(&path, &message);
+            }
+        }
+        if edits.is_empty() {
+            return CommitOutcome::Unchanged;
+        }
+        if let Err(error) = proposed.validate() {
+            let message = self.record_config_error(&path, &error);
+            return CommitOutcome::Rejected(message);
+        }
+        let reasons = mid_session_reasons(&current, &proposed);
+        if self.mid_session && !reasons.is_empty() {
+            self.pending = Some(PendingConfirmation {
+                edits,
+                target_path: path,
+                refresh,
+                reasons: reasons.clone(),
+                kind: ConfirmationKind::MidSessionSwitch,
+                message: mid_session_message(&reasons),
+            });
+            return CommitOutcome::Pending(ConfirmationKind::MidSessionSwitch);
+        }
+        if requires_danger_confirmation(&current, &proposed) {
+            self.pending = Some(PendingConfirmation {
+                edits,
+                target_path: path,
+                refresh,
+                reasons: Vec::new(),
+                kind: ConfirmationKind::DangerFullAccess,
+                message: danger_message().to_owned(),
+            });
+            return CommitOutcome::Pending(ConfirmationKind::DangerFullAccess);
+        }
+        self.commit_edits(&path, &edits, refresh)
+    }
+
     /// Parses a text control value according to the setting's schema type and applies it.
     pub fn set_text_field(&mut self, segments: &[&str], raw: &str) -> CommitOutcome {
         let path = segments.join(".");

@@ -149,6 +149,30 @@ fn parses_tolerant_gateway_shapes_and_capability_aliases() {
 }
 
 #[test]
+fn modality_mime_types_imply_image_input() {
+    let body = json!({
+        "object": "list",
+        "data": [
+            {
+                "id": "hy4-flash",
+                "modalities": {
+                    "input": ["text", "image/jpeg", "image/png", "image/gif", "image/webp"],
+                    "output": ["text"]
+                }
+            },
+            {
+                "id": "text-only",
+                "modalities": {"input": ["text"], "output": ["text"]}
+            }
+        ]
+    });
+    let models = parse_models_response(body.to_string().as_bytes(), MAX_DISCOVERED_MODELS).unwrap();
+    assert_eq!(models[0].id.as_ref(), "hy4-flash");
+    assert_eq!(models[0].image_input, Some(true));
+    assert_eq!(models[1].image_input, Some(false));
+}
+
+#[test]
 fn reasoning_replay_is_parsed_only_from_explicit_response_fields() {
     let body = json!({
         "data": [

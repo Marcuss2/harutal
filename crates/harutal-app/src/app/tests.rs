@@ -1764,6 +1764,107 @@ fn mid_session_model_switch_confirms_on_the_session_screen_without_opening_setti
 }
 
 #[test]
+fn mid_session_cross_provider_model_switch_applies_provider_and_model_together() {
+    let mut env = TestEnv::new();
+    let other_provider = ProviderId::try_new("other".to_owned()).unwrap();
+    let other_model = ModelId::try_new("vision-model".to_owned()).unwrap();
+    let provider = ProviderConfig {
+        display_name: "Other".to_owned(),
+        base_url: BaseUrl::parse(&env.server.base_url()).unwrap(),
+        api: ApiProtocol::Responses,
+        response_state: ResponseState::Stateless,
+        credential: CredentialRef::parse("credential:offline").unwrap(),
+        timeout_ms: 5_000,
+        max_retries: 0,
+        prompt_cache_key: false,
+        models: BTreeMap::from([(
+            other_model.clone(),
+            ModelConfig {
+                image_input: Some(true),
+                ..ModelConfig::default()
+            },
+        )]),
+    };
+    env.config
+        .providers
+        .insert(other_provider.clone(), provider);
+    env.config.validate().unwrap();
+    ConfigStore::from_roots(&env.xdg).save(&env.config).unwrap();
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_mid_one", "first reply", 100)),
+    );
+
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let session_id = harness.state().view.active_session_id.unwrap();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().dispatch_send(
+        SendRequest {
+            text: "first message".to_owned(),
+            images: Vec::new(),
+        },
+        &ctx,
+    );
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.view
+            .session(session_id)
+            .is_some_and(|view| !view.is_active())
+            && env.server.captured_requests().len() == 1
+    });
+    harness.step();
+    assert!(harness.state().mid_session_active());
+
+    harness
+        .state_mut()
+        .change_agent_model("other", "vision-model");
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness.state().settings.pending_confirmation(),
+        Some(crate::settings::ConfirmationKind::MidSessionSwitch)
+    );
+    assert_eq!(
+        harness.state().settings.config().agent.provider,
+        ProviderId::try_new("mock".to_owned()).unwrap(),
+        "neither field changes before confirmation"
+    );
+
+    click_button(&mut harness, "Switch anyway");
+    harness.step();
+    harness.step();
+    let config = harness.state().settings.config();
+    assert_eq!(
+        config.agent.provider, other_provider,
+        "the provider switch applies with the model switch"
+    );
+    assert_eq!(
+        config.agent.model,
+        Some(other_model.clone()),
+        "the requested model is selected, not the previous provider's model id"
+    );
+    harness.step();
+    assert_eq!(
+        harness.state().view.top_bar.provider.as_deref(),
+        Some("other")
+    );
+    assert_eq!(
+        harness.state().view.top_bar.model.as_deref(),
+        Some("vision-model")
+    );
+    assert!(
+        harness.state().view.config_summary().image_input,
+        "the switched model keeps its configured image capability"
+    );
+    assert!(
+        harness.state().composer_environment(session_id).image_input,
+        "the composer does not report image input disabled after the switch"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
 fn clicking_the_attached_composer_image_opens_the_lightbox_preview() {
     let env = TestEnv::new();
     let mut harness = env.harness(true);

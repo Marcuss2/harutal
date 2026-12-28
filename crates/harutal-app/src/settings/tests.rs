@@ -848,6 +848,59 @@ credential = "env:OPENAI_API_KEY"
 }
 
 #[test]
+fn set_agent_model_switches_provider_and_model_atomically() {
+    let env = TestEnv::new(BASE_CONFIG);
+    let mut state = env.open();
+    let other = NewProviderDraft {
+        id: "other".to_owned(),
+        display_name: "Other".to_owned(),
+        base_url: "https://other.example.com/v1".to_owned(),
+        api: "responses".to_owned(),
+        response_state: "stateless".to_owned(),
+        ..NewProviderDraft::default()
+    };
+    assert_eq!(state.add_provider(&other), CommitOutcome::Applied);
+    assert_eq!(
+        state.add_model("other", "vision-model"),
+        CommitOutcome::Applied
+    );
+    let _ = state.take_applied_configs();
+    state.set_mid_session(true);
+    let before = env.config_text();
+    let outcome = state.set_agent_model("other", "vision-model");
+    assert_eq!(
+        outcome,
+        CommitOutcome::Pending(ConfirmationKind::MidSessionSwitch)
+    );
+    assert!(
+        state
+            .confirmation_reasons()
+            .contains(&MidSessionReason::ProviderChanged)
+    );
+    assert!(
+        state
+            .confirmation_reasons()
+            .contains(&MidSessionReason::ModelChanged)
+    );
+    assert_eq!(
+        env.config_text(),
+        before,
+        "nothing is written before confirmation"
+    );
+    assert_eq!(state.confirm_pending(), CommitOutcome::Applied);
+    let applied = state.take_applied_configs();
+    assert_eq!(applied.len(), 1, "one atomic snapshot is queued");
+    assert_eq!(applied[0].agent.provider.as_ref(), "other");
+    assert_eq!(
+        applied[0].agent.model.as_ref().map(AsRef::as_ref),
+        Some("vision-model")
+    );
+    let text = env.config_text();
+    assert!(text.contains("provider = \"other\""));
+    assert!(text.contains("model = \"vision-model\""));
+}
+
+#[test]
 fn mid_session_switch_requires_confirmation_and_cancel_keeps_config() {
     let env = TestEnv::new(BASE_CONFIG);
     let mut state = env.open();

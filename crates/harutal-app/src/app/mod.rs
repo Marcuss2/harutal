@@ -1204,22 +1204,7 @@ impl HarutalApp {
     }
 
     fn change_agent_model(&mut self, provider: &str, model: &str) {
-        let current_provider = self.settings.config().agent.provider.to_string();
-        if current_provider != provider {
-            let provider_outcome = self
-                .settings
-                .set_text_field(&["agent", "provider"], provider);
-            if !matches!(
-                provider_outcome,
-                CommitOutcome::Applied | CommitOutcome::Unchanged
-            ) {
-                self.handle_inline_settings_outcome(provider_outcome, "Provider");
-                return;
-            }
-            let ctx = self.ctx.clone();
-            self.process_settings_effects(&ctx);
-        }
-        let outcome = self.settings.set_text_field(&["agent", "model"], model);
+        let outcome = self.settings.set_agent_model(provider, model);
         self.handle_inline_settings_outcome(outcome, "Model");
     }
 

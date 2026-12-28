@@ -630,8 +630,10 @@ fn parse_image_input(
         _ => return None,
     };
     Some(items.iter().any(|item| {
-        item.as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case("image"))
+        item.as_str().is_some_and(|name| {
+            let name = name.trim();
+            name.eq_ignore_ascii_case("image") || name.to_ascii_lowercase().starts_with("image/")
+        })
     }))
 }
 
