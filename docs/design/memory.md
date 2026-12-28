@@ -1,6 +1,6 @@
 # Memory tools
 
-> **Post-v1 (not implemented in v1):** the built-in memory tools and Turso storage are deferred by [ADR 0017](../adr/0017-v1-bootstrap-scope.md). This document remains the target design for ADRs 0011/0012/0022. References to “v1” inside this document mean the memory feature's first release, not Harutal v1.
+> **Reopened:** [ADR 0042](../adr/0042-session-memory-dict.md) reopens ADRs 0011/0012/0022 and defines the first memory surface, the session-scoped `memory.session` dict. The tool surface, scopes, and Turso storage below are not part of that decision and remain deferred by [ADR 0017](../adr/0017-v1-bootstrap-scope.md). References to “v1” inside this document mean the memory feature's first release, not Harutal v1.
 
 Harutal ships built-in, local-first memory tools. It lets the model persist durable facts, preferences, decisions, and constraints across compaction and across sessions without depending on a provider-side memory feature or an external service. Research and comparisons are in [memory-server.md](../research/memory-server.md); the decision is [ADR 0011](../adr/0011-builtin-memory-server.md).
 

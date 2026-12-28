@@ -1,6 +1,6 @@
 # ADR-0011: Built-in local-first memory tools
 
-- **Status:** Accepted (storage engine amended by [ADR 0012](0012-memory-storage-engine.md); native tool surface amended by [ADR 0022](0022-native-memory-tools.md))
+- **Status:** Reopened by [ADR 0042](0042-session-memory-dict.md) (storage engine amended by [ADR 0012](0012-memory-storage-engine.md); native tool surface amended by [ADR 0022](0022-native-memory-tools.md))
 
 > **Post-v1 (ADR 0017):** the built-in memory tools are not implemented in v1.
 - **Date:** 2026-12-22

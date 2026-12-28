@@ -46,6 +46,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0039](0039-opencode-inference-url-override.md) | OpenCode inference base-URL override for session header and user agent | Accepted | Core wire headers |
 | [0040](0040-always-on-reasoning-replay-and-tool-call-extras.md) | Always-on reasoning replay, explicit replay requirement, and tool-call extras | Accepted | Core reasoning replay |
 | [0041](0041-turn-header-warning-summary.md) | Warnings summarize on the turn header instead of pinning bottom notices | Accepted | Core GUI timeline |
+| [0042](0042-session-memory-dict.md) | Session memory dict (`memory.session`) backed by the session log | Accepted (reopens ADR 0011, ADR 0012, ADR 0022) | Core |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

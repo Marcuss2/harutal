@@ -1,6 +1,6 @@
 # ADR-0022: Built-in memory as native code-mode tools, not MCP
 
-- **Status:** Accepted
+- **Status:** Reopened by [ADR 0042](0042-session-memory-dict.md)
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0011](0011-builtin-memory-server.md)
