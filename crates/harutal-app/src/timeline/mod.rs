@@ -623,7 +623,7 @@ fn render_row(
             started_at,
             duration,
             block,
-            ..
+            warnings,
         } => render_turn_header(
             ui,
             session,
@@ -632,6 +632,7 @@ fn render_row(
             *started_at,
             *duration,
             *block,
+            warnings,
         ),
         RowKind::ActivityCluster {
             id,
@@ -716,6 +717,30 @@ pub(super) fn format_turn_duration(duration: Duration) -> String {
     }
 }
 
+fn turn_warnings_state_id(session: &SessionViewModel, turn_key: u64) -> egui::Id {
+    egui::Id::unique(("harutal_turn_warnings", session.session_id, turn_key))
+}
+
+fn turn_warnings_open(ctx: &egui::Context, session: &SessionViewModel, turn_key: u64) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<bool>(turn_warnings_state_id(session, turn_key))
+            .unwrap_or(false)
+    })
+}
+
+/// Formats the turn-header warning disclosure label (`1 warning`, `2 warnings`).
+fn turn_warning_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 warning".to_owned()
+    } else {
+        format!("{count} warnings")
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Turn header needs timing, block span, and summarized warnings for one row"
+)]
 fn render_turn_header(
     ui: &mut Ui,
     session: &SessionViewModel,
@@ -724,6 +749,7 @@ fn render_turn_header(
     started_at: Option<jiff::Timestamp>,
     duration: Option<Duration>,
     block: Option<RowBlock>,
+    warnings: &[TurnWarning],
 ) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let label = if active {
@@ -749,14 +775,89 @@ fn render_turn_header(
         },
     );
     let state_id = turn_activity_state_id(session, turn_key);
-    let response = caretless_toggle_header(ui, state_id, block, true, None, job);
+    let warnings_id = turn_warnings_state_id(session, turn_key);
+    let mut warnings_open = turn_warnings_open(ui.ctx(), session, turn_key);
+    let mut toggle_warnings = false;
+    let count = warnings.len();
+    let _ = caretless_block_with_header(
+        ui,
+        state_id,
+        block,
+        true,
+        None,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let label_response = ui
+                .add(egui::Label::new(job).sense(Sense::click()).truncate())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let mut suppress_toggle = false;
+            if count > 0 {
+                // Right-aligned small disclosure: the count sits on the header line and expands
+                // the turn's warnings in place.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let warning_response = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(turn_warning_count_label(count))
+                                    .size(11.5)
+                                    .color(theme.warn),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if warnings_open {
+                            "Hide warnings"
+                        } else {
+                            "Show warnings"
+                        });
+                    if warning_response.clicked() {
+                        toggle_warnings = true;
+                        suppress_toggle = true;
+                    }
+                });
+            }
+            BlockHeaderAction {
+                clicked: label_response.clicked(),
+                suppress_toggle,
+            }
+        },
+        |_| (),
+    );
+    if toggle_warnings {
+        warnings_open = !warnings_open;
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(warnings_id, warnings_open));
+    }
+    if warnings_open && count > 0 {
+        render_turn_warnings(ui, warnings);
+    }
     let hairline_y = ui.cursor().top() - ui.spacing().item_spacing.y;
     ui.painter().hline(
         ui.max_rect().x_range(),
         hairline_y,
         Stroke::new(1.0, theme.hairline),
     );
-    let _ = response;
+}
+
+fn render_turn_warnings(ui: &mut Ui, warnings: &[TurnWarning]) {
+    ui.add_space(4.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for (index, warning) in warnings.iter().enumerate() {
+            ui.push_id(("turn-warning", index), |ui| match warning {
+                TurnWarning::Diagnostic(diagnostic) => {
+                    render_diagnostic(ui, &SessionDiagnostic::Warning(diagnostic.clone()));
+                }
+                TurnWarning::ProviderDrops {
+                    total,
+                    records,
+                    reasons,
+                    details,
+                } => render_provider_drop_summary(ui, *total, *records, reasons, details),
+            });
+        }
+    });
+    ui.add_space(2.0);
 }
 
 fn render_assistant_text(ui: &mut Ui, item: usize, part: usize, session: &SessionViewModel) {

@@ -353,36 +353,6 @@ where
         add_body,
     )
 }
-
-/// Renders a caretless disclosure header that only toggles shared state (no body of its own).
-pub(super) fn caretless_toggle_header(
-    ui: &mut Ui,
-    state_id: egui::Id,
-    block: Option<RowBlock>,
-    default_open: bool,
-    open_override: Option<bool>,
-    header: egui::text::LayoutJob,
-) -> BlockResponse {
-    caretless_block_impl(
-        ui,
-        state_id,
-        block,
-        default_open,
-        open_override,
-        false,
-        |ui| {
-            let response = ui
-                .add(egui::Label::new(header).sense(Sense::click()).truncate())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            BlockHeaderAction {
-                clicked: response.clicked(),
-                suppress_toggle: false,
-            }
-        },
-        |_| (),
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "Caretless block helper needs state, block span, defaults, override, header, and body closures."

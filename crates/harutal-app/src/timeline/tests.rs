@@ -3073,3 +3073,225 @@ fn hovering_a_cluster_exposes_right_aligned_block_label_and_clicking_copies_with
         "clicking the block label must not toggle the cluster open: {after}"
     );
 }
+
+/// One settled turn with reasoning (so the turn header renders), warnings recorded inside the
+/// turn, and a completed duration.
+fn warning_turn_events(warnings: &[&str], end_offset: i64) -> Vec<EventEnvelope> {
+    let tid = turn_id();
+    let mut events = vec![
+        env_at(0, 0, SessionEvent::TurnStart { turn_id: tid }),
+        env_at(
+            1,
+            0,
+            SessionEvent::UserMessage {
+                turn_id: tid,
+                content: vec![UserContentPart::Text {
+                    text: "go".to_owned(),
+                }],
+            },
+        ),
+        env_at(
+            2,
+            0,
+            SessionEvent::AssistantMessage {
+                turn_id: tid,
+                step_id: step_id(),
+                content: vec![AssistantPart::Reasoning {
+                    text: "thinking".to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        ),
+    ];
+    let mut seq = 3;
+    for message in warnings {
+        events.push(env_at(
+            seq,
+            0,
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::RuntimeNotice {
+                    message: (*message).to_owned(),
+                },
+            )),
+        ));
+        seq += 1;
+    }
+    events.push(env_at(
+        seq,
+        end_offset,
+        SessionEvent::TurnEnd {
+            turn_id: tid,
+            reason: TurnEndReason::Complete,
+        },
+    ));
+    events
+}
+
+#[test]
+fn turn_header_summarizes_warnings_and_expands_on_click() {
+    let message = "Response state autodetect: provider `opencode-go-teams` explicitly rejected stateful Responses parameters (`previous_response_id`/`store`).";
+    let events = warning_turn_events(&[message], 65);
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(1000.0, 1200.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    let collapsed = collect_shape_text(&harness.output().shapes);
+    assert!(collapsed.contains("Completed in 1m 5s"), "{collapsed}");
+    assert!(collapsed.contains("1 warning"), "{collapsed}");
+    assert!(
+        !collapsed.contains("Response state autodetect"),
+        "the warning stays collapsed until the user expands it: {collapsed}"
+    );
+    assert!(
+        !collapsed.contains("\nWarning\n"),
+        "warnings no longer occupy their own timeline card: {collapsed}"
+    );
+    let header = badge_text_position(&harness.output().shapes, "Completed in 1m 5s")
+        .expect("turn header text");
+    let warning =
+        badge_text_position(&harness.output().shapes, "1 warning").expect("warning count text");
+    assert!(
+        warning.x > header.x + 200.0,
+        "the warning count is right-aligned on the header line: header={header:?} warning={warning:?}"
+    );
+    assert!(
+        (warning.y - header.y).abs() < 4.0,
+        "the warning count sits on the same line as the turn duration: header={header:?} warning={warning:?}"
+    );
+
+    harness.get_by_label_contains("1 warning").click();
+    harness.run();
+    let expanded = collect_shape_text(&harness.output().shapes);
+    assert!(expanded.contains(message), "{expanded}");
+    assert!(expanded.contains("Warning"), "{expanded}");
+    assert!(
+        expanded.contains("Thought"),
+        "expanding warnings must not collapse the turn activity: {expanded}"
+    );
+
+    harness.get_by_label_contains("Completed in 1m 5s").click();
+    harness.run();
+    let activity_hidden = collect_shape_text(&harness.output().shapes);
+    assert!(
+        !activity_hidden.contains("Thought"),
+        "clicking the header still collapses turn activity: {activity_hidden}"
+    );
+    assert!(
+        activity_hidden.contains(message),
+        "the expanded warnings stay visible while activity is collapsed: {activity_hidden}"
+    );
+    harness.get_by_label_contains("Completed in 1m 5s").click();
+    harness.run();
+
+    harness.get_by_label_contains("1 warning").click();
+    harness.run();
+    let recollapsed = collect_shape_text(&harness.output().shapes);
+    assert!(
+        !recollapsed.contains("Response state autodetect"),
+        "clicking the count again collapses the warnings: {recollapsed}"
+    );
+}
+
+#[test]
+fn turn_header_warning_count_pluralizes_and_includes_provider_drops() {
+    let events = vec![
+        env_at(0, 0, SessionEvent::TurnStart { turn_id: turn_id() }),
+        env_at(
+            1,
+            0,
+            SessionEvent::UserMessage {
+                turn_id: turn_id(),
+                content: vec![UserContentPart::Text {
+                    text: "go".to_owned(),
+                }],
+            },
+        ),
+        env_at(
+            2,
+            0,
+            SessionEvent::AssistantMessage {
+                turn_id: turn_id(),
+                step_id: step_id(),
+                content: vec![AssistantPart::Reasoning {
+                    text: "thinking".to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        ),
+        env_at(
+            3,
+            0,
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::RuntimeNotice {
+                    message: "Settings updated; changes apply to the next request.".to_owned(),
+                },
+            )),
+        ),
+        env_at(
+            4,
+            0,
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::ProviderItemsDropped {
+                    count: 3,
+                    reason: "shadowed".to_owned(),
+                    details: vec![ProviderItemDropDetail {
+                        seq: Seq(2),
+                        block_id: Some(BlockId(12)),
+                        count: 2,
+                        kinds: BTreeMap::from([("reasoning".to_owned(), 2)]),
+                    }],
+                },
+            )),
+        ),
+        env_at(
+            5,
+            65,
+            SessionEvent::TurnEnd {
+                turn_id: turn_id(),
+                reason: TurnEndReason::Complete,
+            },
+        ),
+    ];
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(1000.0, 1400.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    let collapsed = collect_shape_text(&harness.output().shapes);
+    assert!(collapsed.contains("2 warnings"), "{collapsed}");
+    assert!(
+        !collapsed.contains("provider replay items were omitted"),
+        "dropped-item warnings stay collapsed until expanded: {collapsed}"
+    );
+
+    harness.get_by_label_contains("2 warnings").click();
+    harness.run();
+    let expanded = collect_shape_text(&harness.output().shapes);
+    assert!(expanded.contains("Settings updated"), "{expanded}");
+    assert!(
+        expanded.contains("provider replay items were omitted"),
+        "{expanded}"
+    );
+    harness
+        .get_by_label_contains("provider replay items were omitted")
+        .click();
+    harness.run();
+    let details = collect_shape_text(&harness.output().shapes);
+    assert!(
+        details.contains("block 12 · seq 2 · 2 reasoning · shadowed"),
+        "expanding the grouped drop warning lists its records: {details}"
+    );
+}

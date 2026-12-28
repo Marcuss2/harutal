@@ -36,7 +36,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0029](0029-monty-tool-error-projection.md) | Monty builtin-exception tool error projection | Accepted | Core |
 | [0030](0030-monty-taskgroup-v1-scope.md) | Monty TaskGroup deferred from v1 concurrency surface | Accepted | Core subset (gather/create_task) |
 | [0031](0031-autodetect-responses-state.md) | Autodetect Responses state with a per-provider detection cache | Accepted | Core (default `response_state`) |
-| [0032](0032-warning-storm-watchdog.md) | Aggregate provider-item drop diagnostics and stop warning storms | Accepted | Core diagnostics + GUI timeline |
+| [0032](0032-warning-storm-watchdog.md) | Aggregate provider-item drop diagnostics and stop warning storms | Accepted (amended by ADR 0041) | Core diagnostics + GUI timeline |
 | [0033](0033-prompt-cache-key.md) | Per-provider `prompt_cache_key` opt-in for cache-aware requests | Accepted | Core (provider setting) |
 | [0034](0034-reminder-cadence-and-compact-rows.md) | Compaction reminder cadence and compact timeline rows | Accepted | Core (reminder interval) + GUI timeline |
 | [0035](0035-block-id-spelling.md) | Block ids are written `block N` (tolerant `bN` alias) | Accepted | Core ids + model-facing text |
@@ -45,6 +45,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0038](0038-stateful-preflight-probe.md) | Stateful preflight probe for silent `previous_response_id` ignores | Accepted | Core Responses state handling |
 | [0039](0039-opencode-inference-url-override.md) | OpenCode inference base-URL override for session header and user agent | Accepted | Core wire headers |
 | [0040](0040-always-on-reasoning-replay-and-tool-call-extras.md) | Always-on reasoning replay, explicit replay requirement, and tool-call extras | Accepted | Core reasoning replay |
+| [0041](0041-turn-header-warning-summary.md) | Warnings summarize on the turn header instead of pinning bottom notices | Accepted | Core GUI timeline |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

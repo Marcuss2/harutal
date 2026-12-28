@@ -1125,10 +1125,13 @@ fn transient_notices_and_app_empty_error_states() {
     assert!(view.is_empty());
     view.apply_ui_event(&UiEvent::Error("boom".to_owned()));
     view.apply_ui_event(&UiEvent::Warning("careful".to_owned()));
-    assert_eq!(view.notices.len(), 2);
+    assert_eq!(
+        view.notices.len(),
+        1,
+        "live warning events never pin a bottom notice; durable warnings show on the turn header"
+    );
     assert_eq!(view.notices[0].level, NoticeLevel::Error);
-    assert_eq!(view.notices[1].level, NoticeLevel::Warning);
-    assert_eq!(view.notices[1].message, "careful");
+    assert_eq!(view.notices[0].message, "boom");
     view.dismiss_notices();
     assert!(view.notices.is_empty());
 }

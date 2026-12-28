@@ -754,10 +754,9 @@ impl SessionViewModel {
                 self.notices.push(Notice::error(message.clone()));
                 self.durable_revision.bump();
             }
-            UiEvent::Warning(message) => {
-                self.notices.push(Notice::warning(message.clone()));
-                self.durable_revision.bump();
-            }
+            // Warnings are durable `diagnostic/warning` events summarized on their turn header;
+            // they never pin a notice at the bottom of the timeline.
+            UiEvent::Warning(_) => {}
         }
         self.recompute_status();
     }

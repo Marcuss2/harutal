@@ -472,10 +472,16 @@ fn record_response_state_detection(
     if let Err(error) =
         state_cache.record_stateful_unsupported(provider_id, &provider.base_url, provider.api)
     {
-        emitter.emit(UiEvent::Warning(format!(
+        let message = format!(
             "could not cache the detected Responses state for provider `{}`: {error}",
             provider_id.as_ref()
-        )));
+        );
+        emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+            DiagnosticWarning::RuntimeNotice {
+                message: message.clone(),
+            },
+        ))])?;
+        emitter.emit(UiEvent::Warning(message));
     }
     let cache_hint = if provider.prompt_cache_key {
         String::new()
@@ -1008,10 +1014,16 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                         &provider.base_url,
                         provider.api,
                     ) {
-                        emitter.emit(UiEvent::Warning(format!(
+                        let message = format!(
                             "could not cache the detected Responses state for provider `{}`: {error}",
                             settings.agent.provider.as_ref()
-                        )));
+                        );
+                        emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                            DiagnosticWarning::RuntimeNotice {
+                                message: message.clone(),
+                            },
+                        ))])?;
+                        emitter.emit(UiEvent::Warning(message));
                     }
                 }
                 StatefulProbeOutcome::Ignored => {
@@ -1647,9 +1659,15 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 Err(AgentError::Tool(ToolError::Compaction(CompactionError::Noop { reason })))
                     if trigger == CompactionTrigger::Threshold =>
                 {
-                    emitter.emit(UiEvent::Warning(format!(
+                    let message = format!(
                         "Complete compaction had nothing eligible to summarize ({reason}); continuing without compacting."
-                    )));
+                    );
+                    emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                        DiagnosticWarning::RuntimeNotice {
+                            message: message.clone(),
+                        },
+                    ))])?;
+                    emitter.emit(UiEvent::Warning(message));
                 }
                 Err(AgentError::Tool(ToolError::Cancelled)) => {
                     let reason = cancel_end_reason(&ctx);

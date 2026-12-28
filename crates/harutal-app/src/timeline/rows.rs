@@ -216,6 +216,23 @@ fn activity_summary(cats: &ActivityCategories) -> String {
     }
 }
 
+/// One warning summarized on the turn header that recorded it.
+///
+/// Warnings stay out of the timeline flow (no standalone card, no bottom-pinned notice); the
+/// turn header shows their count right-aligned and expands them on click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TurnWarning {
+    /// One typed diagnostic warning.
+    Diagnostic(DiagnosticWarning),
+    /// Contiguous provider-item drop warnings grouped into one summary.
+    ProviderDrops {
+        total: usize,
+        records: usize,
+        reasons: BTreeMap<String, usize>,
+        details: Vec<(String, ProviderItemDropDetail)>,
+    },
+}
+
 pub(super) enum RowKind {
     AppNotice(Notice),
     Instructions,
@@ -230,6 +247,7 @@ pub(super) enum RowKind {
         started_at: Option<jiff::Timestamp>,
         duration: Option<Duration>,
         block: Option<RowBlock>,
+        warnings: Vec<TurnWarning>,
     },
     ActivityCluster {
         turn_key: u64,
@@ -608,6 +626,7 @@ struct TurnContext {
     active: bool,
     header_index: Option<usize>,
     block_ids: Vec<BlockId>,
+    warnings: Vec<TurnWarning>,
 }
 
 impl TurnContext {
@@ -624,6 +643,7 @@ impl TurnContext {
             active: session_active && start_index == last_turn_start,
             header_index: None,
             block_ids: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -644,15 +664,19 @@ fn ensure_turn_header(rows: &mut Vec<RowKind>, turn: &mut TurnContext, timing: &
         started_at,
         duration,
         block: None,
+        warnings: Vec::new(),
     });
     turn.header_index = Some(index);
 }
 
 fn finalize_turn(rows: &mut [RowKind], turn: &TurnContext) {
     if let Some(index) = turn.header_index
-        && let Some(RowKind::TurnHeader { block, .. }) = rows.get_mut(index)
+        && let Some(RowKind::TurnHeader {
+            block, warnings, ..
+        }) = rows.get_mut(index)
     {
         *block = row_block_from_ids(turn.block_ids.clone());
+        *warnings = turn.warnings.clone();
     }
 }
 
@@ -705,6 +729,45 @@ fn flush_pending_steps(
             running_tool,
         });
     }
+}
+
+/// Contiguous `provider_items_dropped` warnings folded into one aggregate summary.
+struct ProviderDropTotals {
+    total: usize,
+    records: usize,
+    reasons: BTreeMap<String, usize>,
+    details: Vec<(String, ProviderItemDropDetail)>,
+}
+
+/// Advances `index` past a run of contiguous `provider_items_dropped` warnings, aggregating
+/// their item counts, record counts, per-reason totals, and stored detail records.
+fn collect_provider_drops(timeline: &[UiTimelineItem], index: &mut usize) -> ProviderDropTotals {
+    let mut totals = ProviderDropTotals {
+        total: 0,
+        records: 0,
+        reasons: BTreeMap::new(),
+        details: Vec::new(),
+    };
+    while let Some(UiTimelineItem::Diagnostic {
+        diagnostic:
+            SessionDiagnostic::Warning(DiagnosticWarning::ProviderItemsDropped {
+                count,
+                reason,
+                details,
+            }),
+        ..
+    }) = timeline.get(*index)
+    {
+        totals.total = totals.total.saturating_add(*count);
+        totals.records = totals.records.saturating_add(1);
+        let entry = totals.reasons.entry(reason.clone()).or_default();
+        *entry = entry.saturating_add(*count);
+        for detail in details {
+            totals.details.push((reason.clone(), detail.clone()));
+        }
+        *index += 1;
+    }
+    totals
 }
 
 pub(super) fn build_rows_with_options(
@@ -768,42 +831,47 @@ pub(super) fn build_rows_with_options(
             index += 1;
             continue;
         }
+        // Warnings recorded while a turn is open are summarized on that turn's header: they
+        // never occupy their own timeline row and never pin a notice under the timeline.
+        if let UiTimelineItem::Diagnostic {
+            diagnostic: SessionDiagnostic::Warning(warning),
+            ..
+        } = &timeline[index]
+            && current_turn.is_some()
+        {
+            if matches!(warning, DiagnosticWarning::ProviderItemsDropped { .. }) {
+                let drops = collect_provider_drops(timeline, &mut index);
+                if let Some(turn) = current_turn.as_mut() {
+                    ensure_turn_header(&mut rows, turn, &timing);
+                    turn.warnings.push(TurnWarning::ProviderDrops {
+                        total: drops.total,
+                        records: drops.records,
+                        reasons: drops.reasons,
+                        details: drops.details,
+                    });
+                }
+                continue;
+            }
+            if let Some(turn) = current_turn.as_mut() {
+                ensure_turn_header(&mut rows, turn, &timing);
+                turn.warnings.push(TurnWarning::Diagnostic(warning.clone()));
+            }
+            index += 1;
+            continue;
+        }
+        // Outside a turn (session-start diagnostics) contiguous drop warnings still fold into
+        // one summary row.
         if let UiTimelineItem::Diagnostic {
             diagnostic: SessionDiagnostic::Warning(DiagnosticWarning::ProviderItemsDropped { .. }),
             ..
         } = &timeline[index]
         {
-            if let Some(turn) = current_turn.as_mut() {
-                flush_pending_steps(&mut rows, &mut pending_steps, turn, session);
-            }
-            let mut total = 0usize;
-            let mut records = 0usize;
-            let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
-            let mut details: Vec<(String, ProviderItemDropDetail)> = Vec::new();
-            while let Some(UiTimelineItem::Diagnostic {
-                diagnostic:
-                    SessionDiagnostic::Warning(DiagnosticWarning::ProviderItemsDropped {
-                        count,
-                        reason,
-                        details: warning_details,
-                    }),
-                ..
-            }) = timeline.get(index)
-            {
-                total = total.saturating_add(*count);
-                records = records.saturating_add(1);
-                let entry = reasons.entry(reason.clone()).or_default();
-                *entry = entry.saturating_add(*count);
-                for detail in warning_details {
-                    details.push((reason.clone(), detail.clone()));
-                }
-                index += 1;
-            }
+            let drops = collect_provider_drops(timeline, &mut index);
             rows.push(RowKind::ProviderDropSummary {
-                total,
-                records,
-                reasons,
-                details,
+                total: drops.total,
+                records: drops.records,
+                reasons: drops.reasons,
+                details: drops.details,
             });
             continue;
         }
