@@ -2,7 +2,7 @@
 
 Harutal is a local-first desktop AI-agent harness written in Rust. Models work in **code mode**: they write Python (via Pydantic Monty) against a generated host-tool SDK instead of emitting native JSON tool calls.
 
-> **Status: v1 complete.** Harutal is a runnable single-agent Linux desktop coding harness; all six v1 milestones are complete (see the [roadmap](docs/roadmap.md) and [milestone 6 gate](docs/plans/milestone-6-dogfood-and-hardening.md)). Post-v1 work follows the [ADR index](docs/adr/README.md) and the [roadmap](docs/roadmap.md) backlog.
+> **Status: v0.0.1.** Harutal is a runnable single-agent Linux desktop coding harness; all six v1 milestones are complete (see the [roadmap](docs/roadmap.md) and [milestone 6 gate](docs/plans/milestone-6-dogfood-and-hardening.md)). Work continues on the post-v1 backlog under the [ADR index](docs/adr/README.md): recent work is GUI (workspace layout, context tape, review, mission control) and the session memory dict decision ([ADR 0042](docs/adr/0042-session-memory-dict.md), not yet implemented).
 
 ## V1 scope
 
@@ -21,7 +21,7 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness with text and us
 - MCP servers (stdio, remote HTTPS, OAuth) and Agent MCP support
 - Skills (`.agents` format), skill suggestions/authoring, bundled skills
 - Agent Plugins 1.1 and hooks
-- Built-in memory tools (native code-mode tools, not MCP)
+- Session memory dict (`memory.session`, [ADR 0042](docs/adr/0042-session-memory-dict.md)): a log-backed JSON dict the model uses from code mode. Decided, not yet implemented; the earlier memory tool surface, scopes, and Turso store ([ADRs 0011/0012/0022](docs/adr/README.md)) are reopened
 - Audio, video, other non-image attachments, image output/generation, and image/tool-produced images
 - Web search and host-side web fetch
 - Named agents (GUI-configured, selectable), resumable RLM recursive calls, teammates, and task board
@@ -55,7 +55,7 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness with text and us
 │   ├── harutal-llm/           Own OpenAI Chat Completions/Responses wire crate (reqwest + serde_json), model discovery
 │   ├── harutal-runtime/       Python/Monty code-mode runtime and generated SDK
 │   ├── harutal-agent/         Agent loop, tools, policy, approvals, compaction
-│   ├── harutal-app/           Minimal egui/eframe desktop GUI
+│   ├── harutal-app/           egui/eframe desktop GUI
 │   └── harutal-{skills,mcp,memory,web}/  Post-v1 scaffolds (excluded from the workspace)
 ├── docs/
 │   ├── adr/                   Architecture Decision Records (0017 controls v1 scope)
