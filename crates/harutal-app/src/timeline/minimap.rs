@@ -102,6 +102,9 @@ pub(super) fn draw_turn_minimap(
             )
         })
         .collect();
+    // Keep every turn in the session on the proportional rail, even for long sessions with
+    // hundreds of turns. Marker positions are computed once so hit-testing, hover previews,
+    // and painting all agree on the exact same geometry.
     let height = ui.available_height().max(1.0);
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(metrics.strip_width, height),
@@ -123,6 +126,14 @@ pub(super) fn draw_turn_minimap(
         (latest_rect.top() - metrics.max_pill_height * 0.5 - 4.0 * metrics.scale).max(track_top);
     let track_span = (track_bottom - track_top).max(1.0);
     let marker_y = |fraction: f32| track_top + fraction.clamp(0.0, 1.0) * track_span;
+    let dash_height = (track_span / (turns.len() as f32 * 2.2))
+        .clamp(metrics.min_pill_height, metrics.max_pill_height);
+    let min_marker_y = rect.top() + dash_height * 0.5;
+    let max_marker_y = (latest_rect.top() - dash_height * 0.5).max(min_marker_y);
+    let marker_ys: Vec<f32> = turns
+        .iter()
+        .map(|(_, fraction, _)| marker_y(*fraction).clamp(min_marker_y, max_marker_y))
+        .collect();
 
     let viewport_center_fraction = (viewport_center_full / total_height).clamp(0.0, 1.0);
     let active = turns
@@ -136,17 +147,14 @@ pub(super) fn draw_turn_minimap(
         None
     } else {
         response.hover_pos().and_then(|pointer| {
-            turns
-                .iter()
-                .enumerate()
-                .min_by(|(_, (_, left, _)), (_, (_, right, _))| {
-                    let left_distance = (marker_y(*left) - pointer.y).abs();
-                    let right_distance = (marker_y(*right) - pointer.y).abs();
-                    left_distance
-                        .partial_cmp(&right_distance)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(index, _)| index)
+            let mut best: Option<(usize, f32)> = None;
+            for (index, y) in marker_ys.iter().enumerate() {
+                let distance = (y - pointer.y).abs();
+                if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+                    best = Some((index, distance));
+                }
+            }
+            best.map(|(index, _)| index)
         })
     };
 
@@ -155,10 +163,8 @@ pub(super) fn draw_turn_minimap(
     let active_color = theme.accent;
     let idle_color = theme.border_strong;
     let hover_color = theme.fg_sec;
-    let dash_height = (track_span / (turns.len() as f32 * 2.2))
-        .clamp(metrics.min_pill_height, metrics.max_pill_height);
     let center_x = rect.center().x;
-    let first = marker_y(turns[0].1);
+    let first = marker_ys[0];
     // The guide line runs from the first turn marker all the way down to the latest teardrop.
     painter.line_segment(
         [
@@ -167,11 +173,8 @@ pub(super) fn draw_turn_minimap(
         ],
         egui::Stroke::new(metrics.guide_stroke, guide),
     );
-    for (index, (_, top, _)) in turns.iter().enumerate() {
-        let y = marker_y(*top).clamp(
-            rect.top() + dash_height * 0.5,
-            latest_rect.top() - dash_height * 0.5,
-        );
+    for (index, (_, _, _)) in turns.iter().enumerate() {
+        let y = marker_ys[index];
         let is_active = active == Some(index);
         let is_hovered = hovered == Some(index);
         let (half_height, half_width) = if is_active || is_hovered {
@@ -249,8 +252,8 @@ pub(super) fn draw_turn_minimap(
             jumped = Some(MinimapJump::Latest);
         }
     } else if let Some(index) = hovered {
-        let (_, fraction, preview) = &turns[index];
-        let y = marker_y(*fraction);
+        let (_, _, preview) = &turns[index];
+        let y = marker_ys[index];
         let status_tag = if active == Some(index) {
             Some("Current")
         } else {

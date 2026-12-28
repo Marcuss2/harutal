@@ -6,8 +6,8 @@
 //!   and bottom-pinned workspace switcher + Settings control.
 //! - Slim `42 px` contextual top bar inside the central workspace pane showing only the
 //!   active session title, exception alerts (`Danger: Full Access`, `<1M window`),
-//!   and the Inspector drawer toggle (`Changes N`). `AGENTS.md` lives in the Inspector
-//!   `Context` tab, not in the top bar.
+//!   and the Inspector drawer toggle (`Changes N` when closed, `Collapse` when open).
+//!   `AGENTS.md` lives in the Inspector `Context` tab, not in the top bar.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,7 +25,7 @@ use crate::os_theme::{
     phosphor_family,
 };
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
-use crate::view_model::{AppViewModel, PreviewRole, SessionListItem, SessionUiStatus, TopBarView};
+use crate::view_model::{AppViewModel, SessionListItem, SessionUiStatus, TopBarView};
 
 /// User actions emitted by the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +144,25 @@ pub fn sanitize_untrusted_text(text: &str, max_chars: usize) -> String {
     out.trim_end().to_owned()
 }
 
+/// Cleans an automatic session title from message text.
+///
+/// Markdown heading markers, backticks, and emphasis asterisks are stripped; control,
+/// bidi, and zero-width characters collapse through [`sanitize_untrusted_text`].
+fn clean_session_title(raw: &str, max_chars: usize) -> String {
+    let mut parts = Vec::new();
+    for word in raw.split_whitespace() {
+        if word.chars().all(|ch| ch == '#') {
+            continue;
+        }
+        let cleaned: String = word.chars().filter(|&ch| ch != '`').collect();
+        let trimmed = cleaned.trim_matches('*');
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    sanitize_untrusted_text(&parts.join(" "), max_chars)
+}
+
 fn is_format_control(ch: char) -> bool {
     matches!(
         ch,
@@ -201,7 +220,15 @@ pub fn show_sidebar_with_options(
                     ui.spacing_mut().interact_size.y = 26.0;
                     let (logo_rect, _) =
                         ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
-                    paint_pinch_h_logo(ui.painter(), logo_rect, theme.fg, theme.accent);
+                    // The Pinch H viewBox carries 8/64 padding on every side; paint it into a
+                    // slightly larger rect so the visible mark fills the 28×28 slot and its left
+                    // edge aligns with the 12 px sidebar padding instead of looking inset/clipped.
+                    let logo_side = logo_rect.width() * 64.0 / 48.0;
+                    let logo_paint_rect = Rect::from_center_size(
+                        logo_rect.center(),
+                        egui::vec2(logo_side, logo_side),
+                    );
+                    paint_pinch_h_logo(ui.painter(), logo_paint_rect, theme.fg, theme.accent);
                     paint_brand_wordmark(ui, 15.0, theme.fg);
                     if show_close_button {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -230,7 +257,7 @@ pub fn show_sidebar_with_options(
     );
 
     egui::Frame::new()
-        .inner_margin(Margin::symmetric(10, 10))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             let can_create = app.workspace.is_some();
             let new_btn = ui
@@ -281,7 +308,7 @@ pub fn show_sidebar_with_options(
                             egui::vec2(ui.available_width(), row_h),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.spacing_mut().item_spacing.x = 10.0;
                                 StripBuilder::new(ui)
                                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                                     .size(Size::remainder().at_least(80.0))
@@ -544,17 +571,12 @@ fn render_session_row(
 
     let ws_name = workspace_display_name(&item.workspace);
     let age = format_updated_at(item.updated_at, now);
-    let preview_line = item.preview.as_deref().and_then(|raw| {
-        let one_line = sanitize_untrusted_text(raw, MAX_PREVIEW_CHARS);
-        if one_line.is_empty() {
+    let preview_title = item.preview.as_deref().and_then(|raw| {
+        let cleaned = clean_session_title(raw, MAX_PREVIEW_CHARS);
+        if cleaned.is_empty() {
             None
         } else {
-            let prefix = match item.preview_role {
-                Some(PreviewRole::User) => "You: ",
-                Some(PreviewRole::Assistant) => "Assistant: ",
-                None => "",
-            };
-            Some(format!("{prefix}{one_line}"))
+            Some(cleaned)
         }
     });
 
@@ -568,7 +590,7 @@ fn render_session_row(
     });
     let current_title = custom_title
         .as_deref()
-        .unwrap_or_else(|| preview_line.as_deref().unwrap_or(&ws_name));
+        .unwrap_or_else(|| preview_title.as_deref().unwrap_or(&ws_name));
     let rename_id = ui.make_persistent_id(("sidebar_session_rename", item.session_id));
     let mut rename = ui
         .ctx()
@@ -749,7 +771,24 @@ fn render_session_row(
         hold.started_at = None;
     }
     ui.ctx().data_mut(|data| data.insert_temp(hold_id, hold));
-    paint_session_delete_button(ui, theme, delete_rect, &delete_resp, progress);
+    let delete_visible = click_resp.hovered()
+        || ui.rect_contains_pointer(row_rect)
+        || click_resp.has_focus()
+        || delete_resp.hovered()
+        || delete_resp.has_focus()
+        || delete_resp.is_pointer_button_down_on()
+        || pointer_on_button
+        || progress > 0.0
+        || hold.started_at.is_some()
+        || hold.completed;
+    paint_session_delete_button(
+        ui,
+        theme,
+        delete_rect,
+        &delete_resp,
+        progress,
+        delete_visible,
+    );
     let _ignored = delete_resp.clone().on_hover_text("Hold to delete session");
 
     let on_title = title_rect.is_some_and(|rect| {
@@ -812,7 +851,11 @@ fn paint_session_delete_button(
     rect: Rect,
     response: &egui::Response,
     progress: f32,
+    visible: bool,
 ) {
+    if !visible {
+        return;
+    }
     let painter = ui.painter();
     let radius = CornerRadius::same(3);
     let active = progress > 0.0 || response.hovered() || response.is_pointer_button_down_on();
@@ -853,7 +896,8 @@ fn paint_session_delete_button(
 ///
 /// Only renders the session title, active status pill (hidden when idle), exception-only
 /// alerts (`Danger: Full Access`, `<1M window`, unconfigured provider), and the
-/// Inspector drawer toggle (`Changes N`). `AGENTS.md` lives in the Inspector `Context` tab.
+/// Inspector drawer toggle (`Changes N` when closed, `Collapse` when open). `AGENTS.md`
+/// lives in the Inspector `Context` tab.
 pub fn show_session_top_bar(
     ui: &mut Ui,
     top_bar: &TopBarView,
@@ -935,7 +979,9 @@ pub fn show_session_top_bar(
                             |ui| {
                                 let mut right_acts = Vec::new();
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                let insp_label = if options.file_changes_count > 0 {
+                                let insp_label = if options.inspector_open {
+                                    "Collapse".to_owned()
+                                } else if options.file_changes_count > 0 {
                                     format!("Changes {}", options.file_changes_count)
                                 } else {
                                     "Inspector".to_owned()

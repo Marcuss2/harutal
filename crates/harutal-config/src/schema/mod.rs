@@ -32,8 +32,6 @@ pub const CONFIG_VERSION: u32 = 1;
 
 /// Default agent provider key.
 pub const DEFAULT_AGENT_PROVIDER: &str = "openai";
-/// Default agent model id.
-pub const DEFAULT_AGENT_MODEL: &str = "gpt-5.2";
 /// Default editable system prompt.
 pub const DEFAULT_SYSTEM_PROMPT: &str =
     "You are a careful coding agent working in the current workspace.";
@@ -269,11 +267,6 @@ fn provider_id(value: &str) -> ProviderId {
     ProviderId::try_new(value.to_owned()).expect("static default provider id is non-empty")
 }
 
-#[expect(clippy::expect_used, reason = "static default model id is non-empty")]
-fn model_id(value: &str) -> ModelId {
-    ModelId::try_new(value.to_owned()).expect("static default model id is non-empty")
-}
-
 fn default_true() -> bool {
     true
 }
@@ -282,8 +275,18 @@ fn default_agent_provider() -> ProviderId {
     provider_id(DEFAULT_AGENT_PROVIDER)
 }
 
-fn default_agent_model() -> ModelId {
-    model_id(DEFAULT_AGENT_MODEL)
+fn deserialize_optional_model_id<'de, D>(deserializer: D) -> Result<Option<ModelId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(text) if text.trim().is_empty() => Ok(None),
+        Some(text) => ModelId::try_new(text)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 fn default_system_prompt() -> String {
@@ -437,9 +440,13 @@ pub struct AgentConfig {
     /// Provider key in `[providers]`.
     #[serde(default = "default_agent_provider")]
     pub provider: ProviderId,
-    /// Wire model id (discovered or manual).
-    #[serde(default = "default_agent_model")]
-    pub model: ModelId,
+    /// Wire model id (discovered or manual); `None` until the user selects a model.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_model_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<ModelId>,
     /// Optional reasoning effort level; omitted or empty uses the model default.
     #[serde(
         default,
@@ -462,7 +469,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             provider: default_agent_provider(),
-            model: default_agent_model(),
+            model: None,
             reasoning: None,
             system_prompt: default_system_prompt(),
             output_limit_tokens: default_output_limit_tokens(),
@@ -782,7 +789,7 @@ impl ConfigV1 {
                 let active_window = self
                     .providers
                     .get(&self.agent.provider)
-                    .and_then(|provider| provider.models.get(&self.agent.model))
+                    .and_then(|provider| provider.models.get(self.agent.model.as_ref()?))
                     .and_then(|model| model.context_window)
                     .unwrap_or_else(|| nonzero(CONTEXT_WINDOW_BASELINE));
                 if let Err(error) = thresholds.validate_for_window(active_window) {
@@ -921,7 +928,10 @@ impl ConfigV1 {
         let Some(provider) = self.providers.get(&self.agent.provider) else {
             return;
         };
-        let Some(model) = provider.models.get(&self.agent.model) else {
+        let Some(model_id) = self.agent.model.as_ref() else {
+            return;
+        };
+        let Some(model) = provider.models.get(model_id) else {
             return;
         };
         let Some(capability) = &model.reasoning else {
@@ -932,7 +942,7 @@ impl ConfigV1 {
                 "agent.reasoning",
                 format!(
                     "model `{}` does not support reasoning levels",
-                    self.agent.model.as_ref()
+                    model_id.as_ref()
                 ),
             )),
             ReasoningCapability::Supported { levels, .. } => {
@@ -941,7 +951,7 @@ impl ConfigV1 {
                         "agent.reasoning",
                         format!(
                             "reasoning level `{level}` is not one of the configured levels for model `{}`",
-                            self.agent.model.as_ref()
+                            model_id.as_ref()
                         ),
                     ));
                 }
@@ -1046,8 +1056,14 @@ impl ConfigV1 {
         &self,
         discovered: Option<&DiscoveredModel>,
     ) -> Result<ModelCapabilities, ConfigError> {
+        let model_id = self.agent.model.as_ref().ok_or_else(|| {
+            ConfigError::validation(
+                "agent.model",
+                "no model is selected; choose a model in Settings",
+            )
+        })?;
         let capabilities =
-            self.resolve_model_capabilities(&self.agent.provider, &self.agent.model, discovered)?;
+            self.resolve_model_capabilities(&self.agent.provider, model_id, discovered)?;
         if let Some(level) = &self.agent.reasoning {
             let supported = match &capabilities.reasoning.value {
                 ReasoningCapability::Unsupported => false,
@@ -1058,7 +1074,7 @@ impl ConfigV1 {
                     "agent.reasoning",
                     format!(
                         "reasoning level `{level}` is not supported by model `{}`",
-                        self.agent.model.as_ref()
+                        model_id.as_ref()
                     ),
                 ));
             }

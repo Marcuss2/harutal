@@ -21,6 +21,7 @@ use harutal_config::xdg::XdgRoots;
 use harutal_core::SecretString;
 use harutal_core::content::ImageRef;
 use harutal_core::events::{EventEnvelope, SessionEvent, SessionHeader};
+use harutal_core::ids::Sha256Digest;
 use harutal_core::ids::{ModelId, ProviderId, SessionId};
 use harutal_core::llm::{
     DiscoveredModel, ModelCapabilities, ModelDiscoveryRequest, ProviderError, ProviderErrorKind,
@@ -39,8 +40,9 @@ use crate::approval_card::{
     ApprovalCardAction, ApprovalCardData, ApprovalCardState, show_approval_card_with_tooltips,
 };
 use crate::composer::{
-    ComposerEnvironment, ComposerFooterControls, ComposerImageLimits, ComposerOutput,
-    ComposerServices, ComposerState, SendRequest, WorkState, show_with_footer as show_composer,
+    ComposerEnvironment, ComposerFooterControls, ComposerImageLimits, ComposerModelOption,
+    ComposerOutput, ComposerServices, ComposerState, ComposerTelemetry, PendingImage, SendRequest,
+    WorkState, show_with_footer as show_composer,
 };
 use crate::context_meter::{
     ContextMeterAction, ContextMeterModel, ContextMeterState, FullCompactionOutcome,
@@ -162,10 +164,13 @@ impl AppProviderResolver {
     }
 
     fn agent_capabilities(&self, config: &ConfigV1) -> ModelCapabilities {
-        let discovered = self.discovered_for(config, &config.agent.provider, &config.agent.model);
+        let Some(model_id) = config.agent.model.as_ref() else {
+            return ModelCapabilities::conservative_fallback();
+        };
+        let discovered = self.discovered_for(config, &config.agent.provider, model_id);
         match config.resolve_agent_capabilities(discovered.as_ref()) {
             Ok(capabilities) => capabilities,
-            Err(_) => self.capabilities_for(config, &config.agent.provider, &config.agent.model),
+            Err(_) => self.capabilities_for(config, &config.agent.provider, model_id),
         }
     }
 }
@@ -231,6 +236,42 @@ struct AppParts {
     portal_theme_rx: Option<mpsc::UnboundedReceiver<PortalAppearance>>,
 }
 
+/// Image shown in the in-app lightbox preview modal.
+#[derive(Debug, Clone)]
+struct LightboxPreview {
+    /// Metadata rendered in the modal header and chips.
+    image: ImageRef,
+    /// Encoded bytes for a staged composer attachment that is not in the session blob store yet.
+    inline_bytes: Option<Vec<u8>>,
+}
+
+impl LightboxPreview {
+    /// Builds a preview for a committed session image read from the session blob store.
+    fn from_session(image: ImageRef) -> Self {
+        Self {
+            image,
+            inline_bytes: None,
+        }
+    }
+
+    /// Builds a preview for a staged composer attachment held only in memory.
+    fn from_attachment(attachment: &PendingImage) -> Self {
+        let bytes = attachment.bytes();
+        let image = ImageRef {
+            sha256: Sha256Digest::from_bytes(bytes),
+            media_type: attachment.media_type(),
+            bytes: attachment.byte_len(),
+            width: attachment.width(),
+            height: attachment.height(),
+            name: attachment.name().map(str::to_owned),
+        };
+        Self {
+            image,
+            inline_bytes: Some(bytes.to_vec()),
+        }
+    }
+}
+
 struct FullCompactionTracking {
     state: FullCompactionState,
     drive_sent: bool,
@@ -256,7 +297,7 @@ pub struct HarutalApp {
     inspector_pref: Option<bool>,
     cached_file_changes: Option<CachedFileChanges>,
     sidebar_drawer_open: bool,
-    lightbox_image: Option<ImageRef>,
+    lightbox_image: Option<LightboxPreview>,
     tooltips: ParadoxTooltipState,
     composer_services: ComposerServices,
     composers: BTreeMap<SessionId, ComposerState>,
@@ -1159,25 +1200,94 @@ impl HarutalApp {
         }
         let raw = permission_mode_label(mode);
         let outcome = self.settings.set_text_field(&["permissions", "mode"], raw);
-        self.handle_permission_outcome(outcome);
+        self.handle_inline_settings_outcome(outcome, "Permission");
     }
 
-    fn handle_permission_outcome(&mut self, outcome: CommitOutcome) {
+    fn change_agent_model(&mut self, provider: &str, model: &str) {
+        let current_provider = self.settings.config().agent.provider.to_string();
+        if current_provider != provider {
+            let provider_outcome = self
+                .settings
+                .set_text_field(&["agent", "provider"], provider);
+            if !matches!(
+                provider_outcome,
+                CommitOutcome::Applied | CommitOutcome::Unchanged
+            ) {
+                self.handle_inline_settings_outcome(provider_outcome, "Provider");
+                return;
+            }
+            let ctx = self.ctx.clone();
+            self.process_settings_effects(&ctx);
+        }
+        let outcome = self.settings.set_text_field(&["agent", "model"], model);
+        self.handle_inline_settings_outcome(outcome, "Model");
+    }
+
+    fn change_agent_reasoning(&mut self, level: Option<&str>) {
+        let raw = level.unwrap_or("");
+        let outcome = self.settings.set_text_field(&["agent", "reasoning"], raw);
+        self.handle_inline_settings_outcome(outcome, "Reasoning");
+    }
+
+    fn handle_inline_settings_outcome(&mut self, outcome: CommitOutcome, label: &str) {
         match outcome {
             CommitOutcome::Applied => {
                 let ctx = self.ctx.clone();
                 self.process_settings_effects(&ctx);
             }
-            CommitOutcome::Pending(_) => {
-                self.settings_open = true;
-                self.settings.select_tab(SettingsTab::Permissions);
-            }
             CommitOutcome::Rejected(message) => {
-                self.view.push_notice(Notice::error(format!(
-                    "Permission change rejected: {message}"
-                )));
+                self.view
+                    .push_notice(Notice::error(format!("{label} change rejected: {message}")));
             }
-            CommitOutcome::Unchanged => {}
+            // Inline changes from the composer or permission selector keep the user on the
+            // current screen; a pending confirmation renders over it instead of opening Settings.
+            CommitOutcome::Pending(_) | CommitOutcome::Unchanged => {}
+        }
+    }
+
+    fn composer_model_options(&self) -> Vec<ComposerModelOption> {
+        let mut options = Vec::new();
+        for provider in self.settings.providers() {
+            for model in self.settings.models_for_provider(provider.id.as_ref()) {
+                options.push(ComposerModelOption {
+                    provider: provider.id.to_string(),
+                    provider_name: provider.display_name.clone(),
+                    model: model.id.to_string(),
+                });
+            }
+        }
+        options
+    }
+
+    fn composer_reasoning_levels(&self) -> Vec<String> {
+        let config = self.settings.config();
+        let capabilities = self.resolver.agent_capabilities(config);
+        capabilities
+            .reasoning
+            .value
+            .levels()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn composer_telemetry(&self, session_id: SessionId) -> ComposerTelemetry {
+        let Some(session) = self.view.session(session_id) else {
+            return ComposerTelemetry::default();
+        };
+        let turns = session
+            .timeline()
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    harutal_store::projection::UiTimelineItem::UserMessage { .. }
+                )
+            })
+            .count();
+        ComposerTelemetry {
+            turns,
+            blocks: session.block_summaries.len(),
         }
     }
 
@@ -1509,7 +1619,8 @@ impl HarutalApp {
                     track.drive_sent = false;
                 }
             }
-            UiEvent::ApprovalRequired(_) | UiEvent::Warning(_) => {}
+            UiEvent::ApprovalRequired(_) | UiEvent::Warning(_) | UiEvent::RetryScheduled { .. } => {
+            }
         }
     }
 

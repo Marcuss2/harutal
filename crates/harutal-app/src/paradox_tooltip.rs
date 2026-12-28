@@ -164,6 +164,17 @@ pub struct TooltipData<'a> {
     pub max_message_image_bytes: u64,
 }
 
+/// Preferred placement of a tooltip card relative to its anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TipPlacement {
+    /// Below the anchor when it fits, otherwise above (the default for readouts).
+    #[default]
+    Below,
+    /// Beside the anchor — to the right when it fits, otherwise to the left — so the card never
+    /// covers the anchor row or the menu the user is picking from.
+    Beside,
+}
+
 #[derive(Debug, Clone)]
 struct TipLayer {
     key: TipId,
@@ -171,6 +182,7 @@ struct TipLayer {
     opened_at: Instant,
     locked: bool,
     last_rect: Rect,
+    placement: TipPlacement,
     /// Last pointer coordinate observed on `anchor` for computing the safe hover triangle.
     corridor_origin: Option<Pos2>,
     /// Moment the pointer entered the hover-triangle transit corridor without entering `last_rect`.
@@ -258,7 +270,13 @@ impl ParadoxTooltipState {
     /// Main chrome stays visually clean at rest; hovering opens Layer 0 after `250 ms`, and
     /// middle-clicking locks it immediately.
     pub fn register_trigger(&mut self, response: &Response, key: TipId) {
-        self.handle_trigger_at_depth(response, key, 0);
+        self.handle_trigger_at_depth(response, key, 0, TipPlacement::Below);
+    }
+
+    /// Wires a main-chrome widget response as a Layer-0 trigger whose card opens beside the
+    /// anchor (right when it fits, otherwise left) so it never covers a menu row being picked.
+    pub fn register_trigger_beside(&mut self, response: &Response, key: TipId) {
+        self.handle_trigger_at_depth(response, key, 0, TipPlacement::Beside);
     }
 
     /// Opens and immediately locks `key` at `depth` (enforcing cycle freedom and `MAX_TOOLTIP_DEPTH`).
@@ -267,14 +285,20 @@ impl ParadoxTooltipState {
         self.open_at(key, anchor, depth, true, Instant::now(), None);
     }
 
-    fn handle_trigger_at_depth(&mut self, response: &Response, key: TipId, depth: usize) {
+    fn handle_trigger_at_depth(
+        &mut self,
+        response: &Response,
+        key: TipId,
+        depth: usize,
+        placement: TipPlacement,
+    ) {
         let now = Instant::now();
         let hover_pos = response.hover_pos();
         if response.middle_clicked()
             || (self.mode == TooltipLockMode::ManualOnly && response.secondary_clicked())
         {
             self.triggered_this_frame = true;
-            self.open_at(key, response.rect, depth, true, now, hover_pos);
+            self.open_at_placed(key, response.rect, depth, true, now, hover_pos, placement);
             return;
         }
         if !response.hovered() {
@@ -312,7 +336,15 @@ impl ParadoxTooltipState {
         match &self.pending {
             Some(pending) if pending.key == key && pending.depth == depth => {
                 if now.saturating_duration_since(pending.started_at) >= delay {
-                    self.open_at(key, response.rect, depth, false, now, hover_pos);
+                    self.open_at_placed(
+                        key,
+                        response.rect,
+                        depth,
+                        false,
+                        now,
+                        hover_pos,
+                        placement,
+                    );
                 }
             }
             _ => {
@@ -334,6 +366,31 @@ impl ParadoxTooltipState {
         now: Instant,
         origin: Option<Pos2>,
     ) {
+        self.open_at_placed(
+            key,
+            anchor,
+            depth,
+            force_lock,
+            now,
+            origin,
+            TipPlacement::Below,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Layer opening needs anchor geometry, depth, lock state, clock, pointer origin, and placement."
+    )]
+    fn open_at_placed(
+        &mut self,
+        key: TipId,
+        anchor: Rect,
+        depth: usize,
+        force_lock: bool,
+        now: Instant,
+        origin: Option<Pos2>,
+        placement: TipPlacement,
+    ) {
         if depth >= MAX_TOOLTIP_DEPTH {
             return;
         }
@@ -353,6 +410,7 @@ impl ParadoxTooltipState {
             && existing.key == key
         {
             existing.anchor = anchor;
+            existing.placement = placement;
             if let Some(p) = origin {
                 existing.corridor_origin = Some(p);
                 existing.corridor_entered_at = None;
@@ -372,6 +430,7 @@ impl ParadoxTooltipState {
             opened_at: now,
             locked: force_lock,
             last_rect: Rect::NOTHING,
+            placement,
             corridor_origin: origin.or_else(|| Some(anchor.center())),
             corridor_entered_at: None,
         });
@@ -456,7 +515,14 @@ impl ParadoxTooltipState {
             } else {
                 egui::vec2(tip_w, 220.0)
             };
-            let pos = compute_layer_pos(layer.anchor, parent_rect, depth, screen, measured);
+            let pos = compute_layer_pos(
+                layer.anchor,
+                parent_rect,
+                depth,
+                screen,
+                measured,
+                layer.placement,
+            );
             let dwell_fraction = if layer.locked {
                 1.0
             } else if self.mode == TooltipLockMode::DwellAndMiddleClick {
@@ -1240,7 +1306,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                 note: "Rates are token-weighted sums over provider-reported usage; requests without cache telemetry are excluded. A committed compaction resets the since-compaction rate."
                     .to_owned(),
                 settings_jump: Some((
-                    SettingsTab::ProviderModel,
+                    SettingsTab::Providers,
                     "Provider settings ↗".to_owned(),
                 )),
                 open_context_tab: false,
@@ -1296,7 +1362,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             note: "Configure endpoint, wire protocol, and response state in Provider settings."
                 .to_owned(),
             settings_jump: Some((
-                SettingsTab::ProviderModel,
+                SettingsTab::Providers,
                 "Provider settings ↗".to_owned(),
             )),
             open_context_tab: false,
@@ -1486,6 +1552,7 @@ fn compute_layer_pos(
     depth: usize,
     screen: Rect,
     measured: egui::Vec2,
+    placement: TipPlacement,
 ) -> Pos2 {
     let w = if measured.x > 40.0 {
         measured.x
@@ -1493,6 +1560,26 @@ fn compute_layer_pos(
         TOOLTIP_MIN_WIDTH
     };
     let h = if measured.y > 40.0 { measured.y } else { 220.0 };
+    if depth == 0 && placement == TipPlacement::Beside {
+        // Open beside the anchor (right when it fits, otherwise left) so the card never covers
+        // the anchor row or the open menu the user is picking from.
+        let right = anchor.right() + 8.0;
+        let left = if right + w <= screen.right() - 12.0 {
+            right
+        } else {
+            let left_candidate = anchor.left() - w - 8.0;
+            if left_candidate >= screen.left() + 12.0 {
+                left_candidate
+            } else {
+                (screen.right() - w - 12.0).max(screen.left() + 12.0)
+            }
+        };
+        let top = (anchor.center().y - h * 0.5).clamp(
+            screen.top() + 8.0,
+            (screen.bottom() - h - 12.0).max(screen.top() + 8.0),
+        );
+        return Pos2::new(left, top);
+    }
     if depth > 0
         && let Some(parent) = parent_rect
     {
@@ -1606,6 +1693,24 @@ mod tests {
         assert_eq!(state.depth(), 1);
         state.close_all();
         assert!(!state.is_open());
+    }
+
+    #[test]
+    fn beside_placement_opens_right_or_left_without_covering_the_anchor_row() {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let measured = egui::vec2(360.0, 200.0);
+        let mid = Rect::from_min_size(Pos2::new(120.0, 300.0), egui::vec2(180.0, 22.0));
+        let right = compute_layer_pos(mid, None, 0, screen, measured, TipPlacement::Beside);
+        assert!(
+            right.x >= mid.right(),
+            "card opens to the right when it fits: {right:?}"
+        );
+        let edge = Rect::from_min_size(Pos2::new(800.0, 300.0), egui::vec2(180.0, 22.0));
+        let left = compute_layer_pos(edge, None, 0, screen, measured, TipPlacement::Beside);
+        assert!(
+            left.x + measured.x <= edge.left(),
+            "card flips to the left near the right edge: {left:?}"
+        );
     }
 
     #[test]

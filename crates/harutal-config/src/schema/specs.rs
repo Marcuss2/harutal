@@ -227,7 +227,7 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         key: "model",
         label: "Model",
         value_type: SettingType::String,
-        default: SettingDefault::String(DEFAULT_AGENT_MODEL),
+        default: SettingDefault::Optional,
         help: "Wire model id sent to the selected provider.",
         validation: SettingValidation {
             min: None,

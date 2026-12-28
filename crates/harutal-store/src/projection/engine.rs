@@ -24,17 +24,46 @@ pub(super) const PROVIDER_ITEM_DROP_CRASH_RECOVERED: &str = "crash_recovered";
 pub(super) const PROVIDER_ITEM_DROP_BLOCK_MISSING: &str = "block_missing";
 pub(super) const PROVIDER_ITEM_DROP_ORIGIN_MISMATCH: &str = "origin_mismatch";
 
-pub(super) fn record_provider_item_drop(
+fn provider_item_kind(item: &ProviderItem) -> &'static str {
+    let payload = item.payload.as_value();
+    if let Some(item_type) = payload.get("type").and_then(|value| value.as_str()) {
+        return match item_type {
+            "reasoning" => "reasoning",
+            "message" => "message",
+            "function_call" | "function_call_output" => "tool_call",
+            _ => "opaque",
+        };
+    }
+    if payload.get("reasoning_content").is_some() || payload.get("reasoning").is_some() {
+        "reasoning"
+    } else {
+        "opaque"
+    }
+}
+
+pub(super) fn record_provider_item_drop<'a>(
     drops: &mut Vec<ProviderItemDrop>,
     seq: Seq,
+    block_id: Option<BlockId>,
     reason: &'static str,
-    count: usize,
+    items: impl IntoIterator<Item = &'a ProviderItem>,
 ) {
+    let mut count = 0usize;
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for item in items {
+        count = count.saturating_add(1);
+        let entry = kinds
+            .entry(provider_item_kind(item).to_owned())
+            .or_default();
+        *entry = entry.saturating_add(1);
+    }
     if count > 0 {
         drops.push(ProviderItemDrop {
             seq,
+            block_id,
             reason: reason.to_owned(),
             count,
+            kinds,
         });
     }
 }
@@ -315,8 +344,9 @@ pub(super) fn project(
                     record_provider_item_drop(
                         &mut provider_item_drops,
                         event_seq,
+                        seq_to_block.get(&event_seq).copied(),
                         PROVIDER_ITEM_DROP_SHADOWED,
-                        provider_items.len(),
+                        provider_items.iter(),
                     );
                 }
                 anchor_idx += 1;
@@ -517,8 +547,9 @@ pub(super) fn process_model_event(
                 record_provider_item_drop(
                     provider_item_drops,
                     seq,
+                    block_id,
                     PROVIDER_ITEM_DROP_SHADOWED,
-                    provider_items.len(),
+                    provider_items.iter(),
                 );
                 return;
             }
@@ -541,8 +572,9 @@ pub(super) fn process_model_event(
                 record_provider_item_drop(
                     provider_item_drops,
                     seq,
+                    block_id,
                     PROVIDER_ITEM_DROP_ORIGIN_MISMATCH,
-                    mismatched.len(),
+                    mismatched.iter().copied(),
                 );
                 kept.into_iter().cloned().collect()
             } else {
@@ -552,7 +584,13 @@ pub(super) fn process_model_event(
                     Some(aux) if aux.crash_recovered => PROVIDER_ITEM_DROP_CRASH_RECOVERED,
                     Some(_) => PROVIDER_ITEM_DROP_SHADOWED,
                 };
-                record_provider_item_drop(provider_item_drops, seq, reason, provider_items.len());
+                record_provider_item_drop(
+                    provider_item_drops,
+                    seq,
+                    block_id,
+                    reason,
+                    provider_items.iter(),
+                );
                 Vec::new()
             };
             let has_content = content

@@ -608,8 +608,10 @@ fn provider_item_drops_record_origin_mismatch_with_exact_count() {
         mismatched.provider_item_drops,
         vec![ProviderItemDrop {
             seq: assistant,
+            block_id: Some(BlockId(0)),
             reason: "origin_mismatch".to_owned(),
             count: 2,
+            kinds: BTreeMap::from([("reasoning".to_owned(), 2)]),
         }]
     );
     for item in &mismatched.items {
@@ -662,13 +664,17 @@ fn provider_item_drops_record_crash_recovered_and_altered_blocks() {
         vec![
             ProviderItemDrop {
                 seq: b0_assistant,
+                block_id: Some(BlockId(0)),
                 reason: "crash_recovered".to_owned(),
                 count: 2,
+                kinds: BTreeMap::from([("reasoning".to_owned(), 2)]),
             },
             ProviderItemDrop {
                 seq: b1_assistant,
+                block_id: Some(BlockId(1)),
                 reason: "altered".to_owned(),
                 count: 2,
+                kinds: BTreeMap::from([("reasoning".to_owned(), 2)]),
             },
         ]
     );
@@ -720,8 +726,10 @@ fn provider_item_drops_record_shadowed_block_and_match_delta() {
         full.provider_item_drops,
         vec![ProviderItemDrop {
             seq: b0_assistant,
+            block_id: Some(BlockId(0)),
             reason: "shadowed".to_owned(),
             count: 2,
+            kinds: BTreeMap::from([("reasoning".to_owned(), 2)]),
         }]
     );
     let delta =
@@ -745,8 +753,10 @@ fn provider_item_drops_record_missing_block() {
         history.provider_item_drops,
         vec![ProviderItemDrop {
             seq: assistant,
+            block_id: None,
             reason: "block_missing".to_owned(),
             count: 1,
+            kinds: BTreeMap::from([("reasoning".to_owned(), 1)]),
         }]
     );
 }
@@ -1781,9 +1791,9 @@ fn sidebar_summary_reads_header_tail_and_tolerates_trailing_corruption() {
     assert_eq!(summary.updated_at, ts());
     assert_eq!(summary.last_seq, Some(Seq(2)));
     assert!(summary.running);
-    let last = summary.last_message.unwrap();
-    assert_eq!(last.role, SummaryMessageRole::Assistant);
-    assert_eq!(last.preview, "the answer is 42");
+    let first = summary.last_message.unwrap();
+    assert_eq!(first.role, SummaryMessageRole::User);
+    assert_eq!(first.preview, "hello world");
 
     // Close the turn and append trailing crash garbage; the summary still reads cleanly.
     let mut closing = LogBuilder::new();
@@ -1959,6 +1969,55 @@ fn sidebar_summary_falls_back_for_long_logs_beyond_tail_window() {
     assert_eq!(last.role, SummaryMessageRole::User);
     assert_eq!(last.preview, "first prompt");
     assert_eq!(summary.last_seq, Some(Seq(301)));
+}
+
+#[test]
+fn sidebar_summary_uses_first_user_message_and_falls_back_to_assistant() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = SessionDir::new(temp.path());
+    let log = JsonlLog::for_session(&dir);
+    let header = SessionHeader::new(session_id(), ts(), PathBuf::from("/workspace"), "0.0.0");
+    log.create(&header).unwrap();
+    let mut events = LogBuilder::new();
+    events.push(SessionEvent::TurnStart { turn_id: turn_id() });
+    events.push(user_message(turn_id(), "first prompt"));
+    events.push(assistant_message(
+        turn_id(),
+        step_id(),
+        "first answer",
+        Vec::new(),
+    ));
+    events.push(user_message(turn_id(), "second prompt"));
+    events.push(assistant_message(
+        turn_id(),
+        step_id(),
+        "second answer",
+        Vec::new(),
+    ));
+    log.append_batch(&events.envelopes()).unwrap();
+    let summary = read_session_summary(&log).unwrap();
+    let first = summary.last_message.unwrap();
+    assert_eq!(first.role, SummaryMessageRole::User);
+    assert_eq!(first.preview, "first prompt");
+
+    // With no user message at all, the first assistant message seeds the sidebar title.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = SessionDir::new(temp.path());
+    let log = JsonlLog::for_session(&dir);
+    log.create(&header).unwrap();
+    let mut events = LogBuilder::new();
+    events.push(SessionEvent::TurnStart { turn_id: turn_id() });
+    events.push(assistant_message(
+        turn_id(),
+        step_id(),
+        "assistant only",
+        Vec::new(),
+    ));
+    log.append_batch(&events.envelopes()).unwrap();
+    let summary = read_session_summary(&log).unwrap();
+    let fallback = summary.last_message.unwrap();
+    assert_eq!(fallback.role, SummaryMessageRole::Assistant);
+    assert_eq!(fallback.preview, "assistant only");
 }
 
 #[test]

@@ -568,10 +568,14 @@ pub struct ProjectedHistory {
 pub struct ProviderItemDrop {
     /// Event sequence number of the `assistant/message` whose opaque items were omitted.
     pub seq: Seq,
+    /// Completed block that owns the assistant message, when known.
+    pub block_id: Option<BlockId>,
     /// Stable reason the items were omitted.
     pub reason: String,
     /// Exact number of opaque items omitted for this sequence number.
     pub count: usize,
+    /// Omitted item counts by normalized safe kind (`reasoning`, `message`, `tool_call`, `opaque`).
+    pub kinds: BTreeMap<String, usize>,
 }
 
 impl ProjectedHistory {

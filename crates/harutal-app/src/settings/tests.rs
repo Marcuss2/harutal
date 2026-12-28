@@ -209,7 +209,7 @@ fn schema_rows_cover_every_setting_spec_and_section() {
         .map(|spec| spec.path)
         .collect();
     assert_eq!(rendered, specs);
-    assert_eq!(SettingsTab::ALL.len(), 6);
+    assert_eq!(SettingsTab::ALL.len(), 7);
     for spec in schema::setting_specs() {
         if matches!(
             spec.section,
@@ -302,7 +302,7 @@ fn provenance_badges_reset_and_discovered_override() {
         .unwrap();
     assert_eq!(agent_model.provenance, Provenance::Default);
     assert!(!agent_model.can_reset);
-    assert_eq!(agent_model.effective, "gpt-5.2");
+    assert_eq!(agent_model.effective, "(none selected)");
     assert_eq!(state.take_applied_configs().len(), 1);
 
     let job = state.prepare_model_refresh("openai").unwrap();
@@ -894,7 +894,10 @@ fn mid_session_switch_requires_confirmation_and_cancel_keeps_config() {
     assert!(env.config_text().contains("model = \"gpt-5.3\""));
     let applied = state.take_applied_configs();
     assert_eq!(applied.len(), 1);
-    assert_eq!(applied[0].agent.model.as_ref(), "gpt-5.3");
+    assert_eq!(
+        applied[0].agent.model.as_ref().map(AsRef::as_ref),
+        Some("gpt-5.3")
+    );
 
     let before_protocol = env.config_text();
     let outcome = state.set_field(
@@ -1657,6 +1660,7 @@ fn model_parameter_editor_renders_groups_and_updates_capabilities() {
         ),
         CommitOutcome::Applied
     );
+    state.select_tab(SettingsTab::Models);
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1024.0, 900.0))
         .with_accessibility_check(false)
@@ -1673,7 +1677,6 @@ fn model_parameter_editor_renders_groups_and_updates_capabilities() {
         );
     harness.step();
     for label in [
-        "Model parameters",
         "Context window",
         "Max output tokens",
         "Input types",
@@ -1693,10 +1696,6 @@ fn model_parameter_editor_renders_groups_and_updates_capabilities() {
             "model parameter editor must render {label}"
         );
     }
-    assert!(
-        harness.query_by_label("Context & output").is_some(),
-        "model parameter editor renders its Context & output group heading"
-    );
     harness.get_by_label("Image").click_accesskit();
     harness.step();
     assert!(
@@ -1854,7 +1853,7 @@ fn provider_api_key_ui_hides_raw_env_syntax_and_toggles_derived_env_var() {
     assert!(display.configured);
     assert!(display.masked.contains("9999"));
 
-    state.select_tab(SettingsTab::ProviderModel);
+    state.select_tab(SettingsTab::Providers);
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1024.0, 760.0))
         .with_accessibility_check(false)
@@ -1895,5 +1894,66 @@ fn provider_api_key_ui_hides_raw_env_syntax_and_toggles_derived_env_var() {
         env.config_text()
             .contains("credential = \"credential:fireworks-nexus\""),
         "unchecking Use environment variable must return to stored API key"
+    );
+}
+
+#[test]
+fn reasoning_toggle_hides_levels_when_off_and_seeds_starter_levels_when_toggled_on() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
+    let env = TestEnv::new(BASE_CONFIG);
+    let mut state = env.open();
+    state.select_tab(SettingsTab::Models);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1024.0, 760.0))
+        .with_accessibility_check(false)
+        .with_context_setup(|ctx| {
+            let theme = HarutalTheme::breeze_dark();
+            crate::os_theme::install_fonts_for_theme(ctx, &theme);
+            theme.apply_to_ctx(ctx);
+        })
+        .build_ui_state(
+            |ui, settings: &mut SettingsState| {
+                settings.ui(ui);
+            },
+            state,
+        );
+    harness.step();
+    assert!(
+        harness.query_by_label("Add level").is_none(),
+        "levels editor must stay hidden when reasoning is toggled off"
+    );
+    assert!(
+        harness
+            .query_by_label_contains("reasoning levels must not be empty")
+            .is_none(),
+        "no empty-levels error while reasoning is off"
+    );
+
+    harness
+        .get_by_label("Reasoning supported")
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert!(
+        harness.query_by_label("Add level").is_some(),
+        "toggling reasoning ON seeds starter levels and opens the levels list"
+    );
+    let rows = harness.state().model_rows("openai", "gpt-5.2");
+    let levels = rows
+        .iter()
+        .find(|row| row.schema_path.ends_with(".reasoning.levels"))
+        .unwrap();
+    assert_eq!(levels.effective, "low, medium, high");
+
+    harness
+        .get_by_label("Reasoning supported")
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert!(
+        harness.query_by_label("Add level").is_none(),
+        "toggling reasoning back OFF hides the levels list cleanly"
     );
 }

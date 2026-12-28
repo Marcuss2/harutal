@@ -1415,7 +1415,7 @@ fn rate_limited_response() -> MockResponse {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transient_retry_logs_attempts_retry_delay_and_usage() -> HarnessResult<()> {
+async fn transient_retry_stays_live_only_and_logs_attempts_and_usage() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(HarnessOptions {
         max_retries: 1,
         ..HarnessOptions::default()
@@ -1430,17 +1430,49 @@ async fn transient_retry_logs_attempts_retry_delay_and_usage() -> HarnessResult<
     );
     let actor = SessionActor::new(environment.actor_config())?;
     let harness = environment.into_actor_harness(actor);
-    let events = harness.send_message("Retry me", Vec::new()).await?;
-    assert!(events.iter().any(|event| matches!(
+    let ui_events = harness.send_message("Retry me", Vec::new()).await?;
+    assert!(ui_events.iter().any(|event| matches!(
         event,
         UiEvent::EventAppended(SessionEvent::TurnEnd {
             reason: TurnEndReason::Complete,
             ..
         })
     )));
+    let two = NonZeroU32::new(2).unwrap();
+    let live_retries: Vec<(NonZeroU32, NonZeroU32, Duration, ProviderErrorKind)> = ui_events
+        .iter()
+        .filter_map(|event| match event {
+            UiEvent::RetryScheduled {
+                attempt,
+                max_attempts,
+                delay,
+                error,
+                ..
+            } => Some((*attempt, *max_attempts, *delay, error.kind.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        live_retries,
+        vec![(
+            NonZeroU32::MIN,
+            two,
+            Duration::ZERO,
+            ProviderErrorKind::RateLimit {
+                retry_after: Some(Duration::ZERO),
+            }
+        )],
+        "transient retry is reported live with attempt, delay, and error"
+    );
+    assert!(
+        !ui_events.iter().any(|event| matches!(
+            event,
+            UiEvent::EventAppended(SessionEvent::RequestRetry { .. })
+        )),
+        "transient retry is never appended as a durable event"
+    );
     harness.assert_gap_free()?;
     let events = harness.events()?;
-    let two = NonZeroU32::new(2).unwrap();
     let attempts: Vec<(NonZeroU32, NonZeroU32, String, String)> = events
         .iter()
         .filter_map(|env| match &env.event {
@@ -1477,29 +1509,11 @@ async fn transient_retry_logs_attempts_retry_delay_and_usage() -> HarnessResult<
             (two, two, "mock".to_owned(), "mock-model".to_owned()),
         ]
     );
-    let retries: Vec<(NonZeroU32, NonZeroU32, Duration, ProviderErrorKind)> = events
-        .iter()
-        .filter_map(|env| match &env.event {
-            SessionEvent::RequestRetry {
-                attempt,
-                max_attempts,
-                delay,
-                error,
-                ..
-            } => Some((*attempt, *max_attempts, *delay, error.kind.clone())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        retries,
-        vec![(
-            NonZeroU32::MIN,
-            two,
-            Duration::ZERO,
-            ProviderErrorKind::RateLimit {
-                retry_after: Some(Duration::ZERO),
-            }
-        )]
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::RequestRetry { .. })),
+        "low-information transient retry warnings stay out of the events log"
     );
     let usage_attempts: Vec<NonZeroU32> = events
         .iter()
@@ -1570,6 +1584,12 @@ async fn exhausted_transient_retry_reports_final_attempt_count() -> HarnessResul
                 retry_after: Some(Duration::ZERO),
             }
         )]
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::RequestRetry { .. })),
+        "even exhausted retries do not append per-attempt retry warnings"
     );
     assert_eq!(harness.request_json()?.len(), 2);
     harness.close().await?;
@@ -1821,7 +1841,7 @@ async fn provider_item_drops_are_diagnosed_once_and_update_settings_warns() -> H
     let second_events = harness.send_message("Two", Vec::new()).await?;
     assert!(second_events.iter().any(|event| matches!(
         event,
-        UiEvent::Warning(message) if message.contains("opaque provider item")
+        UiEvent::Warning(message) if message.contains("provider replay item")
     )));
     harness.assert_gap_free()?;
     let events = harness.events()?;
@@ -1829,12 +1849,30 @@ async fn provider_item_drops_are_diagnosed_once_and_update_settings_warns() -> H
         .iter()
         .filter_map(|env| match &env.event {
             SessionEvent::Diagnostic(SessionDiagnostic::Warning(
-                DiagnosticWarning::ProviderItemsDropped { count, reason },
+                DiagnosticWarning::ProviderItemsDropped { count, reason, .. },
             )) => Some((*count, reason.clone())),
             _ => None,
         })
         .collect();
     assert_eq!(drops, vec![(1, "origin_mismatch".to_owned())]);
+    let details: Vec<_> = events
+        .iter()
+        .filter_map(|env| match &env.event {
+            SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                DiagnosticWarning::ProviderItemsDropped { details, .. },
+            )) => Some(details),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        details.len(),
+        1,
+        "one detail record per dropped assistant message"
+    );
+    assert_eq!(details[0].block_id, Some(BlockId(0)));
+    assert_eq!(details[0].count, 1);
+    assert_eq!(details[0].kinds.values().sum::<usize>(), 1);
     assert!(events.iter().any(|env| matches!(
         &env.event,
         SessionEvent::Diagnostic(SessionDiagnostic::Warning(DiagnosticWarning::RuntimeNotice { message }))
@@ -1875,7 +1913,7 @@ async fn provider_item_drops_aggregate_and_do_not_repeat_after_reopen() -> Harne
         .iter()
         .filter_map(|env| match &env.event {
             SessionEvent::Diagnostic(SessionDiagnostic::Warning(
-                DiagnosticWarning::ProviderItemsDropped { count, reason },
+                DiagnosticWarning::ProviderItemsDropped { count, reason, .. },
             )) => Some((*count, reason.clone())),
             _ => None,
         })
@@ -2665,7 +2703,12 @@ async fn event_aware_handle_forwards_awaiting_approval_status() -> HarnessResult
 async fn model_switch_is_logged_only_when_a_request_uses_the_new_model() -> HarnessResult<()> {
     let mut environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
     let provider = environment.config.agent.provider.clone();
-    let original_model = environment.config.agent.model.clone();
+    let original_model = environment
+        .config
+        .agent
+        .model
+        .clone()
+        .ok_or("missing mock model")?;
     let alternate_model = ModelId::try_new("mock-model-alt".to_owned())?;
     let alternate_model_config = environment
         .config
@@ -2710,7 +2753,7 @@ async fn model_switch_is_logged_only_when_a_request_uses_the_new_model() -> Harn
     );
 
     let mut alternate = harness.environment().config.clone();
-    alternate.agent.model = alternate_model.clone();
+    alternate.agent.model = Some(alternate_model.clone());
     alternate.validate()?;
     let original = harness.environment().config.clone();
 

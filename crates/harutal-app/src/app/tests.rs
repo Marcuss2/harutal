@@ -96,7 +96,7 @@ impl TestEnv {
         };
         let mut config = ConfigV1::default();
         config.agent.provider = provider_id.clone();
-        config.agent.model = model_id;
+        config.agent.model = Some(model_id);
         config.providers.insert(provider_id, provider);
         config.validate().unwrap();
         ConfigStore::from_roots(&xdg).save(&config).unwrap();
@@ -745,7 +745,7 @@ fn keyboard_shortcuts_settings_open_logs_and_model_refresh_stop() {
             .any(|path| *path == env.xdg.logs_dir())
     );
 
-    click_button(&mut harness, "Provider & model");
+    click_button(&mut harness, "Models");
     harness.step();
     click_button(&mut harness, "Refresh models");
     pump_until(&mut harness, Duration::from_secs(10), |app| {
@@ -1673,6 +1673,136 @@ fn renaming_an_open_bridge_session_appends_through_the_actor() {
     )));
     let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &id);
     assert_eq!(dir.read_title().unwrap().as_deref(), Some("Actor title"));
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn mid_session_model_switch_confirms_on_the_session_screen_without_opening_settings() {
+    let env = TestEnv::new();
+    let store = ConfigStore::from_roots(&env.xdg);
+    let mut config = store.load().unwrap().config().clone();
+    let provider = ProviderId::try_new("mock".to_owned()).unwrap();
+    config.providers.get_mut(&provider).unwrap().models.insert(
+        ModelId::try_new("extra-model".to_owned()).unwrap(),
+        ModelConfig::default(),
+    );
+    config.validate().unwrap();
+    store.save(&config).unwrap();
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_mid_one", "first reply", 100)),
+    );
+
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let session_id = harness.state().view.active_session_id.unwrap();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().dispatch_send(
+        SendRequest {
+            text: "first message".to_owned(),
+            images: Vec::new(),
+        },
+        &ctx,
+    );
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        app.view
+            .session(session_id)
+            .is_some_and(|view| !view.is_active())
+            && env.server.captured_requests().len() == 1
+    });
+    harness.step();
+    assert!(harness.state().mid_session_active());
+    assert!(harness.state().settings.mid_session());
+
+    let current_model = harness.state().settings.config().agent.model.clone();
+    harness
+        .state_mut()
+        .change_agent_model("mock", "extra-model");
+    harness.step();
+    harness.step();
+    assert!(
+        !harness.state().settings_open,
+        "a mid-session model switch must keep the user on the session screen"
+    );
+    assert_eq!(
+        harness.state().settings.pending_confirmation(),
+        Some(crate::settings::ConfirmationKind::MidSessionSwitch)
+    );
+    assert_eq!(
+        harness.state().settings.config().agent.model,
+        current_model,
+        "the configuration only changes after confirmation"
+    );
+    assert!(
+        has_label_contains(&harness, "Confirm mid-session settings change"),
+        "the confirmation warning renders over the session screen"
+    );
+    assert!(
+        has_label_contains(&harness, "Changing model mid-session"),
+        "the warning still names the model switch"
+    );
+
+    click_button(&mut harness, "Switch anyway");
+    harness.step();
+    assert!(
+        !harness.state().settings_open,
+        "confirming stays on the session screen"
+    );
+    assert!(harness.state().settings.pending_confirmation().is_none());
+    assert_eq!(
+        harness.state().settings.config().agent.model,
+        Some(ModelId::try_new("extra-model".to_owned()).unwrap())
+    );
+    harness.step();
+    assert_eq!(
+        harness.state().view.top_bar.model.as_deref(),
+        Some("extra-model"),
+        "the confirmed model applies to the session UI without leaving the screen"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn clicking_the_attached_composer_image_opens_the_lightbox_preview() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let session_id = harness.state().view.active_session_id.unwrap();
+    let composer_env = harness.state().composer_environment(session_id);
+    let composer = harness.state_mut().composers.get_mut(&session_id).unwrap();
+    composer
+        .attach_candidates(
+            vec![LocalImageCandidate::from_encoded(
+                Some("shot.png".to_owned()),
+                sample_png(),
+            )],
+            &composer_env,
+        )
+        .unwrap();
+    harness.step();
+    harness.step();
+    assert!(harness.state().lightbox_image.is_none());
+
+    harness.get_by_label("Inspect attached image").click();
+    harness.step();
+    harness.step();
+    assert!(
+        harness.state().lightbox_image.is_some(),
+        "clicking the attached image thumbnail opens the lightbox"
+    );
+    assert!(
+        has_label_contains(&harness, "Close preview"),
+        "the lightbox modal renders over the session screen"
+    );
+
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    assert!(
+        harness.state().lightbox_image.is_none(),
+        "Escape closes the lightbox preview"
+    );
     harness.state_mut().shutdown();
 }
 

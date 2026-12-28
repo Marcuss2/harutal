@@ -172,6 +172,7 @@ fn generate_request(base_url: &str, protocol: RequestProtocol) -> GenerateReques
         reasoning: None,
         output_limit: std::num::NonZeroU64::new(1024).unwrap(),
         prompt_cache_key: None,
+        session_id: None,
     }
 }
 

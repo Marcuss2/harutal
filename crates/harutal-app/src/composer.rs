@@ -1142,16 +1142,46 @@ impl ComposerServices {
     }
 }
 
-/// Optional integrated footer instrument controls rendered inside the unified composer card.
+/// One selectable `(provider, model)` entry for the inline composer model selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerModelOption {
+    /// Owning provider key.
+    pub provider: String,
+    /// Effective provider display name (used to disambiguate when multiple providers exist).
+    pub provider_name: String,
+    /// Wire model id.
+    pub model: String,
+}
+
+/// Passive, read-only session telemetry displayed below the composer input box.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComposerTelemetry {
+    /// Exact count of user turns recorded in the active session.
+    pub turns: usize,
+    /// Exact count of completed top-level blocks in the active session.
+    pub blocks: usize,
+}
+
+/// Optional integrated footer controls (inside the composer box) and passive telemetry (below it).
 pub struct ComposerFooterControls<'a> {
     /// Active session permission mode.
     pub permission_mode: PermissionMode,
+    /// Active provider key, when configured.
+    pub active_provider: Option<&'a str>,
+    /// Active wire model id, when configured.
+    pub active_model: Option<&'a str>,
+    /// Configured models available to pick directly from the composer.
+    pub model_options: &'a [ComposerModelOption],
+    /// Active reasoning effort level (`None` = model default).
+    pub active_reasoning: Option<&'a str>,
+    /// Supported reasoning effort levels for the active model (empty hides the selector).
+    pub reasoning_levels: &'a [String],
     /// Persistent context meter popover state.
     pub meter_state: &'a mut ContextMeterState,
     /// Exact context meter model for the active session, when available.
     pub meter_model: Option<&'a ContextMeterModel>,
-    /// Compact active model/reasoning summary.
-    pub model_label: &'a str,
+    /// Exact session turn/block counts shown in the read-only strip below the box.
+    pub telemetry: ComposerTelemetry,
     /// Paradox nested tooltip controller.
     pub tooltips: Option<&'a mut ParadoxTooltipState>,
 }
@@ -1165,9 +1195,17 @@ pub struct ComposerOutput {
     pub stop: bool,
     /// The user asked to open Settings.
     pub open_settings: bool,
-    /// The user selected a different permission mode from the composer footer.
+    /// The user asked to open Settings directly on the Models tab.
+    pub open_models_settings: bool,
+    /// The user selected a different permission mode from inside the composer box.
     pub permission_change: Option<PermissionMode>,
-    /// Action emitted by the integrated context meter popover.
+    /// The user selected a different `(provider, model)` from inside the composer box.
+    pub model_change: Option<(String, String)>,
+    /// The user selected a different reasoning level (`None` = model default) from inside the box.
+    pub reasoning_change: Option<Option<String>>,
+    /// The user clicked an attached image thumbnail to inspect it full-size.
+    pub preview_attachment: Option<PendingImage>,
+    /// Action emitted by the context meter in the telemetry strip below the box.
     pub meter_action: Option<ContextMeterAction>,
 }
 
@@ -1266,6 +1304,7 @@ pub fn show_with_footer(
 
                     if !state.attachments.is_empty() {
                         let mut remove_index: Option<usize> = None;
+                        let mut preview_attachment: Option<PendingImage> = None;
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                             for (index, attachment) in state.attachments.iter().enumerate() {
@@ -1285,12 +1324,24 @@ pub fn show_with_footer(
                                                     .min(max_edge / size.y.max(1.0))
                                                     .min(1.0);
                                                 let display_size = size * scale;
-                                                ui.add(egui::Image::from_texture(
-                                                    egui::load::SizedTexture::new(
-                                                        texture.id(),
-                                                        display_size,
-                                                    ),
-                                                ));
+                                                let image_response = ui
+                                                    .add(
+                                                        egui::Image::from_texture(
+                                                            egui::load::SizedTexture::new(
+                                                                texture.id(),
+                                                                display_size,
+                                                            ),
+                                                        )
+                                                        .sense(Sense::click())
+                                                        .alt_text("Inspect attached image"),
+                                                    )
+                                                    .on_hover_text("Click to inspect full image")
+                                                    .on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                if image_response.clicked() {
+                                                    preview_attachment = Some(attachment.clone());
+                                                }
                                             } else {
                                                 ui.label(
                                                     RichText::new("Preview unavailable")
@@ -1348,6 +1399,9 @@ pub fn show_with_footer(
                         });
                         if let Some(index) = remove_index {
                             let _removed = state.remove_attachment(index);
+                        }
+                        if let Some(attachment) = preview_attachment {
+                            output.preview_attachment = Some(attachment);
                         }
                         services.retain_previews(&state.attachments);
                     }
@@ -1473,15 +1527,15 @@ pub fn show_with_footer(
                     let wide_perm = footer.as_ref().is_some_and(|controls| {
                         controls.permission_mode == PermissionMode::DangerFullAccess
                     });
-                    // Switch cleanly to 2 rows whenever left controls (especially
-                    // `danger-full-access`) would crowd the right-aligned Send/Stop button.
-                    let two_row_footer = footer_w < 580.0 || (wide_perm && footer_w < 680.0);
+                    // Switch cleanly to 2 rows whenever narrow width or `danger-full-access`
+                    // would crowd the right-side model/reasoning/Send controls.
+                    let two_row_footer = footer_w < 560.0 || (wide_perm && footer_w < 640.0);
 
                     if two_row_footer {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                            render_composer_attach_and_controls(
+                            render_composer_left_controls(
                                 ui,
                                 &theme,
                                 state,
@@ -1494,34 +1548,9 @@ pub fn show_with_footer(
                             );
                         });
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let btn_reserve = 104.0_f32;
-                            if let Some(controls) = footer.as_mut()
-                                && !controls.model_label.is_empty()
-                            {
-                                let max_label_w = (ui.available_width() - btn_reserve).max(40.0);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(max_label_w, 26.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        let model_resp = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(controls.model_label)
-                                                    .monospace()
-                                                    .small()
-                                                    .color(theme.fg_muted),
-                                            )
-                                            .sense(Sense::hover())
-                                            .truncate(),
-                                        );
-                                        if let Some(tips) = controls.tooltips.as_deref_mut() {
-                                            tips.register_trigger(
-                                                &model_resp,
-                                                TipId::ResponseState,
-                                            );
-                                        }
-                                    },
-                                );
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if let Some(controls) = footer.as_mut() {
+                                render_composer_route_controls(ui, &theme, controls, &mut output);
                             }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -1538,85 +1567,67 @@ pub fn show_with_footer(
                             );
                         });
                     } else {
-                        // Wide single-row footer: left controls bounded strictly inside `left_w`
-                        // so they can never collide with the dedicated right Send/Stop slot.
-                        let btn_slot_w = 100.0_f32;
-                        let left_w = (footer_w - btn_slot_w - 8.0).max(120.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(left_w, 26.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.set_max_width(left_w);
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    render_composer_attach_and_controls(
-                                        ui,
-                                        &theme,
-                                        state,
-                                        env,
-                                        services,
-                                        gate,
-                                        gate_enabled,
-                                        footer.as_mut(),
-                                        &mut output,
-                                    );
-                                    if let Some(controls) = footer.as_mut()
-                                        && !controls.model_label.is_empty()
-                                        && ui.available_width() > 56.0
-                                    {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let model_resp = ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(controls.model_label)
-                                                            .monospace()
-                                                            .small()
-                                                            .color(theme.fg_muted),
-                                                    )
-                                                    .sense(Sense::hover())
-                                                    .truncate(),
-                                                );
-                                                if let Some(tips) = controls.tooltips.as_deref_mut()
-                                                {
-                                                    tips.register_trigger(
-                                                        &model_resp,
-                                                        TipId::ResponseState,
-                                                    );
-                                                }
-                                            },
+                        // Wide single-row box footer: user-controlled inputs only
+                        // (left: attach + access level; right: model + reasoning + Send/Stop).
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(footer_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(footer_w);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                render_composer_left_controls(
+                                    ui,
+                                    &theme,
+                                    state,
+                                    env,
+                                    services,
+                                    gate,
+                                    gate_enabled,
+                                    footer.as_mut(),
+                                    &mut output,
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        render_composer_primary_button(
+                                            ui,
+                                            &theme,
+                                            mode,
+                                            state,
+                                            env,
+                                            &mut output,
                                         );
-                                    }
-                                },
-                            );
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    render_composer_primary_button(
-                                        ui,
-                                        &theme,
-                                        mode,
-                                        state,
-                                        env,
-                                        &mut output,
-                                    );
-                                },
-                            );
-                        });
+                                        if let Some(controls) = footer.as_mut() {
+                                            render_composer_route_controls_rtl(
+                                                ui,
+                                                &theme,
+                                                controls,
+                                                &mut output,
+                                            );
+                                        }
+                                    },
+                                );
+                            },
+                        );
                     }
                 });
         });
+
+    // Passive telemetry strip directly BELOW the composer box (things the user observes,
+    // not controls): exact turn/block counts, exact input tokens, and context/cache gauge.
+    if let Some(controls) = footer.as_mut() {
+        render_composer_telemetry_strip(ui, &theme, controls, &mut output);
+    }
 
     output
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Shared footer helper avoids duplicating attach, permission, and meter controls between wide and narrow composer layouts."
+    reason = "Shared left-controls helper avoids duplicating attach and access-level controls between wide and narrow layouts."
 )]
-fn render_composer_attach_and_controls(
+fn render_composer_left_controls(
     ui: &mut Ui,
     theme: &HarutalTheme,
     state: &mut ComposerState,
@@ -1627,12 +1638,16 @@ fn render_composer_attach_and_controls(
     footer: Option<&mut ComposerFooterControls<'_>>,
     output: &mut ComposerOutput,
 ) {
-    let attach = ui.add_enabled(
-        gate_enabled,
-        theme
-            .quiet_button("Attach images", false)
-            .with_icon(icon::PAPERCLIP),
-    );
+    let attach = ui
+        .add_enabled(
+            gate_enabled,
+            theme
+                .quiet_button("Attach images", false)
+                .icon_only(icon::PAPERCLIP)
+                .with_accessible_label("Attach images")
+                .min_size(egui::vec2(26.0, 26.0)),
+        )
+        .on_hover_text("Attach images (or drop / paste)");
     if attach.clicked() {
         let _outcome = state.attach_from_picker(services.picker.as_mut(), env);
     }
@@ -1658,7 +1673,7 @@ fn render_composer_attach_and_controls(
                     if candidate == PermissionMode::DangerFullAccess
                         && let Some(tips) = controls.tooltips.as_deref_mut()
                     {
-                        tips.register_trigger(&option, TipId::DangerMode);
+                        tips.register_trigger_beside(&option, TipId::DangerMode);
                     }
                     if option.clicked() {
                         output.permission_change = Some(candidate);
@@ -1678,17 +1693,263 @@ fn render_composer_attach_and_controls(
         {
             tips.close_all();
         }
+    }
+}
 
-        if let Some(model) = controls.meter_model
-            && let Some(action) = show_compact_context_meter(
+/// Renders the inline model and reasoning level selectors left-to-right (narrow stacked row).
+fn render_composer_route_controls(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    controls: &mut ComposerFooterControls<'_>,
+    output: &mut ComposerOutput,
+) {
+    render_composer_model_combo(ui, theme, controls, output);
+    render_composer_reasoning_combo(ui, controls, output);
+}
+
+/// Renders the inline model and reasoning level selectors inside a right-to-left row so they
+/// appear left-to-right as `[model ▾] [reasoning ▾] [Send]` flush against the primary button.
+fn render_composer_route_controls_rtl(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    controls: &mut ComposerFooterControls<'_>,
+    output: &mut ComposerOutput,
+) {
+    render_composer_reasoning_combo(ui, controls, output);
+    render_composer_model_combo(ui, theme, controls, output);
+}
+
+fn render_composer_model_combo(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    controls: &mut ComposerFooterControls<'_>,
+    output: &mut ComposerOutput,
+) {
+    let display_text = controls
+        .active_model
+        .map(short_model_name)
+        .unwrap_or("Select model");
+    let multi_provider = {
+        let mut distinct = BTreeSet::new();
+        for option in controls.model_options {
+            distinct.insert(option.provider.as_str());
+        }
+        distinct.len() > 1
+    };
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(
+            display_text.to_owned(),
+            egui::FontId::monospace(theme.meta_px()),
+            theme.fg,
+        )
+        .size()
+        .x;
+    let upper_w = ui.available_width().clamp(96.0, 250.0);
+    let combo_w = (text_w + 34.0).clamp(96.0, upper_w);
+    let model_options = controls.model_options;
+    let active_provider = controls.active_provider;
+    let active_model = controls.active_model;
+    let mut tips = controls.tooltips.as_deref_mut();
+    let combo_resp = egui::ComboBox::from_id_salt("harutal_composer_model")
+        .width(combo_w)
+        .truncate()
+        .selected_text(RichText::new(display_text).monospace().small())
+        .show_ui(ui, |ui| {
+            if model_options.is_empty() {
+                ui.label(
+                    RichText::new("No models configured yet.")
+                        .small()
+                        .color(theme.fg_muted),
+                );
+            } else {
+                for option in model_options {
+                    let is_selected = active_provider == Some(option.provider.as_str())
+                        && active_model == Some(option.model.as_str());
+                    let label = if multi_provider {
+                        format!("{} / {}", option.provider_name, option.model)
+                    } else {
+                        option.model.clone()
+                    };
+                    let option_resp =
+                        ui.selectable_label(is_selected, RichText::new(label).monospace().small());
+                    // The picker itself has no hover card; the ResponseState explanation opens
+                    // beside the hovered option so it never covers the menu being picked from.
+                    if let Some(tips) = tips.as_deref_mut() {
+                        tips.register_trigger_beside(&option_resp, TipId::ResponseState);
+                    }
+                    if option_resp.clicked() && !is_selected {
+                        if let Some(tips) = tips.as_deref_mut() {
+                            tips.close_all();
+                        }
+                        output.model_change = Some((option.provider.clone(), option.model.clone()));
+                    }
+                }
+            }
+            ui.separator();
+            if ui
+                .selectable_label(false, RichText::new("Configure models…").small())
+                .clicked()
+            {
+                output.open_models_settings = true;
+            }
+        })
+        .response;
+    let a11y_model = match (active_provider, active_model) {
+        (Some(provider), Some(model)) => format!("Model: {provider} / {model}"),
+        (_, Some(model)) => format!("Model: {model}"),
+        _ => "Model: none selected".to_owned(),
+    };
+    combo_resp.widget_info(move || {
+        egui::WidgetInfo::labeled(egui::Role::ComboBox, true, a11y_model.clone())
+    });
+    if combo_resp.clicked()
+        && let Some(tips) = tips
+    {
+        tips.close_all();
+    }
+}
+
+fn render_composer_reasoning_combo(
+    ui: &mut Ui,
+    controls: &ComposerFooterControls<'_>,
+    output: &mut ComposerOutput,
+) {
+    if controls.reasoning_levels.is_empty() {
+        return;
+    }
+    let selected = controls.active_reasoning;
+    let selected_label = selected.unwrap_or("default");
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(
+            selected_label.to_owned(),
+            egui::FontId::proportional(11.5),
+            ui.visuals().text_color(),
+        )
+        .size()
+        .x;
+    let combo_w = (text_w + 32.0).clamp(64.0, 110.0);
+    let combo_resp = egui::ComboBox::from_id_salt("harutal_composer_reasoning")
+        .width(combo_w)
+        .selected_text(RichText::new(selected_label).small())
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(selected.is_none(), "(model default)")
+                .clicked()
+                && selected.is_some()
+            {
+                output.reasoning_change = Some(None);
+            }
+            for level in controls.reasoning_levels {
+                let is_selected = selected == Some(level.as_str());
+                if ui.selectable_label(is_selected, level).clicked() && !is_selected {
+                    output.reasoning_change = Some(Some(level.clone()));
+                }
+            }
+        })
+        .response;
+    combo_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::ComboBox,
+            true,
+            format!("Reasoning: {selected_label}"),
+        )
+    });
+}
+
+/// Renders the quiet passive telemetry bar directly below the composer input box.
+fn render_composer_telemetry_strip(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    controls: &mut ComposerFooterControls<'_>,
+    output: &mut ComposerOutput,
+) {
+    let has_activity = controls.telemetry.turns > 0 || controls.telemetry.blocks > 0;
+    let has_meter = controls.meter_model.is_some();
+    if !has_activity && !has_meter {
+        return;
+    }
+    ui.add_space(5.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if has_activity {
+            let turn_word = if controls.telemetry.turns == 1 {
+                "turn"
+            } else {
+                "turns"
+            };
+            let block_word = if controls.telemetry.blocks == 1 {
+                "block"
+            } else {
+                "blocks"
+            };
+            let activity = if controls.telemetry.blocks > 0 {
+                format!(
+                    "{} {turn_word}  {} {block_word}",
+                    controls.telemetry.turns, controls.telemetry.blocks
+                )
+            } else {
+                format!("{} {turn_word}", controls.telemetry.turns)
+            };
+            ui.label(
+                RichText::new(activity)
+                    .size(theme.meta_px())
+                    .color(theme.fg_muted),
+            );
+        }
+        if let Some(model) = controls.meter_model {
+            if let Some(input) = model.stats.last_input_tokens {
+                let tok_text = format!(
+                    "{} / {} tok",
+                    format_compact_tokens(input),
+                    format_compact_tokens(model.stats.context_window.get())
+                );
+                ui.label(
+                    RichText::new(tok_text)
+                        .monospace()
+                        .size(theme.meta_px())
+                        .color(theme.fg_muted),
+                );
+            }
+            if let Some(action) = show_compact_context_meter(
                 ui,
                 controls.meter_state,
                 model,
                 controls.tooltips.as_deref_mut(),
-            )
-        {
-            output.meter_action = Some(action);
+            ) {
+                output.meter_action = Some(action);
+            }
         }
+    });
+}
+
+fn short_model_name(wire_id: &str) -> &str {
+    wire_id
+        .rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or(wire_id)
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.005 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if tokens >= 1_000 {
+        let k = tokens as f64 / 1_000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{}K", k.round() as u64)
+        } else {
+            format!("{k:.1}K")
+        }
+    } else {
+        tokens.to_string()
     }
 }
 

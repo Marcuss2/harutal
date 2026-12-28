@@ -27,12 +27,16 @@ fn model_with_tool_calling(tool_calling: bool) -> ModelConfig {
     }
 }
 
+fn model_id(value: &str) -> ModelId {
+    ModelId::try_new(value.to_owned()).unwrap()
+}
+
 #[test]
 fn defaults_match_v1_spec() {
     let config = ConfigV1::default();
     assert_eq!(config.version, 1);
     assert_eq!(config.agent.provider.as_ref(), "openai");
-    assert_eq!(config.agent.model.as_ref(), "gpt-5.2");
+    assert_eq!(config.agent.model, None);
     assert_eq!(config.agent.reasoning, None);
     assert_eq!(config.agent.output_limit_tokens.get(), 128_000);
     assert_eq!(config.agent.max_steps_per_turn.get(), 100);
@@ -343,6 +347,7 @@ fn limits_validation_rejects_impossible_combinations() {
 #[test]
 fn reasoning_level_must_be_one_of_explicit_model_levels() {
     let mut config = ConfigV1::default();
+    config.agent.model = Some(model_id("gpt-5.2"));
     config.agent.reasoning = Some(ReasoningLevel::try_new("xhigh").unwrap());
     let mut openai = provider(ApiProtocol::Responses, ResponseState::Stateless);
     let levels = vec![

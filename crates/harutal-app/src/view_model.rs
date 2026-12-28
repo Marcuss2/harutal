@@ -344,7 +344,11 @@ impl ConfigSummary {
         });
         Ok(Self {
             provider: Some(config.agent.provider.as_ref().to_owned()),
-            model: Some(config.agent.model.as_ref().to_owned()),
+            model: config
+                .agent
+                .model
+                .as_ref()
+                .map(|model| model.as_ref().to_owned()),
             reasoning: config
                 .agent
                 .reasoning
@@ -352,7 +356,7 @@ impl ConfigSummary {
                 .map(|level| level.as_ref().to_owned()),
             permission_mode: config.permissions.mode,
             stateful_responses,
-            provider_model_configured: provider.is_some(),
+            provider_model_configured: provider.is_some() && config.agent.model.is_some(),
             image_input: capabilities.image_input.value,
             context_window: capabilities.context_window.value,
             output_limit_tokens: config.effective_output_limit(capabilities),
@@ -697,6 +701,22 @@ impl SessionViewModel {
             UiEvent::EventAppended(event) => {
                 self.apply_session_event(event);
                 self.durable_revision.bump();
+            }
+            UiEvent::RetryScheduled {
+                request_id,
+                attempt,
+                max_attempts,
+                delay,
+                error,
+            } => {
+                self.retry = Some(RetryView {
+                    request_id: *request_id,
+                    attempt: *attempt,
+                    max_attempts: *max_attempts,
+                    delay: *delay,
+                    error: error.clone(),
+                });
+                self.clear_provisional();
             }
             UiEvent::ApprovalRequired(prompt) => {
                 if let Some(existing) = self

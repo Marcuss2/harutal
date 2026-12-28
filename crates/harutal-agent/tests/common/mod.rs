@@ -164,7 +164,7 @@ impl HarnessEnvironment {
         };
         let mut config = ConfigV1::default();
         config.agent.provider = provider_id.clone();
-        config.agent.model = model_id.clone();
+        config.agent.model = Some(model_id.clone());
         config.providers.insert(provider_id.clone(), provider);
         config.validate()?;
         if options.response_state == ResponseState::Stateful {

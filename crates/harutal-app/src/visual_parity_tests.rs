@@ -593,11 +593,11 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     // Top-bar toggle must be a crisp centered button, never stretched to full 42px header height.
     let changes_btn = harness
-        .query_by_label("Changes 1")
-        .expect("top bar Changes 1 button");
+        .query_by_label("Collapse")
+        .expect("top bar Collapse button");
     assert!(
         changes_btn.rect().height() <= 28.0,
-        "top bar Changes 1 toggle stretched vertically: {:?}",
+        "top bar Collapse toggle stretched vertically: {:?}",
         changes_btn.rect()
     );
     // Sidebar Settings footer button must sit cleanly inside the 900px viewport (never clipped).
@@ -717,7 +717,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         "Context",
         Some("13-hover-inspector-tab-1440"),
     );
-    assert_hover_changes_widget_pixels(&mut harness, "Changes 1", None);
+    assert_hover_changes_widget_pixels(&mut harness, "Collapse", None);
     assert_hover_changes_widget_pixels(&mut harness, "+ New session", None);
     assert_hover_changes_widget_pixels(&mut harness, "Attach images", None);
     assert_hover_changes_widget_pixels(&mut harness, "Send", None);
@@ -1037,17 +1037,21 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         save_if_requested("18-settings-threshold-tooltip-1280", &img_tip_above);
     }
 
-    // 7c. Provider & model tab: API key input + derived env var checkbox (no raw env: text input).
+    // 7c. Providers tab: API key input + derived env var checkbox (no raw env: text input).
     harness
         .state_mut()
         .settings
-        .select_tab(SettingsTab::ProviderModel);
+        .select_tab(SettingsTab::Providers);
     harness.step();
     harness.step();
     let img_settings_provider = harness.render().expect("wgpu render settings provider");
     save_if_requested("17-settings-provider-apikey-1280", &img_settings_provider);
+
+    // 7d. Models tab: accordion model cards + Refresh models searchable picker modal.
+    harness.state_mut().settings.select_tab(SettingsTab::Models);
+    harness.step();
+    harness.step();
     for label in [
-        "Model parameters",
         "Context window",
         "Max output tokens",
         "Input types",
@@ -1056,12 +1060,10 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
-            "Provider & model tab renders the per-model parameter editor ({label})"
+            "Models tab renders expanded accordion model card ({label})"
         );
     }
 
-    // 7d. Refresh models opens the searchable model picker modal; picking a model adds it and
-    // shows its parameter editor.
     env.server.push(
         "/v1/models",
         MockResponse::json(
@@ -1134,16 +1136,28 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     let img_picker = harness.render().expect("wgpu render model picker 1280");
     save_if_requested("22-model-picker-1280", &img_picker);
 
+    harness
+        .get_by_label("accounts/fireworks/models/deepseek-v4p1-flash-1214")
+        .click_accesskit();
+    harness.step();
     harness.get_by_label("o3-mini").click_accesskit();
     harness.step();
     harness.step();
-    click_button(&mut harness, "Add selected (1)");
+    click_button(&mut harness, "Add selected (2)");
     harness.step();
     harness.step();
     assert!(!harness.state().settings.model_picker_open());
+    // Expand the DeepSeek model so the snapshot displays an expanded card with Reasoning levels ON
+    // alongside collapsed sibling cards (`mock-model`, `o3-mini`).
+    harness
+        .state_mut()
+        .settings
+        .select_model("accounts/fireworks/models/deepseek-v4p1-flash-1214");
+    harness.step();
+    harness.step();
     assert!(
         harness.query_by_label("Add level").is_some(),
-        "added model shows its DSH-style parameter editor with Add level"
+        "expanded reasoning-enabled model shows compact level editor with Add level"
     );
     let img_model_params = harness.render().expect("wgpu render model parameters 1280");
     save_if_requested("23-settings-model-parameters-1280", &img_model_params);
@@ -1857,6 +1871,222 @@ Following paragraph text should still wrap cleanly inside the 800 px reading col
     harness.state_mut().shutdown();
 }
 
+/// Renders a live streaming `Thinking` tail row beneath a settled collapsed DSH cluster.
+#[test]
+fn visual_reasoning_rows_show_settled_think_and_live_streaming_tail() {
+    let env = TestEnv::new();
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    log.create(&SessionHeader::new(
+        session_id,
+        jiff::Timestamp::now(),
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+
+    let ts = jiff::Timestamp::now();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 320, 0));
+    let settled_head = "Settled reasoning head marker";
+    let settled_reasoning = format!("{settled_head}\nSecond settled line stays collapsed.");
+    let events = vec![
+        EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id }),
+        EventEnvelope::new(
+            Seq(1),
+            ts,
+            SessionEvent::UserMessage {
+                turn_id,
+                content: vec![UserContentPart::Text {
+                    text: "Show both reasoning row states.".to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            ts,
+            SessionEvent::AssistantMessage {
+                turn_id,
+                step_id: StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 321, 0)),
+                content: vec![
+                    AssistantPart::Reasoning {
+                        text: settled_reasoning,
+                    },
+                    AssistantPart::Text {
+                        text: "Reasoning row verified.".to_owned(),
+                    },
+                ],
+                finish_reason: Some(harutal_core::llm::FinishReason::Stop),
+                provider_items: Vec::new(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            ts,
+            SessionEvent::TurnEnd {
+                turn_id,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+    ];
+    log.append_batch(&events).unwrap();
+
+    let dark = HarutalTheme::breeze_dark();
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    apply_theme(&mut harness, dark.clone());
+    harness.state_mut().select_session(session_id);
+    for _ in 0..4 {
+        harness.step();
+    }
+    let live_tail = format!("{} live tail marker", "streaming segment ".repeat(12));
+    harness
+        .state_mut()
+        .view
+        .active_session_mut()
+        .expect("selected session")
+        .streaming_reasoning = format!("First live line hidden in body.\n{live_tail}\n");
+    for _ in 0..4 {
+        harness.step();
+    }
+
+    let cluster_rect = harness
+        .query_all_by_label_contains(">_ Thought")
+        .next()
+        .expect("settled reasoning folds into a quiet >_ cluster")
+        .rect();
+    assert!(
+        harness
+            .query_all_by_label_contains(settled_head)
+            .next()
+            .is_none(),
+        "settled reasoning stays hidden inside the collapsed cluster"
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Reasoning row verified.")
+            .next()
+            .is_some(),
+        "final assistant prose stays visible"
+    );
+    let live_rect = harness
+        .query_all_by_label_contains("live tail marker")
+        .next()
+        .expect("live streaming Thinking row renders")
+        .rect();
+    assert!(
+        cluster_rect.top() < live_rect.top(),
+        "settled cluster sits above the live streaming Thinking row: cluster={cluster_rect:?}, live={live_rect:?}"
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Thinking")
+            .next()
+            .is_some(),
+        "live streaming row shows the Thinking label"
+    );
+    assert!(
+        !harness
+            .query_all_by_label_contains("First live line hidden in body.")
+            .next()
+            .is_some(),
+        "live streaming body stays collapsed by default"
+    );
+
+    let img = harness.render().expect("wgpu render reasoning rows");
+    assert_eq!(img.dimensions(), (1440, 900));
+    let x_min = (live_rect.left().floor().max(0.0) as u32).min(img.width() - 1);
+    let x_max = (live_rect.right().ceil().max(0.0) as u32).min(img.width() - 1);
+    let y_min = (live_rect.top().floor().max(0.0) as u32).min(img.height() - 1);
+    let y_max = (live_rect.bottom().ceil().max(0.0) as u32).min(img.height() - 1);
+    let mut accent_pixels = 0u32;
+    for y in y_min..=y_max {
+        for x in x_min..=x_max {
+            if color_distance(pixel_at(&img, x, y), dark.accent) < 80 {
+                accent_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        accent_pixels > 0,
+        "live Thinking label renders with accent tint: {live_rect:?}"
+    );
+    save_if_requested("24-reasoning-rows-live-tail-1440", &img);
+    harness.state_mut().shutdown();
+}
+
+/// Renders a settled DSH turn with a collapsed activity cluster and a hovered block showing the
+/// subtle whole-block highlight plus the right-aligned copyable block number.
+#[test]
+fn visual_settled_dsh_turn_collapsed_clusters_and_hovered_block() {
+    let env = TestEnv::new();
+    let session_id = build_rich_session(&env);
+    let dark = HarutalTheme::breeze_dark();
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    apply_theme(&mut harness, dark.clone());
+    harness.state_mut().select_session(session_id);
+    for _ in 0..4 {
+        harness.step();
+    }
+
+    let cluster = harness
+        .query_all_by_label_contains("Read files, ran code, edited files")
+        .next()
+        .expect("rich settled turn collapses intermediate work into one >_ cluster");
+    let cluster_rect = cluster.rect();
+    assert!(
+        harness
+            .query_all_by_label_contains("Checking kdeglobals RGB mapping")
+            .next()
+            .is_none(),
+        "reasoning stays hidden inside the collapsed cluster"
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Updated")
+            .next()
+            .is_some(),
+        "final assistant prose stays visible"
+    );
+
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(cluster_rect.center()));
+    for _ in 0..4 {
+        harness.step();
+    }
+    let label = harness
+        .query_all_by_label_contains("blocks 0–6")
+        .next()
+        .expect("hovering the cluster exposes its right-aligned block span");
+    let label_rect = label.rect();
+    assert!(
+        label_rect.left() > cluster_rect.left() + 200.0,
+        "block label is right-aligned on the header row: cluster={cluster_rect:?}, label={label_rect:?}"
+    );
+
+    let img = harness.render().expect("wgpu render settled DSH turn");
+    assert_eq!(img.dimensions(), (1440, 900));
+    let sample_x = (cluster_rect.left() + 320.0).clamp(0.0, img.width() as f32 - 1.0) as u32;
+    let sample_y = cluster_rect
+        .center()
+        .y
+        .clamp(0.0, img.height() as f32 - 1.0) as u32;
+    let hover_pixel = pixel_at(&img, sample_x, sample_y);
+    assert!(
+        color_distance(hover_pixel, dark.hover_surface) <= 18
+            || color_distance(hover_pixel, dark.win_bg) > 6,
+        "hovered cluster paints the subtle whole-block highlight at ({sample_x},{sample_y}): got {hover_pixel:?}, hover={:?}, bg={:?}",
+        dark.hover_surface,
+        dark.win_bg
+    );
+    save_if_requested("25-dsh-settled-turn-hovered-block-1440", &img);
+    harness.state_mut().shutdown();
+}
+
 /// Captures hovering a dot on the session minimap so the floating user-message preview card is
 /// visually verified beside the scaled rail, and verifies 4K-tall viewport minimap scaling.
 #[test]
@@ -1939,9 +2169,10 @@ fn visual_delete_hold_fills_from_bottom_and_cancels_on_release() {
     harness.step();
 
     let row_rect = harness
-        .query_by_label_contains("You: Audit native")
-        .expect("active sidebar row renders")
-        .rect();
+        .query_all_by_label_contains("Audit native")
+        .map(|node| node.rect())
+        .find(|rect| rect.left() < 240.0)
+        .expect("active sidebar row renders");
     let rect = harness
         .query_all_by_label_contains("Delete session")
         .map(|node| node.rect())
@@ -2022,7 +2253,8 @@ fn visual_double_click_session_title_opens_inline_editor_and_renames() {
     harness.step();
 
     let center = harness
-        .query_by_label_contains("You: Audit native")
+        .query_all_by_label_contains("Audit native")
+        .find(|node| node.rect().left() < 240.0)
         .expect("active session title renders")
         .rect()
         .center();

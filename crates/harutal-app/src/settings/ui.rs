@@ -74,6 +74,22 @@ impl SettingsState {
         }
     }
 
+    /// Renders the pending settings confirmation modal and applies the chosen action.
+    ///
+    /// Inline controls such as the composer's model selector can raise a mid-session
+    /// confirmation without opening Settings, so the dialog renders over the current screen.
+    pub fn render_pending_confirmation(&mut self, ctx: &egui::Context) {
+        if self.pending.is_none() {
+            return;
+        }
+        let theme = HarutalTheme::from_ctx_arc(ctx);
+        let mut actions = Vec::new();
+        self.render_confirmation(ctx, &theme, &mut actions);
+        for action in actions {
+            self.apply_ui_action(action);
+        }
+    }
+
     fn render_current_tab(
         &mut self,
         ui: &mut egui::Ui,
@@ -82,7 +98,8 @@ impl SettingsState {
         actions: &mut Vec<UiAction>,
     ) {
         match self.tab {
-            SettingsTab::ProviderModel => self.render_provider_model(ui, theme, actions),
+            SettingsTab::Providers => self.render_providers_tab(ui, theme, actions),
+            SettingsTab::Models => self.render_models_tab(ui, theme, actions),
             SettingsTab::Agent
             | SettingsTab::Permissions
             | SettingsTab::Compaction
@@ -1112,12 +1129,21 @@ impl SettingsState {
 
     fn apply_ui_action(&mut self, action: UiAction) {
         match action {
-            UiAction::SelectTab(tab) => self.tab = tab,
+            UiAction::SelectTab(tab) => self.select_tab(tab),
             UiAction::SelectProvider(provider) => {
                 let _ = self.select_provider(&provider);
             }
             UiAction::SelectModel(model) => {
                 let _ = self.select_model(&model);
+            }
+            UiAction::CollapseModel => {
+                self.selected_model = None;
+            }
+            UiAction::ToggleAddModel => {
+                self.add_model_open = !self.add_model_open;
+                if !self.add_model_open {
+                    self.new_model.clear();
+                }
             }
             UiAction::SetFieldText { segments, raw } => {
                 let refs = segment_refs(&segments);
@@ -1182,7 +1208,9 @@ impl SettingsState {
             }
             UiAction::AddModel { provider } => {
                 let model = self.new_model.clone();
-                let _ = self.add_model(&provider, &model);
+                if self.add_model(&provider, &model) == CommitOutcome::Applied {
+                    self.add_model_open = false;
+                }
             }
             UiAction::RemoveModel { provider, model } => {
                 let _ = self.remove_model(&provider, &model);
@@ -1198,11 +1226,6 @@ impl SettingsState {
             }
         }
     }
-}
-
-pub(super) fn render_model_group_header(ui: &mut egui::Ui, theme: &HarutalTheme, title: &str) {
-    ui.add_space(8.0);
-    ui.label(RichText::new(title).small().strong().color(theme.fg_sec));
 }
 
 pub(super) fn render_provenance_pill(

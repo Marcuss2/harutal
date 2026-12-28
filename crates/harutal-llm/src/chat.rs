@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use harutal_core::content::{OpaqueProviderPayload, OriginIdentity, ProviderItem};
-use harutal_core::ids::CallId;
+use harutal_core::ids::{CallId, SessionId};
 use harutal_core::llm::{
     EventStream, FinishReason, GenerateRequest, HistoryItem, ModelCapabilities, ProviderError,
     ProviderErrorKind, ReasoningCapability, RequestProtocol, StreamEvent, UsageStats, WireToolMode,
@@ -51,6 +51,7 @@ pub(crate) fn stream_chat(
     cancel: CancelToken,
 ) -> Pin<Box<dyn EventStream + '_>> {
     let origin = request.origin.clone();
+    let session_id = request.session_id;
     let body = {
         let secrets = [credential.expose_secret()];
         if !matches!(request.protocol, RequestProtocol::ChatCompletions) {
@@ -81,7 +82,7 @@ pub(crate) fn stream_chat(
     };
     let (sender, receiver) = mpsc::channel(64);
     let task = runtime.spawn(Box::pin(run_chat_stream(
-        origin, http, credential, body, sender, cancel,
+        origin, http, credential, body, session_id, sender, cancel,
     )));
     Box::pin(ChatEventStream {
         receiver,
@@ -186,6 +187,7 @@ fn build_chat_request(
         reasoning,
         output_limit,
         prompt_cache_key,
+        session_id: _,
     } = request;
     let ModelCapabilities {
         max_output_tokens,
@@ -245,12 +247,30 @@ fn chat_completions_url(origin: &OriginIdentity) -> reqwest::Url {
     url
 }
 
+/// Builds the Chat Completions HTTP request with auth, SSE headers, and any base-URL override.
+fn build_chat_http_request(
+    http: &reqwest::Client,
+    origin: &OriginIdentity,
+    credential: &SecretString,
+    body: Vec<u8>,
+    session_id: Option<&SessionId>,
+) -> reqwest::RequestBuilder {
+    let builder = http
+        .post(chat_completions_url(origin))
+        .bearer_auth(credential.expose_secret())
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body);
+    crate::overrides::apply(builder, &origin.base_url, session_id)
+}
+
 /// Sends the HTTP request, decodes the SSE stream, and forwards canonical events.
 async fn run_chat_stream(
     origin: OriginIdentity,
     http: reqwest::Client,
     credential: SecretString,
     body: Vec<u8>,
+    session_id: Option<SessionId>,
     sender: mpsc::Sender<StreamEvent>,
     cancel: CancelToken,
 ) {
@@ -259,12 +279,7 @@ async fn run_chat_stream(
         send_terminal(&sender, error::cancelled()).await;
         return;
     }
-    let request = http
-        .post(chat_completions_url(&origin))
-        .bearer_auth(credential.expose_secret())
-        .header(reqwest::header::ACCEPT, "text/event-stream")
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body);
+    let request = build_chat_http_request(&http, &origin, &credential, body, session_id.as_ref());
     let response = tokio::select! {
         biased;
         () = cancel.cancelled() => {

@@ -9,6 +9,7 @@ pub mod chat;
 pub mod client;
 pub mod discovery;
 pub mod error;
+mod overrides;
 pub mod response_state;
 pub mod responses;
 pub mod retry;

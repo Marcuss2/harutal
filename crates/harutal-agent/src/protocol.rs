@@ -1,14 +1,16 @@
 //! GUI-equivalent session commands, UI events, and the actor command seam.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use harutal_config::schema::{ConfigError, ConfigV1};
 use harutal_core::error::{ImageError, ToolError};
 use harutal_core::events::{CompactionStatus, SessionEvent};
-use harutal_core::ids::{ApprovalId, StepId, TurnId};
-use harutal_core::llm::ProviderError;
+use harutal_core::ids::{ApprovalId, RequestId, StepId, TurnId};
+use harutal_core::llm::{ProviderError, ProviderErrorSummary};
 use harutal_core::policy::{ApprovalDecision, ApprovalPrompt};
 use harutal_runtime::RuntimeInitError;
 use harutal_store::fs::StoreError;
@@ -96,6 +98,19 @@ pub enum UiEvent {
     },
     /// A durable event was appended.
     EventAppended(SessionEvent),
+    /// A transient provider retry was scheduled; live-only and never written to the session log.
+    RetryScheduled {
+        /// The request identifier.
+        request_id: RequestId,
+        /// The attempt that failed.
+        attempt: NonZeroU32,
+        /// The configured maximum attempts.
+        max_attempts: NonZeroU32,
+        /// The backoff delay before the next attempt.
+        delay: Duration,
+        /// The sanitized provider error summary.
+        error: ProviderErrorSummary,
+    },
     /// A host approval card should be shown.
     ApprovalRequired(ApprovalPrompt),
     /// Actor status changed.

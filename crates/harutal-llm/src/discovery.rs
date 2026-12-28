@@ -166,7 +166,7 @@ impl ModelDiscovery {
         for page_index in 0..MAX_DISCOVERY_PAGES {
             let endpoint = models_endpoint(base_url, after.as_deref());
             let page = self
-                .fetch_page(&endpoint, secret, secrets, &mut remaining_bytes)
+                .fetch_page(&endpoint, base_url, secret, secrets, &mut remaining_bytes)
                 .await?;
             for model in page.models {
                 if seen.insert(model.id.clone()) {
@@ -205,15 +205,17 @@ impl ModelDiscovery {
     async fn fetch_page(
         &self,
         endpoint: &str,
+        base_url: &BaseUrl,
         secret: &str,
         secrets: &[&str],
         remaining_bytes: &mut usize,
     ) -> Result<ModelsPage, ProviderError> {
-        let mut response = self
+        let builder = self
             .http
             .get(endpoint)
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {secret}"))
-            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::ACCEPT, "application/json");
+        let mut response = crate::overrides::apply(builder, base_url, None)
             .send()
             .await
             .map_err(|error| map_transport_error(&error, secrets))?;

@@ -13,13 +13,14 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use egui_phosphor::regular as icon;
 use harutal_core::content::{AssistantPart, ImageRef, UserContentPart};
 use harutal_core::error::{
-    DiagnosticError, DiagnosticWarning, SessionDiagnostic, ToolError, ToolErrorCode,
+    DiagnosticError, DiagnosticWarning, ProviderItemDropDetail, SessionDiagnostic, ToolError,
+    ToolErrorCode, provider_items_dropped_text,
 };
 use harutal_core::events::{
     ApprovalActor, CompactionTrigger, EventEnvelope, OutputStream, ProgramOutcome, PruneAction,
     ReminderTier, ResetReason, ToolOutcome, ToolResultPayload,
 };
-use harutal_core::ids::{BlockId, CallId, Seq, Sha256Digest, ToolName};
+use harutal_core::ids::{BlockId, CallId, Seq, SessionId, Sha256Digest, ToolName};
 use harutal_core::llm::ProviderErrorSummary;
 use harutal_core::policy::ApprovalDecision;
 use harutal_core::tools::{
@@ -34,9 +35,7 @@ use harutal_store::projection::{
 };
 
 use crate::inspector::render_non_wrapping_diff;
-use crate::os_theme::{
-    CORNER_RADIUS_PX, HarutalTheme, READING_MAX_WIDTH, centered_column, highlight_code_job,
-};
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, centered_column, highlight_code_job};
 use crate::sidebar::sanitize_untrusted_text;
 use crate::view_model::{
     AppViewModel, BlockSummary, Notice, NoticeLevel, SessionLoadError, SessionViewModel,
@@ -51,30 +50,16 @@ const THUMBNAIL_MAX_HEIGHT: f32 = 240.0;
 /// Maximum decoded thumbnail edge in pixels.
 /// Maximum characters kept from an untrusted image filename.
 const MAX_NAME_CHARS: usize = 80;
-const CODE_BLOCK_MAX_HEIGHT: f32 = 220.0;
-const OUTPUT_MAX_HEIGHT: f32 = 220.0;
-const DIFF_MAX_HEIGHT: f32 = 260.0;
-const SUMMARY_TEXT_MAX_HEIGHT: f32 = 240.0;
-const RAW_EVENT_MAX_HEIGHT: f32 = 260.0;
+const USER_MESSAGE_TOP_MARGIN: f32 = 12.0;
+const CODE_BLOCK_MAX_HEIGHT: f32 = 420.0;
+const OUTPUT_MAX_HEIGHT: f32 = 420.0;
+const DIFF_MAX_HEIGHT: f32 = 520.0;
+const SUMMARY_TEXT_MAX_HEIGHT: f32 = 360.0;
+/// Maximum visible height of an expanded reasoning body before it scrolls.
+const REASONING_BODY_MAX_HEIGHT: f32 = 360.0;
+const RAW_EVENT_MAX_HEIGHT: f32 = 360.0;
 const DEFAULT_ROW_HEIGHT: f32 = 96.0;
-const LOAD_ROW_DEFAULT_HEIGHT: f32 = 34.0;
 const VIEWPORT_OVERSCAN: f32 = 240.0;
-/// Distance from the top of the current window at which scrolling up pre-loads earlier rows.
-const TIMELINE_PRELOAD_MARGIN: f32 = 360.0;
-/// Default number of trailing rows loaded before older history is requested.
-const TIMELINE_WINDOW_INITIAL: usize = 40;
-/// Minimum rows added each time earlier history is loaded.
-const TIMELINE_WINDOW_CHUNK: usize = 40;
-/// Largest chunk added at once when earlier history is loaded.
-const TIMELINE_WINDOW_CHUNK_MAX: usize = 320;
-
-/// Returns how many older rows to add for a window that already holds `loaded` rows.
-///
-/// The chunk grows with the window so a long session (hundreds of blocks) reaches its first row
-/// in a handful of scroll-to-top steps instead of one 40-row step per chunk.
-fn timeline_window_chunk(loaded: usize) -> usize {
-    (loaded / 2).clamp(TIMELINE_WINDOW_CHUNK, TIMELINE_WINDOW_CHUNK_MAX)
-}
 /// Base width of the turn minimap strip at 1× scale (scales up to 2× on 4K / large font setups).
 const MINIMAP_BASE_WIDTH: f32 = 22.0;
 /// Base radius of the minimap's "latest message" teardrop at 1× scale.
@@ -87,11 +72,7 @@ const INFO_COLOR: Color32 = Color32::from_rgb(86, 148, 230);
 /// Per-session timeline view state kept in egui temporary memory.
 #[derive(Debug, Clone)]
 struct TimelineState {
-    /// Number of trailing rows currently loaded (`0` means the default window).
-    loaded: usize,
-    /// Full row count observed on the previous frame.
-    prev_total_rows: usize,
-    /// Scroll offset in window content coordinates from the previous frame.
+    /// Scroll offset in full timeline content coordinates from the previous frame.
     offset: f32,
     /// Scroll viewport height from the previous frame.
     viewport_height: f32,
@@ -105,23 +86,23 @@ struct TimelineState {
     jump: Option<MinimapJump>,
     /// Measured content height from the previous frame.
     last_content_height: f32,
-    /// Measured height of the "load earlier" row.
-    load_row_height: Option<f32>,
-    /// Whether the "load earlier" row was clicked on the previous frame.
-    load_requested: bool,
-    /// The collapsible currently auto-opened while following.
-    auto_open_key: Option<AutoOpenKey>,
-    /// A collapsible that must be opened the next time it renders.
-    pending_open: Option<AutoOpenKey>,
-    /// A collapsible that must be closed the next time it renders.
-    pending_close: Option<AutoOpenKey>,
+    /// Open state of the provisional streaming reasoning row while it is present.
+    streaming_reasoning_open: bool,
+    /// Whether a provisional streaming reasoning row was present on the previous frame.
+    streaming_reasoning_active: bool,
+    /// Open state waiting to seed the next newly committed trailing reasoning part.
+    pending_reasoning_seed: Option<bool>,
+    /// One-frame seed for a newly committed trailing reasoning part.
+    reasoning_seed: Option<((u64, usize), bool)>,
+    /// Whether the streaming reasoning slot must reset to closed before its next render.
+    reset_streaming_reasoning: bool,
+    /// Identity of the last trailing committed reasoning part observed.
+    last_reasoning_key: Option<(u64, usize)>,
 }
 
 impl Default for TimelineState {
     fn default() -> Self {
         Self {
-            loaded: 0,
-            prev_total_rows: 0,
             offset: 0.0,
             viewport_height: 0.0,
             following: true,
@@ -129,32 +110,14 @@ impl Default for TimelineState {
             post_anchor_restore: None,
             jump: None,
             last_content_height: 0.0,
-            load_row_height: None,
-            load_requested: false,
-            auto_open_key: None,
-            pending_open: None,
-            pending_close: None,
+            streaming_reasoning_open: false,
+            streaming_reasoning_active: false,
+            pending_reasoning_seed: None,
+            reasoning_seed: None,
+            reset_streaming_reasoning: false,
+            last_reasoning_key: None,
         }
     }
-}
-
-/// Identity of one collapsible block that auto-opens while following the conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AutoOpenKey {
-    /// The provisional streaming reasoning block.
-    StreamingReasoning,
-    /// A committed reasoning part inside an assistant message.
-    Reasoning {
-        /// Sequence number of the assistant message.
-        seq: u64,
-        /// Part index inside the assistant message.
-        part: usize,
-    },
-    /// A `run_code` program card.
-    Program {
-        /// Outer call identifier.
-        call_id: String,
-    },
 }
 
 /// Actions the timeline emits to the app shell.
@@ -322,62 +285,33 @@ fn render_session_timeline(
     let heights = &*heights_guard;
     let spacing = ui.spacing().item_spacing.y;
     let total_rows = rows.len();
+    let row_hidden: Vec<bool> = rows
+        .iter()
+        .map(|row| {
+            row.hidden_turn_key()
+                .is_some_and(|turn_key| !turn_activity_open(ui.ctx(), session, turn_key))
+        })
+        .collect();
     let row_height = |index: usize| -> f32 {
+        if row_hidden[index] {
+            return 0.0;
+        }
         heights
             .get(&index)
             .copied()
-            .unwrap_or_else(|| estimated_row_height(&rows[index], session))
+            .unwrap_or_else(|| estimated_display_row_height(&rows[index], session))
     };
+    let row_spacing = |index: usize| -> f32 { if row_hidden[index] { 0.0 } else { spacing } };
 
-    // Progressive loading: only the newest window of rows is in the scroll area, so the
-    // scrollbar stays short and earlier history is loaded on demand.
-    if state.loaded == 0 {
-        state.loaded = TIMELINE_WINDOW_INITIAL;
-    }
-    if !state.following && state.prev_total_rows > 0 && total_rows > state.prev_total_rows {
-        // New rows arrived while the user reads older history: grow the window by the same
-        // amount so the rows on screen do not shift.
-        state.loaded = state
-            .loaded
-            .saturating_add(total_rows - state.prev_total_rows)
-            .min(total_rows);
-    }
-    state.prev_total_rows = total_rows;
-    if let Some(MinimapJump::Row(target)) = state.jump {
-        let needed = total_rows.saturating_sub(target);
-        if needed > state.loaded {
-            state.loaded = needed;
-        }
-    }
-    let mut loaded = state.loaded.min(total_rows).max(1);
-    let mut window_start = total_rows - loaded;
     let pointer_over_timeline = ui.rect_contains_pointer(ui.max_rect());
     let scrolling_up = pointer_over_timeline && ui.input(|input| input.smooth_scroll_delta.y > 0.0);
-    if window_start > 0
-        && (state.load_requested || (state.offset <= TIMELINE_PRELOAD_MARGIN && scrolling_up))
-    {
-        let new_loaded = (loaded + timeline_window_chunk(loaded)).min(total_rows);
-        let new_start = total_rows - new_loaded;
-        let mut added: f32 = (new_start..window_start)
-            .map(|index| row_height(index) + spacing)
-            .sum();
-        if new_start == 0 {
-            // Once row 0 enters the window, the "Load earlier" row is removed from the top.
-            added -= state.load_row_height.unwrap_or(LOAD_ROW_DEFAULT_HEIGHT) + spacing;
-        }
-        state.pending_offset = Some((state.offset + added).max(0.0));
-        loaded = new_loaded;
-        window_start = new_start;
-    }
-    state.load_requested = false;
-    state.loaded = loaded;
 
     // Prefix sums over every row let the minimap place turn markers without rendering them.
     let mut row_tops: Vec<f32> = Vec::with_capacity(total_rows);
     let mut total_all = 0.0_f32;
     for index in 0..total_rows {
         row_tops.push(total_all);
-        total_all += row_height(index) + spacing;
+        total_all += row_height(index) + row_spacing(index);
     }
     // A minimap jump scrolls with a scroll target instead of an explicit offset so the scroll
     // area clamps it against the real content size and drops the "stuck to bottom" state.
@@ -386,13 +320,9 @@ fn render_session_timeline(
     if let Some(jump) = state.jump.take() {
         match jump {
             MinimapJump::Row(target) => {
-                let mut y = if window_start > 0 {
-                    state.load_row_height.unwrap_or(LOAD_ROW_DEFAULT_HEIGHT) + spacing
-                } else {
-                    0.0
-                };
-                for index in window_start..target.min(total_rows) {
-                    y += row_height(index) + spacing;
+                let mut y = 0.0;
+                for index in 0..target.min(total_rows) {
+                    y += row_height(index) + row_spacing(index);
                 }
                 jump_to_y = Some(y);
             }
@@ -400,28 +330,41 @@ fn render_session_timeline(
         }
     }
 
-    // While following the conversation, exactly one collapsible is auto-opened: the item that
-    // is currently streaming. When the next reasoning starts the previous one closes.
-    let target = if state.following {
-        active_collapse_key(session, rows)
-    } else {
-        state.auto_open_key.clone()
-    };
-    if target != state.auto_open_key {
-        if let Some(previous) = state.auto_open_key.take() {
-            state.pending_close = Some(previous);
+    // Reasoning never auto-opens or auto-closes. Track the provisional streaming row's manual
+    // open state so it carries seamlessly into the committed reasoning part, then reset the
+    // streaming slot so the next step's thought starts collapsed again.
+    let streaming_reasoning_present = !session.streaming_reasoning.is_empty();
+    if state.streaming_reasoning_active && !streaming_reasoning_present {
+        state.pending_reasoning_seed = Some(state.streaming_reasoning_open);
+        state.reset_streaming_reasoning = true;
+    }
+    state.streaming_reasoning_active = streaming_reasoning_present;
+    let trailing_reasoning = session
+        .timeline()
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            UiTimelineItem::AssistantMessage { seq, content, .. } => Some(
+                content
+                    .iter()
+                    .rposition(|part| matches!(part, AssistantPart::Reasoning { .. }))
+                    .map(|part| (seq.0, part)),
+            ),
+            _ => None,
+        })
+        .flatten();
+    if let Some(key) = trailing_reasoning
+        && state.last_reasoning_key != Some(key)
+    {
+        state.last_reasoning_key = Some(key);
+        if let Some(open) = state.pending_reasoning_seed.take() {
+            state.reasoning_seed = Some((key, open));
         }
-        if let Some(key) = &target {
-            state.pending_open = Some(key.clone());
-        }
-        state.auto_open_key = target;
     }
 
-    let window_top_full = row_tops.get(window_start).copied().unwrap_or(0.0);
-    let viewport_center_full = window_top_full + state.offset + state.viewport_height * 0.5;
+    let viewport_center_full = state.offset + state.viewport_height * 0.5;
 
     let mut rendered_heights: Vec<(usize, f32)> = Vec::new();
-    let mut rendered_load_height: Option<f32> = None;
     let mut above_anchor_delta = 0.0_f32;
     let mut viewport_min_y = 0.0_f32;
     let mut collapse_toggled = false;
@@ -456,20 +399,15 @@ fn render_session_timeline(
     let avail_w = ui.available_width();
     let min_pad = if avail_w < 560.0 { 8.0 } else { 16.0 };
     let (scroll_output_id, scroll_output_state) = {
-        let mut positions: Vec<Option<usize>> = Vec::with_capacity(loaded + 1);
-        if window_start > 0 {
-            positions.push(None);
-        }
-        positions.extend((window_start..total_rows).map(Some));
-        let total = (positions
-            .iter()
-            .map(|position| match position {
-                Some(index) => row_height(*index) + spacing,
-                None => state.load_row_height.unwrap_or(LOAD_ROW_DEFAULT_HEIGHT) + spacing,
-            })
+        let total = ((0..total_rows)
+            .map(|index| row_height(index) + row_spacing(index))
             .sum::<f32>()
-            - spacing)
-            .max(0.0);
+            - if total_rows > 0 && !row_hidden[total_rows - 1] {
+                spacing
+            } else {
+                0.0
+            })
+        .max(0.0);
         let mut area = ScrollArea::vertical()
             .id_salt("harutal_timeline")
             .auto_shrink([false, false]);
@@ -488,11 +426,11 @@ fn render_session_timeline(
             // rows sat above the top edge of the viewport before this pass's measurements.
             let mut est_cursor = 0.0_f32;
             let mut pending_skip = 0.0_f32;
-            for position in &positions {
-                let estimated = match position {
-                    Some(index) => row_height(*index) + spacing,
-                    None => state.load_row_height.unwrap_or(LOAD_ROW_DEFAULT_HEIGHT) + spacing,
-                };
+            for (index, row) in rows.iter().enumerate() {
+                if row_hidden[index] {
+                    continue;
+                }
+                let estimated = row_height(index) + spacing;
                 let est_top = est_cursor;
                 let est_bottom = est_top + estimated;
                 if est_bottom < viewport.min.y - VIEWPORT_OVERSCAN
@@ -511,33 +449,10 @@ fn render_session_timeline(
                 // Every row gets its own id scope: widgets that derive a persistent id from a
                 // constant salt (scroll areas, labels) would otherwise collide across rows,
                 // because `ui.scope` reuses one scope id for all siblings.
-                let row_salt = match position {
-                    Some(index) => ("timeline-row", *index as u64),
-                    None => ("timeline-row-load-earlier", 0),
-                };
-                ui.push_id(row_salt, |ui| {
+                ui.push_id(("timeline-row", index as u64), |ui| {
                     ui.style_mut().interaction.selectable_labels = true;
-                    centered_column(ui, READING_MAX_WIDTH, min_pad, |ui| match position {
-                        Some(index) => {
-                            render_row(
-                                ui,
-                                &rows[*index],
-                                session,
-                                session_dir,
-                                &mut state,
-                                actions,
-                            );
-                        }
-                        None => {
-                            if ui
-                                .add(theme.secondary_button(format!(
-                                    "Load earlier messages ({window_start} older rows)"
-                                )))
-                                .clicked()
-                            {
-                                state.load_requested = true;
-                            }
-                        }
+                    centered_column(ui, f32::INFINITY, min_pad, |ui| {
+                        render_row(ui, row, session, session_dir, &mut state, actions);
                     });
                 });
                 let after = ui.cursor().top();
@@ -546,34 +461,7 @@ fn render_session_timeline(
                 if est_top < viewport.min.y + 1.0 && delta.abs() > 0.5 {
                     above_anchor_delta += delta;
                 }
-                match position {
-                    Some(index) => {
-                        rendered_heights.push((*index, (consumed - spacing).max(1.0)));
-                    }
-                    None => rendered_load_height = Some((consumed - spacing).max(1.0)),
-                }
-                if let Some(index) = position
-                    && let Some(block) = row_block_cached(&rows[*index], session, &cached_rows)
-                {
-                    let row_rect = Rect::from_min_max(
-                        egui::pos2(ui.max_rect().left(), before),
-                        egui::pos2(ui.max_rect().right(), after),
-                    );
-                    if ui.rect_contains_pointer(row_rect) {
-                        let badge = paint_row_block_badge(ui, row_rect, block);
-                        let response = ui
-                            .interact(
-                                badge,
-                                ui.scope_id().with(("row-block-badge", index)),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if response.clicked() {
-                            ui.ctx().copy_text(block.label());
-                        }
-                        response.on_hover_text(block.copy_hint());
-                    }
-                }
+                rendered_heights.push((index, (consumed - spacing).max(1.0)));
                 est_cursor = est_bottom;
             }
             if pending_skip > 0.0 {
@@ -621,14 +509,6 @@ fn render_session_timeline(
             stored.insert(index, height);
         }
     }
-    if rendered_load_height.is_some() {
-        if state.load_row_height.is_none_or(|previous| {
-            (previous - rendered_load_height.unwrap_or(previous)).abs() > 0.5
-        }) {
-            heights_changed = true;
-        }
-        state.load_row_height = rendered_load_height;
-    }
     // Restore next-frame scroll state after a same-frame anchor discard pass so pass 0's wheel
     // delta and kinetic velocity apply exactly once without pulling extra unmeasured rows into
     // pass 1.
@@ -669,6 +549,51 @@ fn render_session_timeline(
     ui.ctx().data_mut(|data| data.insert_temp(state_id, state));
 }
 
+/// Estimates a message row's height from its content so the full virtual list starts close to
+/// its measured layout instead of cascading large estimate corrections from the bottom.
+fn estimated_display_row_height(row: &RowKind, session: &SessionViewModel) -> f32 {
+    match row {
+        RowKind::Item(index) => match session.timeline().get(*index) {
+            Some(UiTimelineItem::UserMessage { content, .. }) => {
+                let mut lines = 0.0_f32;
+                let mut images = 0_u32;
+                for part in content {
+                    match part {
+                        UserContentPart::Text { text } => lines += estimated_markdown_lines(text),
+                        UserContentPart::Image(_) => images += 1,
+                    }
+                }
+                52.0 + USER_MESSAGE_TOP_MARGIN + lines.max(1.0) * 18.0 + images as f32 * 160.0
+            }
+            Some(UiTimelineItem::AssistantMessage { content, .. }) => {
+                let mut height = 0.0_f32;
+                for part in content {
+                    match part {
+                        AssistantPart::Reasoning { .. } => height += 28.0,
+                        AssistantPart::Text { text } => {
+                            height += 10.0 + estimated_markdown_lines(text) * 18.0;
+                        }
+                    }
+                }
+                height.max(28.0)
+            }
+            _ => estimated_row_height(row, session),
+        },
+        _ => estimated_row_height(row, session),
+    }
+}
+
+fn estimated_markdown_lines(text: &str) -> f32 {
+    const APPROX_CHARS_PER_LINE: usize = 84;
+    let mut lines = 0.0_f32;
+    for line in text.lines() {
+        let chars = line.chars().count();
+        let wrapped = chars.div_ceil(APPROX_CHARS_PER_LINE).max(1);
+        lines += wrapped as f32;
+    }
+    lines.max(1.0)
+}
+
 fn render_row(
     ui: &mut Ui,
     row: &RowKind,
@@ -689,24 +614,61 @@ fn render_row(
                 render_timeline_item(ui, item, session, session_dir, state, actions);
             }
         }
-        RowKind::ProgramGroup { program, nested } => {
-            let timeline = session.timeline();
-            if let Some(item) = timeline.get(*program) {
-                render_program_card(ui, item, nested, timeline, &session.block_summaries, state);
-            }
+        RowKind::AssistantText { item, part } => {
+            render_assistant_text(ui, *item, *part, session);
         }
-        RowKind::ProbeGroup { steps } => {
-            render_probe_group(
-                ui,
-                steps,
-                session.timeline(),
-                &session.block_summaries,
-                state,
-            );
-        }
+        RowKind::TurnHeader {
+            turn_key,
+            active,
+            started_at,
+            duration,
+            block,
+            ..
+        } => render_turn_header(
+            ui,
+            session,
+            *turn_key,
+            *active,
+            *started_at,
+            *duration,
+            *block,
+        ),
+        RowKind::ActivityCluster {
+            id,
+            steps,
+            block,
+            summary,
+            running_tool,
+            ..
+        } => render_activity_cluster(
+            ui,
+            id,
+            steps,
+            *block,
+            summary,
+            running_tool.as_deref(),
+            session,
+            state,
+            actions,
+        ),
+        RowKind::IntermediateStep {
+            step,
+            block,
+            running_tool,
+            ..
+        } => render_intermediate_step(
+            ui,
+            step,
+            *block,
+            running_tool.as_deref(),
+            session,
+            state,
+            actions,
+        ),
         RowKind::Streaming => {
             render_streaming_assistant(
                 ui,
+                session.session_id,
                 &session.streaming_reasoning,
                 &session.streaming_text,
                 state,
@@ -724,109 +686,369 @@ fn render_row(
             total,
             records,
             reasons,
-        } => render_provider_drop_summary(ui, *total, *records, reasons),
-        RowKind::FileEdits { id, files, .. } => render_file_edits(ui, id, files, actions),
+            details,
+        } => render_provider_drop_summary(ui, *total, *records, reasons, details),
     }
 }
 
-/// Renders an auto-grouped exploration run of `>= 2` consecutive read-only probe steps.
-///
-/// Expands the first 4 steps initially with an explicit `"Show M more steps"` pagination control
-/// so long read-only exploration chains never drown the timeline.
-fn render_probe_group(
+fn turn_activity_state_id(session: &SessionViewModel, turn_key: u64) -> egui::Id {
+    egui::Id::unique(("harutal_turn_activity", session.session_id, turn_key))
+}
+
+fn turn_activity_open(ctx: &egui::Context, session: &SessionViewModel, turn_key: u64) -> bool {
+    egui::collapsing_header::CollapsingState::load_with_default_open(
+        ctx,
+        turn_activity_state_id(session, turn_key),
+        true,
+    )
+    .is_open()
+}
+
+/// Formats a turn-level elapsed span (`4m 18s`, `18s`, `1h 2m`).
+pub(super) fn format_turn_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 3_600 {
+        format!("{}h {}m", seconds / 3_600, (seconds % 3_600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn render_turn_header(
     ui: &mut Ui,
-    steps: &[ProbeStep],
-    timeline: &[UiTimelineItem],
-    block_summaries: &BTreeMap<BlockId, BlockSummary>,
-    state: &mut TimelineState,
+    session: &SessionViewModel,
+    turn_key: u64,
+    active: bool,
+    started_at: Option<jiff::Timestamp>,
+    duration: Option<Duration>,
+    block: Option<RowBlock>,
 ) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
-    let mut first_block: Option<BlockId> = None;
-    let mut last_block: Option<BlockId> = None;
-    let mut total_duration = Duration::ZERO;
-    let mut first_call_id = String::new();
-    for step in steps {
-        if let Some(UiTimelineItem::Program {
-            call_id,
-            block_id,
-            duration,
-            ..
-        }) = timeline.get(step.program)
-        {
-            if first_call_id.is_empty() {
-                first_call_id = call_id.to_string();
-            }
-            if let Some(bid) = block_id {
-                if first_block.is_none() {
-                    first_block = Some(*bid);
-                }
-                last_block = Some(*bid);
-            }
-            if let Some(d) = duration {
-                total_duration = total_duration.saturating_add(*d);
-            }
-        }
-    }
-    let block_span = match (first_block, last_block) {
-        (Some(a), Some(b)) if a != b => format!("blocks {}–{}", a.as_u64(), b.as_u64()),
-        (Some(a), _) => a.to_string(),
-        _ => String::new(),
-    };
-    let duration_text = if total_duration > Duration::ZERO {
-        format_duration(total_duration)
+    let label = if active {
+        let elapsed = started_at.map_or(Duration::ZERO, |start| {
+            let elapsed = jiff::Timestamp::now().as_second() - start.as_second();
+            Duration::from_secs(elapsed.max(0).unsigned_abs())
+        });
+        format!("Working {}", format_turn_duration(elapsed))
     } else {
-        String::new()
+        format!(
+            "Completed in {}",
+            format_turn_duration(duration.unwrap_or_default())
+        )
     };
-    let label = format!("Explored {} steps", steps.len());
-    let mut details: Vec<(&str, Color32)> = Vec::new();
-    if !block_span.is_empty() {
-        details.push((&block_span, theme.fg_muted));
-    }
-    if !duration_text.is_empty() {
-        details.push((&duration_text, theme.fg_muted));
-    }
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &label,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.5),
+            color: theme.fg_muted,
+            ..Default::default()
+        },
+    );
+    let state_id = turn_activity_state_id(session, turn_key);
+    let response = caretless_toggle_header(ui, state_id, block, true, None, job);
+    let hairline_y = ui.cursor().top() - ui.spacing().item_spacing.y;
+    ui.painter().hline(
+        ui.max_rect().x_range(),
+        hairline_y,
+        Stroke::new(1.0, theme.hairline),
+    );
+    let _ = response;
+}
 
-    let show_all_id = egui::Id::unique(("harutal_probe_group_all", &first_call_id));
-    let mut show_all = ui
+fn render_assistant_text(ui: &mut Ui, item: usize, part: usize, session: &SessionViewModel) {
+    let Some(UiTimelineItem::AssistantMessage {
+        seq,
+        content,
+        block_id,
+        shadowed,
+        ..
+    }) = session.timeline().get(item)
+    else {
+        return;
+    };
+    let Some(AssistantPart::Text { text }) = content.get(part) else {
+        return;
+    };
+    let block = assistant_block(session, *block_id, *seq);
+    prose_block(ui, block, |ui| {
+        if *shadowed {
+            ui.label(RichText::new("shadowed by compaction").small().weak());
+        }
+        render_markdown(ui, text);
+    });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Cluster rendering needs step list, block span, summary, session, timeline state, and actions."
+)]
+fn render_activity_cluster(
+    ui: &mut Ui,
+    id: &str,
+    steps: &[ClusterStep],
+    block: Option<RowBlock>,
+    summary: &str,
+    running_tool: Option<&str>,
+    session: &SessionViewModel,
+    state: &mut TimelineState,
+    actions: &mut Vec<TimelineAction>,
+) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let summary = running_tool.map_or_else(|| summary.to_owned(), |tool| format!("Running {tool}"));
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        ">_ ",
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::monospace(11.0),
+            color: theme.fg_muted,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &summary,
+        8.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.5),
+            color: theme.fg_sec,
+            ..Default::default()
+        },
+    );
+    let state_id = egui::Id::unique(("harutal_cluster_row", session.session_id, id));
+    let open_override = state.reasoning_seed.and_then(|(key, open)| {
+        if !open {
+            return None;
+        }
+        let contains = steps.iter().any(|step| match step {
+            ClusterStep::Reasoning { item, part } => {
+                session.timeline().get(*item).is_some_and(|item| {
+                    matches!(
+                        item,
+                        UiTimelineItem::AssistantMessage { seq, .. }
+                            if (seq.0, *part) == key
+                    )
+                })
+            }
+            _ => false,
+        });
+        contains.then_some(true)
+    });
+    caretless_block(ui, state_id, block, false, open_override, job, |ui| {
+        render_cluster_steps(ui, id, steps, session, state, actions);
+    });
+}
+
+fn render_cluster_steps(
+    ui: &mut Ui,
+    cluster_id: &str,
+    steps: &[ClusterStep],
+    session: &SessionViewModel,
+    state: &mut TimelineState,
+    actions: &mut Vec<TimelineAction>,
+) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let show_all_id =
+        egui::Id::unique(("harutal_cluster_show_all", session.session_id, cluster_id));
+    let show_all = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(show_all_id).unwrap_or(false));
-
-    compact_row(
-        ui,
-        ("probe-group", first_call_id),
-        row_atoms(&label, &details),
-        None,
+    let visible_count = if show_all {
+        steps.len()
+    } else {
+        steps.len().min(8)
+    };
+    let top = ui.cursor().top();
+    let guide_x = ui.max_rect().left() + 3.0;
+    let inner = ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 0.0),
+        egui::Layout::top_down(egui::Align::LEFT),
         |ui| {
-            let visible_count = if show_all {
-                steps.len()
-            } else {
-                steps.len().min(4)
-            };
-            for step in steps.iter().take(visible_count) {
-                if let Some(item) = timeline.get(step.program) {
-                    render_program_card(ui, item, &step.nested, timeline, block_summaries, state);
+            ui.add_space(2.0);
+            ui.indent(("cluster-steps", cluster_id), |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for step in steps.iter().take(visible_count) {
+                    render_cluster_step(ui, step, session, state, actions);
                 }
-            }
-            let remaining = steps.len().saturating_sub(visible_count);
-            if remaining > 0
-                && ui
-                    .add(theme.quiet_button(format!("Show {remaining} more steps"), false))
-                    .clicked()
-            {
-                show_all = true;
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(show_all_id, show_all));
-            }
+                let remaining = steps.len().saturating_sub(visible_count);
+                if remaining > 0
+                    && ui
+                        .add(theme.quiet_button(format!("Show {remaining} more steps"), false))
+                        .clicked()
+                {
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(show_all_id, true));
+                }
+            });
         },
+    );
+    let bottom = inner.response.rect.bottom().max(top + 1.0);
+    ui.painter().line_segment(
+        [egui::pos2(guide_x, top), egui::pos2(guide_x, bottom)],
+        Stroke::new(1.0, theme.hairline),
     );
 }
 
-/// Renders the Tier B mutation card (`Edited +added -removed path`) with a header-level
-/// `"Inspector ↗"` deep-link and inline non-wrapping diffs when expanded.
-fn render_file_edits(
+fn render_cluster_step(
     ui: &mut Ui,
+    step: &ClusterStep,
+    session: &SessionViewModel,
+    state: &mut TimelineState,
+    actions: &mut Vec<TimelineAction>,
+) {
+    match step {
+        ClusterStep::Reasoning { item, part } => {
+            if let Some(UiTimelineItem::AssistantMessage {
+                seq,
+                content,
+                block_id,
+                ..
+            }) = session.timeline().get(*item)
+                && let Some(AssistantPart::Reasoning { text }) = content.get(*part)
+            {
+                let seed = state
+                    .reasoning_seed
+                    .and_then(|(key, open)| (key == (seq.0, *part)).then_some(open));
+                if seed.is_some() {
+                    state.reasoning_seed = None;
+                }
+                let block = assistant_block(session, *block_id, *seq);
+                render_reasoning_step(
+                    ui,
+                    session.session_id,
+                    text,
+                    ("reasoning", seq.0, *part as u64),
+                    block,
+                    false,
+                    seed,
+                );
+            }
+        }
+        ClusterStep::Program { program, nested } => {
+            if let Some(item) = session.timeline().get(*program) {
+                let block = step.block(session);
+                render_program_card(
+                    ui,
+                    session.session_id,
+                    item,
+                    nested,
+                    session.timeline(),
+                    &session.block_summaries,
+                    state,
+                    block,
+                );
+            }
+        }
+        ClusterStep::FileEdits {
+            id,
+            files,
+            block_id,
+        } => {
+            render_file_edits_step(
+                ui,
+                session.session_id,
+                id,
+                files,
+                block_id.map(RowBlock::Block),
+                actions,
+            );
+        }
+        ClusterStep::HostTool { index } => {
+            if let Some(item) = session.timeline().get(*index) {
+                render_host_tool(ui, session.session_id, item, step.block(session));
+            }
+        }
+    }
+}
+
+fn render_intermediate_step(
+    ui: &mut Ui,
+    step: &ClusterStep,
+    block: Option<RowBlock>,
+    running_tool: Option<&str>,
+    session: &SessionViewModel,
+    state: &mut TimelineState,
+    actions: &mut Vec<TimelineAction>,
+) {
+    match step {
+        ClusterStep::Reasoning { item, part } => {
+            if let Some(UiTimelineItem::AssistantMessage {
+                seq,
+                content,
+                block_id,
+                ..
+            }) = session.timeline().get(*item)
+                && let Some(AssistantPart::Reasoning { text }) = content.get(*part)
+            {
+                let seed = state
+                    .reasoning_seed
+                    .and_then(|(key, open)| (key == (seq.0, *part)).then_some(open));
+                if seed.is_some() {
+                    state.reasoning_seed = None;
+                }
+                let block = block.or_else(|| assistant_block(session, *block_id, *seq));
+                render_reasoning_step(
+                    ui,
+                    session.session_id,
+                    text,
+                    ("reasoning", seq.0, *part as u64),
+                    block,
+                    false,
+                    seed,
+                );
+            }
+        }
+        ClusterStep::Program { program, nested } => {
+            if let Some(item) = session.timeline().get(*program) {
+                if running_tool.is_some() {
+                    render_running_program_row(ui, session.session_id, item, block);
+                } else {
+                    render_program_card(
+                        ui,
+                        session.session_id,
+                        item,
+                        nested,
+                        session.timeline(),
+                        &session.block_summaries,
+                        state,
+                        block,
+                    );
+                }
+            }
+        }
+        ClusterStep::FileEdits {
+            id: edit_id,
+            files,
+            block_id,
+        } => {
+            render_file_edits_step(
+                ui,
+                session.session_id,
+                edit_id,
+                files,
+                block.or_else(|| block_id.map(RowBlock::Block)),
+                actions,
+            );
+        }
+        ClusterStep::HostTool { index } => {
+            if let Some(item) = session.timeline().get(*index) {
+                render_host_tool(ui, session.session_id, item, block);
+            }
+        }
+    }
+}
+
+/// Renders the Tier B mutation step (`Edited +added -removed path`) with a header-level
+/// `"Inspector ↗"` deep-link and inline non-wrapping diffs when expanded.
+fn render_file_edits_step(
+    ui: &mut Ui,
+    session_id: SessionId,
     id: &str,
     files: &[FileEditStat],
+    block: Option<RowBlock>,
     actions: &mut Vec<TimelineAction>,
 ) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
@@ -838,201 +1060,166 @@ fn render_file_edits(
         if files.len() == 1 { "" } else { "s" }
     );
     let primary_path = files.first().map(|f| f.path.as_str()).unwrap_or("");
-    let state_id = ui.make_persistent_id(("file-edits", id));
-    let mut state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, false);
-    egui::Frame::new()
-        .fill(theme.view_bg)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let mut toggled = false;
-            let header_id = ui.scope_id().with(("file-edits-hdr", id));
-            let mut hdr = egui::Frame::NONE
-                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                .inner_margin(Margin::symmetric(4, 2))
-                .begin(ui);
+    let state_id = egui::Id::unique(("harutal_file_edits_row", session_id, id));
+    let mut header_inspector_path: Option<String> = None;
+    caretless_block_with_header(
+        ui,
+        state_id,
+        block,
+        false,
+        None,
+        |ui| {
+            let mut clicked = false;
+            let mut suppress_toggle = false;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let edited_resp = ui
+                .add(
+                    egui::Label::new(RichText::new("Edited").small().strong().color(theme.fg))
+                        .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if edited_resp.clicked() {
+                clicked = true;
+            }
+            let stats_text = format!("+{added} -{removed}");
+            let stats_resp = ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(&stats_text)
+                            .monospace()
+                            .small()
+                            .color(if added > 0 { theme.pos } else { theme.danger }),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if stats_resp.clicked() {
+                clicked = true;
+            }
+            let summary_job = if primary_path.is_empty() {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &count,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::monospace(11.5),
+                        color: theme.fg_sec,
+                        ..Default::default()
+                    },
+                );
+                job
+            } else {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    primary_path,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::monospace(11.5),
+                        color: theme.fg_sec,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    &format!(" {count}"),
+                    8.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(11.5),
+                        color: theme.fg_muted,
+                        ..Default::default()
+                    },
+                );
+                job
+            };
+            let inspect_reserve = if files.is_empty() { 0.0 } else { 92.0 };
+            let path_w = (ui.available_width() - inspect_reserve).max(40.0);
+            let path_resp = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(path_w, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(summary_job)
+                                .sense(Sense::click())
+                                .truncate(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    },
+                )
+                .inner;
+            if path_resp.clicked() {
+                clicked = true;
+            }
+            if let Some(first) = files.first()
+                && ui
+                    .add(
+                        theme
+                            .quiet_button("Inspector", false)
+                            .with_trailing_icon(icon::ARROW_UP_RIGHT)
+                            .with_accessible_label("Inspector ↗")
+                            .min_size(egui::vec2(0.0, 22.0)),
+                    )
+                    .clicked()
             {
-                let ui = &mut hdr.content_ui;
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let arrow = if state.is_open() {
-                        icon::CARET_DOWN
-                    } else {
-                        icon::CARET_RIGHT
-                    };
-                    let toggle_resp = ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new(arrow)
-                                    .family(crate::os_theme::phosphor_family())
-                                    .small()
-                                    .color(theme.fg_muted),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let edited_resp = ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new("Edited").small().strong().color(theme.fg),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let stats_text = format!("+{added} -{removed}");
-                    let stats_resp = ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new(&stats_text)
-                                    .monospace()
-                                    .small()
-                                    .color(if added > 0 { theme.pos } else { theme.danger }),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let summary_job = if primary_path.is_empty() {
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            &count,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: egui::FontId::monospace(11.5),
-                                color: theme.fg_sec,
-                                ..Default::default()
-                            },
-                        );
-                        job
-                    } else {
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            primary_path,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: egui::FontId::monospace(11.5),
-                                color: theme.fg_sec,
-                                ..Default::default()
-                            },
-                        );
-                        job.append(
-                            &count,
-                            8.0,
-                            egui::TextFormat {
-                                font_id: egui::FontId::proportional(11.5),
-                                color: theme.fg_muted,
-                                ..Default::default()
-                            },
-                        );
-                        job
-                    };
-                    if toggle_resp.clicked() || edited_resp.clicked() || stats_resp.clicked() {
-                        toggled = true;
-                    }
-                    let inspect_reserve = 92.0_f32;
-                    let path_w = (ui.available_width() - inspect_reserve).max(40.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(path_w, 20.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            let path_resp = ui
-                                .add(
-                                    egui::Label::new(summary_job)
-                                        .sense(Sense::click())
-                                        .truncate(),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if path_resp.clicked() {
-                                toggled = true;
-                            }
-                        },
+                header_inspector_path = Some(first.path.clone());
+                suppress_toggle = true;
+            }
+            BlockHeaderAction {
+                clicked,
+                suppress_toggle,
+            }
+        },
+        |ui| {
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for file in files {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(&file.path)
+                            .monospace()
+                            .small()
+                            .color(theme.fg),
                     );
-                    if let Some(first) = files.first() {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    theme
-                                        .quiet_button("Inspector", false)
-                                        .with_trailing_icon(icon::ARROW_UP_RIGHT)
-                                        .with_accessible_label("Inspector ↗")
-                                        .min_size(egui::vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                actions
-                                    .push(TimelineAction::OpenFileInInspector(first.path.clone()));
-                            }
-                        });
+                    ui.label(
+                        RichText::new(format!("+{}", file.added))
+                            .monospace()
+                            .small()
+                            .color(theme.pos),
+                    );
+                    ui.label(
+                        RichText::new(format!("-{}", file.removed))
+                            .monospace()
+                            .small()
+                            .color(theme.danger),
+                    );
+                    if ui
+                        .add(
+                            theme
+                                .quiet_button("Inspector", false)
+                                .with_trailing_icon(icon::ARROW_UP_RIGHT)
+                                .with_accessible_label("Inspector ↗"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(TimelineAction::OpenFileInInspector(file.path.clone()));
                     }
                 });
-            }
-            let hdr_rect = hdr.allocate_space(ui).rect;
-            let hdr_resp = ui
-                .interact(hdr_rect, header_id, Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if hdr_resp.hovered() {
-                hdr.frame.fill = theme.hover_surface;
-            }
-            hdr.paint(ui);
-            if hdr_resp.clicked() {
-                toggled = true;
-            }
-            if toggled {
-                state.toggle(ui);
-                mark_collapse_toggle(ui);
-            }
-            state.show_body_unindented(ui, |ui| {
-                ui.add_space(6.0);
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for file in files {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(&file.path)
-                                .monospace()
-                                .small()
-                                .color(theme.fg),
-                        );
-                        ui.label(
-                            RichText::new(format!("+{}", file.added))
-                                .monospace()
-                                .small()
-                                .color(theme.pos),
-                        );
-                        ui.label(
-                            RichText::new(format!("-{}", file.removed))
-                                .monospace()
-                                .small()
-                                .color(theme.danger),
-                        );
-                        if ui
-                            .add(
-                                theme
-                                    .quiet_button("Inspector", false)
-                                    .with_trailing_icon(icon::ARROW_UP_RIGHT)
-                                    .with_accessible_label("Inspector ↗"),
-                            )
-                            .clicked()
-                        {
-                            actions.push(TimelineAction::OpenFileInInspector(file.path.clone()));
-                        }
-                    });
-                    if !file.diff.is_empty() {
-                        render_non_wrapping_diff(
-                            ui,
-                            ("file-edit-diff", id, &file.path),
-                            &file.diff,
-                            &theme,
-                            DIFF_MAX_HEIGHT,
-                        );
-                    }
+                if !file.diff.is_empty() {
+                    render_non_wrapping_diff(
+                        ui,
+                        ("file-edit-diff", id, &file.path),
+                        &file.diff,
+                        &theme,
+                        DIFF_MAX_HEIGHT,
+                    );
                 }
-            });
-            state.store(ui.ctx());
-        });
+            }
+        },
+    );
+    if let Some(path) = header_inspector_path {
+        actions.push(TimelineAction::OpenFileInInspector(path));
+    }
 }
+
 fn render_timeline_item(
     ui: &mut Ui,
     item: &UiTimelineItem,
@@ -1043,28 +1230,57 @@ fn render_timeline_item(
 ) {
     match item {
         UiTimelineItem::UserMessage {
+            seq,
             content,
             shadowed,
             protected,
             ..
-        } => render_user_message(ui, content, *shadowed, *protected, session_dir, actions),
+        } => render_user_message(
+            ui,
+            *seq,
+            content,
+            *shadowed,
+            *protected,
+            session,
+            session_dir,
+            actions,
+        ),
         UiTimelineItem::AssistantMessage {
             seq,
             content,
             shadowed,
+            block_id,
             ..
-        } => render_assistant_message(ui, content, *shadowed, *seq, state),
+        } => {
+            let block = assistant_block(session, *block_id, *seq);
+            prose_block(ui, block, |ui| {
+                if *shadowed {
+                    ui.label(RichText::new("shadowed by compaction").small().weak());
+                }
+                for part in content {
+                    if let AssistantPart::Text { text } = part {
+                        render_markdown(ui, text);
+                    }
+                }
+            });
+        }
         UiTimelineItem::Program { .. } => {
+            let block = item_index_block(session, item);
             render_program_card(
                 ui,
+                session.session_id,
                 item,
                 &[],
                 session.timeline(),
                 &session.block_summaries,
                 state,
+                block,
             );
         }
-        UiTimelineItem::HostTool { .. } => render_host_tool(ui, item),
+        UiTimelineItem::HostTool { .. } => {
+            let block = item_index_block(session, item);
+            render_host_tool(ui, session.session_id, item, block);
+        }
         UiTimelineItem::Approval {
             call,
             reason,
@@ -1109,6 +1325,17 @@ fn render_timeline_item(
     }
 }
 
+fn item_index_block(session: &SessionViewModel, item: &UiTimelineItem) -> Option<RowBlock> {
+    match item {
+        UiTimelineItem::AssistantMessage { block_id, seq, .. }
+        | UiTimelineItem::HostTool { block_id, seq, .. } => {
+            assistant_block(session, *block_id, *seq)
+        }
+        UiTimelineItem::Program { block_id, .. } => block_id.map(RowBlock::Block),
+        _ => None,
+    }
+}
+
 fn render_notice(ui: &mut Ui, notice: &Notice) {
     let (label, color) = match notice.level {
         NoticeLevel::Error => ("Error", ERROR_COLOR),
@@ -1144,67 +1371,171 @@ fn render_instructions(ui: &mut Ui, instructions: &InstructionsData) {
             );
         }
         if !instructions.text.is_empty() {
-            let response = egui::CollapsingHeader::new("Show instructions")
-                .id_salt("harutal_instructions")
-                .default_open(false)
-                .show(ui, |ui| {
-                    scroll_code(
-                        ui,
-                        "instructions-text",
-                        &instructions.text,
-                        CODE_BLOCK_MAX_HEIGHT,
-                    );
-                });
-            if response.header_response.clicked() {
-                mark_collapse_toggle(ui);
-            }
+            let state_id = ui.make_persistent_id("harutal_instructions");
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                "Show instructions",
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(11.5),
+                    color: Color32::PLACEHOLDER,
+                    ..Default::default()
+                },
+            );
+            caretless_block(ui, state_id, None, false, None, job, |ui| {
+                scroll_code(
+                    ui,
+                    "instructions-text",
+                    &instructions.text,
+                    CODE_BLOCK_MAX_HEIGHT,
+                );
+            });
         }
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "User message rendering needs sequence, content, flags, session, image dir, and actions."
+)]
 fn render_user_message(
     ui: &mut Ui,
+    seq: Seq,
     content: &[UserContentPart],
     shadowed: bool,
     protected: bool,
+    session: &SessionViewModel,
     session_dir: Option<&Path>,
     actions: &mut Vec<TimelineAction>,
 ) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
-    egui::Frame::new()
-        .fill(theme.view_alt)
-        .stroke(Stroke::new(1.0, theme.hairline))
-        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("User").small().strong().color(theme.fg_sec));
-                if protected {
-                    ui.label(
-                        RichText::new("current message")
-                            .small()
-                            .color(theme.fg_muted),
-                    );
-                }
-                if shadowed {
-                    ui.label(
-                        RichText::new("shadowed by compaction")
-                            .small()
-                            .color(theme.fg_muted),
-                    );
-                }
-            });
-            for part in content {
-                match part {
-                    UserContentPart::Text { text } => render_markdown(ui, text),
-                    UserContentPart::Image(image) => {
-                        render_image_attachment(ui, image, session_dir, actions);
-                    }
+    let block = user_block(session, seq);
+    let timestamp = session
+        .raw_events()
+        .iter()
+        .find(|envelope| envelope.seq == seq)
+        .map(|envelope| envelope.ts.strftime("%H:%M").to_string());
+    let block_label_width = block.map_or(0.0, |block| {
+        ui.painter()
+            .layout_no_wrap(block.label(), egui::FontId::monospace(11.0), theme.fg_muted)
+            .size()
+            .x
+    });
+    let hover_id = ui.make_persistent_id("user-message-hover");
+    let pointer = ui.ctx().pointer_interact_pos();
+    let hovered_prev = ui
+        .ctx()
+        .data(|data| data.get_temp::<Rect>(hover_id))
+        .zip(pointer)
+        .is_some_and(|(rect, pos)| rect.contains(pos));
+    let full_width = ui.available_width();
+    let bubble_width = (full_width * 0.78).clamp(160.0_f32.min(full_width), full_width);
+    ui.add_space(USER_MESSAGE_TOP_MARGIN);
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let top = ui.cursor().top();
+    ui.allocate_ui_with_layout(
+        egui::vec2(full_width, 0.0),
+        egui::Layout::right_to_left(egui::Align::Min),
+        |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(bubble_width, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(bubble_width);
+                    egui::Frame::new()
+                        .fill(theme.view_alt)
+                        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(bubble_width - 24.0);
+                            ui.set_max_width(bubble_width - 24.0);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for part in content {
+                                match part {
+                                    UserContentPart::Text { text } => render_markdown(ui, text),
+                                    UserContentPart::Image(image) => {
+                                        render_image_attachment(ui, image, session_dir, actions);
+                                    }
+                                }
+                            }
+                        });
+                },
+            );
+        },
+    );
+    ui.allocate_ui_with_layout(
+        egui::vec2(full_width, 0.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if let Some(timestamp) = &timestamp {
+                ui.label(
+                    RichText::new(timestamp)
+                        .small()
+                        .monospace()
+                        .color(theme.fg_muted),
+                );
+            }
+            if protected {
+                ui.label(
+                    RichText::new("current message")
+                        .small()
+                        .color(theme.fg_muted),
+                );
+            }
+            if shadowed {
+                ui.label(
+                    RichText::new("shadowed by compaction")
+                        .small()
+                        .color(theme.fg_muted),
+                );
+            }
+            if hovered_prev && let Some(block) = block {
+                let response = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(block_label_width + 4.0, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(block.label())
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme.fg_muted),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(block.copy_hint())
+                        },
+                    )
+                    .inner;
+                if response.clicked() {
+                    ui.ctx().copy_text(block.copy_text());
                 }
             }
-        });
+        },
+    );
+    let bottom = ui.cursor().top().max(top + 1.0);
+    let block_rect = Rect::from_min_max(
+        egui::pos2(ui.max_rect().left(), top),
+        egui::pos2(ui.max_rect().right(), bottom),
+    );
+    let hovered_now = ui
+        .ctx()
+        .pointer_interact_pos()
+        .is_some_and(|pos| block_rect.contains(pos));
+    if hovered_now {
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(block_rect, CornerRadius::same(4), theme.hover_surface),
+        );
+    }
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(hover_id, block_rect));
+    if hovered_now != hovered_prev {
+        ui.ctx().request_repaint();
+    }
 }
 
 fn render_markdown(ui: &mut Ui, text: &str) {

@@ -66,10 +66,10 @@ pub(super) fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let response = egui::CollapsingHeader::new(header_job)
-            .default_open(false)
-            .id_salt(("compaction", card.compaction_id.to_string()))
-            .show(ui, |ui| {
+            let state_id = ui
+                .make_persistent_id("compaction-card")
+                .with(("compaction", card.compaction_id.to_string()));
+            caretless_block(ui, state_id, None, false, None, header_job, |ui| {
                 ui.label(
                     RichText::new(format!("Status: {status_short}"))
                         .strong()
@@ -113,9 +113,6 @@ pub(super) fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
                     .color(theme.fg_muted),
                 );
             });
-            if response.header_response.clicked() {
-                mark_collapse_toggle(ui);
-            }
         });
 }
 
@@ -265,10 +262,17 @@ pub(super) fn render_retry(
                 .selectable(true)
                 .wrap(),
         );
-        let response = egui::CollapsingHeader::new("Details")
-            .default_open(false)
-            .id_salt(("retry-details", seq.0))
-            .show(ui, |ui| {
+        let state_id = ui
+            .make_persistent_id("retry-details")
+            .with(("retry-details", seq.0));
+        caretless_block(
+            ui,
+            state_id,
+            None,
+            false,
+            None,
+            row_atoms("Details", &[]),
+            |ui| {
                 let details = error_details(error);
                 ui.add(
                     egui::Label::new(RichText::new(&details).monospace())
@@ -276,10 +280,8 @@ pub(super) fn render_retry(
                         .wrap(),
                 );
                 copy_button(ui, &details);
-            });
-        if response.header_response.clicked() {
-            mark_collapse_toggle(ui);
-        }
+            },
+        );
     });
 }
 
@@ -303,10 +305,17 @@ pub(super) fn render_request_failure(
                 .selectable(true)
                 .wrap(),
         );
-        let response = egui::CollapsingHeader::new("Details")
-            .default_open(false)
-            .id_salt(("failure-details", seq.0))
-            .show(ui, |ui| {
+        let state_id = ui
+            .make_persistent_id("failure-details")
+            .with(("failure-details", seq.0));
+        caretless_block(
+            ui,
+            state_id,
+            None,
+            false,
+            None,
+            row_atoms("Details", &[]),
+            |ui| {
                 let details = error_details(error);
                 ui.add(
                     egui::Label::new(RichText::new(&details).monospace())
@@ -314,10 +323,8 @@ pub(super) fn render_request_failure(
                         .wrap(),
                 );
                 copy_button(ui, &details);
-            });
-        if response.header_response.clicked() {
-            mark_collapse_toggle(ui);
-        }
+            },
+        );
         ui.label(
             RichText::new("Send your message again to retry. There is no Resume button in v1.")
                 .small()
@@ -539,8 +546,8 @@ pub(super) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
             "AGENTS.md was skipped because it is not valid UTF-8: {}.",
             file.display()
         ),
-        DiagnosticWarning::ProviderItemsDropped { count, reason } => {
-            format!("{count} provider items were dropped: {reason}.")
+        DiagnosticWarning::ProviderItemsDropped { count, reason, .. } => {
+            provider_items_dropped_text(*count, reason)
         }
         DiagnosticWarning::CrashRecoveredBlock { block_id } => {
             format!("Block {block_id} was recovered by append-only crash recovery.")
@@ -555,31 +562,117 @@ pub(super) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
     }
 }
 
+fn provider_drop_summary_text(
+    total: usize,
+    records: usize,
+    reasons: &BTreeMap<String, usize>,
+) -> String {
+    if records <= 1 && reasons.len() <= 1 {
+        let reason = reasons.keys().next().map_or("unknown", String::as_str);
+        provider_items_dropped_text(total, reason)
+    } else {
+        let reason_text = reasons
+            .iter()
+            .map(|(reason, count)| format!("{reason}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{total} provider replay items were omitted across {records} warnings ({reason_text})."
+        )
+    }
+}
+
 pub(super) fn render_provider_drop_summary(
     ui: &mut Ui,
     total: usize,
     records: usize,
     reasons: &BTreeMap<String, usize>,
+    details: &[(String, ProviderItemDropDetail)],
 ) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let state_id = ui.scope_id().with("provider-drop-disclosure");
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), state_id, false);
+    let detail = provider_drop_summary_text(total, records, reasons);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "Warning",
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(12.5),
+            color: WARN_COLOR,
+            ..Default::default()
+        },
+    );
+    job.append("\n", 0.0, egui::TextFormat::default());
+    job.append(
+        &detail,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(12.5),
+            color: theme.fg,
+            ..Default::default()
+        },
+    );
     ui.group(|ui| {
-        ui.label(RichText::new("Warning").strong().color(WARN_COLOR));
-        let detail = if records <= 1 && reasons.len() <= 1 {
-            let reason = reasons.keys().next().map_or("unknown", String::as_str);
-            format!("{total} provider items were dropped: {reason}.")
-        } else {
-            let reason_text = reasons
-                .iter()
-                .map(|(reason, count)| format!("{reason}: {count}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{total} provider items were dropped across {records} records ({reason_text}).")
-        };
-        ui.add(
-            egui::Label::new(RichText::new(detail))
-                .selectable(true)
-                .wrap(),
-        );
+        let header = ui
+            .add(egui::Label::new(job).sense(Sense::click()).wrap())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Click to show which records were dropped");
+        if header.clicked() {
+            state.toggle(ui);
+            mark_collapse_toggle(ui);
+        }
+        if state.is_open() {
+            ui.separator();
+            if details.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "This warning was recorded before per-item details were available; only the aggregate count is recorded.",
+                        )
+                        .small()
+                        .weak(),
+                    )
+                    .wrap(),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("{} dropped record(s)", details.len()))
+                        .small()
+                        .weak(),
+                );
+                ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for (reason, detail) in details {
+                        let block = detail.block_id.map_or_else(
+                            || format!("seq {}", detail.seq.0),
+                            |id| format!("{id} · seq {}", detail.seq.0),
+                        );
+                        let kinds = if detail.kinds.is_empty() {
+                            format!("{} item(s)", detail.count)
+                        } else {
+                            detail
+                                .kinds
+                                .iter()
+                                .map(|(kind, count)| format!("{count} {kind}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{block} · {kinds} · {reason}"))
+                                    .monospace()
+                                    .small(),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                    }
+                });
+            }
+        }
     });
+    state.store(ui.ctx());
 }
 
 pub(super) fn render_load_error(

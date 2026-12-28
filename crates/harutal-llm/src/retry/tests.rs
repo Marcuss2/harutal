@@ -137,6 +137,7 @@ fn sample_request() -> GenerateRequest {
         reasoning: None,
         output_limit: NonZeroU64::new(1024).unwrap(),
         prompt_cache_key: None,
+        session_id: None,
     }
 }
 

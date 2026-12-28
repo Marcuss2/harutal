@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use harutal_core::content::{OpaqueProviderPayload, ProviderItem};
-use harutal_core::ids::{BaseUrl, CallId, ResponseId};
+use harutal_core::ids::{BaseUrl, CallId, ResponseId, SessionId};
 use harutal_core::llm::{
     EventStream, FinishReason, GenerateRequest, ModelCapabilities, ProviderError,
     ProviderErrorKind, ReasoningCapability, RequestProtocol, ResponsesRequestState, StreamEvent,
@@ -172,6 +172,7 @@ pub(crate) fn stream_responses(
     body.insert("stream".to_owned(), Value::Bool(true));
 
     let url = responses_url(&request.origin.base_url);
+    let session_id = request.session_id;
     let (tx, rx) = mpsc::unbounded_channel();
     let task = StreamTask {
         http,
@@ -179,6 +180,7 @@ pub(crate) fn stream_responses(
         credential,
         body: Value::Object(body),
         origin: request.origin,
+        session_id,
         cancel,
         tx,
     };
@@ -246,8 +248,25 @@ struct StreamTask {
     credential: SecretString,
     body: Value,
     origin: harutal_core::content::OriginIdentity,
+    session_id: Option<SessionId>,
     cancel: CancelToken,
     tx: mpsc::UnboundedSender<StreamEvent>,
+}
+
+/// Builds the Responses HTTP request with auth, JSON body, and any base-URL override.
+fn build_responses_http_request(
+    http: &reqwest::Client,
+    url: &str,
+    secret: &str,
+    body: &Value,
+    base_url: &BaseUrl,
+    session_id: Option<&SessionId>,
+) -> reqwest::RequestBuilder {
+    let builder = http
+        .post(url)
+        .header("authorization", format!("Bearer {secret}"))
+        .json(body);
+    crate::overrides::apply(builder, base_url, session_id)
 }
 
 impl StreamTask {
@@ -258,6 +277,7 @@ impl StreamTask {
             credential,
             body,
             origin,
+            session_id,
             cancel,
             tx,
         } = self;
@@ -269,10 +289,14 @@ impl StreamTask {
             emit(&tx, StreamEvent::Failed(error::cancelled()));
             return;
         }
-        let request = http
-            .post(&url)
-            .header("authorization", format!("Bearer {secret}"))
-            .json(&body);
+        let request = build_responses_http_request(
+            &http,
+            &url,
+            secret,
+            &body,
+            &origin.base_url,
+            session_id.as_ref(),
+        );
         let response_result = tokio::select! {
             biased;
             () = &mut cancel_fut => {

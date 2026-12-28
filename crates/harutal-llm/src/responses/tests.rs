@@ -12,7 +12,7 @@ use harutal_core::content::{
 };
 use harutal_core::error::ImageError;
 use harutal_core::ids::{
-    ApiProtocol, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, Sha256Digest,
+    ApiProtocol, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, SessionId, Sha256Digest,
 };
 use harutal_core::llm::{HistoryItem, Resolved};
 use harutal_core::tools::OuterRunCodeCall;
@@ -64,6 +64,7 @@ fn request(
         reasoning: None,
         output_limit: NonZeroU64::new(1024).unwrap(),
         prompt_cache_key: None,
+        session_id: None,
     }
 }
 
@@ -174,6 +175,41 @@ fn responses_url_joins_base_url() {
     assert_eq!(
         responses_url(&BaseUrl::parse("https://api.example.com/").unwrap()),
         "https://api.example.com/responses"
+    );
+}
+
+#[test]
+fn opencode_inference_base_url_sends_session_and_user_agent() {
+    let session_id = SessionId::from_u128(0x0190_f3a0_7c1e_7b2a_9d55_2f7a_5f0b_6c11);
+    let base = BaseUrl::parse("https://opencode.ai/inference/openai/v1").unwrap();
+    let url = responses_url(&base);
+    let request = build_responses_http_request(
+        &reqwest::Client::new(),
+        &url,
+        TEST_CREDENTIAL,
+        &json!({ "model": "test-model" }),
+        &base,
+        Some(&session_id),
+    )
+    .build()
+    .unwrap();
+    assert_eq!(
+        request.url().as_str(),
+        "https://opencode.ai/inference/openai/v1/responses"
+    );
+    assert_eq!(
+        request
+            .headers()
+            .get("x-opencode-session")
+            .and_then(|value| value.to_str().ok()),
+        Some(format!("ses_{session_id}").as_str())
+    );
+    assert_eq!(
+        request
+            .headers()
+            .get(reqwest::header::USER_AGENT)
+            .and_then(|value| value.to_str().ok()),
+        Some(concat!("harutal/", env!("CARGO_PKG_VERSION")))
     );
 }
 

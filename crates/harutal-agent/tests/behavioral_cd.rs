@@ -2506,7 +2506,7 @@ async fn child_crash_recovered_worker() -> HarnessResult<()> {
     };
     let mut config = ConfigV1::default();
     config.agent.provider = provider_id.clone();
-    config.agent.model = model_id;
+    config.agent.model = Some(model_id);
     config.providers.insert(provider_id, provider);
     config.validate()?;
     let session_dir = SessionDir::for_session(&xdg.sessions_dir(), &session_id);

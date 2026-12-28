@@ -84,6 +84,7 @@ fn redact_ui_event_in_place(mut redacted: UiEvent, redactor: &SecretRedactor) ->
         UiEvent::Error(message)
         | UiEvent::Warning(message)
         | UiEvent::CommandError { message, .. } => redact_str(redactor, message),
+        UiEvent::RetryScheduled { error, .. } => redact_provider_error_summary(redactor, error),
         UiEvent::ApprovalRequired(_)
         | UiEvent::StatusChanged(_)
         | UiEvent::CompactionProgress { .. } => {}

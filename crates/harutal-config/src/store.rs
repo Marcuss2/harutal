@@ -1028,7 +1028,10 @@ mod tests {
         let updated = store
             .set_key(&["agent", "model"], Value::from("gpt-5.2-mini"))
             .unwrap();
-        assert_eq!(updated.config().agent.model.as_ref(), "gpt-5.2-mini");
+        assert_eq!(
+            updated.config().agent.model.as_ref().map(AsRef::as_ref),
+            Some("gpt-5.2-mini")
+        );
         let text = fs::read_to_string(store.path()).unwrap();
         assert!(text.contains("# model comment\nmodel = \"gpt-5.2-mini\""));
         // Invalid edits are rejected and leave the file intact.
@@ -1096,7 +1099,7 @@ mod tests {
         assert!(text.starts_with("version = 1\n"), "text: {text}");
         let reloaded = store.load().unwrap();
         assert_eq!(reloaded.config().agent.output_limit_tokens.get(), 32_000);
-        assert_eq!(reloaded.config().agent.model.as_ref(), "gpt-5.2");
+        assert_eq!(reloaded.config().agent.model, None);
     }
 
     #[test]

@@ -123,6 +123,12 @@ impl PromptManager {
                     ),
                 )
             })?;
+        let model = config.agent.model.clone().ok_or_else(|| {
+            ConfigError::validation(
+                "agent.model",
+                "no model is selected; choose a model in Settings",
+            )
+        })?;
         let sdk = generate_sdk(descriptors);
         let system_prompt = render_system_prompt(&config.agent.system_prompt, &sdk.source);
         let prompt_sha256 = Sha256Digest::from_bytes(system_prompt.as_bytes());
@@ -130,7 +136,7 @@ impl PromptManager {
         let origin = OriginIdentity {
             provider: config.agent.provider.clone(),
             base_url: provider.base_url.clone(),
-            model: config.agent.model.clone(),
+            model,
             api: provider.api,
             prompt_sha256,
             sdk_sha256,

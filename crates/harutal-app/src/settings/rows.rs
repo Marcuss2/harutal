@@ -541,24 +541,46 @@ impl SettingsState {
                 )
             }
             "model" => {
-                let selected = config.agent.model.to_string();
+                let selected = config
+                    .agent
+                    .model
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
                 let mut options: Vec<String> = self
                     .model_ids(&config.agent.provider)
                     .iter()
                     .map(ToString::to_string)
                     .collect();
-                if !options.contains(&selected) {
+                if !selected.is_empty() && !options.contains(&selected) {
                     options.push(selected.clone());
                 }
+                let effective = if selected.is_empty() {
+                    "(none selected)".to_owned()
+                } else {
+                    selected.clone()
+                };
+                let warning = if config.agent.model.is_none() {
+                    Some(
+                        "No model selected; add and select a model in Settings before sending messages."
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
                 (
                     RowControl::Choice {
                         options,
-                        selected: selected.clone(),
+                        selected: if selected.is_empty() {
+                            "(none selected)".to_owned()
+                        } else {
+                            selected
+                        },
                     },
-                    selected,
+                    effective,
                     true,
                     None,
-                    None,
+                    warning,
                 )
             }
             "reasoning" => {
@@ -649,7 +671,11 @@ impl SettingsState {
     }
 
     fn agent_reasoning_levels(&self, config: &ConfigV1) -> Vec<String> {
-        let discovered = self.discovered_for(&config.agent.provider, &config.agent.model);
+        let discovered = config
+            .agent
+            .model
+            .as_ref()
+            .and_then(|model| self.discovered_for(&config.agent.provider, model));
         match config.resolve_agent_capabilities(discovered) {
             Ok(capabilities) => capabilities
                 .reasoning
@@ -663,7 +689,11 @@ impl SettingsState {
     }
 
     fn agent_output_clamp_warning(&self, config: &ConfigV1, requested: u64) -> Option<String> {
-        let discovered = self.discovered_for(&config.agent.provider, &config.agent.model);
+        let discovered = config
+            .agent
+            .model
+            .as_ref()
+            .and_then(|model| self.discovered_for(&config.agent.provider, model));
         let capabilities = config
             .resolve_agent_capabilities(discovered)
             .unwrap_or_else(|_| ModelCapabilities::conservative_fallback());

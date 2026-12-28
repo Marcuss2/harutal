@@ -821,7 +821,8 @@ pub struct SessionSummary {
     pub updated_at: jiff::Timestamp,
     /// Sequence number of the last valid event, if any.
     pub last_seq: Option<Seq>,
-    /// The last user or assistant message, if any.
+    /// The automatic sidebar title seed: the first user message, falling back to the first
+    /// assistant message when the session has no user message.
     pub last_message: Option<SessionSummaryMessage>,
     /// The latest user-supplied session title, when one is set.
     pub title: Option<String>,
@@ -832,8 +833,8 @@ pub struct SessionSummary {
 /// Reads sidebar metadata for a session from line 1 and a tail scan of the log.
 ///
 /// The scan never writes the log. Trailing malformed bytes are tolerated (they are crash
-/// artifacts); if the tail does not contain the last message or turn state, the reader falls
-/// back to a full scan of the valid prefix.
+/// artifacts); if the tail is truncated, the reader falls back to a full scan of the valid
+/// prefix to recover the first user message, missing turn state, and latest title event.
 ///
 /// # Errors
 ///
@@ -843,7 +844,8 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
     let (tail_events, tail_truncated) = read_tail_events(log.path(), header.checksum().is_some())?;
     let mut updated_at = header.created_at;
     let mut last_seq: Option<Seq> = None;
-    let mut last_message: Option<SessionSummaryMessage> = None;
+    let mut first_user_message: Option<SessionSummaryMessage> = None;
+    let mut first_assistant_message: Option<SessionSummaryMessage> = None;
     let mut turn_state: Option<bool> = None;
     let title_cache =
         SessionDir::new(log.path().parent().unwrap_or_else(|| Path::new("."))).read_title()?;
@@ -852,75 +854,100 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
         let trimmed = raw.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     });
+    let mut title_seq: Option<Seq> = None;
     for env in &tail_events {
         updated_at = env.ts;
         last_seq = Some(env.seq);
         match &env.event {
             SessionEvent::UserMessage { content, .. } => {
-                last_message = Some(SessionSummaryMessage {
-                    seq: env.seq,
-                    ts: env.ts,
-                    role: SummaryMessageRole::User,
-                    preview: user_preview(content),
-                });
-            }
-            SessionEvent::AssistantMessage { content, .. } => {
-                last_message = Some(SessionSummaryMessage {
-                    seq: env.seq,
-                    ts: env.ts,
-                    role: SummaryMessageRole::Assistant,
-                    preview: assistant_preview(content),
-                });
-            }
-            SessionEvent::TurnStart { .. } => turn_state = Some(true),
-            SessionEvent::TurnEnd { .. } => turn_state = Some(false),
-            SessionEvent::SessionRenamed { title: event_title } if !has_title_cache => {
-                let trimmed = event_title.trim();
-                title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-            }
-            _ => {}
-        }
-    }
-    if tail_truncated
-        && (turn_state.is_none() || last_message.is_none())
-        && let Ok(prefix) = log.scan()
-    {
-        for env in &prefix.events {
-            match &env.event {
-                SessionEvent::UserMessage { content, .. } => {
-                    last_message = Some(SessionSummaryMessage {
+                if first_user_message.is_none() {
+                    first_user_message = Some(SessionSummaryMessage {
                         seq: env.seq,
                         ts: env.ts,
                         role: SummaryMessageRole::User,
                         preview: user_preview(content),
                     });
                 }
-                SessionEvent::AssistantMessage { content, .. } => {
-                    last_message = Some(SessionSummaryMessage {
+            }
+            SessionEvent::AssistantMessage { content, .. } => {
+                if first_assistant_message.is_none() {
+                    first_assistant_message = Some(SessionSummaryMessage {
                         seq: env.seq,
                         ts: env.ts,
                         role: SummaryMessageRole::Assistant,
                         preview: assistant_preview(content),
                     });
                 }
-                SessionEvent::TurnStart { .. } => {
-                    turn_state = Some(true);
+            }
+            SessionEvent::TurnStart { .. } => turn_state = Some(true),
+            SessionEvent::TurnEnd { .. } => turn_state = Some(false),
+            SessionEvent::SessionRenamed { title: event_title }
+                if !has_title_cache && title_seq.is_none_or(|seq| env.seq > seq) =>
+            {
+                title_seq = Some(env.seq);
+                let trimmed = event_title.trim();
+                title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            }
+            _ => {}
+        }
+    }
+    if tail_truncated && let Ok(prefix) = log.scan() {
+        let mut prefix_first_user: Option<SessionSummaryMessage> = None;
+        let mut prefix_first_assistant: Option<SessionSummaryMessage> = None;
+        let mut prefix_turn_state: Option<bool> = None;
+        for env in &prefix.events {
+            match &env.event {
+                SessionEvent::UserMessage { content, .. } => {
+                    if prefix_first_user.is_none() {
+                        prefix_first_user = Some(SessionSummaryMessage {
+                            seq: env.seq,
+                            ts: env.ts,
+                            role: SummaryMessageRole::User,
+                            preview: user_preview(content),
+                        });
+                    }
                 }
-                SessionEvent::TurnEnd { .. } => {
-                    turn_state = Some(false);
+                SessionEvent::AssistantMessage { content, .. } => {
+                    if prefix_first_assistant.is_none() {
+                        prefix_first_assistant = Some(SessionSummaryMessage {
+                            seq: env.seq,
+                            ts: env.ts,
+                            role: SummaryMessageRole::Assistant,
+                            preview: assistant_preview(content),
+                        });
+                    }
                 }
-                SessionEvent::SessionRenamed { title: event_title } if !has_title_cache => {
+                SessionEvent::TurnStart { .. } => prefix_turn_state = Some(true),
+                SessionEvent::TurnEnd { .. } => prefix_turn_state = Some(false),
+                SessionEvent::SessionRenamed { title: event_title }
+                    if !has_title_cache && title_seq.is_none_or(|seq| env.seq > seq) =>
+                {
+                    title_seq = Some(env.seq);
                     let trimmed = event_title.trim();
                     title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 }
                 _ => {}
             }
         }
-        if let Some(last) = prefix.events.last() {
+        // The prefix starts at the beginning of the session, so its first message is the true
+        // session opener even when the tail also contains messages.
+        if prefix_first_user.is_some() {
+            first_user_message = prefix_first_user;
+        }
+        if prefix_first_assistant.is_some() {
+            first_assistant_message = prefix_first_assistant;
+        }
+        if turn_state.is_none() {
+            turn_state = prefix_turn_state;
+        }
+        if tail_events.is_empty()
+            && let Some(last) = prefix.events.last()
+        {
             updated_at = last.ts;
             last_seq = Some(last.seq);
         }
     }
+    let last_message = first_user_message.or(first_assistant_message);
     Ok(SessionSummary {
         session_id: header.session_id,
         workspace: header.workspace,

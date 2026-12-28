@@ -11,7 +11,9 @@ use harutal_core::compaction::{CompactableAggregate, ImageAggregate, SummaryAggr
 use harutal_core::content::{
     AssistantPart, ImageMediaType, ImageRef, ProgramValue, UserContentPart,
 };
-use harutal_core::error::{DiagnosticError, DiagnosticWarning, ImageError, ToolError};
+use harutal_core::error::{
+    DiagnosticError, DiagnosticWarning, ImageError, ProviderItemDropDetail, ToolError,
+};
 use harutal_core::events::{
     ApprovalActor, CompactionStatus, EventEnvelope, OutputStream, ProgramOutcome, PruneAction,
     ReminderTier, ResetReason, SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload,
@@ -66,6 +68,210 @@ fn env(seq: u64, event: SessionEvent) -> EventEnvelope {
     EventEnvelope::new(Seq(seq), ts(), event)
 }
 
+fn ts_at(offset_seconds: i64) -> jiff::Timestamp {
+    jiff::Timestamp::from_second(1_800_000_000 + offset_seconds).unwrap()
+}
+
+fn env_at(seq: u64, offset_seconds: i64, event: SessionEvent) -> EventEnvelope {
+    EventEnvelope::new(Seq(seq), ts_at(offset_seconds), event)
+}
+
+/// A settled DSH turn with reasoning, a `run_code` program containing a shell command and an
+/// edit, and a final assistant answer. The program is block 0 and the final answer is block 1.
+fn dsh_work_turn_events(tid: TurnId, start_offset: i64, end_offset: i64) -> Vec<EventEnvelope> {
+    let outer = call_id("dsh-outer");
+    let shell = call_id("dsh-shell");
+    let edit = call_id("dsh-edit");
+    let mut tools = BTreeMap::new();
+    tools.insert(tool_name("shell.exec"), 1);
+    tools.insert(tool_name("fs.edit"), 1);
+    vec![
+        env_at(0, start_offset, SessionEvent::TurnStart { turn_id: tid }),
+        env_at(
+            1,
+            start_offset,
+            SessionEvent::UserMessage {
+                turn_id: tid,
+                content: vec![UserContentPart::Text {
+                    text: "Show the DSH disclosure grammar.".to_owned(),
+                }],
+            },
+        ),
+        env_at(
+            2,
+            start_offset,
+            SessionEvent::AssistantMessage {
+                turn_id: tid,
+                step_id: step_id(),
+                content: vec![AssistantPart::Reasoning {
+                    text: "hidden reasoning head\nsecond reasoning line".to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        ),
+        env_at(
+            3,
+            start_offset,
+            SessionEvent::ToolCall {
+                call_id: outer.clone(),
+                turn_id: tid,
+                step_id: step_id(),
+                payload: ToolCallPayload::RunCode(RunCodeArgs {
+                    code: "await tools.shell.exec(command=\"echo hi\")\nawait tools.fs.edit(path=\"src/lib.rs\")".to_owned(),
+                    timeout: Some(Duration::from_secs(30)),
+                }),
+            },
+        ),
+        env_at(
+            4,
+            start_offset,
+            SessionEvent::ProgramStart {
+                call_id: outer.clone(),
+                code: "await tools.shell.exec(command=\"echo hi\")\nawait tools.fs.edit(path=\"src/lib.rs\")".to_owned(),
+                timeout: Duration::from_secs(30),
+            },
+        ),
+        env_at(
+            5,
+            start_offset,
+            SessionEvent::ToolCall {
+                call_id: shell.clone(),
+                turn_id: tid,
+                step_id: step_id(),
+                payload: ToolCallPayload::HostTool {
+                    parent_call_id: outer.clone(),
+                    call: HostToolCall::ShellExec(ShellExecArgs {
+                        command: "echo hi".to_owned(),
+                        cwd: None,
+                        timeout_ms: Some(5_000),
+                    }),
+                },
+            },
+        ),
+        env_at(
+            6,
+            start_offset,
+            SessionEvent::ToolResult {
+                call_id: shell,
+                outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::ShellExec(
+                    ShellExecOutput {
+                        exit_code: Some(0),
+                        stdout: "hi\n".to_owned(),
+                        stderr: String::new(),
+                        timed_out: false,
+                    },
+                ))),
+                duration: Duration::from_millis(20),
+            },
+        ),
+        env_at(
+            7,
+            start_offset,
+            SessionEvent::ToolCall {
+                call_id: edit.clone(),
+                turn_id: tid,
+                step_id: step_id(),
+                payload: ToolCallPayload::HostTool {
+                    parent_call_id: outer.clone(),
+                    call: HostToolCall::FsEdit(FsEditArgs {
+                        path: "src/lib.rs".to_owned(),
+                        old_string: Some("old".to_owned()),
+                        new_string: Some("new".to_owned()),
+                        replace_all: None,
+                        edits: None,
+                        expected_sha256: None,
+                    }),
+                },
+            },
+        ),
+        env_at(
+            8,
+            start_offset,
+            SessionEvent::ToolResult {
+                call_id: edit,
+                outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(
+                    FsEditOutput {
+                        replacements: 1,
+                        diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+                            .to_owned(),
+                        first_changed_line: Some(1),
+                        sha256: Sha256Digest::from_bytes(b"dsh-edit"),
+                    },
+                ))),
+                duration: Duration::from_millis(30),
+            },
+        ),
+        env_at(
+            9,
+            start_offset,
+            SessionEvent::ProgramEnd {
+                call_id: outer.clone(),
+                outcome: ProgramOutcome::Ok { value: None },
+                duration: Duration::from_millis(120),
+            },
+        ),
+        env_at(
+            10,
+            start_offset,
+            SessionEvent::ToolResult {
+                call_id: outer,
+                outcome: ToolOutcome::Ok(ToolResultPayload::RunCode {
+                    text: "[block 0]".to_owned(),
+                }),
+                duration: Duration::from_millis(120),
+            },
+        ),
+        env_at(
+            11,
+            start_offset,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(0),
+                first_seq: Seq(3),
+                last_seq: Seq(10),
+                chars: 512,
+                tool_results: 1,
+                tools,
+                preview: "run_code shell.exec fs.edit".to_owned(),
+            },
+        ),
+        env_at(
+            12,
+            start_offset,
+            SessionEvent::AssistantMessage {
+                turn_id: tid,
+                step_id: step_id(),
+                content: vec![AssistantPart::Text {
+                    text: "Final DSH answer.".to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        ),
+        env_at(
+            13,
+            start_offset,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(1),
+                first_seq: Seq(12),
+                last_seq: Seq(12),
+                chars: 17,
+                tool_results: 0,
+                tools: BTreeMap::new(),
+                preview: "Final DSH answer.".to_owned(),
+            },
+        ),
+        env_at(
+            14,
+            end_offset,
+            SessionEvent::TurnEnd {
+                turn_id: tid,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+    ]
+}
+
 fn call_id(value: &str) -> CallId {
     CallId::try_new(value.to_owned()).unwrap()
 }
@@ -104,6 +310,18 @@ fn collect_shape_text(shapes: &[egui::epaint::ClippedShape]) -> String {
         collect_one_shape(&clipped.shape, &mut out);
     }
     out
+}
+
+fn collect_one_rect(shape: &egui::epaint::Shape, out: &mut Vec<(Rect, egui::Color32)>) {
+    match shape {
+        egui::epaint::Shape::Rect(rect) => out.push((rect.rect, rect.fill)),
+        egui::epaint::Shape::Vec(shapes) => {
+            for shape in shapes {
+                collect_one_rect(shape, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_one_shape(shape: &egui::epaint::Shape, out: &mut String) {
@@ -396,12 +614,12 @@ fn assistant_message_renders_markdown_code_and_collapsed_reasoning() {
     assert!(text.contains("Final"), "{text}");
     assert!(text.contains("answer"), "{text}");
     assert!(text.contains("fn main()"), "{text}");
-    assert!(text.contains("Think"), "{text}");
-    assert_eq!(
-        text.matches("private chain of thought").count(),
-        1,
-        "the reasoning body stays collapsed; only the one-line preview shows: {text}"
+    assert!(text.contains(">_ Thought"), "{text}");
+    assert!(
+        !text.contains("private chain of thought"),
+        "reasoning stays hidden inside the collapsed activity cluster: {text}"
     );
+    assert!(!text.contains("Think"), "{text}");
 }
 
 #[test]
@@ -422,8 +640,13 @@ fn streaming_assistant_mutates_only_the_active_row() {
     assert!(first.contains("streaming…"), "{first}");
     assert!(first.contains("Think"), "{first}");
     assert!(
-        first.matches("live thought").count() >= 2,
-        "the active streaming reasoning auto-opens while following: {first}"
+        !first.contains("Thinking"),
+        "once answer text starts the reasoning settles to Think: {first}"
+    );
+    assert_eq!(
+        first.matches("live thought").count(),
+        1,
+        "the active streaming reasoning stays collapsed once answer text starts: {first}"
     );
     app.active_session_mut().unwrap().streaming_text = "partial two".to_owned();
     let second = render_text(&app, None, &events);
@@ -571,26 +794,26 @@ fn program_card_renders_source_outputs_duration_result_footer_and_nested_tools()
     let session = SessionViewModel::from_events(session_id(), workspace(), &events);
     let app = app_with(session);
     let text = render_text(&app, None, &events);
-    assert!(text.contains("run_code"), "{text}");
-    assert!(text.contains("ok"), "{text}");
-    assert!(text.contains("1.5 s"), "{text}");
-    assert!(text.contains("block 0"), "{text}");
     assert!(
-        text.contains("2 tool calls (fs.edit ×1, shell.exec ×1)"),
-        "{text}"
+        text.contains(">_ Ran commands, ran code, edited files, etc."),
+        "program, nested tools, and edits fold into one quiet activity cluster: {text}"
     );
-    assert!(text.contains("[block 0]"), "{text}");
+    assert!(
+        !text.contains("run_code"),
+        "nested run_code step stays hidden until the cluster is clicked: {text}"
+    );
     assert!(
         !text.contains("print('hi')"),
-        "program details start collapsed: {text}"
+        "program details stay hidden inside the collapsed cluster: {text}"
     );
     assert!(
         !text.contains("Arguments"),
         "nested tool details start collapsed: {text}"
     );
-    assert!(text.contains("Edited"), "{text}");
-    assert!(text.contains("1 file"), "{text}");
-    assert!(text.contains("+1 -1"), "{text}");
+    assert!(
+        !text.contains("Edited"),
+        "file edit step stays hidden inside the collapsed cluster: {text}"
+    );
 
     let mut harness = Harness::builder()
         .with_context_setup(crate::app::install_system_fonts)
@@ -600,6 +823,37 @@ fn program_card_renders_source_outputs_duration_result_footer_and_nested_tools()
             let _ = show_timeline(ui, &app, None, &events);
         });
     harness.run();
+    harness.get_by_label_contains("Ran commands").hover();
+    for _ in 0..4 {
+        harness.step();
+    }
+    let hovered = collect_shape_text(&harness.output().shapes);
+    assert!(
+        hovered.lines().any(|line| line == "block 0"),
+        "hovering the cluster exposes its block span right-aligned: {hovered}"
+    );
+    harness.get_by_label_contains("Ran commands").click();
+    harness.run();
+    let revealed = collect_shape_text(&harness.output().shapes);
+    assert!(revealed.contains("run_code"), "{revealed}");
+    assert!(revealed.contains("ok"), "{revealed}");
+    assert!(revealed.contains("1.5 s"), "{revealed}");
+    assert!(
+        revealed.contains("2 tool calls (fs.edit ×1, shell.exec ×1)"),
+        "{revealed}"
+    );
+    assert!(revealed.contains("Edited"), "{revealed}");
+    assert!(revealed.contains("src/lib.rs"), "{revealed}");
+    assert!(revealed.contains("+1 -1"), "{revealed}");
+    assert!(
+        !revealed.contains("print('hi')"),
+        "run_code body stays collapsed until its row is clicked: {revealed}"
+    );
+    assert!(
+        !revealed.contains("Arguments"),
+        "nested tool details stay collapsed until opened: {revealed}"
+    );
+
     harness.get_by_label_contains("run_code").click();
     harness.run();
     let expanded = collect_shape_text(&harness.output().shapes);
@@ -607,6 +861,7 @@ fn program_card_renders_source_outputs_duration_result_footer_and_nested_tools()
     assert!(expanded.contains("[stdout]"), "{expanded}");
     assert!(expanded.contains("Result"), "{expanded}");
     assert!(expanded.contains('7'), "{expanded}");
+    assert!(expanded.contains("[block 0]"), "{expanded}");
     assert!(expanded.contains("Edit file"), "{expanded}");
     assert!(expanded.contains("Run command"), "{expanded}");
     assert!(
@@ -969,23 +1224,123 @@ fn many_messages(count: u64) -> (Vec<EventEnvelope>, AppViewModel) {
 }
 
 #[test]
-fn timeline_window_chunk_grows_with_the_loaded_window() {
-    assert_eq!(
-        timeline_window_chunk(TIMELINE_WINDOW_INITIAL),
-        TIMELINE_WINDOW_CHUNK
-    );
-    assert_eq!(timeline_window_chunk(80), 40);
-    assert_eq!(timeline_window_chunk(400), 200);
-    assert_eq!(timeline_window_chunk(100_000), TIMELINE_WINDOW_CHUNK_MAX);
-    let mut loaded = TIMELINE_WINDOW_INITIAL;
-    let mut steps = 0;
-    while loaded < 1_500 {
-        loaded += timeline_window_chunk(loaded);
-        steps += 1;
+fn long_session_minimap_maps_all_turns_and_jumps_to_turn_one() {
+    const TURNS: u64 = 12;
+    const ASSISTANT_STEPS_PER_TURN: u64 = 25;
+    let mut events = Vec::new();
+    let mut seq = 0u64;
+    for turn in 0..TURNS {
+        events.push(user_message(
+            seq,
+            vec![UserContentPart::Text {
+                text: format!("turn {turn} prompt"),
+            }],
+        ));
+        seq += 1;
+        for step in 0..ASSISTANT_STEPS_PER_TURN {
+            events.push(env(
+                seq,
+                SessionEvent::AssistantMessage {
+                    turn_id: turn_id(),
+                    step_id: step_id(),
+                    content: vec![AssistantPart::Text {
+                        text: format!("turn {turn} assistant step {step}"),
+                    }],
+                    provider_items: Vec::new(),
+                    finish_reason: None,
+                },
+            ));
+            seq += 1;
+        }
     }
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let session = app.active_session().expect("session");
+    let rows = build_rows(&app, session);
     assert!(
-        steps <= 12,
-        "a 1,500-row session reaches its first row in a few loads: {steps}"
+        rows.len() >= 300,
+        "fixture must exceed 300 rows: {}",
+        rows.len()
+    );
+    let row_tops: Vec<f32> = (0..rows.len()).map(|index| index as f32 * 80.0).collect();
+    let total = rows.len() as f32 * 80.0;
+    let markers = turn_markers(session, &rows, &row_tops, total);
+    assert_eq!(
+        markers.len(),
+        TURNS as usize,
+        "every user turn in the long session maps to a minimap marker"
+    );
+    assert_eq!(markers[0].2, "turn 0 prompt");
+    assert_eq!(markers[TURNS as usize - 1].2, "turn 11 prompt");
+    for pair in markers.windows(2) {
+        assert!(
+            pair[0].1 < pair[1].1,
+            "minimap markers stay proportionally ordered: {markers:?}"
+        );
+    }
+    assert!(markers.iter().all(|(_, y, _)| (0.0..=1.0).contains(y)));
+
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(900.0, 400.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    let initial = collect_shape_text(&harness.output().shapes);
+    assert!(
+        !initial.contains("Load earlier messages"),
+        "long sessions no longer slice the timeline behind a manual load button: {initial}"
+    );
+    assert!(initial.contains("turn 11 assistant step 24"), "{initial}");
+
+    let rail = harness.get_by_label("Session minimap").rect();
+    let metrics = MinimapMetrics::for_viewport(rail.height(), 13.0);
+    let latest_y = rail.bottom() - metrics.teardrop_radius * 2.1 - 2.0 * metrics.scale;
+    let latest_rect_top = latest_y - metrics.teardrop_radius * 1.6;
+    let track_top = rail.top() + metrics.max_pill_height * 0.5 + 2.0;
+    let track_bottom =
+        (latest_rect_top - metrics.max_pill_height * 0.5 - 4.0 * metrics.scale).max(track_top);
+    let turn_one_y = track_top + markers[0].1 * (track_bottom - track_top);
+    let point = pos2(rail.center().x, turn_one_y);
+
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(point));
+    harness.step();
+    harness.step();
+    let hovered = collect_shape_text(&harness.output().shapes);
+    assert!(
+        hovered.contains("Turn 1") && hovered.contains("turn 0 prompt"),
+        "hovering the Turn 1 marker shows its user-message preview: {hovered}"
+    );
+
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: point,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: point,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    for _ in 0..20 {
+        harness.step();
+    }
+    let jumped = collect_shape_text(&harness.output().shapes);
+    assert!(
+        jumped.contains("turn 0 prompt"),
+        "clicking Turn 1 jumps to the top of a 300+ row session: {jumped}"
+    );
+    assert!(
+        !jumped.contains("turn 11 assistant step 24"),
+        "the Turn 1 jump leaves the newest rows behind: {jumped}"
     );
 }
 
@@ -1277,14 +1632,14 @@ fn expanding_a_row_while_following_keeps_the_view_stable() {
         first_before.is_some(),
         "the timeline shows the newest rows at the bottom: {before}"
     );
-    harness.get_by_label_contains("Think").click();
+    harness.get_by_label_contains("Thought").click();
     for _ in 0..10 {
         harness.step();
     }
     let after = collect_shape_text(&harness.output().shapes);
     assert!(
         after.contains("Think"),
-        "the clicked row stays visible: {after}"
+        "clicking the cluster reveals its nested Think step: {after}"
     );
     let first_after = after
         .lines()
@@ -1293,6 +1648,15 @@ fn expanding_a_row_while_following_keeps_the_view_stable() {
     assert_eq!(
         first_before, first_after,
         "expanding keeps the clicked row in place and pushes the rest down: {after}"
+    );
+    harness.get_by_label_contains("Think").click();
+    for _ in 0..10 {
+        harness.step();
+    }
+    let expanded = collect_shape_text(&harness.output().shapes);
+    assert!(
+        expanded.contains("reasoning line 0"),
+        "clicking the nested Think step reveals its reasoning body: {expanded}"
     );
     // The expanded body sits below the header, so scrolling down reveals it.
     for _ in 0..20 {
@@ -1317,31 +1681,293 @@ fn expanding_a_row_while_following_keeps_the_view_stable() {
 }
 
 #[test]
-fn following_auto_opens_the_streaming_reasoning_and_closes_it_on_the_next_one() {
-    let events = [env(
+fn streaming_reasoning_stays_collapsed_with_live_tail_preview() {
+    assert_eq!(
+        latest_line_tail_preview("first\n  alpha   beta  \n\n", 20),
+        "alpha beta"
+    );
+    assert_eq!(latest_line_tail_preview("abcdef", 4), "…cdef");
+    let long_tail = format!("{}   TAIL-MARKER", "segment ".repeat(30));
+    let reasoning = format!("first hidden line\n{long_tail}\n\n");
+    let expected = latest_line_tail_preview(&long_tail, 120);
+    assert!(
+        expected.starts_with('…'),
+        "a clipped live tail starts with a leading ellipsis: {expected}"
+    );
+    let events = [user_message(
         0,
-        SessionEvent::AssistantMessage {
-            turn_id: turn_id(),
-            step_id: step_id(),
-            content: vec![AssistantPart::Reasoning {
-                text: "first thought".to_owned(),
-            }],
-            provider_items: Vec::new(),
-            finish_reason: None,
-        },
+        vec![UserContentPart::Text {
+            text: "prompt".to_owned(),
+        }],
     )];
     let mut session = SessionViewModel::from_events(session_id(), workspace(), &events);
-    session.streaming_reasoning = "second thought".to_owned();
+    session.streaming_reasoning = reasoning;
     let app = app_with(session);
-    let text = render_frames_with(&app, None, &events, vec2(900.0, 800.0), 20, |_| Vec::new());
+    let text = render_text(&app, None, &events);
+    assert!(text.contains("Thinking"), "{text}");
     assert!(
-        text.matches("second thought").count() >= 2,
-        "the streaming reasoning auto-opens while following: {text}"
+        text.contains(&expected),
+        "live streaming reasoning shows the tail of the latest non-blank line: {text}"
     );
-    assert_eq!(
-        text.matches("first thought").count(),
-        1,
-        "the previous reasoning closes when the next one starts: {text}"
+    assert!(
+        !text.contains("first hidden line"),
+        "live streaming reasoning stays collapsed by default: {text}"
+    );
+}
+
+#[test]
+fn reasoning_settles_to_think_without_auto_open_or_close() {
+    let tid = turn_id();
+    let base_events = [
+        env(0, SessionEvent::TurnStart { turn_id: tid }),
+        env(
+            1,
+            SessionEvent::UserMessage {
+                turn_id: tid,
+                content: vec![UserContentPart::Text {
+                    text: "prompt".to_owned(),
+                }],
+            },
+        ),
+    ];
+    let reasoning = "first line of thought\nsecond line hidden\n\n".to_owned();
+    let sid = session_id();
+    let mut session = SessionViewModel::from_events(sid, workspace(), &base_events);
+    session.streaming_reasoning = reasoning.clone();
+    let app = std::cell::RefCell::new(app_with(session));
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(900.0, 800.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let app = app.borrow();
+            let _ = show_timeline(ui, &app, None, &[]);
+        });
+    harness.run();
+    let live = collect_shape_text(&harness.output().shapes);
+    assert!(live.contains("Thinking"), "{live}");
+    assert!(live.contains("second line hidden"), "{live}");
+    assert!(
+        !live.contains("first line of thought"),
+        "live streaming reasoning starts collapsed: {live}"
+    );
+
+    app.borrow_mut()
+        .active_session_mut()
+        .unwrap()
+        .streaming_text = "partial answer".to_owned();
+    for _ in 0..3 {
+        harness.step();
+    }
+    let settled = collect_shape_text(&harness.output().shapes);
+    assert!(settled.contains("Think"), "{settled}");
+    assert!(!settled.contains("Thinking"), "{settled}");
+    assert!(
+        settled.contains("first line of thought"),
+        "settled reasoning previews the first non-blank line: {settled}"
+    );
+    assert!(
+        !settled.contains("second line hidden"),
+        "settling does not auto-open the reasoning body: {settled}"
+    );
+    assert!(settled.contains("partial answer"), "{settled}");
+
+    let program_call = call_id("step-2");
+    let committed_events = [
+        env(0, SessionEvent::TurnStart { turn_id: tid }),
+        env(
+            1,
+            SessionEvent::UserMessage {
+                turn_id: tid,
+                content: vec![UserContentPart::Text {
+                    text: "prompt".to_owned(),
+                }],
+            },
+        ),
+        env(
+            2,
+            SessionEvent::AssistantMessage {
+                turn_id: tid,
+                step_id: step_id(),
+                content: vec![
+                    AssistantPart::Reasoning {
+                        text: reasoning.clone(),
+                    },
+                    AssistantPart::Text {
+                        text: "final answer".to_owned(),
+                    },
+                ],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        ),
+        env(
+            3,
+            SessionEvent::ToolCall {
+                call_id: program_call.clone(),
+                turn_id: tid,
+                step_id: step_id(),
+                payload: ToolCallPayload::RunCode(RunCodeArgs {
+                    code: "print('next step')".to_owned(),
+                    timeout: Some(Duration::from_secs(30)),
+                }),
+            },
+        ),
+        env(
+            4,
+            SessionEvent::ProgramStart {
+                call_id: program_call,
+                code: "print('next step')".to_owned(),
+                timeout: Duration::from_secs(30),
+            },
+        ),
+    ];
+    let committed = SessionViewModel::from_events(sid, workspace(), &committed_events);
+    app.borrow_mut().upsert_session(committed);
+    for _ in 0..4 {
+        harness.step();
+    }
+    let text = collect_shape_text(&harness.output().shapes);
+    assert!(text.contains("Think"), "{text}");
+    assert!(!text.contains("Thinking"), "{text}");
+    assert!(text.contains("first line of thought"), "{text}");
+    assert!(text.contains("final answer"), "{text}");
+    assert!(
+        text.contains("Running run_code"),
+        "the next running step is a quiet >_ Running row: {text}"
+    );
+    assert!(
+        !text.contains("second line hidden"),
+        "committing does not auto-open the reasoning body: {text}"
+    );
+}
+
+#[test]
+fn manually_expanded_streaming_reasoning_stays_open_across_commit_and_next_step() {
+    let tid = turn_id();
+    let base_events = [
+        env(0, SessionEvent::TurnStart { turn_id: tid }),
+        env(
+            1,
+            SessionEvent::UserMessage {
+                turn_id: tid,
+                content: vec![UserContentPart::Text {
+                    text: "prompt".to_owned(),
+                }],
+            },
+        ),
+    ];
+    let reasoning = "streaming hidden body line\nstreaming tail marker".to_owned();
+    let sid = session_id();
+    let mut session = SessionViewModel::from_events(sid, workspace(), &base_events);
+    session.streaming_reasoning = reasoning.clone();
+    let app = std::cell::RefCell::new(app_with(session));
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(900.0, 800.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let app = app.borrow();
+            let _ = show_timeline(ui, &app, None, &[]);
+        });
+    harness.run();
+    let collapsed = collect_shape_text(&harness.output().shapes);
+    assert!(collapsed.contains("Thinking"), "{collapsed}");
+    assert!(
+        !collapsed.contains("streaming hidden body line"),
+        "streaming reasoning starts collapsed: {collapsed}"
+    );
+
+    harness.get_by_label_contains("Thinking").click();
+    for _ in 0..5 {
+        harness.step();
+    }
+    let expanded = collect_shape_text(&harness.output().shapes);
+    assert!(
+        expanded.contains("streaming hidden body line"),
+        "clicking the reasoning header expands its body: {expanded}"
+    );
+
+    let program_call = call_id("step-2");
+    let committed_events = [
+        env(0, SessionEvent::TurnStart { turn_id: tid }),
+        env(
+            1,
+            SessionEvent::UserMessage {
+                turn_id: tid,
+                content: vec![UserContentPart::Text {
+                    text: "prompt".to_owned(),
+                }],
+            },
+        ),
+        env(
+            2,
+            SessionEvent::AssistantMessage {
+                turn_id: tid,
+                step_id: step_id(),
+                content: vec![AssistantPart::Reasoning {
+                    text: reasoning.clone(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        ),
+        env(
+            3,
+            SessionEvent::ToolCall {
+                call_id: program_call.clone(),
+                turn_id: tid,
+                step_id: step_id(),
+                payload: ToolCallPayload::RunCode(RunCodeArgs {
+                    code: "print('next step')".to_owned(),
+                    timeout: Some(Duration::from_secs(30)),
+                }),
+            },
+        ),
+        env(
+            4,
+            SessionEvent::ProgramStart {
+                call_id: program_call,
+                code: "print('next step')".to_owned(),
+                timeout: Duration::from_secs(30),
+            },
+        ),
+    ];
+    let committed = SessionViewModel::from_events(sid, workspace(), &committed_events);
+    app.borrow_mut().upsert_session(committed);
+    for _ in 0..5 {
+        harness.step();
+    }
+    let committed_text = collect_shape_text(&harness.output().shapes);
+    assert!(
+        committed_text.contains("streaming hidden body line"),
+        "the expanded streaming reasoning stays open after it commits: {committed_text}"
+    );
+    assert!(
+        committed_text.contains("Running run_code"),
+        "the next step's running run_code row is present: {committed_text}"
+    );
+
+    app.borrow_mut()
+        .active_session_mut()
+        .unwrap()
+        .streaming_reasoning = "next hidden body line\nnext tail marker".to_owned();
+    for _ in 0..5 {
+        harness.step();
+    }
+    let next = collect_shape_text(&harness.output().shapes);
+    assert!(next.contains("Thinking"), "{next}");
+    assert!(
+        next.contains("next tail marker"),
+        "the next step streams its own live tail preview: {next}"
+    );
+    assert!(
+        !next.contains("next hidden body line"),
+        "the next step's streaming reasoning starts collapsed: {next}"
+    );
+    assert!(
+        next.contains("streaming hidden body line"),
+        "the committed reasoning stays expanded while the next step streams: {next}"
     );
 }
 
@@ -1362,11 +1988,10 @@ fn details_start_collapsed_when_not_following_live_output() {
     let session = SessionViewModel::from_events(session_id(), workspace(), &events);
     let app = app_with(session);
     let text = render_text(&app, None, &events);
-    assert!(text.contains("Think"), "{text}");
-    assert_eq!(
-        text.matches("settled thought").count(),
-        1,
-        "committed reasoning stays collapsed on the first frame: {text}"
+    assert!(text.contains(">_ Thought"), "{text}");
+    assert!(
+        !text.contains("settled thought"),
+        "committed reasoning stays hidden inside the collapsed cluster: {text}"
     );
 }
 
@@ -1542,6 +2167,111 @@ fn clicking_the_hover_block_badge_copies_the_block_id() {
 }
 
 #[test]
+fn timeline_uses_full_width_with_message_and_response_surfaces() {
+    let events = vec![
+        user_message(
+            0,
+            vec![UserContentPart::Text {
+                text: "first prompt".to_owned(),
+            }],
+        ),
+        env(
+            1,
+            SessionEvent::AssistantMessage {
+                turn_id: turn_id(),
+                step_id: step_id(),
+                content: vec![AssistantPart::Text {
+                    text: "assistant response text".to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        ),
+    ];
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let ctx = egui::Context::default();
+    crate::app::install_system_fonts(&ctx);
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 600.0))),
+        ..Default::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    });
+    let mut rects = Vec::new();
+    for clipped in &output.shapes {
+        collect_one_rect(&clipped.shape, &mut rects);
+    }
+    output.drop_without_applying_deltas();
+    let theme = HarutalTheme::breeze_dark();
+    let response = rects
+        .iter()
+        .filter(|(_, fill)| *fill == theme.view_bg)
+        .max_by(|a, b| {
+            a.0.width()
+                .partial_cmp(&b.0.width())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or_else(|| panic!("assistant response surface missing: {rects:?}"));
+    assert!(
+        response.0.width() > 1300.0,
+        "timeline content should use the full central width minus margins, got {}",
+        response.0.width()
+    );
+    assert!(
+        rects.iter().any(|(_, fill)| *fill == theme.view_alt),
+        "user message bubble surface missing: {rects:?}"
+    );
+    assert_ne!(theme.view_bg, theme.win_bg);
+}
+
+#[test]
+fn user_message_has_top_margin_and_no_copy_button() {
+    let events = vec![user_message(
+        0,
+        vec![UserContentPart::Text {
+            text: "first prompt".to_owned(),
+        }],
+    )];
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let ctx = egui::Context::default();
+    crate::app::install_system_fonts(&ctx);
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 300.0))),
+        ..Default::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    });
+    let text = collect_shape_text(&output.shapes);
+    let mut rects = Vec::new();
+    for clipped in &output.shapes {
+        collect_one_rect(&clipped.shape, &mut rects);
+    }
+    output.drop_without_applying_deltas();
+    let theme = HarutalTheme::breeze_dark();
+    let bubble = rects
+        .iter()
+        .find(|(_, fill)| *fill == theme.view_alt)
+        .unwrap_or_else(|| panic!("user bubble missing: {rects:?}"));
+    assert!(
+        bubble.0.top() >= 8.0,
+        "user message needs top margin, bubble top was {}",
+        bubble.0.top()
+    );
+    assert!(
+        !text.contains("Copy"),
+        "user message copy button should be gone: {text}"
+    );
+}
+
+#[test]
 fn hovering_a_message_paints_its_block_badge() {
     let events = two_block_events();
     let session = SessionViewModel::from_events(session_id(), workspace(), &events);
@@ -1605,6 +2335,7 @@ fn consecutive_provider_drop_warnings_render_one_summary() {
             DiagnosticWarning::ProviderItemsDropped {
                 count,
                 reason: reason.to_owned(),
+                details: Vec::new(),
             },
         ))
     };
@@ -1619,10 +2350,70 @@ fn consecutive_provider_drop_warnings_render_one_summary() {
     assert_eq!(text.matches("Warning").count(), 1, "{text}");
     assert!(
         text.contains(
-            "4 provider items were dropped across 3 records (origin_mismatch: 2, shadowed: 2)."
+            "4 provider replay items were omitted across 3 warnings (origin_mismatch: 2, shadowed: 2)."
         ),
         "{text}"
     );
+}
+
+#[test]
+fn provider_drop_warning_expands_to_show_dropped_records() {
+    let events = vec![env(
+        0,
+        SessionEvent::Diagnostic(harutal_core::error::SessionDiagnostic::Warning(
+            DiagnosticWarning::ProviderItemsDropped {
+                count: 3,
+                reason: "shadowed".to_owned(),
+                details: vec![
+                    ProviderItemDropDetail {
+                        seq: Seq(7),
+                        block_id: Some(BlockId(12)),
+                        count: 2,
+                        kinds: BTreeMap::from([("reasoning".to_owned(), 2)]),
+                    },
+                    ProviderItemDropDetail {
+                        seq: Seq(9),
+                        block_id: Some(BlockId(14)),
+                        count: 1,
+                        kinds: BTreeMap::from([("message".to_owned(), 1)]),
+                    },
+                ],
+            },
+        )),
+    )];
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(900.0, 600.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    let collapsed = collect_shape_text(&harness.output().shapes);
+    assert!(
+        collapsed.contains(
+            "3 provider replay items were omitted from the request because the containing block was replaced by a compaction summary."
+        ),
+        "warning explains the drop in plain language: {collapsed}"
+    );
+    assert!(!collapsed.contains("block 12 · seq 7"), "{collapsed}");
+    harness.get_by_label_contains("Warning").click();
+    harness.run();
+    let expanded = collect_shape_text(&harness.output().shapes);
+    assert!(
+        expanded.contains("block 12 · seq 7 · 2 reasoning · shadowed"),
+        "expanded warning lists each dropped record: {expanded}"
+    );
+    assert!(
+        expanded.contains("block 14 · seq 9 · 1 message · shadowed"),
+        "expanded warning lists every dropped kind: {expanded}"
+    );
+    harness.get_by_label_contains("Warning").click();
+    harness.run();
+    let recollapsed = collect_shape_text(&harness.output().shapes);
+    assert!(!recollapsed.contains("block 12 · seq 7"), "{recollapsed}");
 }
 
 #[test]
@@ -1770,7 +2561,7 @@ fn tool_error_and_image_errors_render_typed_codes() {
 fn consecutive_read_only_probe_steps_group_with_pagination_and_hide_null_result() {
     let mut events = Vec::new();
     let mut seq = 0u64;
-    for step in 0..6u64 {
+    for step in 0..10u64 {
         let outer = call_id(&format!("prog-{step}"));
         let nested = call_id(&format!("read-{step}"));
         let code = format!("await tools.fs.read(path=\"file_{step}.rs\")");
@@ -1881,39 +2672,62 @@ fn consecutive_read_only_probe_steps_group_with_pagination_and_hide_null_result(
     harness.run();
     let collapsed = collect_shape_text(&harness.output().shapes);
     assert!(
-        collapsed.contains("Explored 6 steps"),
-        "6 consecutive probe steps collapse into one exploration row: {collapsed}"
-    );
-    assert!(
-        collapsed.contains("blocks 0–5"),
-        "grouped header reports block span: {collapsed}"
+        collapsed.contains(">_ Read files and ran code"),
+        "10 consecutive probe steps collapse into one quiet activity row: {collapsed}"
     );
     assert!(
         !collapsed.contains("Show 2 more steps"),
         "pagination button hidden while collapsed: {collapsed}"
     );
+    assert!(
+        !collapsed.contains("run_code"),
+        "nested run_code steps stay hidden until clicked: {collapsed}"
+    );
+    harness
+        .get_by_label_contains("Read files and ran code")
+        .hover();
+    for _ in 0..4 {
+        harness.step();
+    }
+    let hovered = collect_shape_text(&harness.output().shapes);
+    assert!(
+        hovered.lines().any(|line| line == "blocks 0–9"),
+        "hovering the cluster reveals its block span right-aligned: {hovered}"
+    );
 
-    harness.get_by_label_contains("Explored 6 steps").click();
+    harness
+        .get_by_label_contains("Read files and ran code")
+        .click();
     harness.run();
-    let expanded_four = collect_shape_text(&harness.output().shapes);
+    let expanded_eight = collect_shape_text(&harness.output().shapes);
     assert!(
-        expanded_four.contains("Show 2 more steps"),
-        "expanding 6 steps initially reveals 4 + pagination control: {expanded_four}"
+        expanded_eight.contains("Show 2 more steps"),
+        "expanding >8 steps initially reveals 8 + pagination control: {expanded_eight}"
+    );
+    assert_eq!(
+        expanded_eight.matches("run_code").count(),
+        8,
+        "first 8 nested steps render: {expanded_eight}"
     );
     assert!(
-        expanded_four.contains("1 tool call (fs.read ×1)"),
-        "singular tool call grammar fixed: {expanded_four}"
+        expanded_eight.contains("1 tool call (fs.read ×1)"),
+        "singular tool call grammar fixed: {expanded_eight}"
     );
     assert!(
-        !expanded_four.contains("timeout 300.0 s"),
-        "default timeout noise suppressed for fast steps: {expanded_four}"
+        !expanded_eight.contains("timeout 300.0 s"),
+        "default timeout noise suppressed for fast steps: {expanded_eight}"
+    );
+    assert!(
+        !expanded_eight.contains("Result"),
+        "null program results render no Result label: {expanded_eight}"
     );
 
     harness.get_by_label("Show 2 more steps").click();
     harness.run();
     let expanded_all = collect_shape_text(&harness.output().shapes);
-    assert!(
-        expanded_all.contains("block 5"),
+    assert_eq!(
+        expanded_all.matches("run_code").count(),
+        10,
         "clicking pagination reveals remaining steps: {expanded_all}"
     );
 }
@@ -2036,5 +2850,226 @@ fn minimap_hover_shows_user_message_preview_beside_dot() {
     assert!(
         text.contains("Audit the sidebar layout"),
         "expected Turn 1 user prompt in minimap preview card: {text}"
+    );
+}
+
+#[test]
+fn timeline_disclosure_rows_render_without_expand_carets() {
+    let tid = turn_id();
+    let events = dsh_work_turn_events(tid, 0, 258);
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(1000.0, 2000.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    let collapsed = collect_shape_text(&harness.output().shapes);
+    assert!(
+        !collapsed.contains('▸') && !collapsed.contains('▾'),
+        "{collapsed}"
+    );
+    for label in ["Ran commands", "Think", "run_code", "Edited"] {
+        harness.get_by_label_contains(label).click();
+        for _ in 0..4 {
+            harness.step();
+        }
+        let text = collect_shape_text(&harness.output().shapes);
+        assert!(
+            !text.contains('▸') && !text.contains('▾'),
+            "no expand carets on timeline disclosure rows after opening {label}: {text}"
+        );
+    }
+}
+
+#[test]
+fn consecutive_reasoning_tool_and_edit_steps_collapse_into_one_cluster() {
+    let tid = turn_id();
+    let events = dsh_work_turn_events(tid, 0, 258);
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(1000.0, 2000.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    let collapsed = collect_shape_text(&harness.output().shapes);
+    assert_eq!(
+        collapsed.matches(">_").count(),
+        1,
+        "reasoning + run_code + edit collapse into one >_ cluster: {collapsed}"
+    );
+    assert!(
+        collapsed.contains(">_ Ran commands, ran code, edited files, etc."),
+        "{collapsed}"
+    );
+    assert!(!collapsed.contains("hidden reasoning head"), "{collapsed}");
+    assert!(!collapsed.contains("run_code"), "{collapsed}");
+    assert!(!collapsed.contains("Edited"), "{collapsed}");
+    assert!(collapsed.contains("Final DSH answer."), "{collapsed}");
+
+    harness
+        .get_by_label_contains("Ran commands, ran code")
+        .click();
+    harness.run();
+    let revealed = collect_shape_text(&harness.output().shapes);
+    assert!(revealed.contains("Think"), "{revealed}");
+    assert!(revealed.contains("hidden reasoning head"), "{revealed}");
+    assert!(revealed.contains("run_code"), "{revealed}");
+    assert!(revealed.contains("Edited"), "{revealed}");
+    assert!(revealed.contains("src/lib.rs"), "{revealed}");
+    assert!(revealed.contains("+1 -1"), "{revealed}");
+    assert!(
+        !revealed.contains("second reasoning line"),
+        "nested Think body stays collapsed until clicked: {revealed}"
+    );
+    assert!(
+        !revealed.contains("await tools.shell.exec"),
+        "nested run_code body stays collapsed until clicked: {revealed}"
+    );
+    assert!(
+        !revealed.contains("--- a/src/lib.rs"),
+        "nested edit diff stays hidden until clicked: {revealed}"
+    );
+
+    harness.get_by_label_contains("Think").click();
+    harness.run();
+    let think = collect_shape_text(&harness.output().shapes);
+    assert!(think.contains("second reasoning line"), "{think}");
+
+    harness.get_by_label_contains("run_code").click();
+    harness.run();
+    let program = collect_shape_text(&harness.output().shapes);
+    assert!(program.contains("await tools.shell.exec"), "{program}");
+    assert!(program.contains("Edit file"), "{program}");
+    assert!(program.contains("Run command"), "{program}");
+
+    harness.get_by_label_contains("Edited").click();
+    harness.run();
+    let edits = collect_shape_text(&harness.output().shapes);
+    assert!(edits.contains("-old"), "{edits}");
+    assert!(edits.contains("+new"), "{edits}");
+    assert!(edits.contains("Inspector"), "{edits}");
+}
+
+#[test]
+fn turn_activity_header_hides_intermediate_clusters_but_keeps_final_answer() {
+    let tid = turn_id();
+    let events = dsh_work_turn_events(tid, 0, 258);
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(1000.0, 2000.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    let visible = collect_shape_text(&harness.output().shapes);
+    assert!(visible.contains("Completed in 4m 18s"), "{visible}");
+    assert!(
+        visible.contains(">_ Ran commands, ran code, edited files, etc."),
+        "{visible}"
+    );
+    assert!(visible.contains("Final DSH answer."), "{visible}");
+
+    harness.get_by_label_contains("Completed in 4m 18s").click();
+    for _ in 0..5 {
+        harness.step();
+    }
+    let hidden = collect_shape_text(&harness.output().shapes);
+    assert!(
+        !hidden.contains(">_"),
+        "intermediate cluster hidden: {hidden}"
+    );
+    assert!(!hidden.contains("Ran commands, ran code"), "{hidden}");
+    assert!(
+        hidden.contains("Final DSH answer."),
+        "final assistant answer always stays visible: {hidden}"
+    );
+    assert!(hidden.contains("Completed in 4m 18s"), "{hidden}");
+
+    harness.get_by_label_contains("Completed in 4m 18s").click();
+    for _ in 0..5 {
+        harness.step();
+    }
+    let shown = collect_shape_text(&harness.output().shapes);
+    assert!(
+        shown.contains(">_ Ran commands, ran code, edited files, etc."),
+        "{shown}"
+    );
+}
+
+#[test]
+fn hovering_a_cluster_exposes_right_aligned_block_label_and_clicking_copies_without_toggling() {
+    let tid = turn_id();
+    let events = dsh_work_turn_events(tid, 0, 258);
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let mut harness = Harness::builder()
+        .with_context_setup(crate::app::install_system_fonts)
+        .with_size(vec2(1000.0, 2000.0))
+        .allow_missing_glyphs()
+        .build_ui(|ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    harness.run();
+    harness.get_by_label_contains("Ran commands").hover();
+    for _ in 0..4 {
+        harness.step();
+    }
+    let hovered = collect_shape_text(&harness.output().shapes);
+    assert!(
+        hovered.lines().any(|line| line == "block 0"),
+        "hovering the cluster exposes its block label: {hovered}"
+    );
+    let summary_pos = badge_text_position(
+        &harness.output().shapes,
+        ">_ Ran commands, ran code, edited files, etc.",
+    )
+    .expect("cluster summary shape");
+    let label_pos =
+        badge_text_position(&harness.output().shapes, "block 0").expect("block label shape");
+    assert!(
+        label_pos.x > summary_pos.x + 200.0,
+        "block label is right-aligned on the header row: summary={summary_pos:?}, label={label_pos:?}"
+    );
+
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(label_pos));
+    harness.step();
+    for pressed in [true, false] {
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: label_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        });
+        harness.step();
+    }
+    assert!(
+        harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .any(|command| {
+                matches!(command, egui::OutputCommand::CopyText(text) if text == "block 0")
+            }),
+        "clicking the right-aligned block label copies the block id"
+    );
+    let after = collect_shape_text(&harness.output().shapes);
+    assert!(
+        !after.contains("Think") && !after.contains("run_code"),
+        "clicking the block label must not toggle the cluster open: {after}"
     );
 }

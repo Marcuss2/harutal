@@ -4,6 +4,7 @@
 //! failures. Only [`ToolError`] crosses the Python/JSONL boundary, where it serializes as a
 //! [`ToolErrorRecord`] with a typed code and typed details.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 
@@ -700,6 +701,9 @@ pub enum DiagnosticWarning {
         count: usize,
         /// Why the items were dropped.
         reason: String,
+        /// Per-message records for the dropped items, when recorded.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        details: Vec<ProviderItemDropDetail>,
     },
     /// A missing block was synthesized by append-only crash recovery.
     CrashRecoveredBlock {
@@ -725,6 +729,50 @@ pub enum DiagnosticWarning {
         /// The sanitized warning message.
         message: String,
     },
+}
+
+/// One assistant-message record explaining opaque provider items omitted by projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderItemDropDetail {
+    /// Sequence number of the assistant message whose opaque provider items were omitted.
+    pub seq: Seq,
+    /// Completed block that owns the assistant message, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<BlockId>,
+    /// Exact number of opaque provider items omitted from this message.
+    pub count: usize,
+    /// Omitted item counts by normalized safe kind (`reasoning`, `message`, `tool_call`, `opaque`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kinds: BTreeMap<String, usize>,
+}
+
+/// Plain-language explanation of a provider-item drop reason.
+#[must_use]
+pub fn provider_item_drop_reason_text(reason: &str) -> String {
+    match reason {
+        "shadowed" => "the containing block was replaced by a compaction summary".to_owned(),
+        "origin_mismatch" => {
+            "the provider/model/prompt origin no longer matches the current request".to_owned()
+        }
+        "altered" => "the containing block's tool results were pruned".to_owned(),
+        "crash_recovered" => "the containing block was synthesized by crash recovery".to_owned(),
+        "block_missing" => "the containing block completion record is missing".to_owned(),
+        other => format!("the items were no longer replayable ({other})"),
+    }
+}
+
+/// Human-readable sentence for a `ProviderItemsDropped` warning.
+#[must_use]
+pub fn provider_items_dropped_text(count: usize, reason: &str) -> String {
+    let subject = if count == 1 {
+        "provider replay item was"
+    } else {
+        "provider replay items were"
+    };
+    format!(
+        "{count} {subject} omitted from the request because {}.",
+        provider_item_drop_reason_text(reason)
+    )
 }
 
 /// A session diagnostic record: either a typed error or a typed warning.

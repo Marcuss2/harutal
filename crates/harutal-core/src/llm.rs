@@ -18,6 +18,7 @@ use crate::content::{AssistantPart, OriginIdentity, ProviderItem, UserContentPar
 use crate::error::CoreError;
 use crate::ids::{
     BaseUrl, BlockRange, CallId, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, ResponseId,
+    SessionId,
 };
 use crate::tools::{OuterRunCodeCall, RunCodeArgs};
 
@@ -365,6 +366,13 @@ pub struct GenerateRequest {
     /// (`providers.<name>.prompt_cache_key = true`; ADR 0033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<PromptCacheKey>,
+    /// Host session identifier for the conversation this request belongs to.
+    ///
+    /// Base-URL overrides that require a stable per-conversation routing id (the `OpenCode`
+    /// `x-opencode-session` header, ADR 0039) derive it from this value; it is never sent as
+    /// a wire field on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
 }
 
 /// Exact provider-reported token usage for one request.

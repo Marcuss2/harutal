@@ -4,79 +4,114 @@ use super::media::*;
 use super::raw::*;
 use super::*;
 
-pub(super) fn render_assistant_message(
+pub(super) fn render_reasoning_step(
     ui: &mut Ui,
-    content: &[AssistantPart],
-    shadowed: bool,
-    seq: Seq,
-    state: &mut TimelineState,
-) {
-    if shadowed {
-        ui.label(RichText::new("shadowed by compaction").small().weak());
-    }
-    for (index, part) in content.iter().enumerate() {
-        match part {
-            AssistantPart::Reasoning { text } => {
-                let key = AutoOpenKey::Reasoning {
-                    seq: seq.0,
-                    part: index,
-                };
-                render_reasoning(ui, text, ("reasoning", seq.0, index as u64), &key, state);
-            }
-            AssistantPart::Text { text } => render_markdown(ui, text),
-        }
-    }
-}
-
-pub(super) fn render_reasoning(
-    ui: &mut Ui,
+    session_id: SessionId,
     text: &str,
     id_salt: (&'static str, u64, u64),
-    key: &AutoOpenKey,
-    state: &mut TimelineState,
-) {
-    let open = auto_open_override(key, state);
-    let preview = single_line_preview(text, 120);
-    let atoms = row_atoms("Think", &[(&preview, ui.visuals().weak_text_color())]);
-    compact_row(ui, id_salt, atoms, open, |ui| {
-        ui.add(
-            egui::Label::new(RichText::new(text).monospace().small())
-                .selectable(true)
-                .wrap(),
-        );
+    block: Option<RowBlock>,
+    streaming: bool,
+    open_override: Option<bool>,
+) -> bool {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let (label, label_color, preview) = if streaming {
+        (
+            "Thinking",
+            theme.accent,
+            latest_line_tail_preview(text, 120),
+        )
+    } else {
+        (
+            "Think",
+            theme.fg_sec,
+            single_line_preview(first_non_blank_line(text), 120),
+        )
+    };
+    let job = row_atoms_with_label_color(
+        label,
+        label_color,
+        &[(&preview, ui.visuals().weak_text_color())],
+    );
+    let state_id = egui::Id::unique((
+        "harutal_reasoning_row",
+        session_id,
+        id_salt.0,
+        id_salt.1,
+        id_salt.2,
+    ));
+    let response = caretless_block(ui, state_id, block, false, open_override, job, |ui| {
+        egui::Frame::new()
+            .fill(theme.code_bg)
+            .stroke(Stroke::new(1.0, theme.hairline))
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt(("reasoning-body", id_salt))
+                    .max_height(REASONING_BODY_MAX_HEIGHT)
+                    .stick_to_bottom(streaming)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(text).small().color(theme.fg_sec))
+                                .selectable(true)
+                                .wrap(),
+                        );
+                    });
+            });
     });
+    response.open
 }
 
 pub(super) fn render_streaming_assistant(
     ui: &mut Ui,
+    session_id: SessionId,
     reasoning: &str,
     text: &str,
     state: &mut TimelineState,
 ) {
     if !reasoning.is_empty() {
-        render_reasoning(
+        let actively_streaming = text.is_empty();
+        let open_override = if state.reset_streaming_reasoning {
+            state.reset_streaming_reasoning = false;
+            Some(false)
+        } else {
+            None
+        };
+        let open = render_reasoning_step(
             ui,
+            session_id,
             reasoning,
             ("reasoning-stream", 0, 0),
-            &AutoOpenKey::StreamingReasoning,
-            state,
+            None,
+            actively_streaming,
+            open_override,
         );
+        state.streaming_reasoning_open = open;
     }
     if !text.is_empty() {
-        render_markdown(ui, text);
-        ui.label(RichText::new("streaming…").small().weak());
+        prose_block(ui, None, |ui| {
+            render_markdown(ui, text);
+            ui.label(RichText::new("streaming…").small().weak());
+        });
     } else if reasoning.is_empty() {
         ui.label(RichText::new("Waiting for output…").small().weak());
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Program card rendering carries session, item, nested tools, timeline data, state, and block span."
+)]
 pub(super) fn render_program_card(
     ui: &mut Ui,
+    session_id: SessionId,
     item: &UiTimelineItem,
     nested: &[usize],
     timeline: &[UiTimelineItem],
     block_summaries: &BTreeMap<BlockId, BlockSummary>,
-    state: &mut TimelineState,
+    _state: &mut TimelineState,
+    block: Option<RowBlock>,
 ) {
     let UiTimelineItem::Program {
         call_id,
@@ -91,6 +126,7 @@ pub(super) fn render_program_card(
     else {
         return;
     };
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let (status, color) = program_status(outcome.as_ref());
     let weak = ui.visuals().weak_text_color();
     let mut details: Vec<(String, Color32)> = vec![(status.to_owned(), color)];
@@ -98,7 +134,6 @@ pub(super) fn render_program_card(
         details.push((format_duration(*duration), weak));
     }
     if let Some(block_id) = block_id {
-        details.push((block_id.to_string(), weak));
         details.push((
             block_tool_counts(*block_id, nested, timeline, block_summaries),
             weak,
@@ -117,34 +152,112 @@ pub(super) fn render_program_card(
         .iter()
         .map(|(text, color)| (text.as_str(), *color))
         .collect();
-    let open = auto_open_override(
-        &AutoOpenKey::Program {
-            call_id: call_id.to_string(),
-        },
-        state,
-    );
-    compact_row(
-        ui,
-        ("program-details", call_id.to_string()),
-        row_atoms("run_code", &detail_refs),
-        open,
-        |ui| {
-            ui.label(RichText::new("Python").small().weak());
-            scroll_code_lang(ui, "program-source", code, "py", CODE_BLOCK_MAX_HEIGHT);
-            render_program_output(ui, output);
-            render_program_outcome(ui, outcome.as_ref(), output);
-            if let Some(result) = result {
-                render_program_result(ui, result, *block_id);
-            }
-        },
-    );
-    for &nested_index in nested {
-        if let Some(nested_item) = timeline.get(nested_index) {
-            ui.indent(("nested-tools", call_id.to_string()), |ui| {
-                render_host_tool(ui, nested_item);
-            });
+    let job = row_atoms_with_label_color("run_code", theme.fg_sec, &detail_refs);
+    let state_id = egui::Id::unique(("harutal_program_row", session_id, call_id.to_string()));
+    caretless_block(ui, state_id, block, false, None, job, |ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Python").small().weak());
+        scroll_code_lang(ui, "program-source", code, "py", CODE_BLOCK_MAX_HEIGHT);
+        render_program_output(ui, output);
+        render_program_outcome(ui, outcome.as_ref(), output);
+        if let Some(result) = result {
+            render_program_result(ui, result, *block_id);
         }
-    }
+        for &nested_index in nested {
+            if let Some(nested_item) = timeline.get(nested_index) {
+                let nested_block = match nested_item {
+                    UiTimelineItem::HostTool { block_id, .. } => block_id.map(RowBlock::Block),
+                    _ => None,
+                };
+                ui.indent(("nested-tools", call_id.to_string()), |ui| {
+                    render_host_tool(ui, session_id, nested_item, nested_block);
+                });
+            }
+        }
+    });
+}
+
+pub(super) fn render_running_program_row(
+    ui: &mut Ui,
+    session_id: SessionId,
+    item: &UiTimelineItem,
+    block: Option<RowBlock>,
+) {
+    let UiTimelineItem::Program {
+        call_id,
+        code,
+        output,
+        outcome: None,
+        ..
+    } = item
+    else {
+        return;
+    };
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        ">_ ",
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::monospace(11.0),
+            color: theme.fg_muted,
+            ..Default::default()
+        },
+    );
+    job.append(
+        "Running run_code",
+        8.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.5),
+            color: theme.fg_sec,
+            ..Default::default()
+        },
+    );
+    let state_id = egui::Id::unique(("harutal_program_row", session_id, call_id.to_string()));
+    caretless_block(ui, state_id, block, false, None, job, |ui| {
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(theme.code_bg)
+            .stroke(Stroke::new(1.0, theme.hairline))
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt(("running-program-body", call_id.to_string()))
+                    .max_height(REASONING_BODY_MAX_HEIGHT)
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(code).monospace().small().color(theme.fg),
+                            )
+                            .selectable(true)
+                            .extend(),
+                        );
+                        for chunk in output {
+                            let (label, color) = match chunk.stream {
+                                OutputStream::Stdout => ("stdout", theme.fg_sec),
+                                OutputStream::Stderr => ("stderr", WARN_COLOR),
+                            };
+                            ui.label(RichText::new(format!("[{label}]")).small().color(color));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&chunk.text)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        }
+                        if output.is_empty() {
+                            ui.label(RichText::new("Waiting for output…").small().weak());
+                        }
+                    });
+            });
+    });
 }
 
 pub(super) fn program_status(outcome: Option<&ProgramOutcome>) -> (&'static str, Color32) {
@@ -344,39 +457,41 @@ pub(super) fn log_excerpt(output: &[UiProgramOutput]) -> Option<String> {
 pub(super) fn render_program_result(ui: &mut Ui, result: &UiToolResult, block_id: Option<BlockId>) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let duration_label = format_duration(result.duration);
-    let response = egui::CollapsingHeader::new(row_atoms(
-        "Model-visible result",
-        &[(&duration_label, theme.fg_muted)],
-    ))
-    .default_open(false)
-    .id_salt(("program-result", result.seq.0))
-    .show(ui, |ui| match &result.outcome {
-        ToolOutcome::Ok(ToolResultPayload::RunCode { text }) => {
-            scroll_code(ui, "program-result-text", text, CODE_BLOCK_MAX_HEIGHT);
-            if text.contains("[truncated:") {
-                ui.label(
-                    RichText::new("Result was truncated to the 64 KiB model-visible cap.")
-                        .small()
-                        .weak(),
-                );
+    let job = row_atoms("Model-visible result", &[(&duration_label, theme.fg_muted)]);
+    let state_id = ui
+        .make_persistent_id("program-result")
+        .with(("program-result", result.seq.0));
+    caretless_block(ui, state_id, None, false, None, job, |ui| {
+        match &result.outcome {
+            ToolOutcome::Ok(ToolResultPayload::RunCode { text }) => {
+                scroll_code(ui, "program-result-text", text, CODE_BLOCK_MAX_HEIGHT);
+                if text.contains("[truncated:") {
+                    ui.label(
+                        RichText::new("Result was truncated to the 64 KiB model-visible cap.")
+                            .small()
+                            .weak(),
+                    );
+                }
+                if let Some(footer) = block_id.map(block_footer)
+                    && text.trim_end().ends_with(&footer)
+                {
+                    ui.label(RichText::new(footer).monospace().strong());
+                }
             }
-            if let Some(footer) = block_id.map(block_footer)
-                && text.trim_end().ends_with(&footer)
-            {
-                ui.label(RichText::new(footer).monospace().strong());
+            ToolOutcome::Ok(ToolResultPayload::HostTool(_)) => {
+                ui.label(RichText::new("Unexpected nested tool result for run_code.").weak());
             }
+            ToolOutcome::Err(error) => render_tool_error(ui, error),
         }
-        ToolOutcome::Ok(ToolResultPayload::HostTool(_)) => {
-            ui.label(RichText::new("Unexpected nested tool result for run_code.").weak());
-        }
-        ToolOutcome::Err(error) => render_tool_error(ui, error),
     });
-    if response.header_response.clicked() {
-        mark_collapse_toggle(ui);
-    }
 }
 
-pub(super) fn render_host_tool(ui: &mut Ui, item: &UiTimelineItem) {
+pub(super) fn render_host_tool(
+    ui: &mut Ui,
+    session_id: SessionId,
+    item: &UiTimelineItem,
+    block: Option<RowBlock>,
+) {
     let UiTimelineItem::HostTool {
         seq,
         call_id,
@@ -387,6 +502,63 @@ pub(super) fn render_host_tool(ui: &mut Ui, item: &UiTimelineItem) {
     else {
         return;
     };
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let state_id = egui::Id::unique((
+        "harutal_host_tool_row",
+        session_id,
+        seq.0,
+        call_id.to_string(),
+    ));
+    if result.is_none() {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            ">_ ",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::monospace(11.0),
+                color: theme.fg_muted,
+                ..Default::default()
+            },
+        );
+        job.append(
+            &format!("Running {}", call.tool_name()),
+            8.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(11.5),
+                color: theme.fg_sec,
+                ..Default::default()
+            },
+        );
+        caretless_block(ui, state_id, block, false, None, job, |ui| {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(theme.code_bg)
+                .stroke(Stroke::new(1.0, theme.hairline))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt(("host-tool-live", seq.0, call_id.to_string()))
+                        .max_height(REASONING_BODY_MAX_HEIGHT)
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tool_arguments_json(call))
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg),
+                                )
+                                .selectable(true)
+                                .extend(),
+                            );
+                            ui.label(RichText::new("Waiting for result…").small().weak());
+                        });
+                });
+        });
+        return;
+    }
     let (status, color) = match result {
         None => ("pending", WARN_COLOR),
         Some(result) => match result.outcome {
@@ -406,31 +578,26 @@ pub(super) fn render_host_tool(ui: &mut Ui, item: &UiTimelineItem) {
         .iter()
         .map(|(text, color)| (text.as_str(), *color))
         .collect();
-    compact_row(
-        ui,
-        ("host-tool", seq.0, call_id.to_string()),
-        row_atoms(host_tool_label(call), &detail_refs),
-        None,
-        |ui| {
-            ui.label(RichText::new("Arguments").small().weak());
-            scroll_code_lang(
-                ui,
-                "tool-arguments",
-                &tool_arguments_json(call),
-                "json",
-                CODE_BLOCK_MAX_HEIGHT,
-            );
-            match result {
-                None => {
-                    ui.label(RichText::new("Waiting for result…").weak());
-                }
-                Some(result) => render_tool_outcome(ui, call, &result.outcome),
+    let job = row_atoms_with_label_color(host_tool_label(call), theme.fg_sec, &detail_refs);
+    caretless_block(ui, state_id, block, false, None, job, |ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Arguments").small().weak());
+        scroll_code_lang(
+            ui,
+            "tool-arguments",
+            &tool_arguments_json(call),
+            "json",
+            CODE_BLOCK_MAX_HEIGHT,
+        );
+        match result {
+            None => {
+                ui.label(RichText::new("Waiting for result…").weak());
             }
-        },
-    );
+            Some(result) => render_tool_outcome(ui, call, &result.outcome),
+        }
+    });
 }
 
-/// Short human label for one host tool call, as shown in the compact timeline row.
 pub(super) fn host_tool_label(call: &HostToolCall) -> &'static str {
     match call {
         HostToolCall::FsRead(_) => "Read file",

@@ -18,7 +18,9 @@ use harutal_core::events::{
     CompactionStatus, CompactionTrigger, EventEnvelope, PruneAction, SessionEvent, ToolCallPayload,
     ToolOutcome, ToolResultPayload,
 };
-use harutal_core::ids::{BlockId, BlockRange, CallId, CompactionId, PromptCacheKey, Seq, TurnId};
+use harutal_core::ids::{
+    BlockId, BlockRange, CallId, CompactionId, PromptCacheKey, Seq, SessionId, TurnId,
+};
 use harutal_core::llm::{
     GenerateRequest, HistoryItem, ProviderError, ProviderErrorKind, RequestProtocol,
     ResponsesRequestState, StreamEvent, WireToolMode,
@@ -68,6 +70,9 @@ pub struct CompleteCompactionConfig {
     pub cancel: CancelToken,
     /// Stable per-conversation prompt-cache routing key, when the provider opts in (ADR 0033).
     pub prompt_cache_key: Option<PromptCacheKey>,
+    /// Host session identifier for base-URL overrides that need a stable conversation id
+    /// (ADR 0039).
+    pub session_id: Option<SessionId>,
 }
 
 /// Host complete-compaction driver shared by threshold, overflow, and manual Full paths.
@@ -288,6 +293,7 @@ impl CompleteCompactionDriver {
             reasoning: None,
             output_limit: self.config.output_limit.min(self.config.max_output_tokens),
             prompt_cache_key: self.config.prompt_cache_key.clone(),
+            session_id: self.config.session_id,
         };
         let mut stream = self.config.llm.stream(
             request,

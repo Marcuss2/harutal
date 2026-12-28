@@ -180,9 +180,10 @@ impl RuntimeDeps {
             }
         }
         replace_redactor(&self.redactor, redactor.clone());
-        let capabilities = self
-            .resolver
-            .capabilities(&config.agent.provider, &config.agent.model);
+        let capabilities = config.agent.model.as_ref().map_or_else(
+            harutal_core::llm::ModelCapabilities::conservative_fallback,
+            |model| self.resolver.capabilities(&config.agent.provider, model),
+        );
         let policy = config.compaction.policy()?;
         let output_limit = capabilities.effective_output_limit(config.agent.output_limit_tokens);
         let budget = ContextBudget {
@@ -768,14 +769,21 @@ impl SessionActor {
                 ),
             )));
         };
+        let Some(model_id) = settings.agent.model.as_ref() else {
+            return Err(AgentError::Config(ConfigError::validation(
+                "agent.model",
+                "no model is selected; choose a model in Settings",
+            )));
+        };
         let capabilities = self
             .resolver
-            .capabilities(&settings.agent.provider, &settings.agent.model);
+            .capabilities(&settings.agent.provider, model_id);
         let output_limit = capabilities.effective_output_limit(settings.agent.output_limit_tokens);
         let policy = settings.compaction.policy()?;
         let protocol = provider.request_protocol();
         let prompt_cache_key =
             crate::turn_loop::provider_prompt_cache_key(provider, self.session_id);
+        let session_id = Some(self.session_id);
         let cancel = CancelToken::new();
         lock(&self.warning_watchdog).reset(cancel.clone());
         *lock(&self.cancel) = cancel.clone();
@@ -831,6 +839,7 @@ impl SessionActor {
                     prompt,
                     cancel,
                     prompt_cache_key,
+                    session_id,
                 });
                 match driver
                     .run(CompactionTrigger::ManualComplete, active_turn)

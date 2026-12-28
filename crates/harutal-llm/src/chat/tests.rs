@@ -9,7 +9,8 @@ use std::time::Duration;
 use harutal_core::content::{AssistantPart, UserContentPart};
 use harutal_core::error::ImageError;
 use harutal_core::ids::{
-    ApiProtocol, BaseUrl, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, Sha256Digest,
+    ApiProtocol, BaseUrl, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, SessionId,
+    Sha256Digest,
 };
 use harutal_core::tools::OuterRunCodeCall;
 use serde_json::json;
@@ -62,6 +63,7 @@ fn test_request(
         reasoning: reasoning.map(|level| ReasoningLevel::try_new(level.to_owned()).unwrap()),
         output_limit: NonZeroU64::new(output_limit).unwrap(),
         prompt_cache_key: None,
+        session_id: None,
     }
 }
 
@@ -164,6 +166,47 @@ async fn prompt_cache_key_is_sent_only_when_configured() {
     );
 }
 
+#[test]
+fn opencode_inference_base_url_sends_session_and_user_agent() {
+    let session_id = SessionId::from_u128(0x0190_f3a0_7c1e_7b2a_9d55_2f7a_5f0b_6c11);
+    let origin = OriginIdentity {
+        provider: ProviderId::try_new("opencode".to_owned()).unwrap(),
+        base_url: BaseUrl::parse("https://opencode.ai/inference/go/openai/v1").unwrap(),
+        model: ModelId::try_new("kimi-k3".to_owned()).unwrap(),
+        api: ApiProtocol::ChatCompletions,
+        prompt_sha256: Sha256Digest::from_bytes(b"prompt"),
+        sdk_sha256: Sha256Digest::from_bytes(b"sdk"),
+    };
+    let credential = SecretString::from(SECRET_CANARY.to_owned());
+    let request = build_chat_http_request(
+        &reqwest::Client::new(),
+        &origin,
+        &credential,
+        b"{}".to_vec(),
+        Some(&session_id),
+    )
+    .build()
+    .unwrap();
+    assert_eq!(
+        request.url().as_str(),
+        "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    );
+    assert_eq!(
+        request
+            .headers()
+            .get("x-opencode-session")
+            .and_then(|value| value.to_str().ok()),
+        Some(format!("ses_{session_id}").as_str())
+    );
+    assert_eq!(
+        request
+            .headers()
+            .get(reqwest::header::USER_AGENT)
+            .and_then(|value| value.to_str().ok()),
+        Some(concat!("harutal/", env!("CARGO_PKG_VERSION")))
+    );
+}
+
 #[tokio::test]
 async fn text_fixture_round_trip_sends_strict_chat_request() {
     let server = MockOpenAiServer::start(true).await.unwrap();
@@ -201,6 +244,11 @@ async fn text_fixture_round_trip_sends_strict_chat_request() {
     assert_eq!(
         captured[0].headers.get("authorization").map(String::as_str),
         Some("[REDACTED]")
+    );
+    assert!(
+        !captured[0].headers.contains_key("x-opencode-session")
+            && !captured[0].headers.contains_key("user-agent"),
+        "non-OpenCode base URLs get no override headers"
     );
     assert!(
         !String::from_utf8_lossy(&captured[0].body).contains(SECRET_CANARY),

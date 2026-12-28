@@ -232,11 +232,16 @@ impl eframe::App for HarutalApp {
                     let central_w = ui.available_width();
                     let min_pad = if central_w < 560.0 { 8.0 } else { 16.0 };
 
-                    // Unified composer + instrument footer pinned to the bottom of the central pane.
+                    // Unified composer (user controls inside box) + passive telemetry strip below.
                     if let Some(session_id) = active_id {
                         let env = self.composer_environment(session_id);
-                        let model_label = bottom_model_summary(&self.view);
                         let perm_mode = self.view.top_bar.permission_mode;
+                        let active_provider = self.view.top_bar.provider.clone();
+                        let active_model = self.view.top_bar.model.clone();
+                        let active_reasoning = self.view.top_bar.reasoning.clone();
+                        let model_options = self.composer_model_options();
+                        let reasoning_levels = self.composer_reasoning_levels();
+                        let telemetry = self.composer_telemetry(session_id);
                         let composers = &mut self.composers;
                         let services = &mut self.composer_services;
                         let meter_state = &mut self.context_meter_state;
@@ -248,7 +253,7 @@ impl eframe::App for HarutalApp {
                                 left: 0,
                                 right: 0,
                                 top: 6,
-                                bottom: 10,
+                                bottom: 8,
                             }))
                             .show(ui, |ui| {
                                 centered_column(ui, READING_MAX_WIDTH, min_pad, |ui| {
@@ -262,9 +267,14 @@ impl eframe::App for HarutalApp {
                                                 services,
                                                 Some(ComposerFooterControls {
                                                     permission_mode: perm_mode,
+                                                    active_provider: active_provider.as_deref(),
+                                                    active_model: active_model.as_deref(),
+                                                    model_options: &model_options,
+                                                    active_reasoning: active_reasoning.as_deref(),
+                                                    reasoning_levels: &reasoning_levels,
                                                     meter_state,
                                                     meter_model: meter_model.as_ref(),
-                                                    model_label: &model_label,
+                                                    telemetry,
                                                     tooltips: Some(tooltips),
                                                 }),
                                             )
@@ -442,13 +452,25 @@ impl eframe::App for HarutalApp {
         if let Some(mode) = composer_output.permission_change {
             self.change_permission_mode(mode);
         }
+        if let Some((provider, model)) = composer_output.model_change {
+            self.change_agent_model(&provider, &model);
+        }
+        if let Some(reasoning) = composer_output.reasoning_change {
+            self.change_agent_reasoning(reasoning.as_deref());
+        }
+        if let Some(attachment) = composer_output.preview_attachment {
+            self.lightbox_image = Some(LightboxPreview::from_attachment(&attachment));
+        }
         if let Some(request) = composer_output.send {
             self.dispatch_send(request, &ctx);
         }
         if composer_output.stop {
             self.request_stop(&ctx);
         }
-        if composer_output.open_settings || open_settings_clicked {
+        if composer_output.open_models_settings {
+            self.settings.select_tab(SettingsTab::Models);
+            self.settings_open = true;
+        } else if composer_output.open_settings || open_settings_clicked {
             self.settings_open = true;
         }
         if let Some(action) = approval_action {
@@ -474,15 +496,20 @@ impl eframe::App for HarutalApp {
                     self.inspector_pref = Some(true);
                 }
                 TimelineAction::OpenImageLightbox(image) => {
-                    self.lightbox_image = Some(image);
+                    self.lightbox_image = Some(LightboxPreview::from_session(image));
                 }
             }
         }
 
+        // A mid-session confirmation raised from an inline control stays on the current screen.
+        if !self.settings_open {
+            self.settings.render_pending_confirmation(&ctx);
+        }
+
         // In-app Image Lightbox modal (zoomed view of attached session image).
-        if let Some(image) = self.lightbox_image.clone() {
+        if let Some(preview) = self.lightbox_image.clone() {
             let session_dir = active_session_dir(&self.xdg, self.view.active_session_id);
-            if render_image_lightbox(&ctx, &self.theme, session_dir.as_deref(), &image) {
+            if render_image_lightbox(&ctx, &self.theme, session_dir.as_deref(), &preview) {
                 self.lightbox_image = None;
             }
         }
@@ -511,7 +538,7 @@ impl eframe::App for HarutalApp {
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.lightbox_image.is_some() {
                 self.lightbox_image = None;
-            } else if self.settings_open && self.settings.pending_confirmation().is_some() {
+            } else if self.settings.pending_confirmation().is_some() {
                 self.settings.cancel_pending();
             } else if self.settings.model_picker_open() {
                 self.settings.close_model_picker();
@@ -634,9 +661,10 @@ pub(super) fn render_image_lightbox(
     ctx: &egui::Context,
     theme: &HarutalTheme,
     session_dir: Option<&Path>,
-    image: &ImageRef,
+    preview: &LightboxPreview,
 ) -> bool {
     let mut close = false;
+    let image = &preview.image;
     let name = image.name.as_deref().map_or_else(
         || "Attached image".to_owned(),
         |raw| sanitize_untrusted_text(raw, 80),
@@ -652,20 +680,26 @@ pub(super) fn render_image_lightbox(
                 }
             });
         });
-        if let Some(dir) = session_dir {
+        let decoded = if let Some(bytes) = preview.inline_bytes.as_deref() {
+            crate::composer::decode_preview(bytes)
+        } else if let Some(dir) = session_dir {
             let blob_path = SessionDir::new(dir).blob_path(&image.sha256);
-            if let Ok(bytes) = fs::read(&blob_path)
-                && let Some(decoded) = crate::composer::decode_preview(&bytes)
-            {
-                let tex = ctx.load_texture(
-                    format!("harutal-lightbox-{}", image.sha256),
-                    decoded,
-                    egui::TextureOptions::LINEAR,
-                );
-                let sz = tex.resolution_vec2();
-                let scale = (680.0 / sz.x.max(1.0)).min(480.0 / sz.y.max(1.0)).min(2.0);
-                ui.add(egui::Image::new((tex.id(), sz * scale)));
+            match fs::read(&blob_path) {
+                Ok(bytes) => crate::composer::decode_preview(&bytes),
+                Err(_) => None,
             }
+        } else {
+            None
+        };
+        if let Some(decoded) = decoded {
+            let tex = ctx.load_texture(
+                format!("harutal-lightbox-{}", image.sha256),
+                decoded,
+                egui::TextureOptions::LINEAR,
+            );
+            let sz = tex.resolution_vec2();
+            let scale = (680.0 / sz.x.max(1.0)).min(480.0 / sz.y.max(1.0)).min(2.0);
+            ui.add(egui::Image::new((tex.id(), sz * scale)));
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -700,20 +734,6 @@ pub(super) fn render_image_lightbox(
         });
     });
     close
-}
-
-pub(super) fn bottom_model_summary(view: &AppViewModel) -> String {
-    let top_bar = &view.top_bar;
-    match (&top_bar.provider, &top_bar.model) {
-        (Some(provider), Some(model)) => {
-            let mut text = format!("{provider} / {model}");
-            if let Some(reasoning) = &top_bar.reasoning {
-                text.push_str(&format!(" (reasoning: {reasoning})"));
-            }
-            text
-        }
-        _ => "No provider/model configured".to_owned(),
-    }
 }
 
 pub(super) fn active_session_dir(xdg: &XdgRoots, session_id: Option<SessionId>) -> Option<PathBuf> {

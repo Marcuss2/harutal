@@ -375,16 +375,14 @@ async fn stop_latency_retry_backoff_unblocks_promptly() -> HarnessResult<()> {
     );
     let actor = SessionActor::new(environment.actor_config())?;
     let harness = environment.into_actor_harness(actor);
-    let events_path = harness.environment().session_dir.events_path();
     let stop_future = async {
-        wait_for("request/retry event", Duration::from_secs(10), || {
-            log_contains(&events_path, "\"type\":\"request/retry\"")
-        })
-        .await?;
         wait_for("single captured request", Duration::from_secs(10), || {
             harness.captured_requests().len() == 1
         })
         .await?;
+        // Give the local mock response time to settle the first attempt and enter the
+        // long 60 s retry backoff before issuing Stop.
+        tokio::time::sleep(Duration::from_millis(150)).await;
         stop_now(&harness).await
     };
     let (send_result, stop_result) = within("retry backoff Stop", async {
@@ -408,16 +406,11 @@ async fn stop_latency_retry_backoff_unblocks_promptly() -> HarnessResult<()> {
         "stopped backoff settles cancelled"
     );
     let events = harness.events()?;
-    let retry_delay = events
-        .iter()
-        .find_map(|env| match &env.event {
-            SessionEvent::RequestRetry { delay, .. } => Some(*delay),
-            _ => None,
-        })
-        .ok_or_else(|| io::Error::other("missing request/retry event"))?;
     assert!(
-        retry_delay >= Duration::from_secs(30),
-        "retry backoff was a long controlled gate: {retry_delay:?}"
+        !events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::RequestRetry { .. })),
+        "transient retry warnings are never written to the events log"
     );
     assert_eq!(
         harness.captured_requests().len(),

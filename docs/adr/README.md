@@ -9,7 +9,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.1 | Accepted | Core |
 | [0002](0002-gui-framework.md) | Native GUI framework | Accepted (egui/eframe 0.38.x) | Core (minimal shell) |
 | [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker; amended by ADR 0020, ADR 0029) | Core |
-| [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028) | Core subset (ADR 0017–ADR 0019, ADR 0025, ADR 0026, ADR 0028) |
+| [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028, ADR 0039) | Core subset (ADR 0017–ADR 0019, ADR 0025, ADR 0026, ADR 0028) |
 | [0005](0005-config-and-home-layout.md) | Configuration, XDG home layout, skills, and instructions | Accepted (amended by ADR 0013, ADR 0014, ADR 0021) | Config/AGENTS.md subset (ADR 0017) |
 | [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Accepted | Deferred |
 | [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Accepted (amended by ADR 0024, ADR 0025) | V1 compaction subset + ADR 0024/0025; rest deferred |
@@ -43,6 +43,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0036](0036-segmented-session-log.md) | Segmented session logs with self-contained context checkpoints | Accepted | Core storage + recovery |
 | [0037](0037-stateful-unsupported-fallback.md) | Explicit stateful rejection falls back immediately | Accepted | Core Responses state handling |
 | [0038](0038-stateful-preflight-probe.md) | Stateful preflight probe for silent `previous_response_id` ignores | Accepted | Core Responses state handling |
+| [0039](0039-opencode-inference-url-override.md) | OpenCode inference base-URL override for session header and user agent | Accepted | Core wire headers |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

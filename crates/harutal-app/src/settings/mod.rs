@@ -65,7 +65,7 @@ impl SettingsState {
             load_error: None,
             read_only: false,
             diagnostics: Vec::new(),
-            tab: SettingsTab::ProviderModel,
+            tab: SettingsTab::Providers,
             selected_provider: None,
             selected_model: None,
             mid_session: false,
@@ -87,6 +87,7 @@ impl SettingsState {
             about,
             new_provider: NewProviderDraft::default(),
             add_provider_open: false,
+            add_model_open: false,
             new_model: String::new(),
             model_picker: None,
         };
@@ -160,7 +161,7 @@ impl SettingsState {
 
     /// Selects the visible tab.
     pub fn select_tab(&mut self, tab: SettingsTab) {
-        if tab != SettingsTab::ProviderModel {
+        if tab != SettingsTab::Models {
             self.model_picker = None;
         }
         self.tab = tab;
@@ -281,7 +282,7 @@ impl SettingsState {
             return Vec::new();
         };
         let agent_model = if self.config().agent.provider == provider_id {
-            Some(self.config().agent.model.clone())
+            self.config().agent.model.clone()
         } else {
             None
         };
@@ -327,7 +328,11 @@ impl SettingsState {
     #[must_use]
     pub fn compaction_preview(&self) -> CompactionPreview {
         let config = self.config();
-        let discovered = self.discovered_for(&config.agent.provider, &config.agent.model);
+        let discovered = config
+            .agent
+            .model
+            .as_ref()
+            .and_then(|model| self.discovered_for(&config.agent.provider, model));
         CompactionPreview::from_config(config, discovered)
     }
 
@@ -680,12 +685,16 @@ impl SettingsState {
             .as_ref()
             .is_some_and(|model| models.contains(model));
         if !model_valid {
-            let agent_model =
-                if provider == config.agent.provider && models.contains(&config.agent.model) {
-                    Some(config.agent.model.clone())
-                } else {
-                    None
-                };
+            let agent_model = if provider == config.agent.provider {
+                config
+                    .agent
+                    .model
+                    .as_ref()
+                    .filter(|model| models.contains(model))
+                    .cloned()
+            } else {
+                None
+            };
             self.selected_model = agent_model.or_else(|| models.first().cloned());
         }
     }
@@ -696,8 +705,10 @@ impl SettingsState {
         if let Some(provider) = config.providers.get(provider_id) {
             ids.extend(provider.models.keys().cloned());
         }
-        if config.agent.provider == *provider_id {
-            ids.insert(config.agent.model.clone());
+        if config.agent.provider == *provider_id
+            && let Some(model) = &config.agent.model
+        {
+            ids.insert(model.clone());
         }
         ids.into_iter().collect()
     }
@@ -781,8 +792,11 @@ impl SettingsState {
             return CommitOutcome::Rejected(message);
         }
         if spec.value_type == SettingType::Threshold {
-            let discovered_agent =
-                self.discovered_for(&proposed.agent.provider, &proposed.agent.model);
+            let discovered_agent = proposed
+                .agent
+                .model
+                .as_ref()
+                .and_then(|model| self.discovered_for(&proposed.agent.provider, model));
             let capabilities = proposed
                 .resolve_agent_capabilities(discovered_agent)
                 .unwrap_or_else(|_| ModelCapabilities::conservative_fallback());
@@ -794,8 +808,11 @@ impl SettingsState {
             }
         }
         if spec.path == "agent.reasoning" && proposed.agent.reasoning.is_some() {
-            let discovered = self
-                .discovered_for(&proposed.agent.provider, &proposed.agent.model)
+            let discovered = proposed
+                .agent
+                .model
+                .as_ref()
+                .and_then(|model| self.discovered_for(&proposed.agent.provider, model))
                 .cloned();
             if let Err(error) = proposed.resolve_agent_capabilities(discovered.as_ref()) {
                 let message = self.record_config_error(&path, &error);
@@ -902,8 +919,11 @@ impl SettingsState {
             return CommitOutcome::Rejected(message);
         }
         if spec.value_type == SettingType::Threshold {
-            let discovered_agent =
-                self.discovered_for(&proposed.agent.provider, &proposed.agent.model);
+            let discovered_agent = proposed
+                .agent
+                .model
+                .as_ref()
+                .and_then(|model| self.discovered_for(&proposed.agent.provider, model));
             let capabilities = proposed
                 .resolve_agent_capabilities(discovered_agent)
                 .unwrap_or_else(|_| ModelCapabilities::conservative_fallback());

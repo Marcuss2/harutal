@@ -1,5 +1,6 @@
 //! Unit tests for `error`.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::json;
@@ -471,6 +472,19 @@ fn diagnostic_error_serde_round_trips_every_variant() {
 }
 
 #[test]
+fn provider_drop_warning_text_explains_common_reasons() {
+    assert_eq!(
+        provider_items_dropped_text(1, "shadowed"),
+        "1 provider replay item was omitted from the request because the containing block was replaced by a compaction summary."
+    );
+    assert_eq!(
+        provider_items_dropped_text(2, "origin_mismatch"),
+        "2 provider replay items were omitted from the request because the provider/model/prompt origin no longer matches the current request."
+    );
+    assert!(provider_items_dropped_text(1, "custom").contains("no longer replayable (custom)"));
+}
+
+#[test]
 fn diagnostic_warning_serde_round_trips_every_variant() {
     let warnings = vec![
         DiagnosticWarning::ContextWindowBelowBaseline {
@@ -492,7 +506,13 @@ fn diagnostic_warning_serde_round_trips_every_variant() {
         },
         DiagnosticWarning::ProviderItemsDropped {
             count: 3,
-            reason: "origin changed".to_owned(),
+            reason: "origin_mismatch".to_owned(),
+            details: vec![ProviderItemDropDetail {
+                seq: Seq(7),
+                block_id: Some(BlockId(4)),
+                count: 3,
+                kinds: BTreeMap::from([("reasoning".to_owned(), 2), ("message".to_owned(), 1)]),
+            }],
         },
         DiagnosticWarning::CrashRecoveredBlock {
             block_id: BlockId(4),

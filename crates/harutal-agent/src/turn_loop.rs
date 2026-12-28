@@ -13,7 +13,8 @@ use harutal_core::content::{
     AssistantPart, OriginIdentity, ProgramValue, ProviderItem, UserContentPart,
 };
 use harutal_core::error::{
-    CompactionError, DiagnosticError, DiagnosticWarning, SessionDiagnostic, ToolError,
+    CompactionError, DiagnosticError, DiagnosticWarning, ProviderItemDropDetail, SessionDiagnostic,
+    ToolError, provider_items_dropped_text,
 };
 use harutal_core::events::{
     ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope, ProgramOutcome,
@@ -425,6 +426,7 @@ async fn probe_stateful_support(
         reasoning: None,
         output_limit: NonZeroU64::MIN,
         prompt_cache_key: None,
+        session_id: Some(ctx.session_id),
     };
     let mut stream = ctx.llm.stream(request, blobs.as_ref(), ctx.cancel.clone());
     if ctx.cancel.is_cancelled() {
@@ -579,18 +581,24 @@ enum AttemptOutcome {
     Failed(ProviderError),
 }
 
-/// Observer that records provider attempt/retry events through the injected sink.
+/// Observer that records durable provider attempts and live-only transient retry status.
+///
+/// Transient retries are low-information warnings: they are emitted as live [`UiEvent`]s so the
+/// UI can show the wait, but they are never appended to the session log. Only the final
+/// `request/failed` entry is recorded once the retry budget is exhausted.
 struct ActorAttemptObserver {
     sink: Arc<dyn EventSink>,
+    emitter: UiEmitter,
     request_id: RequestId,
     current: Mutex<NonZeroU32>,
     error: Mutex<Option<ToolError>>,
 }
 
 impl ActorAttemptObserver {
-    fn new(sink: Arc<dyn EventSink>, request_id: RequestId) -> Self {
+    fn new(sink: Arc<dyn EventSink>, emitter: UiEmitter, request_id: RequestId) -> Self {
         Self {
             sink,
+            emitter,
             request_id,
             current: Mutex::new(NonZeroU32::MIN),
             error: Mutex::new(None),
@@ -633,7 +641,7 @@ impl AttemptObserver for ActorAttemptObserver {
         delay: Duration,
         error: &ProviderError,
     ) {
-        self.record(SessionEvent::RequestRetry {
+        self.emitter.emit(UiEvent::RetryScheduled {
             request_id: self.request_id,
             attempt,
             max_attempts,
@@ -672,8 +680,8 @@ pub(crate) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
         DiagnosticWarning::AgentsMdInvalidUtf8 { file } => {
             format!("AGENTS.md file {} skipped: invalid UTF-8", file.display())
         }
-        DiagnosticWarning::ProviderItemsDropped { count, reason } => {
-            format!("{count} opaque provider item(s) dropped from projection ({reason})")
+        DiagnosticWarning::ProviderItemsDropped { count, reason, .. } => {
+            provider_items_dropped_text(*count, reason)
         }
         DiagnosticWarning::CrashRecoveredBlock { block_id } => {
             format!("{block_id} was synthesized by crash recovery")
@@ -816,7 +824,7 @@ pub(crate) fn consume_provider_item_drops(
     watchdog: &Arc<Mutex<WarningWatchdog>>,
     drops: &[ProviderItemDrop],
 ) -> Result<(), AgentError> {
-    let mut totals: BTreeMap<String, usize> = BTreeMap::new();
+    let mut totals: BTreeMap<String, (usize, Vec<ProviderItemDropDetail>)> = BTreeMap::new();
     {
         let mut seen = lock(diagnosed);
         for drop in drops {
@@ -824,7 +832,13 @@ pub(crate) fn consume_provider_item_drops(
                 continue;
             }
             let entry = totals.entry(drop.reason.clone()).or_default();
-            *entry = entry.saturating_add(drop.count);
+            entry.0 = entry.0.saturating_add(drop.count);
+            entry.1.push(ProviderItemDropDetail {
+                seq: drop.seq,
+                block_id: drop.block_id,
+                count: drop.count,
+                kinds: drop.kinds.clone(),
+            });
         }
     }
     if totals.is_empty() {
@@ -832,7 +846,13 @@ pub(crate) fn consume_provider_item_drops(
     }
     let warnings: Vec<DiagnosticWarning> = totals
         .into_iter()
-        .map(|(reason, count)| DiagnosticWarning::ProviderItemsDropped { count, reason })
+        .map(
+            |(reason, (count, details))| DiagnosticWarning::ProviderItemsDropped {
+                count,
+                reason,
+                details,
+            },
+        )
         .collect();
     let events: Vec<SessionEvent> = warnings
         .iter()
@@ -919,9 +939,19 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             }])?;
             return Ok(());
         };
+        let Some(model_id) = settings.agent.model.as_ref() else {
+            emitter.emit(UiEvent::Error(
+                "no model is selected; choose a model in Settings".to_owned(),
+            ));
+            emitter.append(&[SessionEvent::TurnEnd {
+                turn_id: ctx.turn_id,
+                reason: TurnEndReason::Error,
+            }])?;
+            return Ok(());
+        };
         let capabilities = ctx
             .resolver
-            .capabilities(&settings.agent.provider, &settings.agent.model);
+            .capabilities(&settings.agent.provider, model_id);
         let output_limit = capabilities.effective_output_limit(settings.agent.output_limit_tokens);
         let policy = settings.compaction.policy()?;
         let effective_input_tokens =
@@ -957,7 +987,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
 
         let probe_key = (
             settings.agent.provider.clone(),
-            settings.agent.model.clone(),
+            model_id.clone(),
             provider.base_url.clone(),
             provider.api,
             provider.response_state,
@@ -1196,8 +1226,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 reasoning: reasoning.clone(),
                 output_limit,
                 prompt_cache_key: prompt_cache_key.clone(),
+                session_id: Some(ctx.session_id),
             };
-            let observer = ActorAttemptObserver::new(Arc::clone(&ctx.sink), request_id);
+            let observer =
+                ActorAttemptObserver::new(Arc::clone(&ctx.sink), emitter.clone(), request_id);
             let outcome = stream_attempt(
                 &ctx,
                 &emitter,
@@ -1934,6 +1966,7 @@ async fn run_complete_driver(
         prompt: Arc::clone(prompt),
         cancel: ctx.cancel.clone(),
         prompt_cache_key: step_config.prompt_cache_key.clone(),
+        session_id: Some(ctx.session_id),
     });
     driver.run(trigger, active_turn).await.map(|_plan| ())
 }

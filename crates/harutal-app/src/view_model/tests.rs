@@ -406,7 +406,7 @@ fn test_config(stateful: bool) -> ConfigV1 {
         version: 1,
         agent: AgentConfig {
             provider,
-            model,
+            model: Some(model),
             reasoning: Some(ReasoningLevel::try_new("high".to_owned()).unwrap()),
             system_prompt: "test".to_owned(),
             output_limit_tokens: NonZeroU64::new(128_000).unwrap(),
@@ -662,6 +662,40 @@ fn retry_state_enters_and_clears() {
     let retry = projected.retry.as_ref().unwrap();
     assert_eq!(retry.attempt.get(), 1);
     assert_eq!(retry.error.message, "rate limited");
+}
+
+#[test]
+fn live_retry_scheduled_event_sets_retry_status_without_logging() {
+    let mut live = SessionViewModel::from_events(session_id(), workspace(), &[]);
+    live.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::RunningTurn));
+    live.apply_ui_event(&UiEvent::StreamDelta {
+        turn_id: turn_id(),
+        step_id: step_id(),
+        channel: StreamChannel::Text,
+        text: "partial".to_owned(),
+    });
+    live.apply_ui_event(&UiEvent::RetryScheduled {
+        request_id: request_id(),
+        attempt: NonZeroU32::new(2).unwrap(),
+        max_attempts: NonZeroU32::new(3).unwrap(),
+        delay: Duration::from_secs(4),
+        error: provider_error(),
+    });
+    assert_eq!(
+        live.status,
+        SessionUiStatus::Retrying {
+            attempt: NonZeroU32::new(2).unwrap(),
+            max_attempts: NonZeroU32::new(3).unwrap(),
+            delay: Duration::from_secs(4),
+        }
+    );
+    assert!(live.provisional_text().is_empty());
+    let retry = live.retry.as_ref().unwrap();
+    assert_eq!(retry.headline(), "Retrying request (2/3) in 4s");
+    assert_eq!(retry.error.message, "rate limited");
+    live.apply_ui_event(&UiEvent::EventAppended(request_attempt(2)));
+    assert!(live.retry.is_none());
+    assert_eq!(live.status, SessionUiStatus::Running);
 }
 
 #[test]

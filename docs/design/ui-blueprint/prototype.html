@@ -541,11 +541,58 @@
     background: var(--qt-code-bg); font-size: var(--fs-meta); color: var(--qt-fg-sec);
   }
 
-  /* Live Step: hairline top rule, zero colored left bar */
+  /* Live Step & DeepSeek-style ReasoningRow */
+  .tl-reasoning { display: flex; flex-direction: column; }
+  .tl-reasoning-head {
+    width: 100%; text-align: left;
+    background: transparent; border: 0; padding: 4px 6px; border-radius: var(--r);
+    display: flex; align-items: center; gap: 8px;
+    font-size: var(--fs-ui); color: var(--qt-fg-muted);
+    min-width: 0; height: 28px;
+  }
+  .tl-reasoning-head:hover { background: var(--qt-view-alt); color: var(--qt-fg); }
+  .tl-reasoning-caret { flex: 0 0 10px; text-align: center; color: var(--qt-fg-muted); font-size: 11px; }
+  .tl-reasoning-label { flex: 0 0 auto; font-weight: 500; color: var(--qt-fg-sec); }
+  @keyframes think-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: -100% 0; }
+  }
+  .tl-reasoning-label.streaming {
+    color: var(--qt-accent);
+    background: linear-gradient(90deg, var(--qt-accent) 0%, var(--qt-fg) 48%, var(--qt-accent) 100%);
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: think-shimmer 2.4s linear infinite;
+  }
+  .tl-reasoning-preview {
+    flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden;
+    font-size: var(--fs-meta); color: var(--qt-fg-muted);
+  }
+  .tl-reasoning-preview.settled { text-overflow: ellipsis; }
+  .tl-reasoning-preview.streaming { text-overflow: clip; }
+  .tl-reasoning-preview.streaming.clipped {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+    mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+  }
+  .tl-reasoning-body {
+    margin: 4px 0 2px 18px;
+    padding: 8px 11px;
+    background: var(--qt-code-bg);
+    border: 1px solid var(--qt-hairline);
+    border-radius: var(--r);
+    font-size: var(--fs-meta); line-height: 1.52;
+    color: var(--qt-fg-sec);
+    white-space: pre-wrap; word-break: break-word;
+    max-height: 220px; overflow-y: auto;
+    user-select: text;
+  }
+
   .live-step {
     padding-top: var(--sp-3);
     border-top: 1px solid var(--qt-hairline);
-    display: flex; flex-direction: column; gap: 7px;
+    display: flex; flex-direction: column; gap: 8px;
   }
   .code-well {
     background: var(--qt-code-bg);
@@ -681,6 +728,59 @@
   .prov-tag { font-size: var(--fs-micro); font-weight: 500; padding: 1px 6px; border-radius: var(--r); }
   .prov-tag.user { color: var(--qt-accent); background: var(--qt-accent-soft); }
   .prov-tag.discovered { color: var(--qt-pos); background: var(--qt-pos-soft); }
+  .model-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0 12px; }
+  .model-bar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .model-card {
+    background: var(--qt-view-alt); border: 1px solid var(--qt-border); border-radius: var(--r);
+    margin-bottom: 8px; overflow: hidden;
+  }
+  .model-card.expanded { border-color: var(--qt-border-strong); }
+  .model-card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 12px; cursor: pointer;
+  }
+  .model-card-head:hover { background: var(--qt-hover); }
+  .model-card-id { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .model-card-meta { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .spec-chip {
+    font-size: var(--fs-micro); font-family: var(--font-mono); color: var(--qt-fg-muted);
+    background: var(--qt-code-bg); border: 1px solid var(--qt-hairline);
+    border-radius: 3px; padding: 1px 6px;
+  }
+  .model-card-body {
+    border-top: 1px solid var(--qt-hairline); padding: 12px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .model-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .field-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+  .field-head-left { display: flex; align-items: center; gap: 6px; }
+  .help-dot {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 15px; height: 15px; border-radius: 50%;
+    border: 1px solid var(--qt-border-strong); color: var(--qt-fg-muted);
+    font-size: 10px; cursor: help;
+  }
+  .cap-strip { display: flex; flex-wrap: wrap; gap: 24px; }
+  .cap-group { display: flex; flex-direction: column; gap: 5px; }
+  .cap-group-label { font-size: var(--fs-meta); color: var(--qt-fg-muted); }
+  .cap-items { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+  .reasoning-head {
+    border-top: 1px solid var(--qt-hairline); padding-top: 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .toggle-switch {
+    position: relative; width: 34px; height: 18px; border-radius: 9px;
+    border: 1px solid var(--qt-border); background: var(--qt-code-bg);
+    cursor: pointer; padding: 0; flex-shrink: 0;
+  }
+  .toggle-switch.on { background: var(--qt-accent); border-color: var(--qt-accent); }
+  .toggle-switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px;
+    border-radius: 50%; background: var(--qt-fg-sec); transition: left 0.12s;
+  }
+  .toggle-switch.on::after { left: 18px; background: var(--qt-accent-fg); }
+  .level-row { display: flex; align-items: center; gap: 6px; }
+  .level-row .s-input { max-width: 260px; }
 
   /* ── 7. Empty, Recovery & Single Accurate Loading Skeleton ───────────── */
   .empty-box {
@@ -797,6 +897,14 @@
       <button class="proto-btn vp-btn" data-vp="390px">390</button>
       <span class="proto-label">Tooltips</span>
       <button id="tip-mode-btn" class="proto-btn">Lock: 450ms dwell</button>
+      <span class="proto-label">Reasoning</span>
+      <button id="sim-play-btn" class="proto-btn">▶ Stream turn</button>
+      <select id="sim-phase-select" class="proto-select" aria-label="Reasoning stream phase">
+        <option value="thinking1">Step 1: Thinking</option>
+        <option value="tool">Step 1: run_code</option>
+        <option value="thinking2">Step 2: Thinking</option>
+        <option value="answer">Settled answer</option>
+      </select>
     </div>
     <div class="proto-compact">
       <select id="screen-select-sm" class="proto-select" style="flex:1 1 0;min-width:0" aria-label="Screen">
@@ -821,6 +929,7 @@
         <option value="390px">390</option>
       </select>
       <button id="tip-mode-btn-sm" class="proto-btn" style="flex:0 0 auto" aria-label="Toggle tooltip lock mode">Dwell</button>
+      <button id="sim-play-btn-sm" class="proto-btn" style="flex:0 0 auto" aria-label="Simulate live reasoning stream">▶ Sim</button>
     </div>
   </div>
 
@@ -899,31 +1008,42 @@ cwd: ~/Projects/harutal</pre>
               <textarea id="composer-input" class="composer-input" placeholder="Draft next message…" aria-label="Message Harutal"></textarea>
               <div class="composer-footer">
                 <div class="footer-left">
-                  <button id="attach-img-btn" class="btn-quiet btn-sm ptip" data-tip="image_attach" aria-label="Attach image">+ Image</button>
+                  <button id="attach-img-btn" class="btn-quiet btn-icon ptip" data-tip="image_attach" aria-label="Attach images" title="Attach images (or drop / paste)">📎</button>
                   <select id="perm-select" class="quiet-select" aria-label="Permission mode">
                     <option value="read-only">read-only</option>
                     <option value="workspace-write" selected>workspace-write</option>
                     <option value="danger-full-access">danger-full-access</option>
                   </select>
-                  <div class="meter ptip" data-tip="context_meter">
-                    <div class="meter-bar" role="progressbar" aria-label="Context usage" aria-valuenow="26" aria-valuemin="0" aria-valuemax="100">
-                      <div class="meter-fill" style="width:26.2%"></div>
-                      <div class="meter-tick" style="left:40%"></div>
-                      <div class="meter-tick" style="left:50%"></div>
-                      <div class="meter-tick" style="left:60%"></div>
-                      <div class="meter-tick" style="left:80%"></div>
-                    </div>
-                    <span class="mono num" style="color:var(--qt-fg-sec)">26%</span>
-                    <span class="mono num ptip hide-mobile" data-tip="cache_hit" style="color:var(--qt-pos);padding:0 3px">91% cached</span>
-                  </div>
                 </div>
                 <div class="footer-right">
-                  <span class="ptip" data-tip="response_state" style="display:inline-flex;align-items:center;gap:6px;padding:2px 5px;min-width:0">
-                    <span class="mono" style="color:var(--qt-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">deepseek-v4p1-flash</span>
-                    <span class="hide-mobile" style="color:var(--qt-fg-muted)">high</span>
-                  </span>
+                  <select id="model-select" class="quiet-select mono ptip" data-tip="response_state" aria-label="Model" style="font-size:11.5px;max-width:220px">
+                    <option selected>deepseek-v4p1-flash-1214</option>
+                    <option>kimi-k3p1-pro</option>
+                    <option>o3-mini</option>
+                  </select>
+                  <select id="reasoning-select" class="quiet-select hide-mobile" aria-label="Reasoning level" style="font-size:11.5px">
+                    <option value="">default</option>
+                    <option value="low">low</option>
+                    <option value="high" selected>high</option>
+                    <option value="max">max</option>
+                  </select>
                   <button id="send-stop-btn" class="btn btn-danger" style="min-width:78px">■ Stop</button>
                 </div>
+              </div>
+            </div>
+            <div class="composer-telemetry" style="display:flex;align-items:center;flex-wrap:wrap;gap:14px;padding:5px 2px 0;font-size:11.5px;color:var(--qt-fg-muted)">
+              <span>1 turn &nbsp;7 blocks</span>
+              <span class="mono num">264.6K / 1M tok</span>
+              <div class="meter ptip" data-tip="context_meter">
+                <div class="meter-bar" role="progressbar" aria-label="Context usage" aria-valuenow="26" aria-valuemin="0" aria-valuemax="100">
+                  <div class="meter-fill" style="width:26.2%"></div>
+                  <div class="meter-tick" style="left:40%"></div>
+                  <div class="meter-tick" style="left:50%"></div>
+                  <div class="meter-tick" style="left:60%"></div>
+                  <div class="meter-tick" style="left:80%"></div>
+                </div>
+                <span class="mono num" style="color:var(--qt-fg-sec)">26.5%</span>
+                <span class="mono num ptip hide-mobile" data-tip="cache_hit" style="color:var(--qt-fg-muted);padding:0 3px">cache 92.0%</span>
               </div>
             </div>
           </div>
@@ -992,7 +1112,7 @@ const params = new URLSearchParams(location.search);
 const VALID_SCREENS = new Set(["active", "approval", "settings", "empty"]);
 const VALID_THEMES = new Set(["breeze-dark", "breeze-light", "catppuccin-mocha", "gruvbox-dark"]);
 const VALID_ITABS = new Set(["changes", "context", "raw"]);
-const VALID_STABS = new Set(["provider", "agent", "permissions", "compaction", "limits", "about"]);
+const VALID_STABS = new Set(["provider", "models", "agent", "permissions", "compaction", "limits", "about"]);
 const VALID_EVARS = new Set(["no_workspace", "no_provider", "repair", "fatal", "loading"]);
 const VALID_RFILTS = new Set(["all", "tools", "compaction", "errors"]);
 
@@ -1012,6 +1132,12 @@ const state = {
   explorationShowAll: false,
   editDiffExpanded: false,
   compactionExpanded: false,
+  reasoningExpanded: { r0: false, r1: false, r2: false },
+  simPhase: "thinking1", // "thinking1" | "tool" | "thinking2" | "answer"
+  simPlaying: false,
+  simChar1: 235,
+  simChar2: 0,
+  simCharAns: 0,
   running: true,
   stagedImage: false,
   permissionMode: "workspace-write",
@@ -1020,6 +1146,55 @@ const state = {
   responseState: "autodetect",
   flashSetting: null,
   feedback: { key: "", text: "" },
+  expandedModel: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+  addModelOpen: false,
+  models: [
+    {
+      id: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+      active: true,
+      contextWindow: "1048576",
+      contextProv: "discovered",
+      maxOutput: "128000",
+      outputProv: "default",
+      imageInput: true,
+      imageProv: "discovered",
+      toolCalling: true,
+      reasoningReplay: false,
+      reasoningOn: true,
+      levels: ["low", "high", "max"],
+      defaultLevel: "low",
+    },
+    {
+      id: "accounts/fireworks/models/kimi-k3p1-pro",
+      active: false,
+      contextWindow: "1000000",
+      contextProv: "discovered",
+      maxOutput: "128000",
+      outputProv: "default",
+      imageInput: true,
+      imageProv: "discovered",
+      toolCalling: true,
+      reasoningReplay: false,
+      reasoningOn: true,
+      levels: ["low", "medium", "high"],
+      defaultLevel: "medium",
+    },
+    {
+      id: "o3-mini",
+      active: false,
+      contextWindow: "200000",
+      contextProv: "discovered",
+      maxOutput: "64000",
+      outputProv: "discovered",
+      imageInput: false,
+      imageProv: "discovered",
+      toolCalling: true,
+      reasoningReplay: false,
+      reasoningOn: false,
+      levels: [],
+      defaultLevel: "",
+    },
+  ],
   winWidth: window.innerWidth,
 };
 
@@ -1546,6 +1721,178 @@ function renderDiffLines(lines) {
   }).join("");
 }
 
+const REASONING_TEXTS = {
+  r0: "Need to verify both run_complete_driver cancellation and idle full compaction in turn_sync.rs.\nFirst inspect turn_loop.rs around line 1316 to see how Stop cancels the driver, then mirror that gate in a deterministic test.",
+  r1: "Checking why the second test hung during idle full compaction.\nLooking at turn_sync.rs: harness.send_full_compaction awaits the reply channel while holding the actor mutex.\nIf we instead start the compaction driver on a spawned task and signal a oneshot barrier right before awaiting the provider stream, harness.stop() can fire cleanly and assert CompactionStatus::Cancelled without deadlocking the test harness.",
+  r2: "pgrep confirmed the stuck worker exited cleanly once the barrier was moved outside the actor lock.\nThe targeted turn_sync suite passed in 1.4 s with both cancellation tests green.\nReady to report the exact root cause and next verification step.",
+  answer: "Fixed the deadlock in `stop_during_idle_full_compaction_settles_cancelled`: the compaction barrier now fires after releasing the harness handle so `harness.stop()` interrupts the in-flight stream and records `CompactionStatus::Cancelled`. Both targeted tests in `turn_sync.rs` now pass."
+};
+
+function firstNonBlankLine(text) {
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+function latestNonBlankLine(text) {
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function renderReasoningRow(id, text, isStreaming) {
+  const open = !!state.reasoningExpanded[id];
+  const label = isStreaming ? "Thinking" : "Think";
+  const preview = isStreaming ? latestNonBlankLine(text) : firstNonBlankLine(text);
+  return `
+    <div class="tl-item tl-reasoning" data-reasoning-id="${id}">
+      <button class="tl-reasoning-head" data-toggle-reasoning-row="${id}" aria-expanded="${open}">
+        <span class="tl-reasoning-caret" aria-hidden="true">${open ? "▾" : "▸"}</span>
+        <span class="tl-reasoning-label ${isStreaming ? "streaming" : ""}">${label}</span>
+        <span class="tl-reasoning-preview ${isStreaming ? "streaming" : "settled"}" data-reasoning-preview="${id}">${escapeHtml(preview)}</span>
+      </button>
+      ${open ? `<div class="tl-reasoning-body" data-reasoning-body="${id}">${escapeHtml(text)}</div>` : ""}
+    </div>`;
+}
+
+function syncStreamingTailScroll() {
+  document.querySelectorAll(".tl-reasoning-preview.streaming").forEach(el => {
+    const overflowed = el.scrollWidth > el.clientWidth + 1;
+    el.classList.toggle("clipped", overflowed);
+    el.scrollLeft = el.scrollWidth;
+  });
+  document.querySelectorAll(".tl-reasoning-body").forEach(el => {
+    const row = el.closest("[data-reasoning-id]");
+    if (!row) return;
+    const id = row.dataset.reasoningId;
+    const isLive = (id === "r1" && state.simPhase === "thinking1") || (id === "r2" && state.simPhase === "thinking2");
+    if (isLive) el.scrollTop = el.scrollHeight;
+  });
+}
+
+let simTimer = null;
+function stopReasoningSim() {
+  if (simTimer) { clearInterval(simTimer); simTimer = null; }
+  state.simPlaying = false;
+}
+function startReasoningSim() {
+  stopReasoningSim();
+  state.screen = "active";
+  state.running = true;
+  state.simPlaying = true;
+  state.simPhase = "thinking1";
+  state.simChar1 = 16;
+  state.simChar2 = 0;
+  state.simCharAns = 0;
+  let toolTicks = 0;
+  render();
+  simTimer = setInterval(() => {
+    if (state.simPhase === "thinking1") {
+      state.simChar1 = Math.min(REASONING_TEXTS.r1.length, state.simChar1 + 9);
+      if (state.simChar1 >= REASONING_TEXTS.r1.length) {
+        state.simPhase = "tool";
+        toolTicks = 0;
+      }
+    } else if (state.simPhase === "tool") {
+      toolTicks++;
+      if (toolTicks >= 16) {
+        state.simPhase = "thinking2";
+        state.simChar2 = 14;
+      }
+    } else if (state.simPhase === "thinking2") {
+      state.simChar2 = Math.min(REASONING_TEXTS.r2.length, state.simChar2 + 9);
+      if (state.simChar2 >= REASONING_TEXTS.r2.length) {
+        state.simPhase = "answer";
+        state.simCharAns = 18;
+      }
+    } else if (state.simPhase === "answer") {
+      state.simCharAns = Math.min(REASONING_TEXTS.answer.length, state.simCharAns + 14);
+      if (state.simCharAns >= REASONING_TEXTS.answer.length) {
+        state.running = false;
+        stopReasoningSim();
+      }
+    }
+    patchLiveStepOnly();
+  }, 95);
+}
+
+function buildLiveStepHtml() {
+  const showTool = state.simPhase === "tool" || state.simPhase === "thinking2" || state.simPhase === "answer";
+  const showR2 = state.simPhase === "thinking2" || state.simPhase === "answer";
+  const showAns = state.simPhase === "answer";
+  const r1Text = state.simPhase === "thinking1" ? REASONING_TEXTS.r1.slice(0, Math.max(16, state.simChar1)) : REASONING_TEXTS.r1;
+  const r2Text = state.simPhase === "thinking2" ? REASONING_TEXTS.r2.slice(0, Math.max(14, state.simChar2)) : REASONING_TEXTS.r2;
+  const ansText = REASONING_TEXTS.answer.slice(0, state.simCharAns || REASONING_TEXTS.answer.length);
+
+  const toolRunning = state.simPhase === "tool" && state.running;
+  const liveLabel = state.screen === "approval"
+    ? "Awaiting approval for shell.exec"
+    : (toolRunning ? "Running shell.exec" : "Completed shell.exec");
+
+  return `
+    ${renderReasoningRow("r1", r1Text, state.simPhase === "thinking1" && state.running)}
+    ${showTool ? `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px">
+        <span style="display:flex;align-items:center;gap:8px;color:var(--qt-fg-sec)">
+          <span class="dot ${state.screen === "approval" ? "dot-warn" : (toolRunning ? "dot-active" : "dot-idle")}" aria-hidden="true"></span>
+          <span>${liveLabel}</span>
+        </span>
+        <span class="mono num" style="font-size:11.5px;color:var(--qt-fg-muted);display:inline-flex;gap:10px">
+          <span>block 1424</span><span>${toolRunning ? "running" : "19 ms"}</span>
+        </span>
+      </div>
+      ${toolRunning || state.screen === "approval" ? `<pre class="code-well mono">r = await tools.shell.exec(command="pgrep -af 'turn_sync' | head -5", timeout_ms=20000)
+print(r["stdout"])</pre>` : ""}
+    ` : ""}
+    ${showR2 ? renderReasoningRow("r2", r2Text, state.simPhase === "thinking2" && state.running) : ""}
+    ${showAns ? `
+      <div class="tl-item prose">
+        <p>${escapeHtml(ansText).replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>')}</p>
+        ${state.simPlaying ? `<div style="font-size:11.5px;color:var(--qt-fg-muted)">streaming…</div>` : ""}
+      </div>
+    ` : ""}
+  `;
+}
+
+function wireReasoningToggles(root) {
+  root.querySelectorAll("[data-toggle-reasoning-row]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.toggleReasoningRow;
+      state.reasoningExpanded[id] = !state.reasoningExpanded[id];
+      if (root.id === "tl-live") patchLiveStepOnly();
+      else render();
+    });
+  });
+}
+
+function patchLiveStepOnly() {
+  const live = document.getElementById("tl-live");
+  if (!live) { render(); return; }
+  live.innerHTML = buildLiveStepHtml();
+  wireReasoningToggles(live);
+  syncStreamingTailScroll();
+  const sel = document.getElementById("sim-phase-select");
+  if (sel) sel.value = state.simPhase;
+  const playBtn = document.getElementById("sim-play-btn");
+  if (playBtn) playBtn.textContent = state.simPlaying ? "■ Stop sim" : "▶ Stream turn";
+  const playBtnSm = document.getElementById("sim-play-btn-sm");
+  if (playBtnSm) playBtnSm.textContent = state.simPlaying ? "■ Stop" : "▶ Sim";
+  const sendStop = document.getElementById("send-stop-btn");
+  if (sendStop && state.screen === "active") {
+    if (state.running) { sendStop.className = "btn btn-danger"; sendStop.textContent = "■ Stop"; }
+    else { sendStop.className = "btn btn-primary"; sendStop.textContent = "Send ↵"; }
+  }
+}
+
 function renderTimeline() {
   const visibleProbes = state.explorationShowAll ? PROBE_STEPS : PROBE_STEPS.slice(0, 4);
   const probes = visibleProbes.map(p => `
@@ -1559,9 +1906,6 @@ function renderTimeline() {
 
   const f = CHANGED_FILES["turn_sync.rs"];
   const diffHtml = renderDiffLines(f.diff);
-  const liveLabel = state.screen === "approval"
-    ? "Awaiting approval for shell.exec"
-    : (state.running ? "Running shell.exec" : "Completed shell.exec");
 
   return `
     <div class="timeline-wrap">
@@ -1610,6 +1954,8 @@ function renderTimeline() {
             </button>
           </div>
 
+          ${renderReasoningRow("r0", REASONING_TEXTS.r0, false)}
+
           <div class="tl-item">
             <button id="toggle-explore-btn" class="explore-trigger" aria-expanded="${state.explorationExpanded}">
               <span style="display:inline-flex;align-items:center;gap:7px">
@@ -1642,20 +1988,7 @@ function renderTimeline() {
           </div>
 
           <div id="tl-live" class="tl-item live-step">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px">
-              <span style="display:flex;align-items:center;gap:8px;color:var(--qt-fg-sec)">
-                <span class="dot ${state.screen === "approval" ? "dot-warn" : (state.running ? "dot-active" : "dot-idle")}" aria-hidden="true"></span>
-                <span>${liveLabel}</span>
-              </span>
-              <span class="mono num" style="font-size:11.5px;color:var(--qt-fg-muted);display:inline-flex;gap:10px">
-                <span>block 1424</span><span>19 ms</span>
-              </span>
-            </div>
-            <div style="font-size:12.5px;color:var(--qt-fg-muted)">
-              Checking why the second test hung — <code class="inline-code">harness.send_message</code> holds the actor lock while driving…
-            </div>
-            <pre class="code-well mono">r = await tools.shell.exec(command="pgrep -af 'turn_sync' | head -5", timeout_ms=20000)
-print(r["stdout"])</pre>
+            ${buildLiveStepHtml()}
           </div>
         </div>
       </div>
@@ -1665,7 +1998,8 @@ print(r["stdout"])</pre>
 
 function renderSettings() {
   const tabs = [
-    ["provider", "Provider"],
+    ["provider", "Providers"],
+    ["models", "Models"],
     ["agent", "Agent"],
     ["permissions", "Permissions"],
     ["compaction", "Compaction"],
@@ -1716,26 +2050,147 @@ function renderSettings() {
         </div>
         <label style="display:inline-flex;align-items:center;gap:8px;height:32px"><input id="chk-cache" type="checkbox"/> Enabled</label>
       </div>
-      <div class="s-row" id="row-ctx-win">
-        <div>
-          <div style="display:flex;align-items:center;gap:8px"><label class="s-label" for="inp-ctx">Context window</label><span class="prov-tag discovered ptip" data-tip="prov_discovered">discovered</span></div>
-          <div class="s-help">Updated when you refresh models.</div>
-        </div>
-        <div class="unit-field"><input id="inp-ctx" class="mono num" value="1.05M"/><span class="unit-suffix mono num">1,048,576 tok</span></div>
-      </div>
       <div class="s-row">
         <div>
           <label class="s-label" for="inp-key">API key</label>
           <div class="s-help">Stored in OS keychain, never written to config.</div>
         </div>
         <div style="display:flex;flex-direction:column;gap:6px">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px"><input type="checkbox"/> Use environment variable <code class="inline-code">FIREWORKS_NEXUS_API_KEY</code></label>
           <div style="display:flex;gap:8px">
             <input id="inp-key" class="s-input mono" type="password" value="••••••••••••••••"/>
-            <button id="save-key-btn" class="btn">Save API key</button>
+            <button id="save-key-btn" class="btn btn-primary">Save key</button>
           </div>
           ${state.feedback.key === "key" ? `<span class="inline-feedback" role="status">${state.feedback.text}</span>` : ""}
         </div>
       </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 4px">
+        <span style="font-size:12px;color:var(--qt-fg-muted)">${state.models.length} configured model(s) for Fireworks Nexus</span>
+        <button class="btn" data-stab="models">Configure models ↗</button>
+      </div>
+    `;
+  } else if (state.settingsTab === "models") {
+    const compactTok = (v) => {
+      const n = Number(v) || 0;
+      if (n >= 1000000) return `${(n / 1000000).toFixed(n % 1000000 === 0 ? 0 : 2)}M`;
+      if (n >= 1000) return `${Math.round(n / 1000)}K`;
+      return String(n);
+    };
+    const cards = state.models.map((m) => {
+      const exp = state.expandedModel === m.id;
+      const chips = !exp ? `
+        <span class="spec-chip">${compactTok(m.contextWindow)}</span>
+        <span class="spec-chip">${compactTok(m.maxOutput)} out</span>
+        ${m.imageInput ? `<span class="spec-chip">Image</span>` : ""}
+        ${m.reasoningOn ? `<span class="spec-chip">Reasoning</span>` : ""}
+      ` : "";
+      const body = exp ? `
+        <div class="model-card-body">
+          <div class="model-grid-2">
+            <div>
+              <div class="field-head">
+                <div class="field-head-left">
+                  <span class="s-label" style="font-size:12px">Context window</span>
+                  ${m.contextProv !== "default" ? `<span class="prov-tag ${m.contextProv}">${m.contextProv}</span>` : ""}
+                  <span class="help-dot" title="Context window W. Default: 1,000,000. Windows below 1,000,000 warn.">?</span>
+                </div>
+              </div>
+              <input class="s-input mono" value="${m.contextWindow}"/>
+            </div>
+            <div>
+              <div class="field-head">
+                <div class="field-head-left">
+                  <span class="s-label" style="font-size:12px">Max output tokens</span>
+                  ${m.outputProv !== "default" ? `<span class="prov-tag ${m.outputProv}">${m.outputProv}</span>` : `<span style="font-size:11px;color:var(--qt-fg-muted)">default</span>`}
+                  <span class="help-dot" title="Maximum output tokens. Default: 128,000.">?</span>
+                </div>
+              </div>
+              <input class="s-input mono" value="${m.maxOutput}"/>
+            </div>
+          </div>
+          <div class="cap-strip">
+            <div class="cap-group">
+              <span class="cap-group-label">Input types</span>
+              <div class="cap-items">
+                <label style="display:inline-flex;align-items:center;gap:5px;color:var(--qt-fg-muted)"><input type="checkbox" checked disabled/> Text</label>
+                <label style="display:inline-flex;align-items:center;gap:5px"><input type="checkbox" ${m.imageInput ? "checked" : ""} data-toggle-img="${m.id}"/> Image ${m.imageProv !== "default" ? `<span class="prov-tag ${m.imageProv}">${m.imageProv}</span>` : ""}</label>
+              </div>
+            </div>
+            <div class="cap-group">
+              <span class="cap-group-label">Capabilities</span>
+              <div class="cap-items">
+                <label style="display:inline-flex;align-items:center;gap:5px" title="Required in v1 because code mode uses run_code."><input type="checkbox" ${m.toolCalling ? "checked" : ""}/> Tool calling</label>
+                <label style="display:inline-flex;align-items:center;gap:5px" title="Replay prior reasoning_content when tools are active."><input type="checkbox" ${m.reasoningReplay ? "checked" : ""}/> Reasoning replay</label>
+              </div>
+            </div>
+          </div>
+          <div class="reasoning-head">
+            <div class="field-head-left">
+              <span class="s-label">Reasoning levels</span>
+              <span class="help-dot" title="Enable reasoning effort levels sent to the model. Toggle off to disable.">?</span>
+            </div>
+            <button class="toggle-switch ${m.reasoningOn ? "on" : ""}" role="switch" aria-checked="${m.reasoningOn}" data-toggle-reasoning="${m.id}" title="Toggle reasoning levels"></button>
+          </div>
+          ${m.reasoningOn ? `
+            <div style="display:flex;flex-direction:column;gap:6px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <span style="font-size:11.5px;color:var(--qt-fg-muted)">Levels</span>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <span style="font-size:11.5px;color:var(--qt-fg-muted)">Default level</span>
+                  <select class="s-select" style="width:136px;height:26px;font-size:12px">
+                    <option value="">(model default)</option>
+                    ${m.levels.map(l => `<option value="${l}" ${m.defaultLevel === l ? "selected" : ""}>${l}</option>`).join("")}
+                  </select>
+                </div>
+              </div>
+              ${m.levels.map((l, idx) => `
+                <div class="level-row">
+                  <input class="s-input mono" style="height:28px" value="${l}"/>
+                  <button class="btn-quiet" data-rm-level="${m.id}|${idx}" title="Remove level">✕</button>
+                </div>
+              `).join("")}
+              <div class="level-row">
+                <input class="s-input mono" style="height:28px;max-width:180px" id="new-level-inp" placeholder="New level (e.g. max)"/>
+                <button class="btn" data-add-level="${m.id}">+ Add level</button>
+              </div>
+            </div>
+          ` : ""}
+        </div>
+      ` : "";
+      return `
+        <div class="model-card ${exp ? "expanded" : ""}">
+          <div class="model-card-head" data-toggle-model="${m.id}">
+            <div class="model-card-id">
+              <span style="color:var(--qt-fg-muted);font-size:11px">${exp ? "▾" : "▸"}</span>
+              <span class="mono" style="font-size:12.5px;color:${exp ? "var(--qt-fg)" : "var(--qt-fg-sec)"};overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${m.id}</span>
+              ${m.active ? `<span class="prov-tag user">Active</span>` : ""}
+            </div>
+            <div class="model-card-meta">
+              ${chips}
+              <button class="btn-quiet" data-rm-model="${m.id}" title="Remove model">🗑</button>
+            </div>
+          </div>
+          ${body}
+        </div>
+      `;
+    }).join("");
+    rows = `
+      <div class="model-bar">
+        <div class="model-bar-left">
+          <span class="s-label" style="font-size:14px">Models</span>
+          <select class="s-select" style="width:168px;height:28px;font-size:12px"><option selected>Fireworks Nexus</option><option>OpenAI</option></select>
+          <span style="font-size:11.5px;color:var(--qt-fg-muted)">Discovered 70 model(s)</span>
+        </div>
+        <button class="btn" id="refresh-models-btn">↻ Refresh models</button>
+      </div>
+      ${cards}
+      ${state.addModelOpen ? `
+        <div class="model-card expanded" style="padding:9px 12px;display:flex;align-items:center;gap:8px">
+          <input id="add-model-inp" class="s-input mono" placeholder="Enter wire model id (e.g. accounts/fireworks/models/...)"/>
+          <button class="btn btn-primary" id="confirm-add-model-btn">Add</button>
+          <button class="btn-quiet" id="cancel-add-model-btn">Cancel</button>
+        </div>
+      ` : `<button class="btn" id="open-add-model-btn" style="align-self:flex-start">+ Add model</button>`}
     `;
   } else if (state.settingsTab === "compaction") {
     rows = `
@@ -2069,6 +2524,9 @@ function render() {
   document.querySelectorAll(".vp-btn").forEach(b => b.classList.toggle("active", b.dataset.vp === state.viewport));
   document.getElementById("tip-mode-btn").textContent = state.tipMode === "dwell" ? "Lock: 450ms dwell" : "Lock: manual";
   document.getElementById("tip-mode-btn-sm").textContent = state.tipMode === "dwell" ? "Dwell" : "Manual";
+  document.getElementById("sim-play-btn").textContent = state.simPlaying ? "■ Stop sim" : "▶ Stream turn";
+  document.getElementById("sim-play-btn-sm").textContent = state.simPlaying ? "■ Stop" : "▶ Sim";
+  document.getElementById("sim-phase-select").value = state.simPhase;
 
   applyBreakpoints();
   renderSidebar();
@@ -2114,12 +2572,52 @@ function render() {
     if (resetRatios) resetRatios.addEventListener("click", () => setFeedback("ratios", "Defaults restored."));
     const reloadTheme = document.getElementById("reload-theme-btn");
     if (reloadTheme) reloadTheme.addEventListener("click", () => setFeedback("theme", "OS theme reloaded."));
+    body.querySelectorAll("[data-toggle-model]").forEach(el => el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-rm-model]")) return;
+      const id = el.dataset.toggleModel;
+      state.expandedModel = state.expandedModel === id ? null : id;
+      render();
+    }));
+    body.querySelectorAll("[data-toggle-reasoning]").forEach(btn => btn.addEventListener("click", () => {
+      const m = state.models.find(x => x.id === btn.dataset.toggleReasoning);
+      if (!m) return;
+      m.reasoningOn = !m.reasoningOn;
+      if (m.reasoningOn && m.levels.length === 0) m.levels = ["low", "medium", "high"];
+      render();
+    }));
+    body.querySelectorAll("[data-add-level]").forEach(btn => btn.addEventListener("click", () => {
+      const m = state.models.find(x => x.id === btn.dataset.addLevel);
+      const inp = document.getElementById("new-level-inp");
+      if (m && inp && inp.value.trim()) { m.levels.push(inp.value.trim()); render(); }
+    }));
+    body.querySelectorAll("[data-rm-level]").forEach(btn => btn.addEventListener("click", () => {
+      const [id, idx] = btn.dataset.rmLevel.split("|");
+      const m = state.models.find(x => x.id === id);
+      if (m) { m.levels.splice(Number(idx), 1); if (m.levels.length === 0) m.reasoningOn = false; render(); }
+    }));
+    const openAdd = document.getElementById("open-add-model-btn");
+    if (openAdd) openAdd.addEventListener("click", () => { state.addModelOpen = true; render(); });
+    const cancelAdd = document.getElementById("cancel-add-model-btn");
+    if (cancelAdd) cancelAdd.addEventListener("click", () => { state.addModelOpen = false; render(); });
+    const confirmAdd = document.getElementById("confirm-add-model-btn");
+    if (confirmAdd) confirmAdd.addEventListener("click", () => {
+      const inp = document.getElementById("add-model-inp");
+      if (inp && inp.value.trim()) {
+        const id = inp.value.trim();
+        state.models.push({ id, active: false, contextWindow: "1000000", contextProv: "default", maxOutput: "128000", outputProv: "default", imageInput: false, imageProv: "default", toolCalling: true, reasoningReplay: false, reasoningOn: false, levels: [], defaultLevel: "" });
+        state.expandedModel = id;
+        state.addModelOpen = false;
+        render();
+      }
+    });
   } else if (state.screen === "empty") {
     body.innerHTML = renderEmptyAndRepair();
     body.querySelectorAll("[data-evar]").forEach(b => b.addEventListener("click", () => { state.emptyVariant = b.dataset.evar; render(); }));
     body.querySelectorAll("[data-select-screen]").forEach(b => b.addEventListener("click", () => { state.screen = b.dataset.selectScreen; render(); }));
   } else {
     body.innerHTML = renderTimeline();
+    wireReasoningToggles(body);
+    syncStreamingTailScroll();
     document.getElementById("toggle-explore-btn").addEventListener("click", () => { state.explorationExpanded = !state.explorationExpanded; render(); });
     const showAllBtn = document.getElementById("show-all-probes-btn");
     if (showAllBtn) showAllBtn.addEventListener("click", () => { state.explorationShowAll = !state.explorationShowAll; render(); });
@@ -2153,6 +2651,22 @@ document.querySelectorAll("[data-screen]").forEach(b => b.addEventListener("clic
 document.getElementById("theme-select").addEventListener("change", (e) => { state.theme = e.target.value; closeTipsFrom(0); render(); });
 document.querySelectorAll(".vp-btn").forEach(b => b.addEventListener("click", () => { state.viewport = b.dataset.vp; render(); }));
 document.getElementById("tip-mode-btn").addEventListener("click", () => { state.tipMode = state.tipMode === "dwell" ? "manual" : "dwell"; closeTipsFrom(0); render(); });
+document.getElementById("sim-play-btn").addEventListener("click", () => {
+  if (state.simPlaying) { stopReasoningSim(); render(); } else startReasoningSim();
+});
+document.getElementById("sim-play-btn-sm").addEventListener("click", () => {
+  if (state.simPlaying) { stopReasoningSim(); render(); } else startReasoningSim();
+});
+document.getElementById("sim-phase-select").addEventListener("change", (e) => {
+  stopReasoningSim();
+  state.screen = "active";
+  state.simPhase = e.target.value;
+  state.simChar1 = state.simPhase === "thinking1" ? 235 : REASONING_TEXTS.r1.length;
+  state.simChar2 = state.simPhase === "thinking2" ? 132 : REASONING_TEXTS.r2.length;
+  state.simCharAns = REASONING_TEXTS.answer.length;
+  state.running = state.simPhase !== "answer";
+  render();
+});
 document.getElementById("screen-select-sm").addEventListener("change", (e) => { state.screen = e.target.value; state.sidebarDrawerOpen = false; closeTipsFrom(0); render(); });
 document.getElementById("theme-select-sm").addEventListener("change", (e) => { state.theme = e.target.value; closeTipsFrom(0); render(); });
 document.getElementById("vp-select-sm").addEventListener("change", (e) => { state.viewport = e.target.value; render(); });
@@ -2172,6 +2686,7 @@ document.getElementById("drawer-scrim").addEventListener("click", () => {
 document.querySelectorAll("[data-insp]").forEach(b => b.addEventListener("click", () => { state.inspectorTab = b.dataset.insp; syncUrl(); renderInspector(); }));
 document.getElementById("perm-select").addEventListener("change", (e) => { state.permissionMode = e.target.value; render(); });
 document.getElementById("send-stop-btn").addEventListener("click", () => {
+  stopReasoningSim();
   if (state.screen === "approval") { state.screen = "active"; state.running = false; }
   else state.running = !state.running;
   render();

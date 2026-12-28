@@ -10,8 +10,10 @@ pub const LICENSE_NAME: &str = "MITNC-1.1";
 /// Top-level Settings section tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
-    /// Provider and model configuration.
-    ProviderModel,
+    /// OpenAI-compatible provider endpoints, protocols, and credentials.
+    Providers,
+    /// Per-provider model list, discovery picker, and capability overrides.
+    Models,
     /// Agent route, prompt, and step settings.
     Agent,
     /// Permission mode selection.
@@ -25,9 +27,10 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    /// All six v1 Settings tabs in display order.
-    pub const ALL: [Self; 6] = [
-        Self::ProviderModel,
+    /// All seven Settings tabs in display order.
+    pub const ALL: [Self; 7] = [
+        Self::Providers,
+        Self::Models,
         Self::Agent,
         Self::Permissions,
         Self::Compaction,
@@ -39,7 +42,8 @@ impl SettingsTab {
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
-            Self::ProviderModel => "Provider & model",
+            Self::Providers => "Providers",
+            Self::Models => "Models",
             Self::Agent => "Agent",
             Self::Permissions => "Permissions",
             Self::Compaction => "Compaction",
@@ -57,9 +61,8 @@ impl SettingsTab {
             SettingSection::Permissions => Self::Permissions,
             SettingSection::Compaction => Self::Compaction,
             SettingSection::Limits => Self::Limits,
-            SettingSection::Provider | SettingSection::Model | SettingSection::ModelReasoning => {
-                Self::ProviderModel
-            }
+            SettingSection::Provider => Self::Providers,
+            SettingSection::Model | SettingSection::ModelReasoning => Self::Models,
         }
     }
 }
@@ -712,6 +715,8 @@ pub(super) enum UiAction {
     SelectTab(SettingsTab),
     SelectProvider(String),
     SelectModel(String),
+    CollapseModel,
+    ToggleAddModel,
     SetFieldText {
         segments: Vec<String>,
         raw: String,
@@ -800,6 +805,7 @@ pub struct SettingsState {
     pub(super) about: AboutInfo,
     pub(super) new_provider: NewProviderDraft,
     pub(super) add_provider_open: bool,
+    pub(super) add_model_open: bool,
     pub(super) new_model: String,
     pub(super) model_picker: Option<ModelPicker>,
 }

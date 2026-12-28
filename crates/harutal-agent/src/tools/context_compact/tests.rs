@@ -62,7 +62,7 @@ fn test_config() -> ConfigV1 {
     };
     let mut config = ConfigV1::default();
     config.agent.provider = provider_id.clone();
-    config.agent.model = model_id;
+    config.agent.model = Some(model_id);
     config.providers.insert(provider_id, provider);
     config
 }

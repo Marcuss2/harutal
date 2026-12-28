@@ -12,8 +12,8 @@ use egui::epaint::CornerRadius;
 use egui::{Color32, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
-use harutal_core::events::{EventEnvelope, ToolOutcome, ToolResultPayload};
-use harutal_core::ids::BlockId;
+use harutal_core::events::{EventEnvelope, SessionEvent, ToolOutcome, ToolResultPayload};
+use harutal_core::ids::{BlockId, TurnId};
 use harutal_core::tools::{HostToolCall, HostToolOutput};
 use harutal_store::projection::UiTimelineItem;
 
@@ -89,6 +89,16 @@ pub enum InspectorAction {
     StopCompaction,
 }
 
+/// Scope of the `Changes` inspector tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChangeScope {
+    /// Changes made during the latest/active turn.
+    #[default]
+    Turn,
+    /// Every change made during the session.
+    Session,
+}
+
 /// Persistent UI state for the right Inspector drawer.
 #[derive(Debug, Default)]
 pub struct InspectorState {
@@ -96,8 +106,25 @@ pub struct InspectorState {
     pub tab: InspectorTab,
     /// Currently selected file path in the `Changes` tab.
     pub selected_file: Option<String>,
+    /// Scope used by the `Changes` tab.
+    pub change_scope: ChangeScope,
     /// Active event filter in the `Log` tab.
     pub raw_filter: RawEventFilter,
+}
+
+/// One block's recorded edit diff for a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChangeBlock {
+    /// Block identifier of the edit, when known.
+    pub block_id: Option<BlockId>,
+    /// Turn containing the edit, when known.
+    pub turn_id: Option<TurnId>,
+    /// Added lines in this block's edit(s).
+    pub added: u32,
+    /// Removed lines in this block's edit(s).
+    pub removed: u32,
+    /// Unified diff recorded for this block's edit(s).
+    pub diff: String,
 }
 
 /// Aggregated diff summary for one file modified during the active session.
@@ -115,6 +142,57 @@ pub struct SessionFileChange {
     pub diff: String,
     /// Block identifier of the most recent edit, when known.
     pub block_id: Option<BlockId>,
+    /// Recorded edits grouped by block, in timeline order.
+    pub blocks: Vec<FileChangeBlock>,
+}
+
+fn push_block_change(blocks: &mut Vec<FileChangeBlock>, block: FileChangeBlock) {
+    if let Some(last) = blocks.last_mut()
+        && last.block_id == block.block_id
+        && last.turn_id == block.turn_id
+    {
+        last.added = last.added.saturating_add(block.added);
+        last.removed = last.removed.saturating_add(block.removed);
+        if !block.diff.is_empty() {
+            if !last.diff.is_empty() && !last.diff.ends_with('\n') {
+                last.diff.push('\n');
+            }
+            last.diff.push_str(&block.diff);
+        }
+    } else {
+        blocks.push(block);
+    }
+}
+
+fn edit_turn_map(session: &SessionViewModel) -> BTreeMap<harutal_core::ids::Seq, TurnId> {
+    let mut map = BTreeMap::new();
+    let mut current_turn = None;
+    for envelope in session.raw_events() {
+        match &envelope.event {
+            SessionEvent::TurnStart { turn_id } | SessionEvent::UserMessage { turn_id, .. } => {
+                current_turn = Some(*turn_id);
+            }
+            SessionEvent::TurnEnd { .. } => current_turn = None,
+            _ => {}
+        }
+        if let Some(turn_id) = current_turn {
+            map.insert(envelope.seq, turn_id);
+        }
+    }
+    map
+}
+
+fn latest_turn_id(session: &SessionViewModel) -> Option<TurnId> {
+    session
+        .raw_events()
+        .iter()
+        .rev()
+        .find_map(|envelope| match &envelope.event {
+            SessionEvent::TurnStart { turn_id } | SessionEvent::UserMessage { turn_id, .. } => {
+                Some(*turn_id)
+            }
+            _ => None,
+        })
 }
 
 /// Collects every file created or edited in `session`'s committed timeline projection.
@@ -130,9 +208,11 @@ pub fn collect_session_file_changes_for_workspace(
     session: &SessionViewModel,
     workspace: Option<&std::path::Path>,
 ) -> Vec<SessionFileChange> {
+    let turn_map = edit_turn_map(session);
     let mut by_path: BTreeMap<String, SessionFileChange> = BTreeMap::new();
     for item in session.timeline() {
         let UiTimelineItem::HostTool {
+            seq,
             block_id,
             call,
             result,
@@ -168,6 +248,14 @@ pub fn collect_session_file_changes_for_workspace(
         let basename = std::path::Path::new(&path)
             .file_name()
             .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+        let turn_id = turn_map.get(seq).copied();
+        let block_change = FileChangeBlock {
+            block_id: *block_id,
+            turn_id,
+            added,
+            removed,
+            diff: diff_text.clone(),
+        };
         by_path
             .entry(path.clone())
             .and_modify(|existing| {
@@ -179,14 +267,16 @@ pub fn collect_session_file_changes_for_workspace(
                 if block_id.is_some() {
                     existing.block_id = *block_id;
                 }
+                push_block_change(&mut existing.blocks, block_change.clone());
             })
-            .or_insert(SessionFileChange {
+            .or_insert_with(|| SessionFileChange {
                 path,
                 basename,
                 added,
                 removed,
                 diff: diff_text,
                 block_id: *block_id,
+                blocks: vec![block_change],
             });
     }
     let mut changes: Vec<SessionFileChange> = by_path.into_values().collect();
@@ -302,7 +392,7 @@ pub fn show_inspector(
                     ui.spacing_mut().item_spacing.y = 10.0;
                     match state.tab {
                         InspectorTab::Changes => {
-                            render_changes_tab(ui, state, theme, changes);
+                            render_changes_tab(ui, state, theme, session, changes);
                         }
                         InspectorTab::Context => {
                             if let Some(act) =
@@ -321,12 +411,71 @@ pub fn show_inspector(
     action
 }
 
+struct ScopedFileChange<'a> {
+    change: &'a SessionFileChange,
+    blocks: Vec<&'a FileChangeBlock>,
+    added: u32,
+    removed: u32,
+}
+
+fn scoped_file_changes(
+    changes: &[SessionFileChange],
+    scope: ChangeScope,
+    turn_id: Option<TurnId>,
+) -> Vec<ScopedFileChange<'_>> {
+    changes
+        .iter()
+        .filter_map(|change| {
+            let blocks: Vec<&FileChangeBlock> = change
+                .blocks
+                .iter()
+                .filter(|block| match scope {
+                    ChangeScope::Session => true,
+                    ChangeScope::Turn => {
+                        turn_id.is_some_and(|turn_id| block.turn_id == Some(turn_id))
+                    }
+                })
+                .collect();
+            if blocks.is_empty() {
+                return None;
+            }
+            let added = blocks.iter().map(|block| block.added).sum();
+            let removed = blocks.iter().map(|block| block.removed).sum();
+            Some(ScopedFileChange {
+                change,
+                blocks,
+                added,
+                removed,
+            })
+        })
+        .collect()
+}
+
 fn render_changes_tab(
     ui: &mut Ui,
     state: &mut InspectorState,
     theme: &HarutalTheme,
+    session: &SessionViewModel,
     changes: &[SessionFileChange],
 ) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Diff scope").small().color(theme.fg_muted));
+        if ui
+            .add(theme.quiet_button("This turn", state.change_scope == ChangeScope::Turn))
+            .on_hover_text("Changes made during the latest or active turn")
+            .clicked()
+        {
+            state.change_scope = ChangeScope::Turn;
+        }
+        if ui
+            .add(theme.quiet_button("Whole session", state.change_scope == ChangeScope::Session))
+            .on_hover_text("Every recorded edit in this session")
+            .clicked()
+        {
+            state.change_scope = ChangeScope::Session;
+        }
+    });
+
     if changes.is_empty() {
         ui.label(
             RichText::new("No modified files in this session yet.")
@@ -336,11 +485,22 @@ fn render_changes_tab(
         return;
     }
 
-    let total_add: u32 = changes.iter().map(|c| c.added).sum();
-    let total_del: u32 = changes.iter().map(|c| c.removed).sum();
+    let turn_id = latest_turn_id(session);
+    let scoped = scoped_file_changes(changes, state.change_scope, turn_id);
+    if scoped.is_empty() {
+        let message = match state.change_scope {
+            ChangeScope::Turn => "No modified files in this turn yet.",
+            ChangeScope::Session => "No modified files in this session yet.",
+        };
+        ui.label(RichText::new(message).small().color(theme.fg_muted));
+        return;
+    }
+
+    let total_add: u32 = scoped.iter().map(|c| c.added).sum();
+    let total_del: u32 = scoped.iter().map(|c| c.removed).sum();
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("Modified files ({})", changes.len()))
+            RichText::new(format!("Modified files ({})", scoped.len()))
                 .small()
                 .color(theme.fg_muted),
         );
@@ -363,9 +523,9 @@ fn render_changes_tab(
     if state
         .selected_file
         .as_deref()
-        .is_none_or(|sel| !changes.iter().any(|c| c.path == sel))
+        .is_none_or(|sel| !scoped.iter().any(|c| c.change.path == sel))
     {
-        state.selected_file = changes.first().map(|c| c.path.clone());
+        state.selected_file = scoped.first().map(|c| c.change.path.clone());
     }
 
     // Virtualized modified-files table (`egui_extras::TableBuilder`), capped at 216 px so the
@@ -384,16 +544,16 @@ fn render_changes_tab(
         .column(Column::exact(46.0))
         .column(Column::exact(46.0))
         .body(|body| {
-            body.rows(file_row_h, changes.len(), |mut row| {
-                let file = &changes[row.index()];
-                let selected = state.selected_file.as_deref() == Some(file.path.as_str());
+            body.rows(file_row_h, scoped.len(), |mut row| {
+                let file = &scoped[row.index()];
+                let selected = state.selected_file.as_deref() == Some(file.change.path.as_str());
                 row.set_selected(selected);
                 let mut cell_clicked = false;
                 row.col(|ui| {
                     let resp = ui
                         .add(
                             egui::Label::new(
-                                RichText::new(&file.basename)
+                                RichText::new(&file.change.basename)
                                     .monospace()
                                     .color(if selected { theme.fg } else { theme.fg_sec }),
                             )
@@ -431,7 +591,7 @@ fn render_changes_tab(
                     .clicked()
                     || cell_clicked
                 {
-                    next_selected = Some(file.path.clone());
+                    next_selected = Some(file.change.path.clone());
                 }
             });
         });
@@ -442,38 +602,71 @@ fn render_changes_tab(
     if let Some(current) = state
         .selected_file
         .as_deref()
-        .and_then(|sel| changes.iter().find(|c| c.path == sel))
+        .and_then(|sel| scoped.iter().find(|c| c.change.path == sel))
     {
         ui.add_space(4.0);
         paint_divider(ui, theme.hairline);
         ui.horizontal(|ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new(&current.path)
+                    RichText::new(&current.change.path)
                         .monospace()
                         .small()
                         .color(theme.fg_sec),
                 )
                 .truncate(),
             );
-            if let Some(block_id) = current.block_id {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        });
+        for (index, block) in current.blocks.iter().enumerate() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if let Some(block_id) = block.block_id {
+                    let response = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(block_id.to_string())
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_muted),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Copy block id");
+                    if response.clicked() {
+                        ui.ctx().copy_text(block_id.to_string());
+                    }
+                } else {
                     ui.label(
-                        RichText::new(block_id.to_string())
+                        RichText::new("current block")
                             .monospace()
                             .small()
                             .color(theme.fg_muted),
                     );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("-{}", block.removed))
+                            .monospace()
+                            .small()
+                            .color(theme.danger),
+                    );
+                    ui.label(
+                        RichText::new(format!("+{}", block.added))
+                            .monospace()
+                            .small()
+                            .color(theme.pos),
+                    );
                 });
-            }
-        });
-        render_non_wrapping_diff(
-            ui,
-            ("insp-diff", &current.path),
-            &current.diff,
-            theme,
-            360.0,
-        );
+            });
+            render_non_wrapping_diff(
+                ui,
+                ("insp-diff", current.change.path.as_str(), index),
+                &block.diff,
+                theme,
+                360.0,
+            );
+        }
     }
 }
 
@@ -1305,5 +1498,92 @@ mod tests {
         assert_eq!(changes[0].basename, "app.rs", "basename matches file");
         assert_eq!(changes[0].added, 2, "two added lines counted");
         assert_eq!(changes[0].removed, 1, "one removed line counted");
+    }
+
+    #[test]
+    fn changes_support_turn_scope_and_per_block_diffs() {
+        let session_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+        let turn1 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 2, 0));
+        let turn2 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 2, 1));
+        let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 3, 0));
+        let ts = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+        let parent = CallId::try_new("call_prog".to_owned()).unwrap();
+        let call1 = CallId::try_new("call_edit_1".to_owned()).unwrap();
+        let call2 = CallId::try_new("call_edit_2".to_owned()).unwrap();
+        let edit_call = |call_id: CallId, turn_id: TurnId| SessionEvent::ToolCall {
+            turn_id,
+            step_id,
+            call_id,
+            payload: ToolCallPayload::HostTool {
+                parent_call_id: parent.clone(),
+                call: HostToolCall::FsEdit(FsEditArgs {
+                    path: "src/lib.rs".to_owned(),
+                    old_string: Some("old".to_owned()),
+                    new_string: Some("new".to_owned()),
+                    replace_all: Some(false),
+                    edits: None,
+                    expected_sha256: None,
+                }),
+            },
+        };
+        let edit_result = |call_id: CallId, diff: &str| SessionEvent::ToolResult {
+            call_id,
+            duration: Duration::from_millis(5),
+            outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(
+                FsEditOutput {
+                    replacements: 1,
+                    diff: diff.to_owned(),
+                    first_changed_line: Some(1),
+                    sha256: Sha256Digest::from_bytes(diff.as_bytes()),
+                },
+            ))),
+        };
+        let block_completed =
+            |block_id: BlockId, first: u64, last: u64| SessionEvent::BlockCompleted {
+                block_id,
+                first_seq: Seq(first),
+                last_seq: Seq(last),
+                chars: 10,
+                tool_results: 1,
+                tools: std::collections::BTreeMap::new(),
+                preview: "edited".to_owned(),
+            };
+        let events = vec![
+            EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id: turn1 }),
+            EventEnvelope::new(Seq(1), ts, edit_call(call1.clone(), turn1)),
+            EventEnvelope::new(Seq(2), ts, edit_result(call1, "@@ -1 +1 @@\n-old\n+new1\n")),
+            EventEnvelope::new(Seq(3), ts, block_completed(BlockId(0), 1, 2)),
+            EventEnvelope::new(Seq(4), ts, SessionEvent::TurnStart { turn_id: turn2 }),
+            EventEnvelope::new(Seq(5), ts, edit_call(call2.clone(), turn2)),
+            EventEnvelope::new(
+                Seq(6),
+                ts,
+                edit_result(call2, "@@ -1 +1 @@\n-new1\n+new2\n+extra\n"),
+            ),
+            EventEnvelope::new(Seq(7), ts, block_completed(BlockId(1), 5, 6)),
+        ];
+        let view = SessionViewModel::from_events(session_id, PathBuf::from("/work"), &events);
+        let changes = collect_session_file_changes(&view);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].blocks.len(), 2, "one diff entry per block");
+        assert_eq!(changes[0].blocks[0].block_id, Some(BlockId(0)));
+        assert_eq!(changes[0].blocks[0].turn_id, Some(turn1));
+        assert_eq!(changes[0].blocks[1].block_id, Some(BlockId(1)));
+        assert_eq!(changes[0].blocks[1].turn_id, Some(turn2));
+        assert_eq!(changes[0].added, 3);
+        assert_eq!(changes[0].removed, 2);
+
+        let session_scope = scoped_file_changes(&changes, ChangeScope::Session, Some(turn2));
+        assert_eq!(session_scope.len(), 1);
+        assert_eq!(session_scope[0].blocks.len(), 2);
+        assert_eq!(session_scope[0].added, 3);
+        assert_eq!(session_scope[0].removed, 2);
+
+        let turn_scope = scoped_file_changes(&changes, ChangeScope::Turn, Some(turn2));
+        assert_eq!(turn_scope.len(), 1);
+        assert_eq!(turn_scope[0].blocks.len(), 1);
+        assert_eq!(turn_scope[0].blocks[0].block_id, Some(BlockId(1)));
+        assert_eq!(turn_scope[0].added, 2);
+        assert_eq!(turn_scope[0].removed, 1);
     }
 }

@@ -127,7 +127,7 @@ impl TestFixture {
         };
         let mut config = ConfigV1::default();
         config.agent.provider = provider_id.clone();
-        config.agent.model = model_id;
+        config.agent.model = Some(model_id);
         config.providers.insert(provider_id, provider);
         config.validate().unwrap();
         let prompt = PromptManager::new(&xdg, &workspace, &config, &[]).unwrap();
@@ -180,6 +180,7 @@ impl TestFixture {
             prompt: Arc::clone(&self.prompt),
             cancel: self.cancel.clone(),
             prompt_cache_key: None,
+            session_id: None,
         })
     }
 

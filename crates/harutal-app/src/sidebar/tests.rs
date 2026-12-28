@@ -7,6 +7,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 
 use super::*;
+use crate::view_model::PreviewRole;
 
 #[test]
 fn sanitizes_untrusted_captions() {
@@ -182,7 +183,9 @@ fn sidebar_renders_triage_groups_with_sanitized_preview_and_relative_time() {
     assert!(text.contains("project"), "{text}");
     assert!(text.contains("2m ago"), "{text}");
     assert!(!text.contains('·'), "no middle dots in sidebar: {text}");
-    assert!(text.contains("You: hello world evil"), "{text}");
+    assert!(text.contains("hello world evil"), "{text}");
+    assert!(!text.contains("You: "), "{text}");
+    assert!(!text.contains("Assistant: "), "{text}");
     assert!(!text.contains('\u{202E}'), "{text}");
     assert!(!text.contains("No workspace open"), "{text}");
 }
@@ -198,6 +201,54 @@ fn sidebar_shows_empty_states_without_workspace() {
     assert!(text.contains("Open workspace…"), "{text}");
     assert!(text.contains("New session"), "{text}");
     assert!(text.contains("Settings"), "{text}");
+}
+
+#[test]
+fn sidebar_automatic_title_strips_markdown_and_role_prefix() {
+    let mut app = AppViewModel::new();
+    app.workspace = Some(PathBuf::from("/workspace/demo"));
+    app.sessions = vec![SessionListItem {
+        session_id: session_id(16),
+        workspace: PathBuf::from("/workspace/demo"),
+        created_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+        updated_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+        preview: Some("## **Fix** `sidebar`\nnow\u{0007}".to_owned()),
+        preview_role: Some(PreviewRole::Assistant),
+        title: None,
+        running: false,
+    }];
+    let text = render_ui_text(|ui| {
+        let _ = show_sidebar(ui, &app, false);
+    });
+    assert!(text.contains("Fix sidebar now"), "{text}");
+    assert!(!text.contains("##"), "{text}");
+    assert!(!text.contains("**"), "{text}");
+    assert!(!text.contains('`'), "{text}");
+    assert!(!text.contains("Assistant: "), "{text}");
+}
+
+#[test]
+fn sidebar_delete_control_is_hidden_on_idle_rows() {
+    let mut app = AppViewModel::new();
+    app.workspace = Some(PathBuf::from("/workspace/demo"));
+    app.sessions = vec![SessionListItem {
+        session_id: session_id(17),
+        workspace: PathBuf::from("/workspace/demo"),
+        created_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+        updated_at: jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+        preview: Some("Quiet row".to_owned()),
+        preview_role: Some(PreviewRole::User),
+        title: None,
+        running: false,
+    }];
+    let text = render_ui_text(|ui| {
+        let _ = show_sidebar(ui, &app, false);
+    });
+    assert!(text.contains("Quiet row"), "{text}");
+    assert!(
+        !text.contains(icon::TRASH),
+        "idle session rows must not paint the trash control: {text}"
+    );
 }
 
 #[test]
@@ -218,7 +269,8 @@ fn sidebar_prefers_custom_title_over_preview() {
         let _ = show_sidebar(ui, &app, false);
     });
     assert!(text.contains("Release checklist"), "{text}");
-    assert!(!text.contains("You: preview text"), "{text}");
+    assert!(!text.contains("preview text"), "{text}");
+    assert!(!text.contains("You: "), "{text}");
 }
 
 #[test]
@@ -248,7 +300,7 @@ fn sidebar_double_click_title_edits_and_emits_rename() {
         );
     harness.run();
     let center = harness
-        .query_by_label_contains("You: Original name")
+        .query_by_label_contains("Original name")
         .expect("session title renders")
         .rect()
         .center();
@@ -314,7 +366,7 @@ fn sidebar_escape_cancels_title_editing_without_rename() {
         );
     harness.run();
     let center = harness
-        .query_by_label_contains("You: Keep me")
+        .query_by_label_contains("Keep me")
         .expect("session title renders")
         .rect()
         .center();
@@ -351,7 +403,7 @@ fn sidebar_escape_cancels_title_editing_without_rename() {
         harness.state()
     );
     assert!(
-        harness.query_by_label_contains("You: Keep me").is_some(),
+        harness.query_by_label_contains("Keep me").is_some(),
         "cancelled editing restores the original title"
     );
 }
@@ -472,10 +524,26 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
         );
     });
     assert!(quiet.contains("Refactor theme"), "{quiet}");
-    assert!(quiet.contains("Changes 3"), "{quiet}");
+    assert!(quiet.contains("Collapse"), "{quiet}");
+    assert!(!quiet.contains("Changes 3"), "{quiet}");
     assert!(!quiet.contains("Danger"), "{quiet}");
     assert!(!quiet.contains("Stateful"), "{quiet}");
     assert!(!quiet.contains("AGENTS.md"), "{quiet}");
+
+    let closed = render_ui_text(|ui| {
+        let _ = show_session_top_bar(
+            ui,
+            &idle,
+            "Refactor theme",
+            SessionTopBarOptions {
+                narrow_sidebar: false,
+                inspector_open: false,
+                file_changes_count: 3,
+            },
+        );
+    });
+    assert!(closed.contains("Changes 3"), "{closed}");
+    assert!(!closed.contains("Collapse"), "{closed}");
 
     let mut noisy = sample_top_bar();
     noisy.permission_mode = PermissionMode::DangerFullAccess;
@@ -493,11 +561,11 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
         );
     });
     assert!(alerts.contains("Danger: Full Access"), "{alerts}");
+    assert!(alerts.contains("Inspector"), "{alerts}");
     assert!(
         !alerts.contains("Stateful"),
         "the top bar never advertises provider-side response state: {alerts}"
     );
-    assert!(alerts.contains("Inspector"), "{alerts}");
 }
 
 #[test]

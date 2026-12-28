@@ -1043,9 +1043,14 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
                 &mut state.services,
                 Some(ComposerFooterControls {
                     permission_mode: PermissionMode::DangerFullAccess,
+                    active_provider: None,
+                    active_model: None,
+                    model_options: &[],
+                    active_reasoning: None,
+                    reasoning_levels: &[],
                     meter_state: &mut state.meter,
                     meter_model: None,
-                    model_label: "",
+                    telemetry: ComposerTelemetry::default(),
                     tooltips: Some(&mut state.tips),
                 }),
             );
@@ -1118,6 +1123,134 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
 }
 
 #[test]
+fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
+    use crate::paradox_tooltip::{ParadoxTooltipState, TooltipData};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+
+    struct TipApp {
+        composer: ComposerState,
+        env: ComposerEnvironment,
+        services: ComposerServices,
+        meter: ContextMeterState,
+        tips: ParadoxTooltipState,
+    }
+
+    let app = TipApp {
+        composer: ComposerState::new(),
+        env: env(),
+        services: test_services(),
+        meter: ContextMeterState::default(),
+        tips: ParadoxTooltipState::default(),
+    };
+    let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
+        |ui, state: &mut TipApp| {
+            let theme = crate::os_theme::HarutalTheme::from_ctx_arc(ui.ctx());
+            let options = [
+                ComposerModelOption {
+                    provider: "mock".to_owned(),
+                    provider_name: "Mock".to_owned(),
+                    model: "model-a".to_owned(),
+                },
+                ComposerModelOption {
+                    provider: "mock".to_owned(),
+                    provider_name: "Mock".to_owned(),
+                    model: "model-b".to_owned(),
+                },
+            ];
+            let _ = show_with_footer(
+                ui,
+                &mut state.composer,
+                &state.env,
+                &mut state.services,
+                Some(ComposerFooterControls {
+                    permission_mode: PermissionMode::WorkspaceWrite,
+                    active_provider: Some("mock"),
+                    active_model: Some("model-a"),
+                    model_options: &options,
+                    active_reasoning: None,
+                    reasoning_levels: &[],
+                    meter_state: &mut state.meter,
+                    meter_model: None,
+                    telemetry: ComposerTelemetry::default(),
+                    tooltips: Some(&mut state.tips),
+                }),
+            );
+            let data = TooltipData {
+                last_input_tokens: None,
+                last_cached_input_tokens: None,
+                session_cache: harutal_core::compaction::CacheUsage::default(),
+                since_compaction_cache: harutal_core::compaction::CacheUsage::default(),
+                effective_input_tokens: 0,
+                context_window: 1_000_000,
+                output_limit_tokens: 128_000,
+                policy: harutal_core::compaction::CompactionPolicy::default(),
+                summaries_count: 0,
+                summaries_chars: 0,
+                provider: Some("mock"),
+                model: Some("model-a"),
+                reasoning: None,
+                stateful_responses: false,
+                agents_md_files: Vec::new(),
+                agents_md_chars: 0,
+                workspace_path: None,
+                session_count: 0,
+                max_image_bytes: 0,
+                max_images_per_message: 0,
+                max_message_image_bytes: 0,
+            };
+            let _ = state.tips.show(ui.ctx(), &theme, &data);
+        },
+        app,
+    );
+    crate::app::install_system_fonts(&harness.ctx);
+    harness.step();
+
+    let hover_dwell = |harness: &mut Harness<'static, TipApp>| {
+        for _ in 0..25 {
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        harness.step();
+    };
+
+    harness.get_by_label("Model: mock / model-a").hover();
+    hover_dwell(&mut harness);
+    assert!(
+        !harness.state().tips.is_open(),
+        "the closed model picker shows no hover card"
+    );
+
+    harness.get_by_label("Model: mock / model-a").click();
+    harness.step();
+    harness.step();
+    harness.get_by_label("Model: mock / model-a").hover();
+    hover_dwell(&mut harness);
+    assert!(
+        !harness.state().tips.is_open(),
+        "the open model picker itself shows no hover card over its options"
+    );
+
+    let option = harness.get_by_label("model-b");
+    let option_rect = option.rect();
+    option.hover();
+    hover_dwell(&mut harness);
+    assert!(
+        harness.state().tips.is_open(),
+        "hovering a model option explains the response state"
+    );
+    assert!(
+        harness.query_by_label_contains("Responses state").is_some(),
+        "the option card names the Responses state"
+    );
+    let card = harness.state().tips.layer_rect(0).expect("hover card rect");
+    assert!(
+        card.right() <= option_rect.left() || card.left() >= option_rect.right(),
+        "the hover card must sit to the left or right of the option so picking is never blocked: card={card:?}, option={option_rect:?}"
+    );
+}
+
+#[test]
 fn staged_image_preview_renders_without_a_privacy_notice() {
     let env = env();
     let mut composer = ComposerState::new();
@@ -1150,6 +1283,31 @@ fn staged_image_preview_renders_without_a_privacy_notice() {
         harness.query_by_label("Remove").is_some(),
         "preview has remove control"
     );
+}
+
+#[test]
+fn clicking_staged_image_thumbnail_requests_full_size_preview() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    composer
+        .attach_candidates(vec![candidate(encoded_png(2, 1), "shot.png")], &env)
+        .unwrap();
+    let app = TestApp::new(composer, env);
+    let mut harness = harness(app);
+    harness.run();
+    harness.get_by_label("Inspect attached image").click();
+    harness.run();
+    let preview = harness
+        .state()
+        .outputs
+        .iter()
+        .rev()
+        .find_map(|output| output.preview_attachment.clone())
+        .expect("clicking the attached image requests a full-size preview");
+    assert_eq!(preview.name(), Some("shot.png"));
+    assert_eq!(preview.media_type(), ImageMediaType::Png);
+    assert_eq!(preview.width().get(), 2);
+    assert_eq!(preview.height().get(), 1);
 }
 
 #[test]
@@ -1243,5 +1401,132 @@ fn remove_button_removes_attachment_and_clears_preview_cache() {
     assert_eq!(
         harness.state().composer.attachments()[0].name(),
         Some("two.png")
+    );
+}
+
+#[test]
+fn composer_separates_inline_controls_inside_box_from_telemetry_below() {
+    use crate::context_meter::{ContextMeterModel, ContextMeterState, FullCompactionState};
+    use harutal_core::compaction::{
+        CacheUsage, CompactableAggregate, CompactionPolicy, ContextStats, ImageAggregate,
+        SummaryAggregate,
+    };
+
+    struct LayoutApp {
+        composer: ComposerState,
+        env: ComposerEnvironment,
+        services: ComposerServices,
+        meter_state: ContextMeterState,
+        meter_model: ContextMeterModel,
+        options: Vec<ComposerModelOption>,
+        reasoning_levels: Vec<String>,
+        last_output: ComposerOutput,
+    }
+
+    let policy = CompactionPolicy::default();
+    let window = NonZeroU64::new(1_000_000).unwrap();
+    let output_limit = NonZeroU64::new(128_000).unwrap();
+    let e = policy.effective_input_budget(window, output_limit);
+    let w = window.get();
+    let stats = ContextStats {
+        last_input_tokens: Some(264_569),
+        last_cached_input_tokens: Some(243_400),
+        session_cache: CacheUsage {
+            input_tokens: 264_569,
+            cached_input_tokens: 243_400,
+            requests: 1,
+        },
+        since_compaction_cache: CacheUsage {
+            input_tokens: 264_569,
+            cached_input_tokens: 243_400,
+            requests: 1,
+        },
+        protected_user_seq: None,
+        context_window: window,
+        output_limit_tokens: output_limit,
+        effective_input_tokens: e,
+        reminder_ratio: policy.thresholds.reminder.as_ratio_of(w),
+        hard_push_ratio: policy.thresholds.hard_push.as_ratio_of(w),
+        enforce_ratio: policy.thresholds.enforce.as_ratio_of(w),
+        complete_ratio: policy.thresholds.complete.as_ratio_of(w),
+        tier_thresholds: Some(policy.thresholds.tier_thresholds(w, e)),
+        images: ImageAggregate::default(),
+        compactable: CompactableAggregate::default(),
+        summaries: SummaryAggregate::default(),
+        range: None,
+        chars_freed: None,
+    };
+
+    let app = LayoutApp {
+        composer: ComposerState::new(),
+        env: env(),
+        services: test_services(),
+        meter_state: ContextMeterState::default(),
+        meter_model: ContextMeterModel::new(stats, policy, None, true, FullCompactionState::Idle),
+        options: vec![
+            ComposerModelOption {
+                provider: "fireworks-nexus".to_owned(),
+                provider_name: "Fireworks Nexus".to_owned(),
+                model: "accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned(),
+            },
+            ComposerModelOption {
+                provider: "fireworks-nexus".to_owned(),
+                provider_name: "Fireworks Nexus".to_owned(),
+                model: "accounts/fireworks/models/kimi-k3p1-pro".to_owned(),
+            },
+        ],
+        reasoning_levels: vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],
+        last_output: ComposerOutput::default(),
+    };
+
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(820.0, 260.0))
+        .allow_missing_glyphs()
+        .build_ui_state(
+            |ui, state: &mut LayoutApp| {
+                let out = show_with_footer(
+                    ui,
+                    &mut state.composer,
+                    &state.env,
+                    &mut state.services,
+                    Some(ComposerFooterControls {
+                        permission_mode: PermissionMode::WorkspaceWrite,
+                        active_provider: Some("fireworks-nexus"),
+                        active_model: Some("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+                        model_options: &state.options,
+                        active_reasoning: Some("high"),
+                        reasoning_levels: &state.reasoning_levels,
+                        meter_state: &mut state.meter_state,
+                        meter_model: Some(&state.meter_model),
+                        telemetry: ComposerTelemetry {
+                            turns: 2,
+                            blocks: 7,
+                        },
+                        tooltips: None,
+                    }),
+                );
+                state.last_output = out;
+            },
+            app,
+        );
+    harness.step();
+    harness.step();
+
+    let send_rect = harness.get_by_label("Send").rect();
+    let model_rect = harness
+        .get_by_label("Model: fireworks-nexus / accounts/fireworks/models/deepseek-v4p1-flash-1214")
+        .rect();
+    let reasoning_rect = harness.get_by_label("Reasoning: high").rect();
+    let meter_rect = harness.get_by_label_contains("Context 26.5%").rect();
+    let turns_rect = harness.get_by_label_contains("2 turns").rect();
+
+    assert!(
+        model_rect.right() <= reasoning_rect.left() + 1.0
+            && reasoning_rect.right() <= send_rect.left() + 1.0,
+        "model and reasoning selectors must sit cleanly to the left of Send: model={model_rect:?}, reasoning={reasoning_rect:?}, send={send_rect:?}"
+    );
+    assert!(
+        meter_rect.top() >= send_rect.bottom() && turns_rect.top() >= send_rect.bottom(),
+        "passive telemetry must render below the composer box: send={send_rect:?}, meter={meter_rect:?}, turns={turns_rect:?}"
     );
 }

@@ -65,14 +65,21 @@ pub(super) fn apply_agent_input(
         }
         "model" => {
             let raw = input_text(input)?.trim().to_owned();
-            let model =
-                ModelId::try_new(raw).map_err(|_error| "model must not be empty".to_owned())?;
-            let value = Value::from(model.to_string());
-            config.agent.model = model;
-            edits.push(DocEdit::SetValue {
-                segments: segments.to_vec(),
-                value,
-            });
+            if raw.is_empty() {
+                config.agent.model = None;
+                edits.push(DocEdit::Remove {
+                    segments: segments.to_vec(),
+                });
+            } else {
+                let model =
+                    ModelId::try_new(raw).map_err(|_error| "model must not be empty".to_owned())?;
+                let value = Value::from(model.to_string());
+                config.agent.model = Some(model);
+                edits.push(DocEdit::SetValue {
+                    segments: segments.to_vec(),
+                    value,
+                });
+            }
         }
         "reasoning" => {
             let raw = input_text(input)?;
@@ -572,8 +579,7 @@ pub(super) fn apply_reset(
                             .map_err(|_error| "invalid default provider".to_owned())?;
                 }
                 "model" => {
-                    config.agent.model = ModelId::try_new(schema::DEFAULT_AGENT_MODEL.to_owned())
-                        .map_err(|_error| "invalid default model".to_owned())?;
+                    config.agent.model = None;
                 }
                 "reasoning" => config.agent.reasoning = None,
                 "system_prompt" => {
