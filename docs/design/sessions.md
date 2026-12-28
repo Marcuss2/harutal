@@ -1,6 +1,6 @@
 # Session and event log (v1)
 
-A session is an append-only event log. Everything the model sees and the GUI shows is a projection of that log. User image bytes live in per-session content-addressed blobs referenced by events; v1 has no search index, analytics/cost, skills, memory, team, or plugin events.
+A session is an append-only event log. Everything the model sees and the GUI shows is a projection of that log. User image bytes live in per-session content-addressed blobs referenced by events; v1 has no search index, analytics/cost, skills, team, or plugin events. The session memory dict adds `memory/session.*` and `memory/reminder` events ([ADR 0042](../adr/0042-session-memory-dict.md)).
 
 ## On-disk layout
 
@@ -101,7 +101,7 @@ Data fields are illustrative but names are stable once implemented. Event payloa
 | `session/renamed` | `{ title: String }` — user-supplied session title; an empty string clears the custom name and restores the derived preview/workspace title; the newest event wins |
 | `user/message` | `{ turn_id: TurnId, content: Vec<UserContentPart> }` |
 | `assistant/message` | `{ turn_id: TurnId, step_id: StepId, content: Vec<AssistantPart>, provider_items: Vec<ProviderItem>, finish_reason?: FinishReason }` — completed assistant text/reasoning; provider items are opaque, non-tool-call, and origin-tagged |
-| `context/checkpoint` | `{ source_seq: Seq, events: Vec<EventEnvelope> }` — first event of a segmented active file; embedded live events retain their original sequence numbers and are not top-level records. Carries the latest system prompt, instructions snapshot, live non-shadowed history, and compaction transactions needed to reconstruct current context without loading older segments. |
+| `context/checkpoint` | `{ source_seq: Seq, events: Vec<EventEnvelope>, memory?: MemorySessionSnapshot }` — first event of a segmented active file; embedded live events retain their original sequence numbers and are not top-level records. Carries the latest system prompt, instructions snapshot, live non-shadowed history, and compaction transactions needed to reconstruct current context without loading older segments, plus the live `memory.session` snapshot so the dict restores without reading older segments (ADR 0042). `memory` is omitted when the dict is empty and defaults to absent for older format-2 checkpoints. |
 
 ### Requests and usage
 
@@ -136,12 +136,25 @@ A top-level `run_code` call is a `tool/call` (`ToolCallPayload::RunCode`) whose 
 
 | Type | Data |
 |---|---|
-| `compaction/reminder` | `{ tier: ReminderTier, message: String, input_tokens: u64, effective_input_tokens: u64, images: ImageAggregate, compactable: CompactableAggregate, summaries: SummaryAggregate }` — log-only audit event recording exact provider-reported `input_tokens` (`compactable.span: Option<BlockRange>` is `None` when `count == 0`); never projected at its historical position. In stateless mode the host appends the active reminder at the request tail on every request when due; in stateful Responses mode it is appended only on a tier transition or first request of a new chain when still due (ADR 0025/0027/0028) |
+| `compaction/reminder` | `{ tier: ReminderTier, message: String, input_tokens: u64, effective_input_tokens: u64, images: ImageAggregate, compactable: CompactableAggregate, summaries: SummaryAggregate, memory?: MemoryManifest }` — log-only audit event recording exact provider-reported `input_tokens` (`compactable.span: Option<BlockRange>` is `None` when `count == 0`); never projected at its historical position. `memory` is the capped, value-free `memory.session` key manifest (key names, exact bytes, `updated_block`), omitted when the dict is empty (ADR 0042). In stateless mode the host appends the active reminder at the request tail on every request when due; in stateful Responses mode it is appended only on a tier transition or first request of a new chain when still due (ADR 0025/0027/0028) |
 | `compaction/start` | `{ compaction_id: CompactionId, trigger: CompactionTrigger }` (`model_blocks` \| `threshold` \| `overflow` \| `manual_complete`) |
 | `compaction/prune` | `{ compaction_id: CompactionId, target_seq: Seq, action: PruneAction }` — `PruneAction` is `ToolResultsDropped { block_id: BlockId, replacement_text: String }` or `ImagesDropped { replacement: Vec<UserContentPart> }`; no separate `ImagesDropped` event is needed for an image that disappears with a shadowed user message |
 | `compaction/summary` | `{ compaction_id: CompactionId, block_range: BlockRange, anchor_seq: Seq, shadowed_seqs: Vec<Seq>, text: String, chars: u64, chars_freed?: u64, model?: ModelId }` — `block_range` is required and covers every original block id folded in (including subsumed summaries); `chars` is the exact Unicode character count of `text`; `shadowed_seqs` is the closure of blocks, subsumed summaries (each subsumed summary's own event `seq`, `anchor_seq`, and shadowed seqs), non-active user messages, and runtime resets covered by the span |
 | `compaction/violation` | `{ step_id: StepId, reason: ViolationReason }` (`no_compaction` \| `invalid_compaction`) — audit-only record that an enforcement-tier step ended without a valid `context.compact`; it never withholds or changes projection, and the next non-final step without a valid compaction triggers complete compaction (ADR 0027) |
 | `compaction/end` | `{ compaction_id: CompactionId, status: CompactionStatus }` — `CompactionStatus` is `Ok`, `Failed { error: String }`, or `Cancelled`; only `Ok` commits a transaction; recovery appends `Failed` for an unclosed start |
+
+### Session memory
+
+The session memory dict ([ADR 0042](../adr/0042-session-memory-dict.md)) is restored from these events and never from worker state. Its events are never shadowed by a compaction span and are skipped by compaction projection even when their `seq` falls inside a compacted block's `[first_seq..=last_seq]` range.
+
+| Type | Data |
+|---|---|
+| `memory/session.commit` | `{ call_id: CallId, step_id: StepId, ops: Vec<MemoryOp>, keys: u32, bytes: u64 }` — `MemoryOp` is `Set { key: MemoryKey, value: serde_json::Value }` or `Delete { key: MemoryKey }`; `ops` is ordered (top-level insertion order is semantic). Appended after `program/end` in the same atomic batch, before the outer `tool/result`, and after any deferred `compaction/*` events queued by the same program. `keys`/`bytes` are post-commit totals of the redacted state |
+| `memory/session.snapshot` | `{ entries: Vec<MemoryEntry>, updated: BTreeMap<MemoryKey, MemoryKeyStamp>, keys: u32, bytes: u64 }` — `MemoryEntry { key, value }` keeps insertion order; `MemoryKeyStamp { seq: Seq, block: Option<BlockId> }` records when and in which block a key was last set. Emitted after 64 commits or 256 KiB of cumulative committed op bytes since the last snapshot |
+| `memory/session.rejected` | `{ call_id: CallId, reason: MemoryRejectReason }` — `NotADict` \| `InvalidKey { label: Option<String>, error: MemoryKeyError }` \| `InvalidValue { key: MemoryKey, error: MemoryValueError }` \| `LimitExceeded { limit: MemoryLimit, key: Option<MemoryKey>, actual: u64, max: u64 }`; `label` is a redacted, length-bounded preview, `None` when the top-level key was not a string |
+| `memory/reminder` | `{ level: MemoryReminderLevel, bytes: u64, max_bytes: NonZeroU64, keys: u32, max_keys: NonZeroU32, largest: Vec<MemoryKey>, oldest: Vec<MemoryKey>, input_tokens?: u64, message: String }` — log-only audit; never projected at its historical position; cadence per ADR 0034 and independent of compaction reminder state |
+
+Memory events, key names, and values pass through the same host redaction pass as every other appended event, before append and before any size is recorded.
 
 ### Diagnostics
 

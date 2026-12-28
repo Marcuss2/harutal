@@ -4,6 +4,17 @@
 
 Harutal ships built-in, local-first memory tools. It lets the model persist durable facts, preferences, decisions, and constraints across compaction and across sessions without depending on a provider-side memory feature or an external service. Research and comparisons are in [memory-server.md](../research/memory-server.md); the decision is [ADR 0011](../adr/0011-builtin-memory-server.md).
 
+## Session memory dict (implemented surface)
+
+The first memory surface is the session-scoped `memory.session` dict ([ADR 0042](../adr/0042-session-memory-dict.md)), not the tool/store design below. It is always present, has no mode setting, and lives in the session log rather than a database.
+
+- **Surface.** A worker global: a `memory` module whose `session` attribute is a plain Python `dict`, injected as a program input. Reads and writes are synchronous and consume no host-tool calls. The top level is always a dict; rebinding `memory` or `memory.session` to a non-dict is rejected. Monty has no `del`, so removal is `.pop()` / `.clear()`.
+- **Values.** JSON data model only: `None`, `bool`, `int`, `float`, `str`, `list`, `dict` with `str` keys. Rejected: `NaN`/`Infinity`, cycles, non-string nested keys, `set`, `bytes`, tuples, and anything over the configured depth or byte caps. Top-level key order is preserved exactly; nested object key order is normalized.
+- **Commit.** Writes are live in the worker and committed at `program/end` as one `memory/session.commit` with ordered ops, after the host validates keys and values, redacts secrets in place, recomputes sizes on the redacted state, and checks the caps. Any program failure discards the change; a rejected commit never fails a program that otherwise succeeded and never discards a deferred compaction.
+- **Restore.** The dict is rebuilt from the log (commits plus periodic `memory/session.snapshot`, and the `context/checkpoint` memory field) before every program; the worker is never the source of truth. The `runtime/reset` notice says the dict was restored, with key count, size, and capped key names.
+- **Compaction.** Memory is outside the compacted span and is never shadowed. `context.stats` and `compaction/reminder` carry a capped, value-free key manifest so the model can prune stale keys or name surviving ones in a summary. A size reminder fires at the configured soft/hard ratio of the caps and follows the ADR 0034 cadence.
+- **Config.** `[session_memory]` (`max_value_bytes`, `max_total_bytes`, `max_depth`, `max_keys`, `max_key_chars`, `reminder_soft_ratio`, `reminder_hard_ratio`) is schema-defined, GUI-editable, and provenance-tagged.
+
 ## Architecture
 
 - **Host-owned service.** `harutal-memory` owns the database, scope resolution, write validation, redaction, search, export, deletion, and compaction hooks.
