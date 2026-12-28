@@ -82,7 +82,7 @@ impl TooltipLockMode {
 /// Acyclic glossary and live-telemetry tooltip targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TipId {
-    /// Context usage meter in the composer footer.
+    /// Context usage readout in the composer footer and the top-bar Context Tape.
     ContextMeter,
     /// Effective input budget formula `E = W - O - B`.
     EffectiveBudget,
@@ -1227,8 +1227,19 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                         ),
                         None,
                     ),
+                    TipRow {
+                        label: "Instructions".to_owned(),
+                        value: if data.agents_md_files.is_empty() {
+                            "none loaded".to_owned()
+                        } else {
+                            format!("{} chars", format_count(data.agents_md_chars as u64))
+                        },
+                        child_tip: Some(TipId::AgentsMd),
+                        swatch: None,
+                        divider_before: false,
+                    },
                 ],
-                note: "Exact provider usage only. Click the meter to toggle the Context tab."
+                note: "Exact provider usage only. Click the meter to toggle the Context view."
                     .to_owned(),
                 settings_jump: Some((SettingsTab::Compaction, "Compaction settings ↗".to_owned())),
                 open_context_tab: false,

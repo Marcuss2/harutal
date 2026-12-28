@@ -14,6 +14,7 @@ use harutal_store::projection::{UiCompactionSummary, UiTimelineItem};
 use crate::context_meter::{ContextMeterModel, estimated_tokens, format_count, percent_text};
 use crate::inspector::SessionFileChange;
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, mix_color};
+use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 use crate::view_model::{BlockSummary, SessionViewModel};
 
 /// Prefix prompt section placed before `block 0` on the Context Tape.
@@ -125,9 +126,13 @@ struct TapeSegment {
 }
 
 /// Renders the Context Tape bar directly below the session top bar.
+///
+/// The right-aligned `% cache` readout is a Paradox `ContextMeter` trigger (progressive live
+/// numbers, cache, budget, threshold, and instruction layers); clicking it opens the full
+/// Context view.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes real projection, meter, configured system prompt, and file-change edit markers without wrapper structs."
+    reason = "Passes real projection, meter, tooltip state, configured system prompt, and file-change edit markers without wrapper structs."
 )]
 pub fn show_context_tape(
     ui: &mut Ui,
@@ -135,6 +140,7 @@ pub fn show_context_tape(
     theme: &HarutalTheme,
     session: &SessionViewModel,
     meter: Option<&ContextMeterModel>,
+    tooltips: Option<&mut ParadoxTooltipState>,
     configured_system_prompt: &str,
     changes: &[SessionFileChange],
     max_width: f32,
@@ -222,16 +228,16 @@ pub fn show_context_tape(
                                 }
                             },
                         );
-                        if ui
-                            .add(
-                                theme
-                                    .quiet_button(readout, false)
-                                    .min_size(egui::vec2(0.0, 22.0)),
-                            )
-                            .on_hover_text("Open full Context view and compaction controls")
-                            .clicked()
-                        {
+                        let readout_response = ui.add(
+                            theme
+                                .quiet_button(readout, false)
+                                .min_size(egui::vec2(0.0, 22.0)),
+                        );
+                        if readout_response.clicked() {
                             actions.push(ContextTapeAction::OpenContextView);
+                        }
+                        if let Some(tips) = tooltips {
+                            tips.register_trigger(&readout_response, TipId::ContextMeter);
                         }
                     },
                 );
@@ -1118,8 +1124,18 @@ mod tests {
             .allow_missing_glyphs()
             .build_ui(|ui| {
                 let theme = HarutalTheme::from_ctx_arc(ui.ctx());
-                let _ =
-                    show_context_tape(ui, &mut state, &theme, &session, None, "", &[], 800.0, 16.0);
+                let _ = show_context_tape(
+                    ui,
+                    &mut state,
+                    &theme,
+                    &session,
+                    None,
+                    None,
+                    "",
+                    &[],
+                    800.0,
+                    16.0,
+                );
             });
         harness.run();
         let theme = HarutalTheme::from_ctx_arc(&harness.ctx);
@@ -1187,8 +1203,18 @@ mod tests {
             .allow_missing_glyphs()
             .build_ui(|ui| {
                 let theme = HarutalTheme::from_ctx_arc(ui.ctx());
-                let _ =
-                    show_context_tape(ui, &mut state, &theme, &session, None, "", &[], 800.0, 16.0);
+                let _ = show_context_tape(
+                    ui,
+                    &mut state,
+                    &theme,
+                    &session,
+                    None,
+                    None,
+                    "",
+                    &[],
+                    800.0,
+                    16.0,
+                );
             });
         harness.run();
         let theme = HarutalTheme::from_ctx_arc(&harness.ctx);
@@ -1263,6 +1289,175 @@ mod tests {
             walk(&clipped.shape, &mut out);
         }
         out
+    }
+
+    fn context_meter_model() -> ContextMeterModel {
+        use std::num::NonZeroU64;
+
+        use harutal_core::compaction::{
+            CacheUsage, CompactableAggregate, CompactionPolicy, ContextStats, ImageAggregate,
+            SummaryAggregate,
+        };
+
+        let policy = CompactionPolicy::default();
+        let window = NonZeroU64::new(1_000_000).unwrap();
+        let output = NonZeroU64::new(128_000).unwrap();
+        let w = window.get();
+        let e = policy.effective_input_budget(window, output);
+        ContextMeterModel::new(
+            ContextStats {
+                last_input_tokens: Some(276_592),
+                last_cached_input_tokens: Some(276_044),
+                session_cache: CacheUsage {
+                    input_tokens: 1_500_000,
+                    cached_input_tokens: 1_400_000,
+                    requests: 4,
+                },
+                since_compaction_cache: CacheUsage {
+                    input_tokens: 276_592,
+                    cached_input_tokens: 276_044,
+                    requests: 1,
+                },
+                protected_user_seq: None,
+                context_window: window,
+                output_limit_tokens: output,
+                effective_input_tokens: e,
+                reminder_ratio: policy.thresholds.reminder.as_ratio_of(w),
+                hard_push_ratio: policy.thresholds.hard_push.as_ratio_of(w),
+                enforce_ratio: policy.thresholds.enforce.as_ratio_of(w),
+                complete_ratio: policy.thresholds.complete.as_ratio_of(w),
+                tier_thresholds: Some(policy.thresholds.tier_thresholds(w, e)),
+                images: ImageAggregate::default(),
+                compactable: CompactableAggregate::default(),
+                summaries: SummaryAggregate::default(),
+                range: None,
+                chars_freed: None,
+            },
+            policy,
+            None,
+            true,
+            crate::context_meter::FullCompactionState::Idle,
+        )
+    }
+
+    #[test]
+    fn hovering_top_bar_readout_opens_the_progressive_context_card() {
+        use egui_kittest::kittest::Queryable as _;
+
+        use crate::paradox_tooltip::{ParadoxTooltipState, TooltipData};
+
+        struct TipApp {
+            tape: ContextTapeState,
+            tips: ParadoxTooltipState,
+            session: SessionViewModel,
+            meter: ContextMeterModel,
+        }
+
+        fn tooltip_data(meter: &ContextMeterModel) -> TooltipData<'_> {
+            let stats = &meter.stats;
+            TooltipData {
+                last_input_tokens: stats.last_input_tokens,
+                last_cached_input_tokens: stats.last_cached_input_tokens,
+                session_cache: stats.session_cache,
+                since_compaction_cache: stats.since_compaction_cache,
+                effective_input_tokens: stats.effective_input_tokens,
+                context_window: stats.context_window.get(),
+                output_limit_tokens: stats.output_limit_tokens.get(),
+                policy: meter.policy,
+                summaries_count: stats.summaries.count,
+                summaries_chars: stats.summaries.chars,
+                provider: Some("mock"),
+                model: Some("mock-model"),
+                model_display: Some("mock-model".to_owned()),
+                reasoning: None,
+                stateful_responses: false,
+                agents_md_files: Vec::new(),
+                agents_md_chars: 0,
+                workspace_path: None,
+                session_count: 1,
+                max_image_bytes: 0,
+                max_images_per_message: 0,
+                max_message_image_bytes: 0,
+            }
+        }
+
+        let app = TipApp {
+            tape: ContextTapeState::default(),
+            tips: ParadoxTooltipState::default(),
+            session: session_with_two_live_summaries(),
+            meter: context_meter_model(),
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .with_size(egui::vec2(900.0, 600.0))
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, state: &mut TipApp| {
+                    state.tips.begin_frame();
+                    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+                    let _ = show_context_tape(
+                        ui,
+                        &mut state.tape,
+                        &theme,
+                        &state.session,
+                        Some(&state.meter),
+                        Some(&mut state.tips),
+                        "",
+                        &[],
+                        800.0,
+                        16.0,
+                    );
+                    let data = tooltip_data(&state.meter);
+                    let _ = state.tips.show(ui.ctx(), &theme, &data);
+                },
+                app,
+            );
+        harness.step();
+
+        let pump = |harness: &mut egui_kittest::Harness<'_, TipApp>,
+                    done: &dyn Fn(&TipApp) -> bool| {
+            for _ in 0..120 {
+                harness.step();
+                if done(harness.state()) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            panic!("condition not reached");
+        };
+
+        // Hovering the top-bar `% cache` readout opens the Paradox Context card (Layer 1).
+        harness.get_by_label_contains("cache 93.3%").hover();
+        pump(&mut harness, &|app| app.tips.is_open());
+        let painted = collect_painted_text(&harness.output().shapes);
+        assert!(
+            painted.contains("Cached prefix") && painted.contains("Live context available"),
+            "the Context card shows live context numbers first: {painted}"
+        );
+        assert!(
+            painted.contains("Instructions"),
+            "the Context card carries the Context view instructions row: {painted}"
+        );
+
+        // Dwell locks Layer 1; hovering its dotted `Cached prefix` child link discloses the
+        // cache detail layer (Layer 2) instead of dumping everything inline.
+        pump(&mut harness, &|app| app.tips.is_locked(0));
+        harness.get_by_label("276,044 (99.8%)").hover();
+        pump(&mut harness, &|app| app.tips.depth() == 2);
+        harness.step();
+        harness.step();
+        assert!(
+            harness
+                .query_by_label_contains("Session cumulative")
+                .is_some(),
+            "Layer 2 reports the session cumulative cache rate"
+        );
+        assert!(
+            harness
+                .query_by_label_contains("1,400,000 / 1,500,000 tokens (93.3%; 4 req)")
+                .is_some(),
+            "Layer 2 keeps the exact token-weighted cache counters"
+        );
     }
 
     #[test]

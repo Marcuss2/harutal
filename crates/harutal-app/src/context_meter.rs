@@ -413,8 +413,9 @@ pub fn show_context_meter(
 ///
 /// Displays ONE borderless interactive `[68×5 segmented bar] 27.7%` readout scaled against the
 /// model's total native context window `W` (cached green + uncached accent + right-end reserve
-/// band + threshold ticks). Hover opens the Paradox Context card; left-click directly toggles
-/// the Inspector `Context` tab.
+/// band + threshold ticks). Cache rate lives on the top-bar Context Tape readout and its Paradox
+/// card, so the footer meter never repeats it. Hover opens the Paradox Context card; left-click
+/// directly toggles the `Context` view.
 pub fn show_compact_context_meter(
     ui: &mut Ui,
     _state: &mut ContextMeterState,
@@ -423,16 +424,10 @@ pub fn show_compact_context_meter(
 ) -> Option<ContextMeterAction> {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let pct_str = percent_text(&model.stats);
-    let cache_str = match cache_hit_percent_text(&model.stats.since_compaction_cache) {
-        Some(rate) => format!("cache {rate}"),
-        None => "cache —".to_owned(),
-    };
-    let mut accessible = match model.active_tier {
+    let accessible = match model.active_tier {
         Some(tier) => format!("Context {pct_str} {}", tier_text(tier)),
         None => format!("Context {pct_str}"),
     };
-    accessible.push(' ');
-    accessible.push_str(&cache_str);
 
     let font = egui::FontId::monospace(theme.meta_px());
     let text_color = match model.active_tier {
@@ -443,9 +438,6 @@ pub fn show_compact_context_meter(
     let pct_galley = ui
         .painter()
         .layout_no_wrap(pct_str, font.clone(), text_color);
-    let cache_galley = ui
-        .painter()
-        .layout_no_wrap(cache_str.clone(), font.clone(), theme.fg_muted);
 
     let tier_pill = model.active_tier.map(|tier| {
         let (fg, bg) = match tier {
@@ -470,14 +462,7 @@ pub fn show_compact_context_meter(
     let pill_extra_w = tier_pill.as_ref().map_or(0.0, |(galley, _, _)| {
         6.0 + galley.size().x + pill_pad_x * 2.0
     });
-    let cache_gap = 8.0_f32;
-    let total_w = pad_x * 2.0
-        + bar_w
-        + gap
-        + pct_galley.size().x
-        + cache_gap
-        + cache_galley.size().x
-        + pill_extra_w;
+    let total_w = pad_x * 2.0 + bar_w + gap + pct_galley.size().x + pill_extra_w;
     let total_h = (pct_galley.size().y + pad_y * 2.0).max(22.0);
 
     let (rect, response) = ui.allocate_exact_size(egui::vec2(total_w, total_h), Sense::click());
@@ -515,12 +500,6 @@ pub fn show_compact_context_meter(
             rect.center().y - pct_galley.size().y * 0.5,
         );
         painter.galley(text_pos, pct_galley, text_color);
-        let cache_pos = Pos2::new(
-            text_pos.x + pct_w + cache_gap,
-            rect.center().y - cache_galley.size().y * 0.5,
-        );
-        let cache_w = cache_galley.size().x;
-        painter.galley(cache_pos, cache_galley, theme.fg_muted);
         if let Some((pill_galley, fg, bg)) = tier_pill {
             let pill_size = egui::vec2(
                 pill_galley.size().x + pill_pad_x * 2.0,
@@ -528,7 +507,7 @@ pub fn show_compact_context_meter(
             );
             let pill_rect = Rect::from_min_size(
                 Pos2::new(
-                    cache_pos.x + cache_w + 6.0,
+                    text_pos.x + pct_w + 6.0,
                     rect.center().y - pill_size.y * 0.5,
                 ),
                 pill_size,
@@ -1206,6 +1185,43 @@ mod tests {
         assert_eq!(
             FullCompactionOutcome::Cancelled.message(),
             "Full compaction cancelled."
+        );
+    }
+
+    #[test]
+    fn compact_footer_meter_omits_the_cache_rate() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let mut model = model_with(
+            stats(Some(412_800), 1_000_000, 128_000),
+            None,
+            true,
+            FullCompactionState::Idle,
+        );
+        model.stats.since_compaction_cache = CacheUsage {
+            input_tokens: 400,
+            cached_input_tokens: 380,
+            requests: 2,
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, state: &mut (ContextMeterState, Option<ContextMeterModel>)| {
+                    if let Some(model) = state.1.as_ref() {
+                        let _ = show_compact_context_meter(ui, &mut state.0, model, None);
+                    }
+                },
+                (ContextMeterState::default(), Some(model)),
+            );
+        harness.run();
+        assert!(
+            harness.query_by_label_contains("Context 41.3%").is_some(),
+            "the footer meter still reads the exact context percentage"
+        );
+        assert!(
+            harness.query_by_label_contains("cache").is_none(),
+            "cache rate lives on the top-bar Context Tape readout, not the footer meter"
         );
     }
 }

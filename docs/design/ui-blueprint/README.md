@@ -46,7 +46,7 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
   - On Settings and States & Recovery screens: hides session-specific chrome and Right Inspector, displaying the view title and `Back to session`.
   - Below `880 px` (portrait monitors & narrow tiling splits down to `480 px` minimum window width): exposes a `☰` button to slide the sidebar over without crushing central content.
 - **Unified Composer Footer (directly inside the composer card — replaces two stacked bottom bars):**
-  - Single horizontal instrument row: `+ Image` · quiet borderless permission selector (`read-only` / `workspace-write` / `danger-full-access`) · **Calibrated mini context gauge** (`72×5 px` bar with `40/50/60/80%` ticks + `26%` + `91% cached`) · muted model summary (`deepseek-v4p1-flash · high`; hovering an option in the model picker opens its Paradox protocol & `autodetect` card beside the menu) · **`■ Stop`** (solid danger) or **`Send ↵`** (accent).
+  - Single horizontal instrument row: `+ Image` · quiet borderless permission selector (`read-only` / `workspace-write` / `danger-full-access`) · **Calibrated mini context gauge** (`72×5 px` bar with `40/50/60/80%` ticks + `26%`; the cache rate lives on the top-bar Context Tape readout and its Paradox card) · muted model summary (`deepseek-v4p1-flash · high`; hovering an option in the model picker opens its Paradox protocol & `autodetect` card beside the menu) · **`■ Stop`** (solid danger) or **`Send ↵`** (accent).
 
 ---
 
@@ -141,7 +141,7 @@ Implements CK3 / Victoria 3's progressive disclosure while explicitly avoiding *
 4. **Direct Settings Deep-Links:** Locked tooltips include a `[Settings → <Section> · <Field> ↗]` action button that opens Settings directly on that tab and flashes/focuses that exact control.
 
 ### Primary Wired Targets
-- Context meter (`26.2%` / `91% cached`) → thresholds, effective budget $E$, cache-reset explanation, `[Settings → Compaction ↗]`
+- Context meter and top-bar Context Tape `% cache` readout (`26.2%` / `91% cache`) → thresholds, effective budget $E$, progressive cache-reset explanation (`CacheHit` child layer), instructions, `[Settings → Compaction ↗]`
 - Top-bar badges (`STATEFUL`, `AUTODETECT`, `DANGER`, `AGENTS.md`, `<1M WINDOW`) → live details + `[Settings → Provider/Permissions ↗]`
 - Settings provenance chips (`default` / `discovered` / `user`) → full resolution chain + `[Reset]`
 - Timeline error/compaction chips (`PROTECTED_BOUNDARY`, `[summary block I–J]`, `block N`) → rule explanation + `[Open in Inspector ↗]`

@@ -239,6 +239,7 @@ impl eframe::App for HarutalApp {
                                     self.settings.config().agent.system_prompt.clone();
                                 let theme = self.theme.clone();
                                 let tape_state = &mut self.context_tape;
+                                let tooltips = &mut self.tooltips;
                                 tape_actions = egui::Panel::top("harutal_context_tape")
                                     .show_separator_line(false)
                                     .frame(egui::Frame::NONE)
@@ -249,6 +250,7 @@ impl eframe::App for HarutalApp {
                                             &theme,
                                             session,
                                             meter_model.as_ref(),
+                                            Some(tooltips),
                                             &configured_sys,
                                             &file_changes,
                                             READING_MAX_WIDTH,
@@ -445,6 +447,7 @@ impl eframe::App for HarutalApp {
                     }
                 }
                 ContextTapeAction::OpenContextView => {
+                    self.tooltips.close_all();
                     self.workspace_mode = WorkspaceMode::Context;
                 }
                 ContextTapeAction::EditSystemPrompt => {

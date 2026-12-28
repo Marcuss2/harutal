@@ -842,6 +842,44 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.state_mut().workspace_mode = WorkspaceMode::Session;
     harness.step();
 
+    // 4b2. The top-bar Context Tape `% cache` readout is a Paradox Context trigger: its card
+    // opens below the readout and carries the Context view rows (including Instructions).
+    // Park the pointer away from the composer meter clicked in 4b so it never steals the anchor.
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(Pos2::new(1436.0, 4.0)));
+    harness.step();
+    let readout = harness
+        .query_by_label_contains("cache 92.0%")
+        .expect("top-bar context tape readout");
+    let readout_rect = readout.rect();
+    harness
+        .state_mut()
+        .tooltips
+        .open_locked(TipId::ContextMeter, readout_rect, 0);
+    harness.step();
+    harness.step();
+    let top_tip = harness
+        .state()
+        .tooltips
+        .layer_rect(0)
+        .expect("top-bar Context tooltip rect");
+    assert!(
+        top_tip.top() >= readout_rect.bottom() - 1.0,
+        "top-bar Context card must open below the readout: card={top_tip:?}, readout={readout_rect:?}"
+    );
+    assert!(
+        harness.query_by_label_contains("Instructions").is_some(),
+        "top-bar Context card carries the Context view instructions row"
+    );
+    let img_top_tip = harness
+        .render()
+        .expect("wgpu render top-bar context tooltip 1440");
+    save_if_requested("04b-topbar-context-tooltip-1440", &img_top_tip);
+    harness.state_mut().tooltips.close_all();
+    harness.step();
+
     // 4c. Long provider/model names in TipId::ResponseState must never overlap in header.
     {
         let app = harness.state_mut();
