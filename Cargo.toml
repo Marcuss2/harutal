@@ -13,7 +13,7 @@ members = [
 # crates/harutal-skills, crates/harutal-mcp, crates/harutal-memory, crates/harutal-web
 
 [workspace.package]
-version = "0.0.0"
+version = "0.0.1"
 edition = "2024"
 license-file = "LICENSE"
 repository = "https://github.com/Marcuss2/harutal"
@@ -22,12 +22,12 @@ rust-version = "1.100.1"
 [workspace.dependencies]
 # Shared dependencies (internal and external) are added here as crates consume them.
 # Keep this table small and intentional; crate Cargo.toml files always inherit versions from here.
-harutal-core = { version = "0.0.0", path = "crates/harutal-core" }
-harutal-agent = { version = "0.0.0", path = "crates/harutal-agent" }
-harutal-config = { version = "0.0.0", path = "crates/harutal-config" }
-harutal-llm = { version = "0.0.0", path = "crates/harutal-llm" }
-harutal-store = { version = "0.0.0", path = "crates/harutal-store" }
-harutal-runtime = { version = "0.0.0", path = "crates/harutal-runtime" }
+harutal-core = { version = "0.0.1", path = "crates/harutal-core" }
+harutal-agent = { version = "0.0.1", path = "crates/harutal-agent" }
+harutal-config = { version = "0.0.1", path = "crates/harutal-config" }
+harutal-llm = { version = "0.0.1", path = "crates/harutal-llm" }
+harutal-store = { version = "0.0.1", path = "crates/harutal-store" }
+harutal-runtime = { version = "0.0.1", path = "crates/harutal-runtime" }
 
 aho-corasick = "1.1.5"
 ashpd = { version = "0.11.1", default-features = false, features = ["tokio"] }
