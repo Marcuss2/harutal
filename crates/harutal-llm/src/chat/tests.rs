@@ -12,6 +12,7 @@ use harutal_core::ids::{
     ApiProtocol, BaseUrl, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, SessionId,
     Sha256Digest,
 };
+use harutal_core::llm::ReasoningReplayRequirement;
 use harutal_core::tools::OuterRunCodeCall;
 use serde_json::json;
 
@@ -220,7 +221,7 @@ async fn text_fixture_round_trip_sends_strict_chat_request() {
         4096,
     );
     let capabilities = test_capabilities(1024, ReasoningCapability::Unsupported);
-    let events = run_stream(request, capabilities).await;
+    let events = run_stream(request, capabilities.clone()).await;
     assert_eq!(
         events,
         vec![
@@ -520,7 +521,7 @@ async fn reasoning_replay_serializes_provider_item() {
     ];
     let request = test_request(origin, history, WireToolMode::CodeMode, None, 4096);
     let mut capabilities = test_capabilities(8192, ReasoningCapability::Unsupported);
-    capabilities.reasoning_replay.value = true;
+    capabilities.reasoning_replay.value = ReasoningReplayRequirement::ReasoningContent;
     let events = run_stream(request, capabilities).await;
     assert!(
         matches!(
@@ -579,7 +580,7 @@ async fn explicit_reasoning_replay_missing_reasoning_fails_before_http() {
     ];
     let request = test_request(origin, history, WireToolMode::CodeMode, None, 4096);
     let mut capabilities = test_capabilities(8192, ReasoningCapability::Unsupported);
-    capabilities.reasoning_replay.value = true;
+    capabilities.reasoning_replay.value = ReasoningReplayRequirement::ReasoningContent;
     let events = run_stream(request, capabilities).await;
     assert_eq!(events.len(), 1, "pre-HTTP failure yields one Failed event");
     assert!(
@@ -620,7 +621,10 @@ async fn deepseek_named_route_without_explicit_flag_continues_normally() {
     ];
     let request = test_request(origin, history, WireToolMode::CodeMode, None, 4096);
     let capabilities = test_capabilities(8192, ReasoningCapability::Unsupported);
-    assert!(!capabilities.reasoning_replay.value);
+    assert_eq!(
+        capabilities.reasoning_replay.value,
+        ReasoningReplayRequirement::None
+    );
     let events = run_stream(request, capabilities).await;
     assert!(
         matches!(events.last(), Some(StreamEvent::Completed { .. })),
@@ -660,7 +664,7 @@ async fn explicit_reasoning_replay_with_empty_reasoning_fails_before_http() {
     ];
     let request = test_request(origin, history, WireToolMode::CodeMode, None, 4096);
     let mut capabilities = test_capabilities(8192, ReasoningCapability::Unsupported);
-    capabilities.reasoning_replay.value = true;
+    capabilities.reasoning_replay.value = ReasoningReplayRequirement::ReasoningContent;
     let events = run_stream(request, capabilities).await;
     assert_eq!(events.len(), 1, "pre-HTTP failure yields one Failed event");
     assert!(
@@ -671,6 +675,133 @@ async fn explicit_reasoning_replay_with_empty_reasoning_fails_before_http() {
         server.captured_requests().is_empty(),
         "no HTTP request may be sent for empty required reasoning"
     );
+}
+
+#[tokio::test]
+async fn chat_tool_call_extras_are_captured_and_replayed_on_the_same_call() {
+    let server = MockOpenAiServer::start(true).await.unwrap();
+    let sse = sse_with_done(&[json!({
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_gemini",
+                    "type": "function",
+                    "function": {"name": "run_code", "arguments": "{\"code\":\"print(1)\"}"},
+                    "extra_content": {"google": {"thought_signature": "sig_abc"}}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })]);
+    server.push("/v1/chat/completions", MockResponse::sse(&sse));
+    server.push("/v1/chat/completions", MockResponse::sse(CHAT_TEXT_FIXTURE));
+    let origin = test_origin(&server, "gemini", "gemini-test");
+    let request = test_request(
+        origin.clone(),
+        vec![user_message("hello")],
+        WireToolMode::CodeMode,
+        None,
+        4096,
+    );
+    let mut capabilities = test_capabilities(8192, ReasoningCapability::Unsupported);
+    capabilities.reasoning_replay.value = ReasoningReplayRequirement::ToolCallSignature;
+    let events = run_stream(request, capabilities.clone()).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Completed { .. })),
+        "first Gemini step must complete: {events:?}"
+    );
+    let item = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::ItemDone(item) => Some(item),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        item.payload.as_value()["fields"]["extra_content"]["google"]["thought_signature"],
+        json!("sig_abc")
+    );
+    let history = vec![
+        user_message("hello"),
+        HistoryItem::Assistant {
+            content: vec![],
+            provider_items: vec![item.clone()],
+            tool_calls: vec![OuterRunCodeCall {
+                call_id: call_id("call_gemini"),
+                args: RunCodeArgs {
+                    code: "print(1)".to_owned(),
+                    timeout: None,
+                },
+            }],
+        },
+        HistoryItem::ToolResult {
+            call_id: call_id("call_gemini"),
+            content: "ok [block 0]".to_owned(),
+            suffix_notices: Vec::new(),
+        },
+    ];
+    let second = test_request(origin, history, WireToolMode::CodeMode, None, 4096);
+    let events = run_stream(second, capabilities).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Completed { .. })),
+        "second Gemini step with replayed signature must complete: {events:?}"
+    );
+    let second_body = server.captured_requests()[1].json().unwrap();
+    let second_assistant = second_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == json!("assistant"))
+        .unwrap();
+    assert_eq!(
+        second_assistant["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+        json!("sig_abc")
+    );
+}
+
+#[tokio::test]
+async fn tool_call_signature_requirement_fails_before_http_when_current_turn_call_lacks_extras() {
+    let server = MockOpenAiServer::start(true).await.unwrap();
+    let origin = test_origin(&server, "gemini", "gemini-test");
+    let request = test_request(
+        origin,
+        vec![
+            user_message("first"),
+            HistoryItem::Assistant {
+                content: vec![AssistantPart::Text {
+                    text: "answer".to_owned(),
+                }],
+                provider_items: Vec::new(),
+                tool_calls: vec![OuterRunCodeCall {
+                    call_id: call_id("call_1"),
+                    args: RunCodeArgs {
+                        code: "print(1)".to_owned(),
+                        timeout: None,
+                    },
+                }],
+            },
+            HistoryItem::ToolResult {
+                call_id: call_id("call_1"),
+                content: "ok".to_owned(),
+                suffix_notices: Vec::new(),
+            },
+        ],
+        WireToolMode::CodeMode,
+        None,
+        4096,
+    );
+    let mut capabilities = test_capabilities(8192, ReasoningCapability::Unsupported);
+    capabilities.reasoning_replay.value = ReasoningReplayRequirement::ToolCallSignature;
+    let events = run_stream(request, capabilities).await;
+    assert_eq!(events.len(), 1, "pre-HTTP failure yields one Failed event");
+    assert!(
+        matches!(&events[0], StreamEvent::Failed(error) if error.kind == ProviderErrorKind::CapabilityMismatch),
+        "missing required tool-call signature must fail CapabilityMismatch: {events:?}"
+    );
+    assert!(server.captured_requests().is_empty());
 }
 
 #[tokio::test]

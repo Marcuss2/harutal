@@ -30,7 +30,7 @@ fn provider_item_kind(item: &ProviderItem) -> &'static str {
         return match item_type {
             "reasoning" => "reasoning",
             "message" => "message",
-            "function_call" | "function_call_output" => "tool_call",
+            "function_call" | "function_call_output" | "tool_call_extras" => "tool_call",
             _ => "opaque",
         };
     }

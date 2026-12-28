@@ -97,6 +97,85 @@ impl<T> Resolved<T> {
     }
 }
 
+/// Whether a route requires a specific replay carrier to be present in projected history.
+///
+/// Replay itself is always on: whenever a stored provider item exists for the current origin
+/// and an untouched block, the adapters send it back. This capability only selects pre-HTTP
+/// validation for routes where a missing carrier is a provider request error (ADR 0040).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ReasoningReplayRequirement {
+    /// No preflight requirement; send whatever replay items exist.
+    #[default]
+    None,
+    /// Chat Completions thinking-with-tools routes require non-empty `reasoning_content` on
+    /// every projected prior assistant turn.
+    ReasoningContent,
+    /// Chat Completions routes require opaque extras on the first tool call of each assistant
+    /// step in the current turn.
+    ToolCallSignature,
+}
+
+impl ReasoningReplayRequirement {
+    /// Returns the canonical lowercase TOML/serde string value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ReasoningContent => "reasoning_content",
+            Self::ToolCallSignature => "tool_call_signature",
+        }
+    }
+}
+
+impl fmt::Display for ReasoningReplayRequirement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ReasoningReplayRequirement {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ReasoningReplayRequirement {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ReasoningReplayRequirement;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter
+                    .write_str("none, reasoning_content, tool_call_signature, or a legacy boolean")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    ReasoningReplayRequirement::ReasoningContent
+                } else {
+                    ReasoningReplayRequirement::None
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "none" => Ok(ReasoningReplayRequirement::None),
+                    "reasoning_content" => Ok(ReasoningReplayRequirement::ReasoningContent),
+                    "tool_call_signature" => Ok(ReasoningReplayRequirement::ToolCallSignature),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["none", "reasoning_content", "tool_call_signature"],
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// A provider and model route reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModelRef {
@@ -257,9 +336,8 @@ pub struct ModelCapabilities {
     pub image_input: Resolved<bool>,
     /// Reasoning capability (default unsupported).
     pub reasoning: Resolved<ReasoningCapability>,
-    /// Whether the route requires prior `reasoning_content` replay for every assistant turn
-    /// when tools are active (default false; never inferred from provider or model names).
-    pub reasoning_replay: Resolved<bool>,
+    /// Preflight replay requirement (default none; never inferred from provider or model names).
+    pub reasoning_replay: Resolved<ReasoningReplayRequirement>,
 }
 
 impl ModelCapabilities {
@@ -272,7 +350,7 @@ impl ModelCapabilities {
             tool_calling: Resolved::fallback(true),
             image_input: Resolved::fallback(false),
             reasoning: Resolved::fallback(ReasoningCapability::Unsupported),
-            reasoning_replay: Resolved::fallback(false),
+            reasoning_replay: Resolved::fallback(ReasoningReplayRequirement::None),
         }
     }
 
@@ -717,10 +795,10 @@ pub struct DiscoveredModel {
     /// Provider-reported reasoning capability, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningCapability>,
-    /// Provider-reported requirement to replay prior `reasoning_content` when tools are active,
-    /// if present.
+    /// Provider-reported replay requirement, if present. Legacy booleans map `true` to
+    /// `reasoning_content` and `false` to `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_replay: Option<bool>,
+    pub reasoning_replay: Option<ReasoningReplayRequirement>,
 }
 
 #[cfg(test)]
@@ -748,7 +826,10 @@ mod tests {
         assert_eq!(caps.image_input.provenance, Provenance::Default);
         assert_eq!(caps.reasoning.value, ReasoningCapability::Unsupported);
         assert_eq!(caps.reasoning.provenance, Provenance::Default);
-        assert!(!caps.reasoning_replay.value);
+        assert_eq!(
+            caps.reasoning_replay.value,
+            ReasoningReplayRequirement::None
+        );
         assert_eq!(caps.reasoning_replay.provenance, Provenance::Default);
         assert!(!caps.context_window_below_baseline());
     }
@@ -761,9 +842,22 @@ mod tests {
 
         let explicit: DiscoveredModel =
             serde_json::from_str(r#"{"id":"model-a","reasoning_replay":true}"#).unwrap();
-        assert_eq!(explicit.reasoning_replay, Some(true));
+        assert_eq!(
+            explicit.reasoning_replay,
+            Some(ReasoningReplayRequirement::ReasoningContent)
+        );
         let value = serde_json::to_value(&explicit).unwrap();
-        assert_eq!(value["reasoning_replay"], serde_json::json!(true));
+        assert_eq!(
+            value["reasoning_replay"],
+            serde_json::json!("reasoning_content")
+        );
+        let signature: DiscoveredModel =
+            serde_json::from_str(r#"{"id":"model-b","reasoning_replay":"tool_call_signature"}"#)
+                .unwrap();
+        assert_eq!(
+            signature.reasoning_replay,
+            Some(ReasoningReplayRequirement::ToolCallSignature)
+        );
     }
 
     #[test]

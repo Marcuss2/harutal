@@ -9,7 +9,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.1 | Accepted | Core |
 | [0002](0002-gui-framework.md) | Native GUI framework | Accepted (egui/eframe 0.38.x) | Core (minimal shell) |
 | [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker; amended by ADR 0020, ADR 0029) | Core |
-| [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028, ADR 0039) | Core subset (ADR 0017–ADR 0019, ADR 0025, ADR 0026, ADR 0028) |
+| [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028, ADR 0039, ADR 0040) | Core subset (ADR 0017–ADR 0019, ADR 0025, ADR 0026, ADR 0028, ADR 0040) |
 | [0005](0005-config-and-home-layout.md) | Configuration, XDG home layout, skills, and instructions | Accepted (amended by ADR 0013, ADR 0014, ADR 0021) | Config/AGENTS.md subset (ADR 0017) |
 | [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Accepted | Deferred |
 | [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Accepted (amended by ADR 0024, ADR 0025) | V1 compaction subset + ADR 0024/0025; rest deferred |
@@ -29,7 +29,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0022](0022-native-memory-tools.md) | Built-in memory as native code-mode tools, not MCP | Accepted | Deferred |
 | [0023](0023-skill-name-collision-warning.md) | Skill-name collision warning in authoring UI | Accepted | Deferred |
 | [0024](0024-block-aware-selfcompact.md) | Block-aware SelfCompact: footers, rubric, recall, 1M ratios, v1 tiers | Accepted (amended by ADR 0027, ADR 0028, ADR 0035) | Core |
-| [0025](0025-block-scoped-reasoning-and-reminders.md) | Block-scoped reasoning replay and ephemeral tail reminders | Accepted (amended by ADR 0027, ADR 0028) | Core |
+| [0025](0025-block-scoped-reasoning-and-reminders.md) | Block-scoped reasoning replay and ephemeral tail reminders | Accepted (amended by ADR 0027, ADR 0028, ADR 0040) | Core |
 | [0026](0026-stateful-responses.md) | Stateful Responses mode, encouraged for media-heavy use | Accepted (amended by ADR 0027, ADR 0028, ADR 0031) | Core (stateful opt-in; autodetect default since ADR 0031) |
 | [0027](0027-compaction-stateful-shell-credentials-corrections.md) | Compaction enforcement, stateful Responses, shell, and credential corrections | Accepted (amended by ADR 0028) | Core |
 | [0028](0028-compaction-spans-summary-recompaction-and-recovery.md) | Compaction spans, summary re-compaction, recovery, wire mapping, and text tool edges | Accepted (amended by ADR 0035) | Core |
@@ -44,6 +44,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0037](0037-stateful-unsupported-fallback.md) | Explicit stateful rejection falls back immediately | Accepted | Core Responses state handling |
 | [0038](0038-stateful-preflight-probe.md) | Stateful preflight probe for silent `previous_response_id` ignores | Accepted | Core Responses state handling |
 | [0039](0039-opencode-inference-url-override.md) | OpenCode inference base-URL override for session header and user agent | Accepted | Core wire headers |
+| [0040](0040-always-on-reasoning-replay-and-tool-call-extras.md) | Always-on reasoning replay, explicit replay requirement, and tool-call extras | Accepted | Core reasoning replay |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

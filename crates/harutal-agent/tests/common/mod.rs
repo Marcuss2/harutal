@@ -147,7 +147,7 @@ impl HarnessEnvironment {
         let model_id = ModelId::try_new("mock-model")?;
         let model = ModelConfig {
             image_input: Some(options.image_input),
-            reasoning_replay: Some(false),
+            reasoning_replay: Some(harutal_core::llm::ReasoningReplayRequirement::None),
             ..ModelConfig::default()
         };
         let base_url = BaseUrl::parse(&server.base_url())?;

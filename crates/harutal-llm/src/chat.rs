@@ -20,7 +20,9 @@ use tokio::task::JoinHandle;
 
 use crate::error;
 use crate::sse::{MAX_STREAM_ACCUMULATED_BYTES, SseDecoder, SseEvent, SseProtocol};
-use crate::wire_mapper::{chat_messages, chat_tools, prepare_history};
+use crate::wire_mapper::{
+    chat_messages, chat_tool_call_extra_fields, chat_tools, prepare_history, tool_call_extras_item,
+};
 
 /// Chat reasoning extension fields that are replayed as opaque provider items.
 const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
@@ -462,6 +464,7 @@ struct PendingCall {
     arguments: String,
     started: bool,
     sent_args_len: usize,
+    extras: Map<String, Value>,
 }
 
 /// Accumulates Chat Completions chunks into canonical stream events.
@@ -692,6 +695,10 @@ impl ChatAccumulator {
             ));
         }
         let call = self.calls.entry(index).or_default();
+        let extra_fields = chat_tool_call_extra_fields(object);
+        for (key, value) in extra_fields {
+            call.extras.entry(key).or_insert(value);
+        }
         if let Some(id_value) = object.get("id").filter(|value| !value.is_null()) {
             let id_text = id_value.as_str().ok_or_else(|| {
                 error::parse_error("chat completion tool call id must be a string", secrets)
@@ -819,6 +826,7 @@ impl ChatAccumulator {
             return Ok(());
         }
         let mut completed = Vec::with_capacity(self.calls.len());
+        let mut extra_items = Vec::new();
         for (index, call) in &self.calls {
             let Some(id) = call.id.clone() else {
                 return Err(error::parse_error(
@@ -841,6 +849,9 @@ impl ChatAccumulator {
                     secrets,
                 )
             })?;
+            if let Some(item) = tool_call_extras_item(&self.origin, id.as_ref(), &call.extras) {
+                extra_items.push(item);
+            }
             completed.push((id, args));
         }
         if self.finish_reason == Some(FinishReason::ToolCalls) && completed.is_empty() {
@@ -860,6 +871,9 @@ impl ChatAccumulator {
                 origin: self.origin.clone(),
                 payload: OpaqueProviderPayload::from(Value::Object(reasoning_fields)),
             }));
+        }
+        for item in extra_items {
+            events.push(StreamEvent::ItemDone(item));
         }
         for (id, args) in completed {
             events.push(StreamEvent::ToolCallDone { id, args });

@@ -163,6 +163,8 @@ pub(super) const PERMISSION_MODE_VALUES: &[&str] =
     &["read-only", "workspace-write", "danger-full-access"];
 pub(super) const API_PROTOCOL_VALUES: &[&str] = &["responses", "chat_completions"];
 pub(super) const RESPONSE_STATE_VALUES: &[&str] = &["autodetect", "stateless", "stateful"];
+pub(super) const REASONING_REPLAY_REQUIREMENT_VALUES: &[&str] =
+    &["none", "reasoning_content", "tool_call_signature"];
 pub(super) const ORDERED_RATIOS: &[&str] = &[
     "thresholds accept % (or 0..1 ratio) of native context W or an exact token count, and must satisfy reminder < hard_push < enforce < complete",
 ];
@@ -801,11 +803,15 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         path: "providers.<name>.models.<id>.reasoning_replay",
         section: SettingSection::Model,
         key: "reasoning_replay",
-        label: "Reasoning replay",
-        value_type: SettingType::Boolean,
-        default: SettingDefault::Bool(false),
-        help: "Whether the route requires prior reasoning_content replay for every assistant turn when tools are active; defaults to false and is never inferred from provider or model names.",
-        validation: SettingValidation::ANY,
+        label: "Reasoning replay requirement",
+        value_type: SettingType::Enum(REASONING_REPLAY_REQUIREMENT_VALUES),
+        default: SettingDefault::Enum("none"),
+        help: "Always-on replay sends stored items whenever valid; this selects pre-HTTP validation: none, reasoning_content (every prior turn with tools), or tool_call_signature (current-turn first tool call); is never inferred from provider or model names.",
+        validation: SettingValidation {
+            min: None,
+            max: None,
+            rules: &["must be none, reasoning_content, or tool_call_signature"],
+        },
         restart: SettingRestart::Live,
         user_editable: true,
     },

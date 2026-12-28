@@ -512,7 +512,7 @@ fn chat_messages_maps_roles_images_reasoning_and_tool_calls() {
         "system prompt",
         &prepared,
         WireToolMode::CodeMode,
-        false,
+        ReasoningReplayRequirement::None,
         &blobs,
     )
     .unwrap();
@@ -576,7 +576,14 @@ fn chat_messages_requires_explicit_reasoning_replay_for_tools() {
             tool_calls: Vec::new(),
         },
     ];
-    let error = chat_messages("sys", &history, WireToolMode::CodeMode, true, &blobs).unwrap_err();
+    let error = chat_messages(
+        "sys",
+        &history,
+        WireToolMode::CodeMode,
+        ReasoningReplayRequirement::ReasoningContent,
+        &blobs,
+    )
+    .unwrap_err();
     assert_eq!(error.kind, ProviderErrorKind::CapabilityMismatch);
     assert!(
         error.message.contains("reasoning_content"),
@@ -584,7 +591,14 @@ fn chat_messages_requires_explicit_reasoning_replay_for_tools() {
         error.message
     );
 
-    let messages = chat_messages("sys", &history, WireToolMode::CodeMode, false, &blobs).unwrap();
+    let messages = chat_messages(
+        "sys",
+        &history,
+        WireToolMode::CodeMode,
+        ReasoningReplayRequirement::None,
+        &blobs,
+    )
+    .unwrap();
     assert_eq!(
         messages.len(),
         3,
@@ -602,15 +616,144 @@ fn chat_messages_requires_explicit_reasoning_replay_for_tools() {
             tool_calls: Vec::new(),
         },
     ];
-    let messages =
-        chat_messages("sys", &with_reasoning, WireToolMode::CodeMode, true, &blobs).unwrap();
+    let messages = chat_messages(
+        "sys",
+        &with_reasoning,
+        WireToolMode::CodeMode,
+        ReasoningReplayRequirement::ReasoningContent,
+        &blobs,
+    )
+    .unwrap();
     assert_eq!(messages[2]["reasoning_content"], json!("thought"));
 
-    let messages = chat_messages("sys", &history, WireToolMode::None, true, &blobs).unwrap();
+    let messages = chat_messages(
+        "sys",
+        &history,
+        WireToolMode::None,
+        ReasoningReplayRequirement::ReasoningContent,
+        &blobs,
+    )
+    .unwrap();
     assert_eq!(
         messages.len(),
         3,
         "no-tools mode does not require reasoning replay"
+    );
+}
+
+#[test]
+fn chat_tool_call_extras_replay_on_reconstructed_calls_and_ignore_reserved_keys() {
+    let blobs = FakeBlobs::default();
+    let origin = make_origin(ApiProtocol::ChatCompletions);
+    let extras = provider_item(
+        &origin,
+        json!({
+            "type": "tool_call_extras",
+            "call_id": "call_1",
+            "fields": {
+                "extra_content": {"google": {"thought_signature": "sig_1"}},
+                "id": "must-not-overwrite",
+                "type": "must-not-overwrite"
+            }
+        }),
+    );
+    let history = vec![
+        HistoryItem::User {
+            content: vec![text_part("hello")],
+        },
+        HistoryItem::Assistant {
+            content: vec![assistant_text_part("calling")],
+            provider_items: vec![extras],
+            tool_calls: vec![OuterRunCodeCall {
+                call_id: call_id("call_1"),
+                args: run_code_args("return 1"),
+            }],
+        },
+        HistoryItem::ToolResult {
+            call_id: call_id("call_1"),
+            content: "ok".to_owned(),
+            suffix_notices: Vec::new(),
+        },
+    ];
+    let messages = chat_messages(
+        "sys",
+        &history,
+        WireToolMode::CodeMode,
+        ReasoningReplayRequirement::ToolCallSignature,
+        &blobs,
+    )
+    .unwrap();
+    let call = &messages[2]["tool_calls"][0];
+    assert_eq!(call["id"], json!("call_1"));
+    assert_eq!(call["type"], json!("function"));
+    assert_eq!(
+        call["extra_content"]["google"]["thought_signature"],
+        json!("sig_1")
+    );
+}
+
+#[test]
+fn tool_call_signature_requirement_only_validates_current_turn() {
+    let blobs = FakeBlobs::default();
+    let origin = make_origin(ApiProtocol::ChatCompletions);
+    let current_extras = provider_item(
+        &origin,
+        json!({
+            "type": "tool_call_extras",
+            "call_id": "call_2",
+            "fields": {"extra_content": {"google": {"thought_signature": "sig_2"}}}
+        }),
+    );
+    let history = vec![
+        HistoryItem::User {
+            content: vec![text_part("first")],
+        },
+        HistoryItem::Assistant {
+            content: vec![assistant_text_part("old")],
+            provider_items: vec![],
+            tool_calls: vec![OuterRunCodeCall {
+                call_id: call_id("call_1"),
+                args: run_code_args("return 1"),
+            }],
+        },
+        HistoryItem::ToolResult {
+            call_id: call_id("call_1"),
+            content: "ok".to_owned(),
+            suffix_notices: Vec::new(),
+        },
+        HistoryItem::User {
+            content: vec![text_part("second")],
+        },
+        HistoryItem::Assistant {
+            content: vec![assistant_text_part("current")],
+            provider_items: vec![current_extras],
+            tool_calls: vec![OuterRunCodeCall {
+                call_id: call_id("call_2"),
+                args: run_code_args("return 2"),
+            }],
+        },
+        HistoryItem::ToolResult {
+            call_id: call_id("call_2"),
+            content: "ok".to_owned(),
+            suffix_notices: Vec::new(),
+        },
+    ];
+    let messages = chat_messages(
+        "sys",
+        &history,
+        WireToolMode::CodeMode,
+        ReasoningReplayRequirement::ToolCallSignature,
+        &blobs,
+    )
+    .unwrap();
+    let current = messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == json!("assistant"))
+        .unwrap();
+    assert_eq!(
+        current["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+        json!("sig_2")
     );
 }
 
@@ -628,7 +771,14 @@ fn chat_messages_empty_reasoning_does_not_satisfy_replay() {
             tool_calls: Vec::new(),
         },
     ];
-    let error = chat_messages("sys", &history, WireToolMode::CodeMode, true, &blobs).unwrap_err();
+    let error = chat_messages(
+        "sys",
+        &history,
+        WireToolMode::CodeMode,
+        ReasoningReplayRequirement::ReasoningContent,
+        &blobs,
+    )
+    .unwrap_err();
     assert_eq!(error.kind, ProviderErrorKind::CapabilityMismatch);
     assert!(
         error.message.contains("reasoning_content"),
@@ -928,7 +1078,7 @@ async fn strict_mock_accepts_prepared_chat_history() {
         "system prompt",
         &prepared,
         WireToolMode::CodeMode,
-        false,
+        ReasoningReplayRequirement::None,
         &blobs,
     )
     .unwrap();

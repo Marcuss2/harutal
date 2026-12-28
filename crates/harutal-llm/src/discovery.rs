@@ -12,7 +12,7 @@ use harutal_core::compaction::{CompactionPolicy, CompactionWarning};
 use harutal_core::ids::{ApiProtocol, BaseUrl, ModelId, ReasoningLevel};
 use harutal_core::llm::{
     DiscoveredModel, ModelCapabilities, ModelDiscoveryRequest, Provenance, ProviderError,
-    ReasoningCapability, Resolved,
+    ReasoningCapability, ReasoningReplayRequirement, Resolved,
 };
 use harutal_core::traits::CancelToken;
 use secrecy::ExposeSecret as _;
@@ -715,11 +715,12 @@ fn parse_reasoning_levels(value: Option<&Value>) -> Option<Vec<ReasoningLevel>> 
 /// Parses an explicit provider-reported reasoning-replay requirement.
 ///
 /// Only explicit response fields are honored; provider, base URL, and model names are never
-/// inspected.
+/// inspected. A legacy boolean maps `true` to `reasoning_content` (the historical meaning) and
+/// `false` to `none`; string values are parsed as the explicit enum.
 fn parse_reasoning_replay(
     object: Option<&Map<String, Value>>,
     capabilities: Option<&Map<String, Value>>,
-) -> Option<bool> {
+) -> Option<ReasoningReplayRequirement> {
     let keys = [
         "reasoning_replay",
         "requires_reasoning_replay",
@@ -729,7 +730,21 @@ fn parse_reasoning_replay(
     lookup(object, &keys)
         .or_else(|| lookup(capabilities, &keys))
         .or_else(|| lookup(reasoning_object, &keys))
-        .and_then(Value::as_bool)
+        .and_then(parse_replay_requirement_value)
+}
+
+fn parse_replay_requirement_value(value: &Value) -> Option<ReasoningReplayRequirement> {
+    match value {
+        Value::Bool(true) => Some(ReasoningReplayRequirement::ReasoningContent),
+        Value::Bool(false) => Some(ReasoningReplayRequirement::None),
+        Value::String(text) => match text.as_str() {
+            "none" => Some(ReasoningReplayRequirement::None),
+            "reasoning_content" => Some(ReasoningReplayRequirement::ReasoningContent),
+            "tool_call_signature" => Some(ReasoningReplayRequirement::ToolCallSignature),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Returns the conservative fallback capabilities for an unknown model.

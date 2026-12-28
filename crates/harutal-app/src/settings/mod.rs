@@ -30,7 +30,7 @@ use harutal_core::compaction::{
 use harutal_core::ids::{ApiProtocol, BaseUrl, ModelId, ProviderId, ReasoningLevel};
 use harutal_core::llm::{
     DiscoveredModel, ModelCapabilities, ModelDiscoveryRequest, Provenance, ProviderError,
-    ProviderErrorKind, ReasoningCapability,
+    ProviderErrorKind, ReasoningCapability, ReasoningReplayRequirement,
 };
 use harutal_core::policy::PermissionMode;
 use harutal_core::traits::CancelToken;

@@ -70,6 +70,7 @@ const MODEL_KEYS: &[&str] = &[
     "max_output_tokens",
     "tool_calling",
     "image_input",
+    "reasoning_replay",
     "reasoning",
 ];
 const REASONING_KEYS: &[&str] = &["supported", "levels", "default"];

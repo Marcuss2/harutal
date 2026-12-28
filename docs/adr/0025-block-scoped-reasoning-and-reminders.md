@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0004](0004-openai-wire-protocol.md), [ADR 0007](0007-agents-rlm-teams-compaction.md), [ADR 0017](0017-v1-bootstrap-scope.md)
-- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — stateful transition-only reminders and chain-tip rules; [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — summary spans fold earlier summaries/user messages; wire roles for summaries/runtime notices
+- **Amended by:** [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md) — stateful transition-only reminders and chain-tip rules; [ADR 0028](0028-compaction-spans-summary-recompaction-and-recovery.md) — summary spans fold earlier summaries/user messages; wire roles for summaries/runtime notices; [ADR 0040](0040-always-on-reasoning-replay-and-tool-call-extras.md) — always-on replay and explicit replay requirement
 - **Related:** [ADR 0024](0024-block-aware-selfcompact.md), [design/sessions.md](../design/sessions.md), [design/llm.md](../design/llm.md), [design/agent-runtime.md](../design/agent-runtime.md)
 
 ## Context

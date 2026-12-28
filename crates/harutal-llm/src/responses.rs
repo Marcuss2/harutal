@@ -20,7 +20,10 @@ use tokio::sync::mpsc;
 
 use crate::error;
 use crate::sse::{MAX_STREAM_ACCUMULATED_BYTES, SseDecoder, SseEvent, SseProtocol};
-use crate::wire_mapper::{prepare_history, responses_input_items, responses_tools};
+use crate::wire_mapper::{
+    prepare_history, responses_function_call_extra_fields, responses_input_items, responses_tools,
+    tool_call_extras_item,
+};
 
 /// Maximum number of distinct tool call entries tracked for one response.
 const MAX_TRACKED_TOOL_CALLS: usize = 2048;
@@ -814,6 +817,13 @@ impl ResponseAccumulator {
         state.completed = true;
         state.name = Some(name.to_owned());
         self.saw_tool_call = true;
+        if let Some(item) = tool_call_extras_item(
+            &self.origin,
+            call_id.as_ref(),
+            &responses_function_call_extra_fields(item),
+        ) {
+            out.push(StreamEvent::ItemDone(item));
+        }
         out.push(StreamEvent::ToolCallDone { id: call_id, args });
         Ok((out, false))
     }

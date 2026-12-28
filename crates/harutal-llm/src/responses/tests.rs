@@ -14,7 +14,7 @@ use harutal_core::error::ImageError;
 use harutal_core::ids::{
     ApiProtocol, ModelId, PromptCacheKey, ProviderId, ReasoningLevel, SessionId, Sha256Digest,
 };
-use harutal_core::llm::{HistoryItem, Resolved};
+use harutal_core::llm::{HistoryItem, ReasoningReplayRequirement, Resolved};
 use harutal_core::tools::OuterRunCodeCall;
 use serde_json::json;
 
@@ -1802,4 +1802,118 @@ async fn code_mode_without_tool_calling_fails_pre_http() {
         "tool-free request must still complete when tool calling is disabled: {events:?}"
     );
     assert_eq!(server.captured_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn responses_function_call_extras_are_captured_and_replayed() {
+    let server = MockOpenAiServer::start(true).await.unwrap();
+    let sse = [
+        frame(
+            "response.output_item.done",
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "run_code",
+                    "arguments": "{\"code\":\"print(1)\"}",
+                    "status": "completed",
+                    "extra_content": {"google": {"thought_signature": "sig_resp"}}
+                }
+            }),
+        ),
+        frame(
+            "response.completed",
+            json!({
+                "type": "response.completed",
+                "response": {"id": "resp_1", "status": "completed"}
+            }),
+        ),
+    ]
+    .concat();
+    server.push("/v1/responses", MockResponse::sse(&sse));
+    server.push(
+        "/v1/responses",
+        MockResponse::sse(&completed_sse("resp_2", None)),
+    );
+    let origin = origin(&server.base_url());
+    let first = request(origin.clone(), stateless(), vec![user_text("hello")]);
+    let mut capabilities = ModelCapabilities::conservative_fallback();
+    capabilities.reasoning_replay.value = ReasoningReplayRequirement::ToolCallSignature;
+    let events = collect_events(stream_responses(
+        first,
+        capabilities.clone(),
+        test_client(),
+        SecretString::from(TEST_CREDENTIAL.to_owned()),
+        &FakeBlobs { bytes: Vec::new() },
+        CancelToken::new(),
+    ))
+    .await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::Failed(_)))
+    );
+    let item = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::ItemDone(item) => Some(item),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        item.payload.as_value()["fields"]["extra_content"]["google"]["thought_signature"],
+        json!("sig_resp")
+    );
+    let cheap_fix = vec![
+        user_text("hello"),
+        HistoryItem::Assistant {
+            content: Vec::new(),
+            provider_items: vec![item.clone()],
+            tool_calls: vec![call("call_1", "print(1)")],
+        },
+        HistoryItem::ToolResult {
+            call_id: CallId::try_new("call_1".to_owned()).unwrap(),
+            content: "ok".to_owned(),
+            suffix_notices: Vec::new(),
+        },
+    ];
+    let second = request(origin, stateless(), cheap_fix);
+    let events = collect_events(stream_responses(
+        second,
+        capabilities,
+        test_client(),
+        SecretString::from(TEST_CREDENTIAL.to_owned()),
+        &FakeBlobs { bytes: Vec::new() },
+        CancelToken::new(),
+    ))
+    .await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::Failed(_)))
+    );
+    let body = server.captured_requests()[1].json().unwrap();
+    let call = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == json!("function_call"))
+        .unwrap();
+    assert_eq!(
+        call["extra_content"]["google"]["thought_signature"],
+        json!("sig_resp")
+    );
+    assert_eq!(
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == json!("tool_call_extras"))
+            .count(),
+        0,
+        "the internal tool_call_extras carrier must not be sent as a wire item"
+    );
 }

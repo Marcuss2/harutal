@@ -395,7 +395,7 @@ fn capability_precedence_is_default_then_discovered_then_user() {
         tool_calling: Some(true),
         image_input: Some(false),
         reasoning: Some(ReasoningCapability::Unsupported),
-        reasoning_replay: Some(true),
+        reasoning_replay: Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent),
     };
     let caps = resolve_model_capabilities(
         &provider_id("openai"),
@@ -414,7 +414,10 @@ fn capability_precedence_is_default_then_discovered_then_user() {
     assert_eq!(caps.max_output_tokens.provenance, Provenance::Discovered);
     assert_eq!(caps.tool_calling.provenance, Provenance::Discovered);
     assert_eq!(caps.reasoning.provenance, Provenance::Discovered);
-    assert!(caps.reasoning_replay.value);
+    assert_eq!(
+        caps.reasoning_replay.value,
+        harutal_core::llm::ReasoningReplayRequirement::ReasoningContent
+    );
     assert_eq!(caps.reasoning_replay.provenance, Provenance::Discovered);
 }
 
@@ -432,7 +435,10 @@ fn capability_fallback_is_one_million_context_and_128k_output() {
     assert_eq!(caps.tool_calling.provenance, Provenance::Default);
     assert!(!caps.image_input.value);
     assert_eq!(caps.reasoning.value, ReasoningCapability::Unsupported);
-    assert!(!caps.reasoning_replay.value);
+    assert_eq!(
+        caps.reasoning_replay.value,
+        harutal_core::llm::ReasoningReplayRequirement::None
+    );
     assert_eq!(caps.reasoning_replay.provenance, Provenance::Default);
 }
 
@@ -462,9 +468,11 @@ fn discovered_tool_calling_false_is_rejected() {
 fn reasoning_replay_precedence_metadata_and_toml_override() {
     let spec = setting_spec("providers.<name>.models.<id>.reasoning_replay").unwrap();
     assert_eq!(spec.section, SettingSection::Model);
-    assert_eq!(spec.value_type, SettingType::Boolean);
-    assert_eq!(spec.default, SettingDefault::Bool(false));
-    assert_eq!(spec.validation, SettingValidation::ANY);
+    assert_eq!(
+        spec.value_type,
+        SettingType::Enum(REASONING_REPLAY_REQUIREMENT_VALUES)
+    );
+    assert_eq!(spec.default, SettingDefault::Enum("none"));
     assert!(spec.user_editable);
     assert_eq!(spec.restart, SettingRestart::Live);
     assert!(
@@ -483,7 +491,7 @@ fn reasoning_replay_precedence_metadata_and_toml_override() {
     openai.models.insert(
         model_id("gpt-5.2"),
         ModelConfig {
-            reasoning_replay: Some(false),
+            reasoning_replay: Some(harutal_core::llm::ReasoningReplayRequirement::None),
             ..ModelConfig::default()
         },
     );
@@ -494,7 +502,7 @@ fn reasoning_replay_precedence_metadata_and_toml_override() {
         tool_calling: None,
         image_input: None,
         reasoning: None,
-        reasoning_replay: Some(true),
+        reasoning_replay: Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent),
     };
     let caps = resolve_model_capabilities(
         &provider_id("openai"),
@@ -503,8 +511,9 @@ fn reasoning_replay_precedence_metadata_and_toml_override() {
         Some(&discovered),
     )
     .unwrap();
-    assert!(
-        !caps.reasoning_replay.value,
+    assert_eq!(
+        caps.reasoning_replay.value,
+        harutal_core::llm::ReasoningReplayRequirement::None,
         "user override must win over discovery"
     );
     assert_eq!(caps.reasoning_replay.provenance, Provenance::User);
@@ -514,7 +523,7 @@ fn reasoning_replay_precedence_metadata_and_toml_override() {
     configured.models.insert(
         model_id("gpt-5.2"),
         ModelConfig {
-            reasoning_replay: Some(true),
+            reasoning_replay: Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent),
             ..ModelConfig::default()
         },
     );
@@ -523,7 +532,10 @@ fn reasoning_replay_precedence_metadata_and_toml_override() {
     let caps = config
         .resolve_model_capabilities(&provider_id("openai"), &model_id("gpt-5.2"), None)
         .unwrap();
-    assert!(caps.reasoning_replay.value);
+    assert_eq!(
+        caps.reasoning_replay.value,
+        harutal_core::llm::ReasoningReplayRequirement::ReasoningContent
+    );
     assert_eq!(caps.reasoning_replay.provenance, Provenance::User);
 
     let parsed: ConfigV1 = toml::from_str(
@@ -532,7 +544,7 @@ fn reasoning_replay_precedence_metadata_and_toml_override() {
         .unwrap();
     assert_eq!(
         parsed.providers[&provider_id("p")].models[&model_id("m")].reasoning_replay,
-        Some(true)
+        Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent)
     );
 }
 
@@ -627,6 +639,12 @@ fn schema_enum_values_match_serde_values() {
     for value in RESPONSE_STATE_VALUES {
         let text = format!(
             "version = 1\n[providers.p]\nbase_url = \"https://example.com/v1\"\ncredential = \"credential:p\"\nresponse_state = \"{value}\"\n"
+        );
+        let _: ConfigV1 = toml::from_str(&text).unwrap();
+    }
+    for value in REASONING_REPLAY_REQUIREMENT_VALUES {
+        let text = format!(
+            "version = 1\n[providers.p]\nbase_url = \"https://example.com/v1\"\ncredential = \"credential:p\"\n[providers.p.models.m]\nreasoning_replay = \"{value}\"\n"
         );
         let _: ConfigV1 = toml::from_str(&text).unwrap();
     }

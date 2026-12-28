@@ -80,7 +80,7 @@ impl TestEnv {
         let model_id = ModelId::try_new("mock-model".to_owned()).unwrap();
         let model = ModelConfig {
             image_input: Some(true),
-            reasoning_replay: Some(false),
+            reasoning_replay: Some(harutal_core::llm::ReasoningReplayRequirement::None),
             ..ModelConfig::default()
         };
         let provider = ProviderConfig {

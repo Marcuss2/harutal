@@ -194,7 +194,7 @@ fn discovered_gpt52(context_window: u64) -> DiscoveredModel {
             ],
             default: Some(ReasoningLevel::try_new("low".to_owned()).unwrap()),
         }),
-        reasoning_replay: Some(true),
+        reasoning_replay: Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent),
     }
 }
 
@@ -1418,7 +1418,7 @@ fn model_refresh_is_cancellable_and_capability_overrides_work() {
     );
     assert_eq!(
         row("providers.<name>.models.<id>.reasoning_replay").effective,
-        "true"
+        "reasoning_content"
     );
     assert_eq!(
         state.set_field(
@@ -1541,6 +1541,66 @@ fn model_refresh_is_cancellable_and_capability_overrides_work() {
         state.model_refresh_status(),
         ModelRefreshStatus::Cancelled { .. }
     ));
+}
+
+#[test]
+fn reasoning_replay_requirement_round_trips_through_settings() {
+    let env = TestEnv::new(BASE_CONFIG);
+    env.keychain.insert_raw("openai", "sk-test-1234");
+    let mut state = env.open();
+    assert_eq!(state.add_model("openai", "gpt-5.4"), CommitOutcome::Applied);
+    assert_eq!(
+        state.set_field(
+            &[
+                "providers",
+                "openai",
+                "models",
+                "gpt-5.4",
+                "reasoning_replay",
+            ],
+            SettingInput::Text("reasoning_content".to_owned()),
+        ),
+        CommitOutcome::Applied
+    );
+    assert!(
+        env.config_text()
+            .contains("reasoning_replay = \"reasoning_content\"")
+    );
+    let rows = state.model_rows("openai", "gpt-5.4");
+    let row = rows
+        .iter()
+        .find(|row| row.schema_path == "providers.<name>.models.<id>.reasoning_replay")
+        .unwrap();
+    assert_eq!(row.effective, "reasoning_content");
+    assert_eq!(row.provenance, Provenance::User);
+    assert!(
+        matches!(&row.control, RowControl::Enum { options, selected } if selected == "reasoning_content" && options.contains(&"tool_call_signature".to_owned()))
+    );
+    let before = env.config_text();
+    assert!(matches!(
+        state.set_field(
+            &[
+                "providers",
+                "openai",
+                "models",
+                "gpt-5.4",
+                "reasoning_replay",
+            ],
+            SettingInput::Text("bogus".to_owned()),
+        ),
+        CommitOutcome::Rejected(_)
+    ));
+    assert_eq!(env.config_text(), before);
+    assert_eq!(
+        state.reset_field(&[
+            "providers",
+            "openai",
+            "models",
+            "gpt-5.4",
+            "reasoning_replay",
+        ]),
+        CommitOutcome::Applied
+    );
 }
 
 #[test]

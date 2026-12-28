@@ -476,11 +476,14 @@ pub(super) fn apply_model_input(
             });
         }
         "reasoning_replay" => {
-            let value = input_bool(input)?;
+            let raw = input_text(input)?;
+            let value = parse_reasoning_replay_requirement(raw.trim()).ok_or_else(|| {
+                "must be none, reasoning_content, or tool_call_signature".to_owned()
+            })?;
             model.reasoning_replay = Some(value);
             edits.push(DocEdit::SetValue {
                 segments: segments.to_vec(),
-                value: Value::from(value),
+                value: Value::from(value.as_str()),
             });
         }
         "reasoning" => {
@@ -855,6 +858,15 @@ pub(super) fn parse_response_state(raw: &str) -> Option<ResponseState> {
         "autodetect" => Some(ResponseState::Autodetect),
         "stateless" => Some(ResponseState::Stateless),
         "stateful" => Some(ResponseState::Stateful),
+        _ => None,
+    }
+}
+
+pub(super) fn parse_reasoning_replay_requirement(raw: &str) -> Option<ReasoningReplayRequirement> {
+    match raw {
+        "none" => Some(ReasoningReplayRequirement::None),
+        "reasoning_content" => Some(ReasoningReplayRequirement::ReasoningContent),
+        "tool_call_signature" => Some(ReasoningReplayRequirement::ToolCallSignature),
         _ => None,
     }
 }

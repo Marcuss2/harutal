@@ -9,10 +9,14 @@
 use std::collections::HashSet;
 
 use base64::Engine as _;
-use harutal_core::content::{AssistantPart, ImageRef, ProviderItem, UserContentPart};
+use harutal_core::content::{
+    AssistantPart, ImageRef, OpaqueProviderPayload, OriginIdentity, ProviderItem, UserContentPart,
+};
 use harutal_core::error::ImageError;
 use harutal_core::ids::Sha256Digest;
-use harutal_core::llm::{HistoryItem, ProviderError, ProviderErrorKind, WireToolMode};
+use harutal_core::llm::{
+    HistoryItem, ProviderError, ProviderErrorKind, ReasoningReplayRequirement, WireToolMode,
+};
 use harutal_core::tools::{OuterRunCodeCall, RunCodeArgs};
 use harutal_core::traits::BlobReader;
 use serde_json::{Map, Value, json};
@@ -29,6 +33,77 @@ const CHAT_RESERVED_MESSAGE_KEYS: [&str; 7] = [
     "function_call",
     "type",
 ];
+
+/// Reserved keys that replayed per-tool-call extras must never overwrite on a Chat tool call.
+const CHAT_RESERVED_TOOL_CALL_KEYS: [&str; 4] = ["id", "type", "function", "index"];
+
+/// Reserved keys that replayed per-tool-call extras must never overwrite on a Responses
+/// reconstructed `function_call` item.
+const RESPONSES_RESERVED_FUNCTION_CALL_KEYS: [&str; 5] =
+    ["type", "call_id", "name", "arguments", "id"];
+
+/// Payload discriminator for per-tool-call opaque extra fields stored in `ProviderItem`s.
+const TOOL_CALL_EXTRAS_TYPE: &str = "tool_call_extras";
+
+/// Returns the opaque extra fields attached to a tool call from matching tool-call-extras
+/// provider items.
+fn tool_call_extras<'a>(
+    provider_items: &'a [ProviderItem],
+    call_id: &str,
+) -> Option<&'a Map<String, Value>> {
+    provider_items.iter().find_map(|item| {
+        let payload = item.payload.as_value().as_object()?;
+        if payload.get("type").and_then(Value::as_str) != Some(TOOL_CALL_EXTRAS_TYPE) {
+            return None;
+        }
+        if payload.get("call_id").and_then(Value::as_str) != Some(call_id) {
+            return None;
+        }
+        payload.get("fields").and_then(Value::as_object)
+    })
+}
+
+/// Extracts opaque extra fields from a streamed Chat tool-call object, excluding reserved
+/// protocol keys that are reconstructed canonically on replay.
+pub(crate) fn chat_tool_call_extra_fields(object: &Map<String, Value>) -> Map<String, Value> {
+    object
+        .iter()
+        .filter(|(key, _)| !CHAT_RESERVED_TOOL_CALL_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Extracts opaque extra fields from a Responses `function_call` item, excluding standard
+/// keys reconstructed canonically on replay.
+pub(crate) fn responses_function_call_extra_fields(
+    item: &Map<String, Value>,
+) -> Map<String, Value> {
+    item.iter()
+        .filter(|(key, _)| !RESPONSES_RESERVED_FUNCTION_CALL_KEYS.contains(&key.as_str()))
+        .filter(|(key, _)| key.as_str() != "status")
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Builds a tool-call-extras provider item for one tool call when fields are non-empty.
+pub(crate) fn tool_call_extras_item(
+    origin: &OriginIdentity,
+    call_id: &str,
+    fields: &Map<String, Value>,
+) -> Option<ProviderItem> {
+    if fields.is_empty() {
+        return None;
+    }
+    Some(ProviderItem {
+        origin: origin.clone(),
+        payload: OpaqueProviderPayload::from(json!({
+            "type": TOOL_CALL_EXTRAS_TYPE,
+            "call_id": call_id,
+            "fields": fields,
+        })),
+    })
+}
 
 /// Normalizes projected history for both OpenAI-compatible wire protocols.
 ///
@@ -197,14 +272,16 @@ pub(crate) fn tool_result_text(content: &str, suffix_notices: &[String]) -> Stri
 /// # Errors
 ///
 /// Returns a pre-HTTP [`ProviderErrorKind::CapabilityMismatch`] when the explicit
-/// `reasoning_replay` capability is true, `tool_mode == CodeMode`, and any prior assistant
-/// turn is missing a non-empty `reasoning_content` provider item, or an image data URL/blob
-/// error.
+/// `reasoning_replay` requirement is `ReasoningContent`, `tool_mode == CodeMode`, and any
+/// prior assistant turn is missing a non-empty `reasoning_content` provider item; when the
+/// requirement is `ToolCallSignature`, the first tool call of each assistant turn in the
+/// current turn (after the most recent user message) must carry opaque extra fields; or an
+/// image data URL/blob error.
 pub(crate) fn chat_messages(
     system: &str,
     history: &[HistoryItem],
     tool_mode: WireToolMode,
-    reasoning_replay: bool,
+    reasoning_replay: ReasoningReplayRequirement,
     blobs: &dyn BlobReader,
 ) -> Result<Vec<Value>, ProviderError> {
     check_reasoning_replay(history, tool_mode, reasoning_replay)?;
@@ -306,7 +383,10 @@ pub(crate) fn responses_input_items(
                 for provider_item in provider_items {
                     let payload = provider_item.payload.as_value();
                     let item_type = payload.get("type").and_then(Value::as_str);
-                    if matches!(item_type, Some("function_call" | "function_call_output")) {
+                    if matches!(
+                        item_type,
+                        Some("function_call" | "function_call_output" | TOOL_CALL_EXTRAS_TYPE)
+                    ) {
                         continue;
                     }
                     let Value::Object(fields) = payload else {
@@ -342,12 +422,26 @@ pub(crate) fn responses_input_items(
                     items.push(Value::Object(message));
                 }
                 for call in tool_calls {
-                    items.push(json!({
-                        "type": "function_call",
-                        "call_id": call.call_id.as_ref(),
-                        "name": "run_code",
-                        "arguments": run_code_arguments(&call.args)?,
-                    }));
+                    let mut item = Map::new();
+                    item.insert("type".to_owned(), Value::String("function_call".to_owned()));
+                    item.insert(
+                        "call_id".to_owned(),
+                        Value::String(call.call_id.to_string()),
+                    );
+                    item.insert("name".to_owned(), Value::String("run_code".to_owned()));
+                    item.insert(
+                        "arguments".to_owned(),
+                        Value::String(run_code_arguments(&call.args)?),
+                    );
+                    if let Some(fields) = tool_call_extras(provider_items, call.call_id.as_ref()) {
+                        for (key, value) in fields {
+                            if RESPONSES_RESERVED_FUNCTION_CALL_KEYS.contains(&key.as_str()) {
+                                continue;
+                            }
+                            item.insert(key.clone(), value.clone());
+                        }
+                    }
+                    items.push(Value::Object(item));
                 }
             }
             HistoryItem::ToolResult {
@@ -613,7 +707,11 @@ fn chat_assistant_message(
     message.insert("role".to_owned(), Value::String("assistant".to_owned()));
     message.insert("content".to_owned(), Value::String(assistant_text(content)));
     for provider_item in provider_items {
-        let Value::Object(fields) = provider_item.payload.as_value() else {
+        let payload = provider_item.payload.as_value();
+        if payload.get("type").and_then(Value::as_str) == Some(TOOL_CALL_EXTRAS_TYPE) {
+            continue;
+        }
+        let Value::Object(fields) = payload else {
             continue;
         };
         for (key, value) in fields {
@@ -626,14 +724,25 @@ fn chat_assistant_message(
     if !tool_calls.is_empty() {
         let mut calls = Vec::with_capacity(tool_calls.len());
         for call in tool_calls {
-            calls.push(json!({
-                "id": call.call_id.as_ref(),
-                "type": "function",
-                "function": {
+            let mut entry = Map::new();
+            entry.insert("id".to_owned(), Value::String(call.call_id.to_string()));
+            entry.insert("type".to_owned(), Value::String("function".to_owned()));
+            entry.insert(
+                "function".to_owned(),
+                json!({
                     "name": "run_code",
                     "arguments": run_code_arguments(&call.args)?,
-                },
-            }));
+                }),
+            );
+            if let Some(fields) = tool_call_extras(provider_items, call.call_id.as_ref()) {
+                for (key, value) in fields {
+                    if CHAT_RESERVED_TOOL_CALL_KEYS.contains(&key.as_str()) {
+                        continue;
+                    }
+                    entry.insert(key.clone(), value.clone());
+                }
+            }
+            calls.push(Value::Object(entry));
         }
         message.insert("tool_calls".to_owned(), Value::Array(calls));
     }
@@ -652,31 +761,62 @@ fn run_code_arguments(args: &RunCodeArgs) -> Result<String, ProviderError> {
 fn check_reasoning_replay(
     history: &[HistoryItem],
     tool_mode: WireToolMode,
-    reasoning_replay: bool,
+    reasoning_replay: ReasoningReplayRequirement,
 ) -> Result<(), ProviderError> {
-    if !reasoning_replay || tool_mode != WireToolMode::CodeMode {
+    if reasoning_replay == ReasoningReplayRequirement::None || tool_mode != WireToolMode::CodeMode {
         return Ok(());
     }
-    for item in history {
-        let HistoryItem::Assistant { provider_items, .. } = item else {
-            continue;
-        };
-        let has_reasoning = provider_items.iter().any(|provider_item| {
-            provider_item
-                .payload
-                .as_value()
-                .get("reasoning_content")
-                .and_then(Value::as_str)
-                .is_some_and(|text| !text.is_empty())
-        });
-        if !has_reasoning {
-            return Err(ProviderError::new(
-                ProviderErrorKind::CapabilityMismatch,
-                "this route requires reasoning_content replay for every prior assistant turn; compact earlier history or start a new session",
-            ));
+    match reasoning_replay {
+        ReasoningReplayRequirement::None => Ok(()),
+        ReasoningReplayRequirement::ReasoningContent => {
+            for item in history {
+                let HistoryItem::Assistant { provider_items, .. } = item else {
+                    continue;
+                };
+                let has_reasoning = provider_items.iter().any(|provider_item| {
+                    provider_item
+                        .payload
+                        .as_value()
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+                });
+                if !has_reasoning {
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::CapabilityMismatch,
+                        "this route requires reasoning_content replay for every prior assistant turn; compact earlier history or start a new session",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        ReasoningReplayRequirement::ToolCallSignature => {
+            let current_turn_start = history
+                .iter()
+                .rposition(|item| matches!(item, HistoryItem::User { .. }))
+                .map_or(0, |index| index + 1);
+            for item in &history[current_turn_start..] {
+                let HistoryItem::Assistant {
+                    provider_items,
+                    tool_calls,
+                    ..
+                } = item
+                else {
+                    continue;
+                };
+                let Some(first) = tool_calls.first() else {
+                    continue;
+                };
+                if tool_call_extras(provider_items, first.call_id.as_ref()).is_none() {
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::CapabilityMismatch,
+                        "this route requires tool_call_signature replay on the first tool call of each current-turn step; compact earlier history or start a new session",
+                    ));
+                }
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

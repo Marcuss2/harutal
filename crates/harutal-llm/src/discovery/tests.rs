@@ -193,7 +193,9 @@ fn reasoning_replay_is_parsed_only_from_explicit_response_fields() {
                 }
             },
             {"id": "explicit-false", "reasoning_replay": false},
-            {"id": "string-not-bool", "reasoning_replay": "true"}
+            {"id": "string-not-bool", "reasoning_replay": "true"},
+            {"id": "signature", "reasoning_replay": "tool_call_signature"},
+            {"id": "none", "reasoning_replay": "none"}
         ]
     });
     let models = parse_models_response(body.to_string().as_bytes(), MAX_DISCOVERED_MODELS).unwrap();
@@ -208,13 +210,39 @@ fn reasoning_replay_is_parsed_only_from_explicit_response_fields() {
         None,
         "model names must never imply reasoning_replay"
     );
-    assert_eq!(by_id("explicit").reasoning_replay, Some(true));
-    assert_eq!(by_id("requires").reasoning_replay, Some(true));
-    assert_eq!(by_id("content-required").reasoning_replay, Some(true));
-    assert_eq!(by_id("capability-alias").reasoning_replay, Some(true));
-    assert_eq!(by_id("nested-reasoning").reasoning_replay, Some(true));
-    assert_eq!(by_id("explicit-false").reasoning_replay, Some(false));
+    assert_eq!(
+        by_id("explicit").reasoning_replay,
+        Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent)
+    );
+    assert_eq!(
+        by_id("requires").reasoning_replay,
+        Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent)
+    );
+    assert_eq!(
+        by_id("content-required").reasoning_replay,
+        Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent)
+    );
+    assert_eq!(
+        by_id("capability-alias").reasoning_replay,
+        Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent)
+    );
+    assert_eq!(
+        by_id("nested-reasoning").reasoning_replay,
+        Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent)
+    );
+    assert_eq!(
+        by_id("explicit-false").reasoning_replay,
+        Some(harutal_core::llm::ReasoningReplayRequirement::None)
+    );
     assert_eq!(by_id("string-not-bool").reasoning_replay, None);
+    assert_eq!(
+        by_id("signature").reasoning_replay,
+        Some(harutal_core::llm::ReasoningReplayRequirement::ToolCallSignature)
+    );
+    assert_eq!(
+        by_id("none").reasoning_replay,
+        Some(harutal_core::llm::ReasoningReplayRequirement::None)
+    );
 }
 
 #[test]
@@ -644,7 +672,10 @@ fn fallback_discovered_precedence_and_warnings() {
     assert!(fallback.tool_calling.value);
     assert!(!fallback.image_input.value);
     assert_eq!(fallback.reasoning.value, ReasoningCapability::Unsupported);
-    assert!(!fallback.reasoning_replay.value);
+    assert_eq!(
+        fallback.reasoning_replay.value,
+        harutal_core::llm::ReasoningReplayRequirement::None
+    );
     assert_eq!(fallback.reasoning_replay.provenance, Provenance::Default);
 
     let discovered = DiscoveredModel {
@@ -654,7 +685,7 @@ fn fallback_discovered_precedence_and_warnings() {
         tool_calling: None,
         image_input: Some(true),
         reasoning: None,
-        reasoning_replay: Some(true),
+        reasoning_replay: Some(harutal_core::llm::ReasoningReplayRequirement::ReasoningContent),
     };
     let resolved = discovered_capabilities(Some(&discovered));
     assert_eq!(resolved.context_window.value.get(), 200_000);
@@ -669,7 +700,10 @@ fn fallback_discovered_precedence_and_warnings() {
     assert!(resolved.tool_calling.value);
     assert_eq!(resolved.tool_calling.provenance, Provenance::Default);
     assert_eq!(resolved.reasoning.provenance, Provenance::Default);
-    assert!(resolved.reasoning_replay.value);
+    assert_eq!(
+        resolved.reasoning_replay.value,
+        harutal_core::llm::ReasoningReplayRequirement::ReasoningContent
+    );
     assert_eq!(resolved.reasoning_replay.provenance, Provenance::Discovered);
 
     let warnings = capability_warnings(&resolved, NonZeroU64::new(200_000).unwrap());

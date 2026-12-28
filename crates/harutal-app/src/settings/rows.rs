@@ -332,7 +332,14 @@ impl SettingsState {
                     let value = capabilities.reasoning_replay.value;
                     (
                         capabilities.reasoning_replay.provenance,
-                        RowControl::Bool { value },
+                        RowControl::Enum {
+                            options: vec![
+                                "none".to_owned(),
+                                "reasoning_content".to_owned(),
+                                "tool_call_signature".to_owned(),
+                            ],
+                            selected: value.to_string(),
+                        },
                         value.to_string(),
                         true,
                         None,

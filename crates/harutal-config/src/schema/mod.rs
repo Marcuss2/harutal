@@ -17,8 +17,8 @@ use harutal_core::compaction::{
 };
 use harutal_core::ids::{ApiProtocol, BaseUrl, ModelId, ProviderId, ReasoningLevel};
 use harutal_core::llm::{
-    DiscoveredModel, ModelCapabilities, Provenance, ReasoningCapability, RequestProtocol, Resolved,
-    ResponsesRequestState,
+    DiscoveredModel, ModelCapabilities, Provenance, ReasoningCapability,
+    ReasoningReplayRequirement, RequestProtocol, Resolved, ResponsesRequestState,
 };
 use harutal_core::policy::PermissionMode;
 use harutal_core::tools::RunLimits;
@@ -650,9 +650,9 @@ pub struct ModelConfig {
     /// Reasoning capability override; fallback unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningCapability>,
-    /// Reasoning-replay requirement override; fallback false.
+    /// Reasoning-replay preflight requirement override; fallback none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_replay: Option<bool>,
+    pub reasoning_replay: Option<ReasoningReplayRequirement>,
 }
 
 /// One configured OpenAI-compatible provider.

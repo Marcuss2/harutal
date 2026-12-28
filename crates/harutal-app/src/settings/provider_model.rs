@@ -496,7 +496,7 @@ impl SettingsState {
                                 render_compact_bool_toggle(ui, theme, "Tool calling", row, actions);
                             }
                             if let Some(row) = &replay_row {
-                                render_compact_bool_toggle(
+                                render_compact_enum_selector(
                                     ui,
                                     theme,
                                     "Reasoning replay",
@@ -1113,6 +1113,59 @@ fn render_compact_bool_toggle(
             });
         }
     });
+}
+
+fn render_compact_enum_selector(
+    ui: &mut egui::Ui,
+    theme: &HarutalTheme,
+    label: &str,
+    row: &SettingRow,
+    actions: &mut Vec<UiAction>,
+) {
+    let RowControl::Enum { options, selected } = &row.control else {
+        return;
+    };
+    let mut current = selected.clone();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(label);
+        ui.add_enabled_ui(row.editable, |ui| {
+            egui::ComboBox::from_id_salt(row.path.as_str())
+                .selected_text(current.clone())
+                .show_ui(ui, |ui| {
+                    for option in options {
+                        if ui.selectable_label(&current == option, option).clicked() {
+                            current = option.clone();
+                        }
+                    }
+                });
+        })
+        .response
+        .on_hover_text(format!("{}\nDefault: {}", row.help, row.default_text));
+        if row.provenance != Provenance::Default {
+            render_provenance_pill(ui, theme, row.provenance);
+        }
+        if row.can_reset
+            && ui
+                .add(
+                    theme
+                        .quiet_button("Reset", false)
+                        .with_accessible_label(format!("Reset {label} to default")),
+                )
+                .on_hover_text(format!("Reset to default ({})", row.default_text))
+                .clicked()
+        {
+            actions.push(UiAction::ResetField {
+                segments: row.segments.clone(),
+            });
+        }
+    });
+    if current != *selected {
+        actions.push(UiAction::SetFieldEnum {
+            segments: row.segments.clone(),
+            value: current,
+        });
+    }
 }
 
 fn render_model_spec_chip(ui: &mut egui::Ui, theme: &HarutalTheme, text: &str) {
