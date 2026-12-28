@@ -1,321 +1,211 @@
-# Sentient OS ideas and how they could plug into Harutal
+# SentientOS ideas and how they could plug into Harutal
 
 > **Date:** 2026-12-28
-> **Status:** Research note. Feeds [open-questions.md](../open-questions.md), [roadmap.md](../roadmap.md), and future ADRs for background/proactive runs, memory export, and MCP sharing. No implementation decision is made here.
-> **Scope:** The ideas in Sentient OS (YC F26), a macOS personal AI, and how each could fit Harutal's architecture, invariants, and post-v1 backlog.
-> **Access date:** 2026-12-28. Sentient OS sources are the public repository, its feature docs, and the README screenshots; Harutal sources are this repository's docs and ADRs.
-> **Method:** Primary sources only. Sentient OS is AGPL-3.0; Harutal is MITNC-1.1. This note borrows ideas and patterns only, not code, and any implementation must be clean-room.
+> **Status:** Research note. Feeds [open-questions.md](../open-questions.md), [roadmap.md](../roadmap.md), and future ADRs for memory efficacy, retention gating, and outcome-driven development. No implementation decision is made here.
+> **Scope:** The ideas in [Zombinator85/SentientOS][s-repo] (MIT, Python) and how each could fit Harutal's architecture, invariants, and post-v1 backlog. Earlier revisions of this note inspected the unrelated macOS app `Sentient-OS-Labs/sentient-os`; this revision replaces those findings.
+> **Access date:** 2026-12-28. SentientOS source inspected at commit `559d2fd6dd44f2088f82136ac3b74356bb6ac9a8` (2026-12-28). Harutal sources are this repository's docs, ADRs, and code.
+> **Method:** Primary sources only. SentientOS is MIT; Harutal is MITNC-1.1. This note borrows ideas and patterns only, not code, and any implementation must be clean-room.
 
-## 1. What Sentient OS is
+## 1. What this SentientOS is
 
-[Sentient OS][s-site] (YC F26) is an open-source ([AGPL-3.0][s-license]) macOS personal AI app. Its README describes an on-device model that reads selected local sources overnight, a Markdown knowledge base, proactive morning cards, computer-use Sidekick, Magic Reply, Summarize/Proofread, an overnight scheduler, and optional encrypted MCP sharing. [README][s-readme] [docs map][s-docs] [SECURITY][s-security] [YC launch][s-yc]
+[SentientOS][s-repo] is not a personal assistant app. Its README describes a **continuing, world-coupled developmental operating environment**: a hosted Python system (with a native OS lower layer only as long-term intent) that aims for experience to become retained organization affecting later cognition, strategy, procedure, and conduct across replaceable models and software. [README][s-readme] [one-pager][s-onepager] [thesis][s-thesis]
 
-The four public README screenshots inspected for this note show:
+Important structural facts from the inspected tree:
 
-- **Morning home** ([`proactive.jpg`][s-proactive-shot]): cards such as an overdue reply, a subscription renewal, a train booking, expense receipts, a group trip plan, and a sealed gift letter, plus a `Computer use` composer. This is proactive intelligence plus computer use.
-- **Knowledge window** ([`knowledge.jpg`][s-knowledge-shot]): "Sentient's on-device LLM understands your life overnight", a `README.md` portrait, folders, and a constellation graph, with "Saved locally on your Mac". This is on-device ingestion plus the Markdown vault.
-- **Under the hood** ([`under-the-hood.png`][s-under-the-hood-shot]): local sources -> on-device model (Gemma 4 E4B) -> summaries -> `codex cli` -> GPT-5.6 Sol through a ChatGPT subscription -> knowledge base -> morning cards and Sidekick; "Sentient's servers: there's nothing here." This is the architecture, and it also shows the dependencies Harutal cannot adopt.
-- **Cloud MCP sharing** ([`mcp.png`][s-mcp-shot]): "Give your AIs your knowledge base" with AES-256-GCM encryption, a relay, read-only MCP access, a 30-day expiry, and no accounts. This is the MCP mirror.
+- **Large, multi-era Python repository.** ~4,573 Python files and ~2,439 test paths at the clone; many subsystems coexist, from current runtime owners to older cathedral/ritual/avatar/federation code. A capability registry has ~355 entries; the atlas distinguishes `implemented_bounded`, `service_composed`, `library_only`, and legacy surfaces. [atlas][s-atlas]
+- **Hosted runtime.** `sentientosd` is an operator-gated maintenance daemon; `sentientos-chat` composes local model serving, durable conversations, and canonical memory. The docs explicitly separate implemented (mechanism exists), composed (owner-to-owner path wired), production-evidenced (qualifying real event), and projected (future hypothesis). Source and fixture tests do not establish production outcomes. [maturity][s-maturity] [overview][s-overview]
+- **Five separate longitudinal substrates.** World-State (current sourced evidence), longitudinal self-model (evidence-bound claims about the system), developmental history (retained interpretations), canonical memory (explicitly retained user/conversation context), and persistent epistemic state (system-owned positions over propositions). None substitutes for another; none is current truth or authority by itself. [epistemic][s-epistemic] [self-model][s-selfmodel]
+- **Canonical memory is narrow and explicit.** Ordinary chat does not write long-term memory. A user `retain` request creates a source-bound candidate; an independent admission gate must admit it; a terminal writer writes an immutable per-record JSON file and a receipt. Records are keyed by session/turn/request/operation and digest, with explicit correction links. There is no autonomous retention loop. [conversations][s-conv] [canonical memory code][s-can-mem]
+- **Much of the richer memory apparatus is metadata-only or deferred.** Selective memory distillation, capsules, tombstones, forgetting curves, and live-memory writers are a long chain of contracts, gates, previews, and sandbox adapters; the governed writer adapter explicitly does not write live memory, and the atlas says many late-stage live-memory records are plans/readiness envelopes rather than canonical mutation proof. [distillation][s-distill] [writer][s-writer] [atlas][s-atlas]
+- **Experimental apparatus is real and unusually explicit.** Preregistered protocols, history-present/withheld/restored interventions, five-condition A/B model replacement, deterministic fake invokers, independent scorers that do not import runtime code, receipt/digest verification, and saved artifacts exist in-tree. The README and maturity docs are careful that many runs are synthetic CPU-only or fixture-level and do not establish learning/improvement. [intervention][s-intervention] [replacement][s-replacement] [scoring][s-scoring] [README][s-readme]
 
-The architecture is macOS/Swift and depends on `codex exec` and `claude -p` as frontier engines, ChatGPT/Claude subscriptions, OpenAI's signed native computer-use helper, and optional hosted services (Anthropic inference, Composio connectors, Sentient relays). [docs map][s-docs] [SECURITY][s-security]
+The lesson for Harutal is less 'copy these organs' and more 'borrow the experimental discipline and a few memory/data-design patterns while rejecting the operating-system scope.'
 
 ## 2. Harutal constraints that decide what can plug in
 
 Harutal is a local-first Rust desktop coding-agent harness. V1 is a Linux desktop, single-agent, code-mode-only harness with text and user-attached image input. [README][h-readme] [ADR 0017][h-0017]
 
-- **Code mode only.** The model sees one function tool, `run_code`, and writes Python against a generated host-tool SDK. [architecture][h-arch]
-- **OpenAI-compatible APIs only.** Chat Completions and Responses through `harutal-llm`; no Anthropic API/SDK, no provider-hosted tools, no third-party provider wire code. [ADR 0004][h-0004] [ADR 0019][h-0019]
-- **Desktop GUI only.** No headless runner, server mode, JSON-RPC/ACP endpoint, or automation server. [ADR 0009][h-0009]
-- **The append-only session log is the source of truth.** Compaction shadows history; sealed segments and checkpoints keep the active log self-contained. [ADR 0036][h-0036]
-- **The host owns trust.** Workspace confinement, permission modes, approval-gated shell, keychain/0600 credentials, and redaction. [ADR 0008][h-0008] [ADR 0021][h-0021] [design/security][h-security]
-- **Settings are schema-driven and user-owned.** Every setting has a schema and GUI control with provenance. [ADR 0005][h-0005]
-- **Post-v1 backlog:** MCP client, skills, Agent Plugins/hooks, built-in memory, audio/video, host-side web search/fetch, named agents/RLM/teams/task board, OS sandbox, and cross-platform targets. [roadmap][h-roadmap]
+- **Code mode only.** One top-level tool, `run_code`; host tools are generated Python SDK bindings. [architecture][h-arch]
+- **OpenAI-compatible APIs only.** Chat Completions and Responses through `harutal-llm`; no Anthropic API/SDK and no provider-hosted tools. [ADR 0004][h-0004] [ADR 0019][h-0019]
+- **Desktop GUI only.** No headless runner, server mode, or automation endpoint. [ADR 0009][h-0009]
+- **Append-only session log is the source of truth.** Compaction shadows history; sealed segments and checkpoints keep the active log self-contained. [ADR 0036][h-0036]
+- **Host owns trust.** Workspace confinement, permission modes, approval-gated shell, keychain/0600 credentials, redaction. [ADR 0008][h-0008] [ADR 0021][h-0021]
+- **Settings are schema-driven and user-owned.** [ADR 0005][h-0005]
+- **Post-v1 backlog:** MCP client, skills, Agent Plugins/hooks, built-in memory, audio/video, host-side web search/fetch, named agents/RLM/teams/task board, OS sandbox, and platform targets. [roadmap][h-roadmap]
+- **Memory status today.** [ADR 0042][h-0042] defines `memory.session`, a session-scoped JSON dict, but it is **accepted design only**; no implementation exists in the crates. The older typed/Turso memory design ([ADR 0011][h-0011], [ADR 0012][h-0012], [ADR 0022][h-0022]) is reopened and deferred; `harutal-memory` is a post-v1 scaffold. [design/memory][h-memory]
 
-Consequences for Sentient OS ideas:
+Consequences for SentientOS ideas:
 
-- Anything that requires `codex`/`claude` CLIs, ChatGPT/Claude subscription auth, Anthropic inference, provider-hosted computer use, or a hosted connector gateway is **not adoptable as-is**.
-- Anything that requires a background daemon, root wake helper, cloud relay, or automation server conflicts with ADR 0009 and the one-desktop-process architecture; it needs a new ADR and a strong reason.
-- Ideas that fit are those expressible as a host-side tool namespace, a host-initiated utility call, a background session inside the GUI process, a task-board card, an MCP client/server, a config schema section, or a GUI view over existing events.
+- SentientOS's `sentientosd` resident daemon, federation, native-OS/hardware/avatar/embodiment surfaces, and process-replacement lifecycle conflict with Harutal's desktop-only, single-process, coding-harness scope. **Reject** them.
+- SentientOS's experiment-only typed-procedure DSL (`experimental_procedural_skill.py`, archives, composition search) is not a fit for Harutal skills; Harutal skills are `.agents`-format instructions authored on approval. **Do not import** the DSL.
+- The usable ideas fit existing seams: the session log + ADR 0042, a retention/admission choke point in `harutal-agent`, a memory/correction protocol, `harutal-memory` (future), skills authoring (ADR 0013), post-turn hooks, and a separate eval harness.
 
 ## 3. Idea-by-idea map
 
-| # | Sentient OS idea | Fit | Harutal plug-in point | Recommendation |
+| # | SentientOS idea | Fit | Harutal plug-in point | Recommendation |
 |---|---|---|---|---|
-| 1 | On-device ingestion and triage | Adapt (narrow) | Background job runner + utility model route + memory store; no personal-life sources | Start with explicit workspace indexing, not overnight life ingestion |
-| 2 | Markdown knowledge vault | Adapt | `harutal-memory` export/import + GUI browser; keep Turso as source of truth | Borrow atomic staging, freshness checks, provenance tags; skip the constellation graph as core |
-| 3 | Proactive intelligence | Adopt pattern | Task board + named agents + scheduler + new ADR for background runs | High value after task board/scheduler; read-only preparation, user-triggered execution |
-| 4 | Sidekick computer use | Reject core; allow via MCP | `harutal-mcp` external computer-use server; new ADR for native automation if ever | Do not build native computer use now; provider-hosted computer use stays off |
-| 5 | Magic Reply / Double Tap | Adapt as composer action | Composer draft action + optional style file + per-task model override | Low priority; no global hotkey, screen capture, or auto-paste |
-| 6 | Summarize / Proofread | Adapt as GUI actions | Composer/transcript context actions using the configured provider | Low-medium priority; no separate cloud relay |
-| 7 | Voice dictation / notch / hotkeys | Defer | ADR 0015 mic/audio path or a local transcription provider behind a new ADR | No notch; global hotkey is post-v1 GUI polish |
-| 8 | Overnight scheduler / wake helper | Defer / reject root helper | In-app scheduler inside the GUI process; new ADR for scheduled runs | No root daemon, no wake-from-sleep; opt-in, visible queue, budget caps, Stop |
-| 9 | MCP mirror / knowledge sharing | Adapt locally; reject cloud relay | Markdown/JSONL export first; optional local read-only MCP server behind a new ADR | No cloud relay or password-in-URL design |
-| 10 | Direct MCP connectors / OAuth | Adopt (already planned) | `harutal-mcp` + `mcp.toml` + per-tool permissions (ADR 0006) | Borrow OAuth/PKCE/keychain details; reject hosted connector gateway |
-| 11 | Local inference engine | Adapt via provider | Existing OpenAI-compatible provider config; utility model route | Do not embed LiteRT-LM; use LM Studio/Ollama/llama.cpp endpoints |
-| 12 | Privacy and per-feature provider routing | Adopt principles | Per-task model overrides + data-flow view in Settings | Aligns with local-first; add explicit "what leaves this machine" disclosure |
-| 13 | Gift letter / onboarding / morning home | Low priority | One-time workspace briefing; proactive cards are idea 3 | Optional; not a core feature |
-| 14 | Codex/Claude CLI and hosted connectors | Reject | None | Violates OpenAI-compatible-only, no Anthropic, no provider-hosted tools, local-first custody |
+| 1 | Explicit retention with source binding and admission gate | Adopt pattern | `harutal-agent` memory commit pipeline + future `memory.session`/`memory.*`; events; GUI confirmation | Commit only explicit user/model-nominated entries with source session/turn/text digest and a receipt; never auto-retain model output |
+| 2 | Correction/supersession chains and competing branches | Adopt semantics | Future typed memory entries; `memory.session` protocol; prompt rendering; GUI | Corrections link to exact target IDs/digests; superseded entries stay for audit; treat a correction group as an atomic unit and fail closed if a target is missing |
+| 3 | Separate typed evidence/context channels and precedence | Adapt minimally | `harutal-core` content/events, `harutal-agent` prompt projection, future memory rendering | Label memory/history as untrusted reference data; prompt states current user/workspace evidence outranks retained history; do not build a World-State OS |
+| 4 | Persistent epistemic positions / longitudinal self-model | Defer | Future `harutal-memory` schema or project claims; new ADR | Useful long-term, but too heavy now; at most add `status`/`supersedes`/`freshness`/`source` fields to typed memory and keep model claims non-authoritative |
+| 5 | Outcome-to-lesson developmental writeback | Adapt narrowly | Post-turn hook / task-board card / skills authoring (ADR 0013); later memory store | User-approved capture of verified outcomes into memory or skill suggestions, bound to source events; no automatic writeback, no auto-install, no model-authored truth |
+| 6 | History present/withheld/restored intervention | Adopt for evals | New `harutal-eval` crate or `#[ignore]` live tests; trace from append-only log | Highest-value contribution from the image: an efficacy benchmark with controlled memory conditions and hidden scoring |
+| 7 | Five-condition A/B model replacement and model provenance | Defer as harness; borrow identity binding | Existing `request/header`, `model/switch`, origin identity; eval report grouping | Do not build resident A/B serving; record enough model identity/digests for evals and comparisons, without claiming continuity |
+| 8 | Independent scoring and receipt discipline | Adopt | Separate scorer process/tool, sealed answer keys, answer-free reports; Harutal session-log receipts | Score outside the agent workspace; never let the agent grade itself; test harness with fake providers; keep deterministic vs live tiers split |
+| 9 | Procedural skill archives and composition search | Adapt later, not the DSL | Harutal skills (ADR 0013), future skill entries | Borrow versioned skill/archive metadata and qualification status for skill efficacy evals; do not copy executable procedure engine |
+| 10 | Capability registry and maturity predicates | Borrow lightly | Research/eval reports and docs | Use implemented/composed/experimentally-tested/not-tested wording to avoid overclaiming; do not build a 355-entry registry |
+| 11 | Many layered metadata-only gates for every write/effect | Reject excess | Harutal policy/approval already covers write gating | Keep minimal typed approval + audit; do not reproduce dozens of intermediate readiness envelopes |
+| 12 | Resident daemon, federation, native kernel, hardware, avatar, rituals | Reject / defer | None | Outside Harutal's product scope; no server/automation endpoint |
+| 13 | Memory distillation, tombstones, forgetting curves | Defer | Future typed memory design; export/import; GUI delete | Borrow deletion-recommendation != deletion and audit receipts; skip the large gated chain |
 
-### 3.1 On-device ingestion and triage
+### 3.1 Explicit retention and canonical memory records
 
-**What Sentient OS does.** A `Connector -> IterativeRun -> CycleStore` pipeline reads selected local sources (Files, WhatsApp, iMessage, Apple Notes, Apple Mail, Apple Calendar, SiYuan) and runs each item through an on-device Gemma 4 E4B model via LiteRT-LM. The model classifies each item as `survivor`, `junk`, or `sensitive`; a deterministic PII backstop (SSN, Luhn-valid card number, passport number) drops would-be survivors whose summary or title contains those identifiers. Useful summaries then go to the chosen frontier model to build knowledge. The pipeline has per-item timeouts, per-source budgets, checkpoints, GPU-wedge recovery, and a 3 AM scheduler. [ingestion][s-ingestion] [engine][s-engine] [scheduling][s-scheduling]
+**What SentientOS does.** In `docs/architecture/persistent_governed_conversations.md`, ordinary chat never writes long-term memory. `retain: true` persists `retention_state="requested"` on the user turn and creates an exact source-bound candidate. `ExplicitRetentionAdmissionGate` controls admission; `AdmittedRetentionWriter.execute` (`sentientos/canonical_memory.py`) re-verifies candidate fields, operation binding, source-turn role/text digest/state, optional correction targets, and expected admission before writing an immutable `memory-<hash>.json` atomically (`O_EXCL`, fsync, hard link, directory fsync) with mode 0600. A receipt names memory id, source session/turn, source text digest, admission receipt digest, operation, canonical record digest, and root bindings. Retrieval is local, read-only, bounded, source-verified, and deterministic; queried text and retained text are separate labelled prompt blocks and retained text is never instructions. [conversations][s-conv] [canonical memory][s-can-mem]
 
-**Fit.** Adapt narrowly. Personal-life sources (mail, chats, calendar, notes) are outside Harutal's coding-harness scope and would require broad OS permissions and a new trust model. The useful pattern is background indexing of workspace artifacts (repo docs, `AGENTS.md`, git history, session summaries) into memory or a knowledge store, with deterministic redaction and bounded per-item context. Local inference should be an OpenAI-compatible provider (LM Studio, Ollama, llama.cpp), not an embedded LiteRT-LM engine.
+**Fit.** Adopt the pattern. Harutal's ADR 0042 is a JSON dict in the log, not a separate store, so the exact file layout is not relevant. The transferable ideas are: explicit user intent (or explicit user-approved model proposal), source-turn binding, host redaction, an admission/confirmation step, fails-closed validation, and a receipt separating storage from truth. Harutal already has the append-only log and redaction choke point; the gap is the memory commit surface and a clear distinction between session-scratch dict (ADR 0042) and durable retained memory (future design).
 
-**How it could plug in.**
+**Plug-in.**
 
-- `harutal-config`: a new `[background]` or `[ingest]` section (sources, schedule, model route, budgets, enable flag), schema-defined and GUI-editable.
-- `harutal-agent` (or a new `harutal-jobs` crate): a background job runner that runs as a separate session inside the GUI process, with read-only permission and no write tools unless the user starts an action.
-- `harutal-store`: job state and events in the append-only log; reuse the session log's recovery and checkpoint patterns (ADR 0036).
-- `harutal-memory` (post-v1): store summaries and extracted facts; reuse the memory design's provenance, trust, and redaction rules ([ADR 0011][h-0011], [ADR 0012][h-0012], [ADR 0022][h-0022], [design/memory][h-memory]).
-- `harutal-core`: reuse `SecretRedactor` and add deterministic sensitive-content checks before any background write or export; model-based triage is advisory and must fail closed.
-- `harutal-app`: Settings and a visible job/status surface; Stop cancels the job.
-- A **utility model route** (a provider/model used for host-initiated, non-code-mode calls such as triage or summarization, where `tool_calling` may be off) needs a small ADR because the main agent's code mode requires tool calling. Complete-compaction summarization already anticipates a user override ([ADR 0007][h-0007]); this generalizes it.
+- Implement ADR 0042 first: `memory/session.commit` and `memory/session.snapshot` events, restore from log, caps, redaction, per-key stamps, compaction exclusion, tests. This gives agents structured session scratch state.
+- For durable/cross-session memory, use a later ADR to define explicit retention: a `memory.retain`-style host action or a GUI-approved promotion from `memory.session`, source-bound to session/turn/text digest, redacted, confirmed, and logged with a receipt.
+- Add session events such as `memory/retain` (with source IDs/digests and outcome) and show them in the timeline; keep source data out of logs where it is sensitive (use hashes/previews per Harutal's existing event style).
 
-**Reject.** Apple Mail/WhatsApp/iMessage/Notes/Calendar ingestion, Full Disk Access, LiteRT-LM embedding, and the macOS wake helper.
+### 3.2 Corrections, supersession, and competing branches
 
-**Priority.** Medium. Start with an explicit "Index this workspace" action, not automatic overnight reading.
+**What SentientOS does.** Records can identify `meta.correction_schema = "sentientos.canonical_memory_correction:v1"` and `correction_targets` as `{memory_id, memory_record_digest}` pairs. The writer verifies each target exists and matches its digest. Retrieval treats a correction as one unit: if any target is missing, malformed, or digest-mismatched, the correction is omitted with `correction_context_incomplete`, and none of its links supersede older records. Competing branch groups are kept together when they fit and omitted whole when they do not; both paths identify unresolved alternatives so a later user can clarify. [canonical memory][s-can-mem] [conversations][s-conv]
 
-### 3.2 Markdown knowledge vault
+**Fit.** Adopt semantics, not code. Harutal's deferred memory design already has `version`, `superseded_by`, and shadowed versions, but ADR 0042 has none of it. This is one of the most concrete ideas to borrow: an auditable correction graph is cheap and directly serves coding-project facts/preferences.
 
-**What Sentient OS does.** The knowledge base is a folder of ordinary Markdown files at `~/Sentient OS - Knowledge Base/`, with a root `README.md` written for an AI reader, roughly 80-120 notes, `[[wikilinks]]`, and a `writingstyle.md` support file. The chosen frontier model writes notes in a staging directory and the live folder is replaced by an atomic swap; an update run copies the live vault, checks its fingerprint at swap time, and aborts if the user edited a note during the run. The Knowledge window offers a reader and a constellation graph. [vault][s-vault]
+**Plug-in.** Add optional correction metadata to the future typed memory model (or to `memory.session` as a convention only after the base commits exist). Prompt rendering should show current plus explicitly linked superseded entries, never silently drop a target. The GUI should offer 'correct this memory' with the linked question. Tests should cover missing target, tampered digest, and branch groups.
 
-**Fit.** Adapt. Harutal's memory design already chooses a Turso database with FTS, audit events, scopes, and Markdown/JSONL export ([ADR 0011][h-0011], [ADR 0012][h-0012], [ADR 0022][h-0022], [design/memory][h-memory]). [ADR 0042][h-0042] defines the first memory surface, a session-scoped `memory.session` dict in the log; the repository currently has no memory implementation in the v1 crates (`harutal-memory` is a post-v1 scaffold). Replacing Turso with Markdown as the source of truth would lose FTS, versioning, and audit; instead, add Markdown export/import and a memory browser, both already in the memory design. Borrow the atomic staging swap and freshness check for generated artifacts (skills already stage bundles and promote atomically in [ADR 0013][h-0013]), source-trust tags (memory provenance/trust already exists in the design), and the "README for an AI reader" idea (`AGENTS.md` already serves this role for projects).
+### 3.3 Separate evidence channels and precedence
 
-**How it could plug in.**
+**What SentientOS does.** Resident cognition receives four separately typed channels: current World-State evidence, prior self-model, prior epistemic state, and developmental history. Instructions say current evidence takes precedence over conflicting prior claims for present-condition claims; conflicts should be surfaced as uncertainty; history is never current truth. Context hygiene packets label inclusion/exclusion reasons, provenance, freshness, and safety metadata. [epistemic][s-epistemic] [spine][s-spine] [epistemic-dev][s-epistemic-dev]
 
-- `harutal-memory`: export/import to Markdown + JSONL with frontmatter (id, scope, kind, tags, timestamps, provenance, supersedes), redacted; import creates new ids and records provenance. This is already in [design/memory.md](../design/memory.md).
-- `harutal-app`: memory browser (search, inspect, edit, pin, delete, export) and an optional graph/constellation view over tags or links; the graph is UI sugar, not a storage requirement.
-- `harutal-agent`: memory tools (`memory.write/search/get/update/forget/stats`) and the session dict; no new storage engine.
-- If a "project knowledge" folder is wanted, keep it in the Data root or use existing `AGENTS.md` and repository docs; [ADR 0005][h-0005] forbids a project `.harutal/` directory.
+**Fit.** Adapt minimally. Harutal already separates system prompt, pinned `AGENTS.md`, projected history, tool results, and runtime/compaction notices. What it lacks is a first-class rendering convention for remembered or retrieved facts/preferences: provenance, date, trust, and 'historical, not current truth' framing. Do not import World-State facts or an epistemic ontology.
 
-**Reject.** Markdown as the primary store, the constellation graph as a core feature, and personal-life notes.
+**Plug-in.** When the future memory store injects pinned entries or search results, render them as a labelled reference block with id, source session/time, kind, and trust; prompt states that memory is evidence and may be stale, and that current user instructions/workspace state win. Keep model-visible search results opt-in through tools, with a bounded pinned block only for user-approved entries. [design/memory][h-memory]
 
-**Priority.** Medium; it rides on the post-v1 memory feature. The separate question of whether persisted memory actually improves later task performance is covered in [memory-efficacy-benchmark.md](memory-efficacy-benchmark.md).
+### 3.4 Persistent epistemic positions and longitudinal self-model
 
-### 3.3 Proactive intelligence
+**What SentientOS does.** `PersistentEpistemicStateOwner` stores immutable proposition/evidence records and CAS state generations; it distinguishes unknown/supported/contested/superseded, support/contradiction/dependency/freshness, and refuses model-authored truth. `LongitudinalSelfModelOwner` makes evidence-bound claims about the system's own condition from validated World-State snapshots, with freshness, contradiction, withdrawal, and supersession, and no action authority. The registry says the self-model is a separate derived plane and not a default resident writer; epistemic evidence/state composition is opt-in. [epistemic][s-epistemic] [self-model][s-selfmodel] [registry][s-registry]
 
-**What Sentient OS does.** Overnight, a hermetic judge reads the last 7 days of summaries and returns up to 8 ranked action items. A second read-only pass verifies each item against the live world (knowledge base, read-only Gmail MCP, web search, calendar) and prepares up to 5 ready-to-fire actions: a verbatim draft, a routing recipe, a recipient, button text, sources, and a review note. It never fires, never uses computer use, and strips write/destructive connector tools from the run. The home shows cards; clicking a card hands the reviewed request to the normal main agent. A one-time "gift letter" is generated from the knowledge base. [proactive][s-proactive]
+**Fit.** Defer as a full mechanism. It is overkill for a coding harness and depends on governance/evidence substrates Harutal will not have. The useful kernel is the claim shape: stable id, source evidence, status, freshness, supersedes links, and explicit non-authority. That could live as optional typed fields in Harutal's future memory entries.
 
-**Fit.** Adopt the pattern; it maps well onto Harutal's post-v1 task board, named agents, RLM/teams, and scheduler ([ADR 0007][h-0007], [design/agent-runtime][h-agent-runtime]), but needs a new ADR for scheduled/background runs. The split is good: a hermetic read-only judge, a read-only verification/preparation pass, and user-triggered execution through the normal agent. Harutal's approval model, append-only log, and Stop control fit the "never auto-execute" rule.
+**Plug-in.** If Harutal ever adds project memory, add `status` (`active`/`contested`/`superseded`/`withdrawn`), `source`, `supersedes`, and optional `expires_at`/`verified_at` to the typed entry schema. Do not build epistemic state or self-model owners in v1/post-v1 without a concrete product need.
 
-**How it could plug in.**
+### 3.5 Developmental writeback (outcome -> durable lesson)
 
-- New ADR: **scheduled and proactive runs** (opt-in, GUI-process only, budget caps, quiet hours, no auto-execution, no computer use, read-only permission ceiling, visible queue, Stop).
-- `harutal-agent`: background run orchestration; the judge can be a read-only named agent with no tools except memory search; the research/prepare pass can use `harutal-web` search/fetch ([ADR 0016][h-0016]) and read-only MCP tools ([ADR 0006][h-0006]).
-- `harutal-core`: new events such as `proactive/run` and `proactive/suggestion`, or reuse task-board events from ADR 0007; suggestions reference the background session id and source events.
-- `harutal-store`: persist suggestions/cards; they survive restarts and compaction.
-- `harutal-app`: a Suggestions section or task-board column; Mission Control already exists as a workspace overview and could host suggestion tiles ([design/gui][h-gui]). Clicking "Run" starts a normal session with the card as context.
-- `harutal-config`: schedule, sources, instructions, model route, token/cost budget, enable flag.
-- Reuse the task board (ADR 0007) as the landing zone: a suggestion is a card in backlog/todo with a prepared prompt/plan; the user starts it.
+**What SentientOS does.** A resident path can select World-State evidence, run a bounded governed local interpretation, create an untrusted candidate, consume a separate control-plane admission, append an immutable developmental-history record with a receipt, and retrieve it later; the intervention experiment then compares history present/withheld/restored. Even here, the docs state storage != truth, retrieval != causal proof, output difference != improvement; much evidence is synthetic; the writeback capability is `partial` under `bounded_state_transition`. [writeback][s-writeback] [writeback authority][s-writeback-auth]
 
-**Reject.** Personal-life proactive cards, the gift letter, auto-firing actions, and computer use inside research.
+**Fit.** Adapt narrowly as a **user-approved learning loop**, not an autonomous 'self'. Harutal has no durable skill/memory authoring except ADR 0013's on-approval skill authoring (post-v1). The valuable pattern is separating candidate, explicit approval/admission, durable storage, and later evaluation.
 
-**Priority.** High after task board/scheduler exist; start with a narrow opt-in "scheduled repo briefing / follow-up suggestions" feature.
+**Plug-in.** After a task completes, an opt-in post-turn hook or task-board card can propose: 'save this verified lesson as a project memory' or 'add this workflow as a skill suggestion'. Only user click approves; the authoring path follows ADR 0013 and keeps a link to the source session/turn/test result. Do not auto-write or auto-install. Evaluation of whether such lessons help belongs to the memory/skill efficacy benchmark.
 
-### 3.4 Sidekick computer use
+### 3.6 History present/withheld/restored and other ablations
 
-**What Sentient OS does.** Sidekick uses OpenAI's signed native helper through `codex exec` to see the screen, click, type, attach files, and move between apps and the logged-in browser. It captures a still of every display at fire time, has one app-wide task lock, shows progress in the notch, and provides STOP. App contents are treated as data, not instructions. [sidekick][s-sidekick] [native computer use][s-computer-use]
+**What SentientOS does.** `developmental_history_intervention_experiment.py` preregisters exact task, projection, history, model, authority, and template digests, then runs the same evidence/model under `history_present`, `history_withheld`, and `history_restored` (unscheduled legacy order; newer protocols counterbalance six permutations), with receipt-checked scores and immutable cohort summaries. It can combine with model replacement into A+history/A-history/B+history/B-history/restored-A. Other ablations include raw-history vs candidate-rule vs sham vs empty-history arms and negative-example prompt ablations. [intervention][s-intervention] [replacement][s-replacement] [README][s-readme]
 
-**Fit.** Reject for core now; allow via MCP later. Provider-hosted computer use is explicitly disabled in Harutal ([ADR 0004][h-0004], [design/tools][h-tools]), and there is no macOS helper or native screen/input tooling. A native desktop automation tool namespace would be a large security surface: screen capture of secrets, input injection, accessibility permissions, Wayland/X11 fragmentation, and per-action approval. It would need a new ADR, OS sandbox/permission work ([ADR 0008][h-0008]), redaction, and a Stop path. A safer path is computer use as an MCP server (for example Playwright/browser automation) once MCP lands, with per-tool permissions and a dedicated browser profile; that does not cover logged-in desktop apps. A narrow "capture a user-approved screen region" tool feeding image input could be considered later; Harutal already accepts user-attached images.
+**Fit.** Adopt as evaluation design. This is the core of the image's point and the most directly useful idea for Harutal. Harutal's compaction tests verify preservation/reconstruction/wire mapping; they do not test downstream performance.
 
-**How it could plug in.**
+**Plug-in.** A new `harutal-eval` crate (or `#[ignore]` live tests in `harutal-agent`) with: same task/model/config, varying only memory state; condition arms `none`, `full`, `drop-one`, `sham`, `stale`, `compacted` (and optionally `raw-history` vs derived memory); hidden tests outside the workspace; fresh session/workspace per task; scoring after the run; receipts from the append-only log. Deterministic harness tests use a fake provider; live provider tests stay `#[ignore]` and report cost/tokens. See [memory efficacy fact-check][h-bench] for the detailed plan.
 
-- `harutal-mcp`: an external computer-use MCP server, with per-tool `allow`/`ask`/`deny` permissions and definition-hash re-approval (ADR 0006).
-- `harutal-agent`: policy/approval and Stop; no provider-hosted tools.
-- `harutal-core`: tool descriptors only if a native namespace is ever added; that needs a new ADR.
+### 3.7 Model A/B replacement and provenance
 
-**Reject.** OpenAI's native helper, `codex`/`claude` CLIs, provider-hosted computer use, and the "own cursor" UX.
+**What SentientOS does.** `developmental_model_replacement_experiment.py` compares model A and B under frozen context and history, binds exact artifact/content/config/authority digests, checks temperature zero and budget, and classifies output differences/restoration; it is an experimental instrument, not production hot-swap. Provenance claims (teacher/student, distillation, etc.) are stored separately and never imply truth or authority. [replacement][s-replacement] [thesis][s-thesis]
 
-**Priority.** Low; defer.
+**Fit.** Defer as a harness. Harutal already logs `request/header` and `model/switch`; it can compare models in an eval without building a resident replacement experiment. The borrow-worthy point is binding model/provider/base URL/API/config identity to evaluation runs so results are attributable and not mixed across models.
 
-### 3.5 Magic Reply / Double Tap
+**Plug-in.** In the eval report, record provider id, model id, protocol, base URL, relevant settings digests, app version, and per-run usage. Group results by model. No new production event type is required for most of this; if missing, an eval-only manifest suffices.
 
-**What Sentient OS does.** Double-tapping the Sidekick key (right Command by default) reads the visible conversation, the knowledge base, and a one-time `writingstyle.md` snapshot, then pastes an unsent draft into the focused field. It has its own provider setting, including local models. The agent-facing `magic_reply` tool returns draft text with `applied: false` and `sent: false`; sending stays with the user. [double tap][s-double-tap]
+### 3.8 Independent scoring
 
-**Fit.** Adapt as a composer action, not an OS-wide feature. Harutal is a coding harness and has no global hotkey, accessibility paste, or screen capture ([design/gui][h-gui]). The useful subset is a GUI "Draft" action in the composer that uses selected text or the current session context plus an optional user-owned style file (or a skill) to insert an unsent draft. A separate provider maps to a per-task model override (for example a `[quick_actions]` provider/model) or simply the current model. Do not auto-collect sent messages from chats or mail.
+**What SentientOS does.** `tools/score_strategy_inclusion_pair_independent.py`, `tools/score_boolean_procedure_cycle_independent.py`, `tools/score_synthetic_conflict_history_intervention.py`, and `scripts/score_codex_*` are separate scorers that do not import runtime code, accept frozen private task plans/answer keys and receipts, recompute scores, and emit answer-free reports. Saved evidence is reverified by digest; several studies use a separate scoring process and custody process under the same operator/account, and explicitly note no independent operator. [scoring][s-scoring] [controls][s-controls]
 
-**How it could plug in.**
+**Fit.** Adopt. Harutal currently has behavioral harness tests (fake provider, fixtures), not task-performance scoring. The separation is practical even for a desktop app: keep the scorer code and hidden test data outside the agent workspace; score after the agent ends; never let the agent read or write the scorer.
 
-- `harutal-app`: composer action; insert draft into the composer, never send.
-- `harutal-config`: optional style file path and quick-action model override.
-- `harutal-agent`: host-initiated utility call with an event/audit record; could be a skill instead of core.
-- `harutal-core`: a `utility/request` event if host-initiated calls need their own audit shape.
+**Plug-in.** Make `harutal-eval` a local GUI-triggered tool or a separate binary/crate, not a headless production runner. The eval harness prepares task repos and hidden tests, runs a normal Harutal session (fake provider for harness tests, live provider for `#[ignore]` runs), then scores using only the session log and hidden fixtures, writes an answer-free report. Add a `--deterministic` mode and a `--live` mode explicitly. No server endpoint is needed.
 
-**Reject.** Global double-tap hotkey, screen capture, auto-paste into other apps, and writing-style collection from chats/mail.
+### 3.9 Procedural skills and archives
 
-**Priority.** Low.
+**What SentientOS does.** `sentientos/experimental_procedural_skill.py` defines a small whitelist of deterministic typed transformations serialised as programs; `experimental_procedural_skill_archive.py` stores/qualifies/selects them; composition search and binary-feedback acquisition search candidate procedures under frozen archives, then experiments test if prior outcomes reduce acquisition cost or improve selection. Results are mixed: positive selection effects inside a synthetic affine/text-DSL family, a **negative transfer** result in a cross-family pilot (more labels/evaluations at equal held-out success), and many in-family null/small effects. [procedure code][s-proc] [plasticity protocol][s-protocol] [result][s-plasticity] [binary result][s-binary] [README][s-readme]
 
-### 3.6 Summarize / Proofread
+**Fit.** Adapt later, not the DSL. Harutal skills are Markdown instructions and on-approval authoring; a procedure archive for arbitrary typed transforms does not map. But the idea of versioning a skill/entry, recording qualification/source outcomes, and testing whether it transfers is directly applicable to Harutal skills and memory.
 
-**What Sentient OS does.** Summarize reads the active document through accessibility APIs plus a window image and sends bounded content to a relay; Proofread copies the selected text, sends only the selection, requires an exact match before pasting the correction, and restores the clipboard. Both use separate cloud routes. [summarize][s-summarize] [proofread][s-proofread]
+**Plug-in.** When skills exist ([ADR 0013][h-0013]), add skill usage/efficacy evals: compare skill-on vs skill-off vs irrelevant skill vs raw-history instructions on hidden tasks; record skill version, source session, and outcomes. Until then, no procedural experiment machinery.
 
-**Fit.** Adapt as GUI actions ([design/gui][h-gui]). Summarize can act on the selected transcript, the current session, or an attached image; Proofread can act on selected composer text. Use the configured provider, not a separate relay. Host-initiated utility calls need an event/audit path; they could be a normal session turn with a hidden prompt or a new `utility/request` event. Proofread's exact-match verification before replacing text is a good safety pattern for any host text insertion.
+### 3.10 Capability maturity labels
 
-**How it could plug in.**
+**What SentientOS does.** The README/maturity report define implemented/composed/production-evidenced/projected and warn that source, composition, enablement, and measured outcomes are independent; capability registry entries declare implemented vs deferred surfaces and forbidden implications; the atlas maps each subsystem's maturity, liveness, activation, authority, effect, and persistence. [maturity][s-maturity] [atlas][s-atlas] [registry][s-registry]
 
-- `harutal-app`: composer/transcript context actions.
-- `harutal-agent`: utility call; no new model-visible tool.
-- `harutal-core`: event type if needed.
+**Fit.** Borrow wording discipline lightly, not the 355-row registry. Harutal's ADR/design docs and README already say 'post-v1', 'scaffold', 'not implemented'. Adding a short status line or predicate vocabulary to research/eval reports (for example 'implemented', 'tested deterministically', 'tested on live model', 'projected') reduces misreadings like the image's 'memory surviving compaction implemented'.
 
-**Reject.** Separate cloud relay, accessibility screen scraping, and clipboard hijacking.
+**Plug-in.** In research notes and future eval reports, state the evidence tier explicitly. Optionally add a 'Status' line to design docs where status is easy to misread (design/memory.md now has one). No code surface.
 
-**Priority.** Low-medium; easy GUI polish.
+### 3.11 Reject or defer
 
-### 3.7 Voice dictation / notch / hotkeys
-
-**What Sentient OS does.** Holding the Sidekick key or the physical notch for 250 ms starts dictation through ElevenLabs Scribe; the notch also supports click-to-type, physical tap calibration, and a global hotkey. [sidekick][s-sidekick] [SECURITY][s-security]
-
-**Fit.** Defer. [ADR 0015][h-0015] includes microphone capture and audio input, but explicitly excludes `/v1/audio/transcriptions`, `/v1/audio/speech`, and `/v1/realtime` without a further ADR. Voice dictation would need a transcription route (a local Whisper server or a new ADR exception). A global hotkey or tray icon is post-v1 GUI polish; the notch is macOS hardware-specific.
-
-**How it could plug in.**
-
-- `harutal-app`: microphone capture and dictation UI (ADR 0015).
-- `harutal-llm`: audio input path (ADR 0015), or a local transcription provider behind a new ADR.
-- No notch, no physical tap, no global hotkey in the near term.
-
-**Priority.** Low.
-
-### 3.8 Overnight scheduler / wake helper
-
-**What Sentient OS does.** At 3 AM, with the app running in the menu bar and the Mac plugged in, a root LaunchDaemon wakes the Mac (including with the lid closed), runs analysis, and returns to sleep. It uses `pmset -a disablesleep 1`, a deadman timer, a 6-hour awake ceiling, power gates, launch-at-login, checkpoints, and a morning-after caution. [scheduling][s-scheduling]
-
-**Fit.** Defer; reject the root helper. Harutal has no scheduler in v1, and [ADR 0009][h-0009] forbids a headless runner or automation server. A root wake helper is a privileged daemon and platform-specific; it conflicts with the one-desktop-process architecture ([architecture][h-arch]) and with "Stop always works" unless carefully bounded. If scheduled work is wanted, it should run inside the GUI process while the app is open, with explicit opt-in, a visible queue, budget caps, and Stop. Checkpoints/resume can reuse the append-only log and background job state.
-
-**How it could plug in.**
-
-- New ADR for scheduled runs (GUI-process only, no root, no wake-from-sleep).
-- `harutal-agent`: in-app scheduler; `harutal-config`: schedule, power/battery policy, budget, enable flag; `harutal-store`: job state; `harutal-app`: queue/status UI.
-- No root daemon, no `pmset`/`disablesleep`, no wake-from-sleep.
-
-**Priority.** Low; only after background runs exist.
-
-### 3.9 MCP mirror / sharing knowledge
-
-**What Sentient OS does.** An optional hosted MCP server exposes the knowledge folder to ChatGPT/Claude (including phone apps). The Mac encrypts the folder with AES-256-GCM before upload; the relay stores ciphertext and decrypts in memory per request. A single password in the share URL derives the user id and encryption key; the server exposes two read-only tools (`get_structure`, `get_files`); copies expire after 30 days without sync. [mirror][s-mirror]
-
-**Fit.** Adapt locally; reject the cloud relay for now. Harutal is local-first ([design/security][h-security]) and its architecture says one desktop process with no server or automation endpoint ([ADR 0009][h-0009]). A cloud relay is a hosted service and adds key-management, password-in-URL, and relay-decryption risks. Better: local export (Markdown/JSONL) plus an optional local read-only MCP server over stdio or loopback for other local AI apps, behind explicit opt-in and a new ADR (ADR 0009 forbids a server mode, so this needs an explicit exception). Alternatively, other tools can read exported files with no server at all. If cloud sync is ever wanted, it needs a separate security ADR, key management in the OS credential store, no password-in-URL, explicit consent, and retention/expiry.
-
-**How it could plug in.**
-
-- `harutal-memory`: Markdown/JSONL export first.
-- New `harutal-mcp` server mode (new ADR) exposing read-only memory/session search to local clients; per-client consent and audit.
-- `harutal-app`: sharing settings and a clear data-flow explanation.
-- No cloud relay, no password-in-URL design.
-
-**Priority.** Medium; export first, local MCP server later.
-
-### 3.10 Direct MCP connectors / OAuth
-
-**What Sentient OS does.** Direct MCP connections let Sentient own a user's OAuth grant to a remote MCP service (for example Granola or Notion), store it in Keychain, and supply access headers to the selected engine per run. It uses OAuth discovery, PKCE, a bounded loopback callback, pinned HTTPS origins, tool inventory, connection generations, and read-only background attachments. Hosted connectors use Composio. [connectors][s-connectors] [SECURITY][s-security]
-
-**Fit.** Adopt; this is already planned. [ADR 0006][h-0006] specifies an MCP client with OAuth 2.1/PKCE/CIMD, stdio and Streamable HTTP, per-tool permissions, definition-hash re-approval, and sandboxed stdio servers. Sentient's Direct MCP validates the design; borrow implementation notes (PKCE, loopback callback, keychain grants, connection-generation binding, read-only background policy). Reject the hosted connector gateway (Composio): third-party credential custody conflicts with local-first/keychain custody and per-tool approval. Local source connectors (Apple Mail, etc.) are macOS/personal-life; coding-relevant connectors (GitHub, Linear, Notion, Slack) can be ordinary MCP servers.
-
-**How it could plug in.**
-
-- `harutal-mcp` + `harutal-config` `mcp.toml` + GUI settings (ADR 0006).
-- `harutal-agent`: per-tool permissions and approvals.
-- `harutal-core`: tool descriptors and definition hashes.
-
-**Priority.** High; already on the post-v1 backlog.
-
-### 3.11 Local inference engine
-
-**What Sentient OS does.** The local pipeline runs Gemma 4 E4B through a customized LiteRT-LM integration: Metal for text and vision, speculative decoding with multi-token prediction, a tuned visual-token budget, bounded context and KV-cache budgets, a fresh conversation per item, a loaded engine reused across a batch, checkpoints, output limits, and GPU-wedge recovery. [engine][s-engine]
-
-**Fit.** Adapt via provider, not embedded. Harutal already supports OpenAI-compatible local endpoints (LM Studio, Ollama, llama.cpp) as providers ([design/tools][h-tools]); embedding LiteRT-LM would add a Swift/Apple-only engine, a large dependency, and build/license complexity. Borrow the reliability patterns: bounded per-item context, a fresh conversation per item, output limits, checkpoint/resume, worker/GPU recovery, and model-download verification if Harutal ever bundles a model (probably not). Harutal's Monty worker crash recovery and session log already cover some of this.
-
-**How it could plug in.**
-
-- Existing provider/model config in `harutal-config` and `harutal-llm`; a local server is just another provider.
-- A utility model route for host-initiated calls where `tool_calling` may be off; new ADR if it bypasses code mode.
-- `harutal-agent`: background job runner with bounded per-item context and checkpoints.
-
-**Priority.** Medium; local provider support already exists, the utility route is the new part.
-
-### 3.12 Privacy and per-feature provider routing
-
-**What Sentient OS does.** On-device first; separate provider routes for Magic Reply, Summarize, Proofread, and voice; explicit data-flow disclosure; no accounts; user-owned Markdown; optional sharing. [README][s-readme] [SECURITY][s-security]
-
-**Fit.** Adopt the principles. This aligns with Harutal's local-first stance, user-owned config/sessions, keychain credentials, redaction, and explicit stateful Responses opt-in ([design/security][h-security]). Borrow per-task model/provider overrides (background, utility, compaction), a "Data & About" view showing what leaves the machine per feature, explicit consent for background/network work, and no silent fallback. Harutal already has Settings -> Data & About ([design/gui][h-gui]); it could add a data-flow summary.
-
-**How it could plug in.**
-
-- `harutal-config`: schema sections for per-task model overrides.
-- `harutal-app`: Settings data-flow view.
-- `harutal-agent`: routing and consent checks.
-
-**Priority.** Medium.
-
-### 3.13 Gift letter / onboarding / morning home
-
-**What Sentient OS does.** A one-time frontier call reads the knowledge base and writes a short "gift letter" as `Gift from Sentient.md`, which the home renders as a sealed envelope. The morning home shows proactive cards; onboarding includes a film. [proactive][s-proactive] [README][s-readme]
-
-**Fit.** Low priority / adapt. A one-time "workspace briefing" (repo overview) on first open, generated from `AGENTS.md` and a repo scan, could be a nice touch, but it is not core. Morning home cards are idea 3. The onboarding film is not relevant.
-
-**How it could plug in.**
-
-- `harutal-app`: onboarding/briefing view.
-- `harutal-agent`: one-time utility call; no new storage.
-
-**Priority.** Low.
-
-### 3.14 Codex/Claude CLI and hosted connectors
-
-**What Sentient OS does.** `codex exec` and `claude -p` are the frontier engines; users can use ChatGPT/Claude subscriptions; optional hosted inference uses Anthropic; hosted connectors use Composio. [docs map][s-docs] [SECURITY][s-security]
-
-**Fit.** Reject. This violates Harutal's OpenAI-compatible-only rule, the no-Anthropic rule, the no-provider-hosted-tools rule, the no-third-party-CLI dependency, and local-first credential custody ([ADR 0004][h-0004], [ADR 0019][h-0019]). Harutal owns `harutal-llm` and uses API endpoints/keys.
-
-**Priority.** Not applicable.
-
-## 4. What I would build first
-
-1. **Local/utility model routing** (small, high leverage). Allow a separate provider/model for host-initiated utility calls (background triage, summaries, quick actions) with `tool_calling` off; keep the main agent code-mode-only. Needs a small ADR. Plug-in: `harutal-config`, `harutal-llm`, `harutal-agent`.
-2. **Memory export and browser** (post-v1 memory). Markdown/JSONL export with frontmatter, import, and a GUI browser; borrow atomic staging and freshness checks. Plug-in: `harutal-memory`, `harutal-app`.
-3. **MCP client** (already ADR 0006). Unlocks connectors and computer-use-via-MCP; borrow Sentient's OAuth/PKCE/keychain/generation-binding details; reject the hosted gateway.
-4. **Task board + named agents + scheduler** (ADR 0007 plus a new ADR). Then proactive suggestions as read-only background runs producing task cards; user-triggered execution; no auto-fire; budget caps.
-5. **Quick actions** (draft/proofread/summarize selection) as composer actions using the configured provider; optional user-owned style file; no OS hotkeys or screen scraping.
-6. **Local read-only MCP server / export** for sharing knowledge with other local AIs; new ADR; no cloud relay.
-7. **Defer or reject:** personal-life ingestion, macOS wake helper, notch/hotkeys, embedded LiteRT-LM, cloud MCP relay, hosted connectors, provider-hosted computer use, and `codex`/`claude` CLIs.
+- **Resident daemon, wake helper, process replacement, federation, native kernel, hardware/avatar/embodiment, cameras, rituals:** reject for Harutal's desktop coding-harness scope; they also conflict with ADR 0009 (no headless) and the one-desktop-process architecture. Even the in-GUI scheduler/proactive features from the earlier wrong-repo note would need a separate ADR; this SentientOS does not make a stronger case for them.
+- **Huge metadata-only gate chains:** reject. Reuse Harutal's approval/policy plus a single admission point at the effect; the SentientOS chain is designed for a research instrument with many untrusted model-proposed effects, not a desktop coding harness.
+- **Selective memory distillation / forgetting curve / tomb chain:** defer. The useful semantic is 'deletion recommendation is not deletion'; Harutal's memory design can implement forget/tombstone with audit and explicit user action when memory lands.
+- **World-State/epistemic/self-model owners:** defer unless a concrete product requirement emerges. A lightweight status/supersession/freshness field is sufficient for now.
+
+## 4. What Harutal would need to make the strongest idea real
+
+If the goal is to adopt the image's core recommendation (measure whether memory improves later work), the ordering is:
+
+1. **Implement ADR 0042** (`memory.session`): commit/restore/caps/redaction/stamps/compaction exclusion, deterministic tests. Without a memory surface there is nothing to ablate.
+2. **Build a memory efficacy eval harness** (`harutal-eval` or `#[ignore]` live tests): deterministic tier with fake provider; live tier with hidden scorers; condition matrix and report. Start with coding tasks and decision-critical memory.
+3. **Add explicit durable retention semantics** (separate from session scratch): source-bound, user-approved, redacted, audited, with corrections/supersession. Borrow SentientOS's admission/record-digest pattern, not its file layout.
+4. **Add memory provenance and precedence in prompt rendering**: labelled reference block, source id/time/trust, 'historical not current truth', conflicts surfaced.
+5. **Add an optional post-task outcome capture** into task-board suggestions or memory/skill proposals; user-approved only; tied to source session/tests.
+6. **Only then** consider skills efficacy and procedural transfer. Do not build a resident daemon or A/B replacement service.
 
 ## 5. Open questions
 
-- Does Harutal want any background or autonomous work at all, or should it stay strictly user-turn-driven? (ADR 0009 tension.)
-- Should background/utility calls use a separate model route, and how are cost and consent surfaced?
-- Is a local read-only MCP server for memory acceptable under ADR 0009, or is file export enough?
-- Should computer use be allowed only via MCP, or is a native desktop automation tool namespace ever in scope?
-- What is the scope of "knowledge" for a coding harness: project memory, session summaries, repo docs, or personal-life data? (Recommendation: project/session only.)
-- Should proactive suggestions be task-board cards, a separate inbox, or Mission Control tiles?
-- How should AGPL-3.0 Sentient OS code be handled? Ideas only, clean-room; direct code reuse is incompatible with MITNC-1.1.
+- Should the first Harutal memory benchmark target only session memory (ADR 0042) or include future project/shared memory? Likely session first, with project in the design.
+- Is the benchmark run from the GUI, a dev-only CLI, or ignored integration tests? ADR 0009 still forbids a production automation server; a local eval harness is a development tool.
+- How many seeds/models/tasks are needed for a credible signal, and who pays for live-provider runs?
+- Should memory efficacy be an advisory report or a release gate for compaction/memory changes?
+- Which claims in the image's conversation were about a private research note? The public SentientOS repository contains much apparatus and many bounded results; ask for the specific paper/note if the author refers to unpublished findings.
 
-## Sources
+## 6. Sources
 
-All sources accessed 2026-12-28.
+All sources accessed 2026-12-28. SentientOS source links point to [Zombinator85/SentientOS][s-repo] at inspected commit `559d2fd6dd44f2088f82136ac3b74356bb6ac9a8`.
 
-### Sentient OS
+### SentientOS
 
-[s-readme]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/README.md
-[s-docs]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Documentation%20-%20General%20-%20README.md
-[s-security]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/SECURITY.md
-[s-proactive]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Proactive/Documentation%20-%20Proactive%20Intelligence.md
-[s-vault]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Vault/Documentation%20-%20Knowledge%20Base%20(Vault).md
-[s-mirror]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Cloud/Documentation%20-%20Cloud%20-%20MCP%20Mirror.md
-[s-double-tap]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Double%20Tap/Documentation%20-%20Double%20Tap.md
-[s-sidekick]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Notch%20Magic/Documentation%20-%20Sidekick%20-%20General.md
-[s-summarize]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Summarize/Documentation%20-%20Summarize.md
-[s-proofread]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Proofread/Documentation%20-%20Proofread.md
-[s-ingestion]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Ingestion/Documentation%20-%20Ingestion%20Pipeline.md
-[s-engine]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Engine/Documentation%20-%20On-Device%20Engine%20%26%20Triage.md
-[s-scheduling]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Scheduling/Documentation%20-%20Overnight%20Scheduler%20%26%20Wake%20Helper.md
-[s-computer-use]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Driver/Documentation%20-%20Native%20Computer%20Use.md
-[s-connectors]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/Sentient%20OS%20macOS/Connectors/Documentation%20-%20Connectors%20(Direct%20MCP).md
-[s-site]: https://sentient-os.ai/
-[s-yc]: https://www.ycombinator.com/launches/WUE-sentient-os-on-device-ai-that-knows-you-and-takes-over-your-work
-[s-license]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/LICENSE
-[s-proactive-shot]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/.github/readme/proactive.jpg
-[s-knowledge-shot]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/.github/readme/knowledge.jpg
-[s-under-the-hood-shot]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/.github/readme/under-the-hood.png
-[s-mcp-shot]: https://github.com/Sentient-OS-Labs/sentient-os/blob/main/.github/readme/mcp.png
+- [Repository README][s-readme]
+- [One-page thesis][s-onepager]
+- [Project thesis][s-thesis]
+- [Current system orientation][s-orient]
+- [Public technical overview][s-overview]
+- [Whole-system maturity report][s-maturity]
+- [Current repository system atlas][s-atlas]
+- [Persistent governed conversations][s-conv]
+- [Canonical memory code][s-can-mem]
+- [Persistent epistemic state][s-epistemic]
+- [Resident epistemic development][s-epistemic-dev]
+- [Self-model surfaces][s-selfmodel]
+- [World-State evidence board][s-world]
+- [Context hygiene spine][s-spine]
+- [Selective memory distillation contract][s-distill]
+- [Governed memory writer adapter][s-writer]
+- [Resident developmental cognition][s-resident]
+- [Resident developmental writeback authority][s-writeback-auth]
+- [Developmental-history intervention experiment][s-intervention]
+- [Developmental cognitive-model replacement experiment][s-replacement]
+- [Durable learning condition branch design][s-durable]
+- [Agent plasticity transfer protocol draft][s-protocol]
+- [Exploratory cross-family acquisition-method result (negative transfer)][s-plasticity]
+- [Binary policy history transfer pilot result][s-binary]
+- [Frequency-prior transfer result][s-freq]
+- [Qualified procedure source selection result][s-source-select]
+- [Affine sequential qualified chain result][s-chain]
+- [Strategy inclusion independent scoring][s-scoring]
+- [Cognition experiment controls][s-controls]
+- [Experimental procedural skill code][s-proc]
+- [Capability registry][s-registry]
+- [Durable goal-state contract][s-goal-state]
 
 ### Harutal
 
@@ -331,7 +221,6 @@ All sources accessed 2026-12-28.
 [h-0011]: ../adr/0011-builtin-memory-server.md
 [h-0012]: ../adr/0012-memory-storage-engine.md
 [h-0013]: ../adr/0013-skill-suggestions-and-browser.md
-[h-0015]: ../adr/0015-audio-video-support.md
 [h-0016]: ../adr/0016-web-search-provider-trait.md
 [h-0017]: ../adr/0017-v1-bootstrap-scope.md
 [h-0019]: ../adr/0019-own-openai-wire-crate.md
@@ -340,7 +229,39 @@ All sources accessed 2026-12-28.
 [h-0036]: ../adr/0036-segmented-session-log.md
 [h-0042]: ../adr/0042-session-memory-dict.md
 [h-memory]: ../design/memory.md
-[h-tools]: ../design/tools.md
-[h-gui]: ../design/gui.md
-[h-agent-runtime]: ../design/agent-runtime.md
-[h-security]: ../design/security.md
+[h-bench]: memory-efficacy-benchmark.md
+
+[s-repo]: https://github.com/Zombinator85/SentientOS
+[s-readme]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/README.md
+[s-onepager]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/one_pager.md
+[s-thesis]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/sentientos_project_thesis.md
+[s-orient]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/current_system_orientation.md
+[s-overview]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/public_technical_overview.md
+[s-maturity]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/whole_system_maturity_report.md
+[s-atlas]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/current_repository_system_atlas.md
+[s-conv]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/persistent_governed_conversations.md
+[s-can-mem]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/sentientos/canonical_memory.py
+[s-epistemic]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/persistent_epistemic_state.md
+[s-epistemic-dev]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/resident_epistemic_development.md
+[s-selfmodel]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/SELF_MODEL.md
+[s-world]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/world_state_evidence_board.md
+[s-spine]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/context_hygiene_spine.md
+[s-distill]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/selective_memory_distillation_contract.md
+[s-writer]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/architecture/governed_memory_writer_adapter.md
+[s-resident]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/resident_developmental_cognition.md
+[s-writeback-auth]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/resident_developmental_writeback_authority.md
+[s-writeback]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/sentientos/resident_developmental_writeback.py
+[s-intervention]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/developmental_history_intervention_experiment.md
+[s-replacement]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/developmental_model_replacement_experiment.md
+[s-durable]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/durable_learning_condition_branch_design.md
+[s-protocol]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/agent_plasticity_transfer_protocol_draft_20261224.md
+[s-plasticity]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/agent_plasticity_exploratory_transfer_result_20261224.md
+[s-binary]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/binary_policy_history_transfer_pilot_v2_result.md
+[s-freq]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/frequency_prior_exploratory_transfer_result_20261224.md
+[s-source-select]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/qualified_procedure_source_selection_transfer_result_20261221.md
+[s-chain]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/affine_sequential_qualified_chain_v2_result.md
+[s-scoring]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/strategy_inclusion_independent_scoring.md
+[s-controls]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/cognition_experiment_controls.md
+[s-proc]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/sentientos/experimental_procedural_skill.py
+[s-registry]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/sentientos/capability_registry.py
+[s-goal-state]: https://github.com/Zombinator85/SentientOS/blob/559d2fd6dd44f2088f82136ac3b74356bb6ac9a8/docs/development/durable_goal_state_contract.md
