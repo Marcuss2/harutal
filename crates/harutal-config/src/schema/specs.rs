@@ -117,6 +117,8 @@ pub enum SettingSection {
     Compaction,
     /// `[limits]`.
     Limits,
+    /// `[session_memory]`.
+    SessionMemory,
     /// `[providers.<name>]`.
     Provider,
     /// `[providers.<name>.models.<id>]`.
@@ -165,6 +167,7 @@ pub(super) const API_PROTOCOL_VALUES: &[&str] = &["responses", "chat_completions
 pub(super) const RESPONSE_STATE_VALUES: &[&str] = &["autodetect", "stateless", "stateful"];
 pub(super) const REASONING_REPLAY_REQUIREMENT_VALUES: &[&str] =
     &["none", "reasoning_content", "tool_call_signature"];
+pub(super) const SHELL_PRIORITY_VALUES: &[&str] = &["low", "normal"];
 pub(super) const ORDERED_RATIOS: &[&str] = &[
     "thresholds accept % (or 0..1 ratio) of native context W or an exact token count, and must satisfy reminder < hard_push < enforce < complete",
 ];
@@ -186,6 +189,8 @@ pub(super) const PROGRAM_TIMEOUT_RULE: &[&str] =
 pub(super) const SHELL_TIMEOUT_RULE: &[&str] =
     &["must be greater than 0, at most 600000 ms, and not exceed limits.max_timeout_ms"];
 pub(super) const IMAGE_TOTAL_RULE: &[&str] = &["must be at least limits.max_image_bytes"];
+pub(super) const MEMORY_RATIO_RULE: &[&str] =
+    &["must satisfy 0 < reminder_soft_ratio < reminder_hard_ratio <= 1"];
 pub(super) const PROVIDER_KEY_RULE: &[&str] = &["must name an existing [providers.<name>] entry"];
 pub(super) const MODEL_ID_RULE: &[&str] = &["wire model id discovered or entered manually"];
 
@@ -568,6 +573,22 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         user_editable: true,
     },
     SettingSpec {
+        path: "limits.shell_priority",
+        section: SettingSection::Limits,
+        key: "shell_priority",
+        label: "Shell priority",
+        value_type: SettingType::Enum(SHELL_PRIORITY_VALUES),
+        default: SettingDefault::Enum("low"),
+        help: "Scheduling priority for shell.exec child process groups: low runs them at nice +10 and Linux best-effort I/O priority 7 so builds stay in the background; normal uses the host's own priority.",
+        validation: SettingValidation {
+            min: None,
+            max: None,
+            rules: &["must be low or normal"],
+        },
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
         path: "limits.max_image_bytes",
         section: SettingSection::Limits,
         key: "max_image_bytes",
@@ -611,6 +632,118 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
             min: Some(1),
             max: Some(MAX_OUTPUT_BYTES_CEILING),
             rules: IMAGE_TOTAL_RULE,
+        },
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
+        path: "session_memory.max_value_bytes",
+        section: SettingSection::SessionMemory,
+        key: "max_value_bytes",
+        label: "Memory value byte cap",
+        value_type: SettingType::Integer,
+        default: SettingDefault::Integer(DEFAULT_SESSION_MEMORY_MAX_VALUE_BYTES),
+        help: "Maximum canonical JSON bytes for one memory.session value.",
+        validation: SettingValidation {
+            min: Some(1),
+            max: None,
+            rules: &["must be greater than 0"],
+        },
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
+        path: "session_memory.max_total_bytes",
+        section: SettingSection::SessionMemory,
+        key: "max_total_bytes",
+        label: "Memory total byte cap",
+        value_type: SettingType::Integer,
+        default: SettingDefault::Integer(DEFAULT_SESSION_MEMORY_MAX_TOTAL_BYTES),
+        help: "Maximum canonical JSON bytes for the whole memory.session dict.",
+        validation: SettingValidation {
+            min: Some(1),
+            max: None,
+            rules: &["must be greater than 0"],
+        },
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
+        path: "session_memory.max_depth",
+        section: SettingSection::SessionMemory,
+        key: "max_depth",
+        label: "Memory value depth cap",
+        value_type: SettingType::Integer,
+        default: SettingDefault::Integer(DEFAULT_SESSION_MEMORY_MAX_DEPTH as u64),
+        help: "Maximum container nesting depth for one memory.session value.",
+        validation: SettingValidation {
+            min: Some(1),
+            max: None,
+            rules: &["must be greater than 0"],
+        },
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
+        path: "session_memory.max_keys",
+        section: SettingSection::SessionMemory,
+        key: "max_keys",
+        label: "Memory key cap",
+        value_type: SettingType::Integer,
+        default: SettingDefault::Integer(DEFAULT_SESSION_MEMORY_MAX_KEYS as u64),
+        help: "Maximum number of top-level memory.session keys.",
+        validation: SettingValidation {
+            min: Some(1),
+            max: None,
+            rules: &["must be greater than 0"],
+        },
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
+        path: "session_memory.max_key_chars",
+        section: SettingSection::SessionMemory,
+        key: "max_key_chars",
+        label: "Memory key character cap",
+        value_type: SettingType::Integer,
+        default: SettingDefault::Integer(DEFAULT_SESSION_MEMORY_MAX_KEY_CHARS as u64),
+        help: "Maximum Unicode characters in one memory.session top-level key.",
+        validation: SettingValidation {
+            min: Some(1),
+            max: None,
+            rules: &["must be greater than 0"],
+        },
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
+        path: "session_memory.reminder_soft_ratio",
+        section: SettingSection::SessionMemory,
+        key: "reminder_soft_ratio",
+        label: "Memory soft reminder ratio",
+        value_type: SettingType::Ratio,
+        default: SettingDefault::Float(DEFAULT_SESSION_MEMORY_REMINDER_SOFT_RATIO),
+        help: "Deliver a soft memory size reminder when bytes or keys reach this ratio of the caps.",
+        validation: SettingValidation {
+            min: None,
+            max: None,
+            rules: MEMORY_RATIO_RULE,
+        },
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
+        path: "session_memory.reminder_hard_ratio",
+        section: SettingSection::SessionMemory,
+        key: "reminder_hard_ratio",
+        label: "Memory hard reminder ratio",
+        value_type: SettingType::Ratio,
+        default: SettingDefault::Float(DEFAULT_SESSION_MEMORY_REMINDER_HARD_RATIO),
+        help: "Deliver a hard memory size reminder when bytes or keys reach this ratio of the caps.",
+        validation: SettingValidation {
+            min: None,
+            max: None,
+            rules: MEMORY_RATIO_RULE,
         },
         restart: SettingRestart::Live,
         user_editable: true,
@@ -662,7 +795,7 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         label: "Response state",
         value_type: SettingType::Enum(RESPONSE_STATE_VALUES),
         default: SettingDefault::Enum("autodetect"),
-        help: "Responses state mode; autodetect starts stateful and falls back to stateless when the provider rejects chain continuation, remembering the result per provider. Stateful keeps provider-side state with retention implications.",
+        help: "Responses state mode; autodetect starts stateful, probes with a minimal synthetic preflight request, and falls back to stateless when the provider rejects or ignores chain continuation, remembering the result per provider. Explicit stateless never probes or sends provider-side response state. Stateful keeps provider-side state with retention implications.",
         validation: SettingValidation {
             min: None,
             max: None,

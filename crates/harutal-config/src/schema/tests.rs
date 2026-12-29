@@ -68,6 +68,7 @@ fn defaults_match_v1_spec() {
     assert_eq!(config.limits.max_tool_calls, 2_048);
     assert_eq!(config.limits.shell_timeout_ms, 300_000);
     assert_eq!(config.limits.max_shell_output_bytes, 1_048_576);
+    assert_eq!(config.limits.shell_priority, ShellPriority::Low);
     assert_eq!(config.limits.max_image_bytes, 10_485_760);
     assert_eq!(config.limits.max_images_per_message, 8);
     assert_eq!(config.limits.max_message_image_bytes, 20_971_520);
@@ -87,6 +88,36 @@ fn toml_round_trip_preserves_typed_values() {
     assert_eq!(parsed, config);
     assert!(text.contains("version = 1"));
     assert!(text.contains("response_state = \"stateful\""));
+}
+
+#[test]
+fn shell_priority_defaults_to_low_and_round_trips() {
+    // Existing `config.toml` files without the key deserialize to the default `low`.
+    let config: ConfigV1 =
+        toml::from_str("version = 1\n[limits]\nshell_timeout_ms = 1000\n").unwrap();
+    assert_eq!(config.limits.shell_priority, ShellPriority::Low);
+    assert_eq!(config.limits.shell_priority.as_str(), "low");
+    assert_eq!(config.limits.shell_priority.to_string(), "low");
+    assert!(config.limits.shell_priority.is_low());
+
+    let mut normal = ConfigV1::default();
+    normal.limits.shell_priority = ShellPriority::Normal;
+    let text = toml::to_string(&normal).unwrap();
+    assert!(text.contains("shell_priority = \"normal\""));
+    let parsed: ConfigV1 = toml::from_str(&text).unwrap();
+    assert_eq!(parsed.limits.shell_priority, ShellPriority::Normal);
+    assert!(!parsed.limits.shell_priority.is_low());
+    assert_eq!(parsed.limits.shell_priority.as_str(), "normal");
+
+    // Unknown values never deserialize into the typed enum.
+    assert!(
+        toml::from_str::<ConfigV1>("version = 1\n[limits]\nshell_priority = \"idle\"\n").is_err()
+    );
+
+    let spec = setting_spec("limits.shell_priority").unwrap();
+    assert_eq!(spec.value_type, SettingType::Enum(SHELL_PRIORITY_VALUES));
+    assert_eq!(spec.default, SettingDefault::Enum("low"));
+    assert_eq!(SHELL_PRIORITY_VALUES, &["low", "normal"]);
 }
 
 #[test]
@@ -443,6 +474,169 @@ fn capability_fallback_is_one_million_context_and_128k_output() {
 }
 
 #[test]
+fn resolved_budget_table_covers_unknown_discovered_and_user_output_limits() {
+    let policy = CompactionPolicy::default();
+
+    // Row 1: unknown model, fallback 128,000 output maximum, default reserve.
+    let mut config = ConfigV1::default();
+    config.agent.provider = provider_id("openai");
+    config.agent.model = Some(model_id("unknown"));
+    config.providers.insert(
+        provider_id("openai"),
+        provider(ApiProtocol::Responses, ResponseState::Stateless),
+    );
+    let caps = config.resolve_agent_capabilities(None).unwrap();
+    assert_eq!(caps.context_window.value.get(), 1_000_000);
+    assert_eq!(caps.max_output_tokens.value.get(), 128_000);
+    let output = config.effective_output_limit(&caps);
+    assert_eq!(output.get(), 128_000);
+    assert_eq!(
+        policy.effective_input_budget(caps.context_window.value, output),
+        869_952
+    );
+    assert!(config.compaction_warnings(&caps).unwrap().is_empty());
+
+    // Row 2/3: discovered 131,072 and 32,768 windows keep the 128,000 fallback output maximum.
+    let mut openai = provider(ApiProtocol::Responses, ResponseState::Stateless);
+    openai
+        .models
+        .insert(model_id("gpt-5.2"), ModelConfig::default());
+    let discovered_tight = DiscoveredModel {
+        id: model_id("gpt-5.2"),
+        context_window: Some(nonzero(131_072)),
+        max_output_tokens: None,
+        tool_calling: Some(true),
+        image_input: None,
+        reasoning: None,
+        reasoning_replay: None,
+    };
+    let caps = resolve_model_capabilities(
+        &provider_id("openai"),
+        &openai,
+        &model_id("gpt-5.2"),
+        Some(&discovered_tight),
+    )
+    .unwrap();
+    assert_eq!(caps.context_window.provenance, Provenance::Discovered);
+    assert_eq!(caps.max_output_tokens.provenance, Provenance::Default);
+    assert_eq!(caps.max_output_tokens.value.get(), 128_000);
+    let output = caps.effective_output_limit(nonzero(128_000));
+    assert_eq!(output.get(), 128_000);
+    assert_eq!(
+        policy.effective_input_budget(caps.context_window.value, output),
+        1_024
+    );
+
+    let discovered_zero = DiscoveredModel {
+        id: model_id("gpt-5.2"),
+        context_window: Some(nonzero(32_768)),
+        max_output_tokens: None,
+        tool_calling: Some(true),
+        image_input: None,
+        reasoning: None,
+        reasoning_replay: None,
+    };
+    let caps = resolve_model_capabilities(
+        &provider_id("openai"),
+        &openai,
+        &model_id("gpt-5.2"),
+        Some(&discovered_zero),
+    )
+    .unwrap();
+    let output = caps.effective_output_limit(nonzero(128_000));
+    assert_eq!(
+        policy.effective_input_budget(caps.context_window.value, output),
+        0
+    );
+    let warnings = policy.warnings(caps.context_window.value, output);
+    assert!(warnings.iter().any(|warning| matches!(
+        warning,
+        CompactionWarning::OutputLimitExceedsInputBudget { .. }
+    )));
+
+    // Row 4: lower discovered output maximum (8,192) clamps the reserve.
+    let discovered_output = DiscoveredModel {
+        id: model_id("gpt-5.2"),
+        context_window: Some(nonzero(131_072)),
+        max_output_tokens: Some(nonzero(8_192)),
+        tool_calling: Some(true),
+        image_input: None,
+        reasoning: None,
+        reasoning_replay: None,
+    };
+    let caps = resolve_model_capabilities(
+        &provider_id("openai"),
+        &openai,
+        &model_id("gpt-5.2"),
+        Some(&discovered_output),
+    )
+    .unwrap();
+    assert_eq!(caps.max_output_tokens.value.get(), 8_192);
+    assert_eq!(caps.max_output_tokens.provenance, Provenance::Discovered);
+    let output = caps.effective_output_limit(nonzero(128_000));
+    assert_eq!(output.get(), 8_192);
+    assert_eq!(
+        policy.effective_input_budget(caps.context_window.value, output),
+        120_832
+    );
+
+    // Explicit user model override wins over discovery.
+    let mut user_model = provider(ApiProtocol::Responses, ResponseState::Stateless);
+    user_model.models.insert(
+        model_id("gpt-5.2"),
+        ModelConfig {
+            max_output_tokens: Some(nonzero(8_192)),
+            ..ModelConfig::default()
+        },
+    );
+    let caps = resolve_model_capabilities(
+        &provider_id("openai"),
+        &user_model,
+        &model_id("gpt-5.2"),
+        Some(&discovered_output),
+    )
+    .unwrap();
+    assert_eq!(caps.max_output_tokens.value.get(), 8_192);
+    assert_eq!(caps.max_output_tokens.provenance, Provenance::User);
+
+    // Explicit user agent reserve also yields row 4 without changing the model maximum.
+    let mut config = ConfigV1::default();
+    config.agent.provider = provider_id("openai");
+    config.agent.model = Some(model_id("gpt-5.2"));
+    config.agent.output_limit_tokens = nonzero(8_192);
+    config.providers.insert(
+        provider_id("openai"),
+        provider(ApiProtocol::Responses, ResponseState::Stateless),
+    );
+    let discovered_128k = DiscoveredModel {
+        id: model_id("gpt-5.2"),
+        context_window: Some(nonzero(131_072)),
+        max_output_tokens: Some(nonzero(128_000)),
+        tool_calling: Some(true),
+        image_input: None,
+        reasoning: None,
+        reasoning_replay: None,
+    };
+    let caps = config
+        .resolve_agent_capabilities(Some(&discovered_128k))
+        .unwrap();
+    let output = config.effective_output_limit(&caps);
+    assert_eq!(output.get(), 8_192);
+    assert_eq!(
+        policy.effective_input_budget(caps.context_window.value, output),
+        120_832
+    );
+    let warnings = config.compaction_warnings(&caps).unwrap();
+    assert!(
+        !warnings.iter().any(|warning| matches!(
+            warning,
+            CompactionWarning::OutputLimitExceedsInputBudget { .. }
+        )),
+        "row 4 must have positive input budget: {warnings:?}"
+    );
+}
+
+#[test]
 fn discovered_tool_calling_false_is_rejected() {
     let openai = provider(ApiProtocol::Responses, ResponseState::Stateless);
     let discovered = DiscoveredModel {
@@ -631,9 +825,17 @@ fn every_v1_setting_has_schema_metadata_with_help_and_default() {
         "limits.max_tool_calls",
         "limits.shell_timeout_ms",
         "limits.max_shell_output_bytes",
+        "limits.shell_priority",
         "limits.max_image_bytes",
         "limits.max_images_per_message",
         "limits.max_message_image_bytes",
+        "session_memory.max_value_bytes",
+        "session_memory.max_total_bytes",
+        "session_memory.max_depth",
+        "session_memory.max_keys",
+        "session_memory.max_key_chars",
+        "session_memory.reminder_soft_ratio",
+        "session_memory.reminder_hard_ratio",
         "providers.<name>.display_name",
         "providers.<name>.base_url",
         "providers.<name>.api",
@@ -696,6 +898,10 @@ fn schema_enum_values_match_serde_values() {
         let text = format!(
             "version = 1\n[providers.p]\nbase_url = \"https://example.com/v1\"\ncredential = \"credential:p\"\nresponse_state = \"{value}\"\n"
         );
+        let _: ConfigV1 = toml::from_str(&text).unwrap();
+    }
+    for value in SHELL_PRIORITY_VALUES {
+        let text = format!("version = 1\n[limits]\nshell_priority = \"{value}\"\n");
         let _: ConfigV1 = toml::from_str(&text).unwrap();
     }
     for value in REASONING_REPLAY_REQUIREMENT_VALUES {

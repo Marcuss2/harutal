@@ -2,21 +2,31 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
+use std::path::Path;
 use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
 
+use harutal_config::schema::ShellPriority;
 use harutal_core::compaction::{BlockStatsRow, RangeStats};
-use harutal_core::content::AssistantPart;
+use harutal_core::content::{AssistantPart, ProgramValue};
 use harutal_core::error::ToolErrorCode;
 use harutal_core::events::{EventEnvelope, SessionHeader};
 use harutal_core::ids::{BlockId, Sha256Digest, ToolName};
 use harutal_core::tools::{
-    ContextRecallArgs, ContextStatsArgs, FsReadOutput, ParamSpec, ToolAnnotations, ValueType,
+    ContextRecallArgs, ContextStatsArgs, FsReadOutput, ParamSpec, RunFailureKind, RunLimits,
+    RunOutcome, RunSpec, ToolAnnotations, ValueType,
 };
+use harutal_core::traits::CodeRuntime as _;
+use harutal_runtime::{MontyRuntime, MontyRuntimeConfig};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::JsonlLog;
 use tempfile::TempDir;
 
 use super::*;
+use crate::tools::fs::{FsExecutor, test_hooks};
+
+#[path = "../../../tests/common/worker.rs"]
+mod worker;
 
 fn session_id() -> SessionId {
     "00000000-0000-7000-8000-0000000000aa".parse().unwrap()
@@ -335,6 +345,7 @@ fn harness(
         sink: shared_sink(&sink),
         approvals: shared_approvals(&approvals),
         permission_mode: mode,
+        shell_priority: ShellPriority::Low,
     })
     .with_clock(shared_clock(&clock));
     pipeline.set_step_context(step_context());
@@ -377,6 +388,7 @@ fn decode_call_validates_sdk_kwargs_and_descriptors_cover_all_tools() {
         "context.stats",
         "context.compact",
         "context.recall",
+        "context.source",
     ] {
         assert!(
             names.iter().any(|name| name == expected),
@@ -606,6 +618,46 @@ async fn approval_once_session_grant_exact_match_and_mode_clear() {
 }
 
 #[tokio::test]
+async fn configured_shell_priority_reaches_the_shell_executor() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let policy =
+        PolicyEngine::with_protected_paths(workspace.path(), Vec::<PathBuf>::new()).unwrap();
+    let low = ToolPipeline::new(ToolPipelineConfig {
+        session_id: session_id(),
+        policy,
+        redactor: SecretRedactor::empty(),
+        sessions_root: root.path().to_path_buf(),
+        budget: ContextBudget::default(),
+        fs: Arc::new(FakeFs::new()),
+        sink: Arc::new(RecordingSink::default()),
+        approvals: Arc::new(MockApprovals::new(vec![])),
+        permission_mode: PermissionMode::WorkspaceWrite,
+        shell_priority: ShellPriority::Low,
+    });
+    assert_eq!(low.shell_priority(), ShellPriority::Low);
+    let policy =
+        PolicyEngine::with_protected_paths(workspace.path(), Vec::<PathBuf>::new()).unwrap();
+    let normal = ToolPipeline::new(ToolPipelineConfig {
+        session_id: session_id(),
+        policy,
+        redactor: SecretRedactor::empty(),
+        sessions_root: root.path().to_path_buf(),
+        budget: ContextBudget::default(),
+        fs: Arc::new(FakeFs::new()),
+        sink: Arc::new(RecordingSink::default()),
+        approvals: Arc::new(MockApprovals::new(vec![])),
+        permission_mode: PermissionMode::WorkspaceWrite,
+        shell_priority: ShellPriority::Normal,
+    });
+    assert_eq!(
+        normal.shell_priority(),
+        ShellPriority::Normal,
+        "the pipeline threads the configured priority into the shell executor"
+    );
+}
+
+#[tokio::test]
 async fn approval_cancel_settles_cancelled_without_execution() {
     let workspace = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -625,6 +677,7 @@ async fn approval_cancel_settles_cancelled_without_execution() {
         sink: shared_sink(&sink),
         approvals,
         permission_mode: PermissionMode::WorkspaceWrite,
+        shell_priority: ShellPriority::Low,
     })
     .with_clock(shared_clock(&clock));
     pipeline.set_step_context(step_context());
@@ -690,6 +743,7 @@ async fn forced_drop_during_approval_appends_cancelled_decision_and_pair_once() 
         sink: shared_sink(&sink),
         approvals,
         permission_mode: PermissionMode::WorkspaceWrite,
+        shell_priority: ShellPriority::Low,
     })
     .with_clock(shared_clock(&clock));
     pipeline.set_step_context(step_context());
@@ -883,6 +937,7 @@ async fn one_redaction_pass_scrubs_results_errors_and_logged_events() {
         sink: shared_sink(&sink),
         approvals: Arc::new(MockApprovals::new(vec![])),
         permission_mode: PermissionMode::DangerFullAccess,
+        shell_priority: ShellPriority::Low,
     });
     pipeline.set_step_context(step_context());
     let error = pipeline
@@ -1008,6 +1063,7 @@ async fn context_tools_run_through_pipeline_with_real_session_log() {
         sink,
         approvals: Arc::new(MockApprovals::new(vec![])),
         permission_mode: PermissionMode::ReadOnly,
+        shell_priority: ShellPriority::Low,
     });
     pipeline.set_step_context(step_context());
     let recall = pipeline
@@ -1154,6 +1210,7 @@ async fn context_compact_delegates_to_the_injected_handler() {
                 images: harutal_core::compaction::ImageAggregate::default(),
                 compactable: harutal_core::compaction::CompactableAggregate::default(),
                 summaries: harutal_core::compaction::SummaryAggregate::default(),
+                memory: None,
                 range: Some(RangeStats {
                     from: BlockId::new(0),
                     to: BlockId::new(0),
@@ -1183,6 +1240,7 @@ async fn context_compact_delegates_to_the_injected_handler() {
         sink: Arc::new(RecordingSink::default()),
         approvals: Arc::new(MockApprovals::new(vec![])),
         permission_mode: PermissionMode::ReadOnly,
+        shell_priority: ShellPriority::Low,
     })
     .with_compactor(Arc::new(StubCompactor));
     pipeline.set_step_context(step_context());
@@ -1212,4 +1270,318 @@ fn approval_ids_are_unique_uuidv7_values() {
     let second = next_approval_id();
     assert_ne!(first, second, "approval ids are unique");
     assert_eq!(first.get_version_num(), 7, "approval ids are UUIDv7");
+}
+
+fn session_id_b() -> SessionId {
+    "00000000-0000-7000-8000-0000000000bb".parse().unwrap()
+}
+
+fn worker_binary() -> PathBuf {
+    worker::resolve_worker_binary().unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn real_pipeline(
+    workspace: &TempDir,
+    root: &TempDir,
+    session: SessionId,
+) -> (Arc<ToolPipeline>, Arc<RecordingSink>) {
+    let policy =
+        PolicyEngine::with_protected_paths(workspace.path(), Vec::<PathBuf>::new()).unwrap();
+    let fs: Arc<dyn FsToolHandler> = Arc::new(FsExecutor::new(policy.clone()));
+    let sink = Arc::new(RecordingSink::default());
+    let approvals = Arc::new(MockApprovals::new(vec![]));
+    let pipeline = Arc::new(ToolPipeline::new(ToolPipelineConfig {
+        session_id: session,
+        policy,
+        redactor: SecretRedactor::empty(),
+        sessions_root: root.path().to_path_buf(),
+        budget: ContextBudget::default(),
+        fs,
+        sink: shared_sink(&sink),
+        approvals: shared_approvals(&approvals),
+        permission_mode: PermissionMode::DangerFullAccess,
+        shell_priority: ShellPriority::Low,
+    }));
+    pipeline.set_step_context(step_context());
+    (pipeline, sink)
+}
+
+async fn real_runtime(pipeline: &ToolPipeline) -> Arc<MontyRuntime> {
+    Arc::new(
+        MontyRuntime::new(
+            MontyRuntimeConfig::new(worker_binary())
+                .with_tools(pipeline.descriptors().to_vec())
+                .with_max_workers(4)
+                .with_stop_grace(Duration::from_millis(500)),
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+async fn run_real_program(
+    runtime: &MontyRuntime,
+    cwd: &Path,
+    session: SessionId,
+    pipeline: &ToolPipeline,
+    program: &str,
+    cancel: CancelToken,
+) -> RunOutcome {
+    runtime
+        .run(
+            RunSpec {
+                program: program.to_owned(),
+                cwd: cwd.to_path_buf(),
+                timeout: Duration::from_millis(10_000),
+                limits: RunLimits::default(),
+                state_owner: session,
+                memory: Default::default(),
+            },
+            pipeline,
+            cancel,
+        )
+        .await
+}
+
+const TEST_CHUNK_BYTES: usize = 64 * 1024;
+
+fn write_scan_fixture(workspace: &Path) {
+    let fixture = workspace.join("codemode-stop-fixture");
+    std::fs::create_dir_all(&fixture).unwrap();
+    std::fs::write(
+        fixture.join("a-big.txt"),
+        "a\n".repeat(TEST_CHUNK_BYTES * 8),
+    )
+    .unwrap();
+    for index in 0..64 {
+        let content = if index == 63 {
+            "needle\n"
+        } else {
+            "plain text\n"
+        };
+        std::fs::write(fixture.join(format!("b-{index:03}.txt")), content).unwrap();
+    }
+    std::fs::write(workspace.join("control.txt"), "control").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_grep_cancellation_stops_mid_scan_and_settles_once() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write_scan_fixture(workspace.path());
+    let session_a = session_id();
+    let session_b = session_id_b();
+    let (pipeline_a, sink_a) = real_pipeline(&workspace, &root, session_a);
+    let (pipeline_b, sink_b) = real_pipeline(&workspace, &root, session_b);
+    let runtime = real_runtime(&pipeline_a).await;
+
+    let b_first = run_real_program(
+        &runtime,
+        workspace.path(),
+        session_b,
+        &pipeline_b,
+        "1 + 1",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(
+        b_first,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Int(2)),
+            logs: String::new(),
+        }
+    );
+    let b_pid = runtime.worker_pid(session_b).unwrap();
+
+    let probe = test_hooks::install("codemode-stop-fixture", 1);
+    let cancel_a = CancelToken::new();
+    let cancel_a_task = cancel_a.clone();
+    let runtime_a = Arc::clone(&runtime);
+    let pipeline_a_task = Arc::clone(&pipeline_a);
+    let cwd = workspace.path().to_path_buf();
+    let handle = tokio::spawn(async move {
+        run_real_program(
+            &runtime_a,
+            &cwd,
+            session_a,
+            &pipeline_a_task,
+            "import asyncio\nresult = await tools.fs.grep(pattern='needle', path='codemode-stop-fixture')\nlen(result['matches'])",
+            cancel_a_task,
+        )
+        .await
+    });
+    assert!(
+        probe.wait_reached_for(Duration::from_secs(5)),
+        "grep never reached the first chunk checkpoint"
+    );
+    assert_eq!(probe.chunks(), 1);
+    assert_eq!(probe.files(), 1);
+    assert_eq!(probe.active(), 1);
+
+    let b_second = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_real_program(
+            &runtime,
+            workspace.path(),
+            session_b,
+            &pipeline_b,
+            "len((await tools.fs.read(path='control.txt'))['content'])",
+            CancelToken::new(),
+        ),
+    )
+    .await
+    .expect("session B stalled behind session A's scan");
+    assert_eq!(
+        b_second,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Int(7)),
+            logs: String::new(),
+        },
+        "session B must keep working while session A scans"
+    );
+
+    let cancelled_at = Instant::now();
+    cancel_a.cancel();
+    probe.release();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("stop did not settle")
+        .unwrap();
+    let cancel_latency = cancelled_at.elapsed();
+    assert!(
+        matches!(
+            outcome,
+            RunOutcome::Failure {
+                kind: RunFailureKind::Abort,
+                ..
+            }
+        ),
+        "expected abort, got {outcome:?}"
+    );
+    assert_eq!(
+        probe.chunks(),
+        1,
+        "scan must stop after the checkpoint chunk instead of reading the fixture"
+    );
+    assert_eq!(probe.files(), 1, "no other fixture file is entered");
+    assert!(
+        cancel_latency < Duration::from_secs(1),
+        "stop took {cancel_latency:?} after cancel"
+    );
+
+    let batches = sink_a.batches();
+    assert_eq!(
+        batches.len(),
+        1,
+        "one started host call settles exactly once: {batches:?}"
+    );
+    assert_eq!(batches[0].len(), 2, "tool/call and tool/result are atomic");
+    assert!(matches!(batches[0][0], SessionEvent::ToolCall { .. }));
+    match &batches[0][1] {
+        SessionEvent::ToolResult {
+            outcome: ToolOutcome::Err(ToolError::Cancelled),
+            ..
+        } => {}
+        other => panic!("expected one cancelled result, got {other:?}"),
+    }
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        sink_a.batches().len(),
+        1,
+        "no result arrives after settlement"
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while probe.active() != 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(probe.active(), 0, "blocking scan task leaked after stop");
+
+    let next_a = run_real_program(
+        &runtime,
+        workspace.path(),
+        session_a,
+        &pipeline_a,
+        "result = await tools.fs.read(path='control.txt')\nresult['content']",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(
+        next_a,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Str("control".to_owned())),
+            logs: String::new(),
+        },
+        "session A must be usable on the next turn after stop"
+    );
+
+    let b_third = run_real_program(
+        &runtime,
+        workspace.path(),
+        session_b,
+        &pipeline_b,
+        "2 + 3",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(
+        b_third,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Int(5)),
+            logs: String::new(),
+        }
+    );
+    assert_eq!(
+        runtime.worker_pid(session_b),
+        Some(b_pid),
+        "session B worker survives session A's stop"
+    );
+    assert_eq!(sink_b.batches().len(), 1, "session B settled its one read");
+    runtime.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_grep_completes_normally_without_cancel() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write_scan_fixture(workspace.path());
+    let session = session_id();
+    let (pipeline, sink) = real_pipeline(&workspace, &root, session);
+    let runtime = real_runtime(&pipeline).await;
+    let probe = test_hooks::install("codemode-stop-fixture", usize::MAX);
+
+    let outcome = run_real_program(
+        &runtime,
+        workspace.path(),
+        session,
+        &pipeline,
+        "import asyncio\nresult = await tools.fs.grep(pattern='needle', path='codemode-stop-fixture')\nlen(result['matches'])",
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Int(1)),
+            logs: String::new(),
+        }
+    );
+    assert_eq!(probe.files(), 65, "grep traversed every fixture file");
+    assert!(
+        probe.chunks() >= 65,
+        "grep read chunks across the whole fixture, got {}",
+        probe.chunks()
+    );
+    assert_eq!(probe.active(), 0);
+
+    let batches = sink.batches();
+    assert_eq!(batches.len(), 1);
+    match &batches[0][1] {
+        SessionEvent::ToolResult {
+            outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsGrep(output))),
+            ..
+        } => assert_eq!(output.matches.len(), 1),
+        other => panic!("expected successful grep result, got {other:?}"),
+    }
+    runtime.close().await;
 }

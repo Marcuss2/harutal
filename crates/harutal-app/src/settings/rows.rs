@@ -102,19 +102,22 @@ impl SettingsState {
                         )
                     } else {
                         let selected = provider_config.response_state.as_str().to_owned();
-                        let detected = self.detected_response_states.get(&provider_id);
+                        let detected = self.effective_model_for(&provider_id).and_then(|model| {
+                            self.detected_response_states
+                                .get(&(provider_id.clone(), model))
+                        });
                         let warning = match provider_config.response_state {
                             ResponseState::Stateful => Some(
-                                "Stateful Responses stores provider-side state; provider retention and privacy policies apply. Recommended for media-heavy sessions; use stateless for ZDR-sensitive work."
+                                "Stateful Responses sends a minimal synthetic preflight probe before the first stateful request and stores provider-side state; provider retention and privacy policies apply. Recommended for media-heavy sessions; use stateless for ZDR-sensitive work."
                                     .to_owned(),
                             ),
                             ResponseState::Autodetect => Some(match detected {
-                                Some(resolved) if resolved == "stateful" => "Autodetected: this provider validated stateful chain continuation, so requests use stateful Responses. The detection is cached per provider; choose an explicit mode to override it."
+                                Some(resolved) if resolved == "stateful" => "Autodetected: this provider model validated stateful chain continuation, so requests use stateful Responses. The detection is cached per provider and model, and a positive result is re-checked periodically; choose an explicit mode to override it."
                                     .to_owned(),
                                 Some(resolved) => format!(
-                                    "Autodetected: this provider rejected stateful chain continuation, so requests use {resolved} Responses. The detection is cached per provider; choose an explicit mode to override it."
+                                    "Autodetected: this provider model did not validate stateful chain continuation (it rejected or ignored the preflight probe), so requests use {resolved} Responses (`store: false`, full history). The detection is cached per provider and model; choose an explicit mode to override it."
                                 ),
-                                None => "Autodetect starts stateful and falls back to stateless when the provider rejects chain continuation; provider retention and privacy policies apply while the chain is stateful."
+                                None => "Autodetect starts stateful with a minimal synthetic preflight probe before the first request and falls back to stateless when the provider rejects or ignores chain continuation; provider retention and privacy policies apply while the chain is stateful. Each model behind the endpoint is detected on its own."
                                     .to_owned(),
                             }),
                             ResponseState::Stateless => None,
@@ -516,6 +519,7 @@ impl SettingsState {
             SettingSection::Permissions => Self::permissions_control(config),
             SettingSection::Compaction => Self::compaction_control(spec, config),
             SettingSection::Limits => Self::limits_control(spec, config),
+            SettingSection::SessionMemory => Self::session_memory_control(spec, config),
             SettingSection::Provider | SettingSection::Model | SettingSection::ModelReasoning => (
                 RowControl::Group,
                 String::new(),
@@ -856,6 +860,19 @@ impl SettingsState {
         spec: &SettingSpec,
         config: &ConfigV1,
     ) -> (RowControl, String, bool, Option<String>, Option<String>) {
+        if spec.key == "shell_priority" {
+            let selected = config.limits.shell_priority.as_str().to_owned();
+            return (
+                RowControl::Enum {
+                    options: vec!["low".to_owned(), "normal".to_owned()],
+                    selected: selected.clone(),
+                },
+                selected,
+                true,
+                None,
+                None,
+            );
+        }
         let value = match spec.key {
             "program_timeout_ms" => Some(config.limits.program_timeout_ms),
             "max_timeout_ms" => Some(config.limits.max_timeout_ms),
@@ -886,6 +903,29 @@ impl SettingsState {
                 String::new(),
                 false,
                 Some("unsupported limit setting".to_owned()),
+                None,
+            ),
+        }
+    }
+
+    fn session_memory_control(
+        spec: &SettingSpec,
+        config: &ConfigV1,
+    ) -> (RowControl, String, bool, Option<String>, Option<String>) {
+        let memory = &config.session_memory;
+        match spec.key {
+            "max_value_bytes" => integer_row(memory.max_value_bytes.get(), Some(1)),
+            "max_total_bytes" => integer_row(memory.max_total_bytes.get(), Some(1)),
+            "max_depth" => integer_row(NonZeroU64::from(memory.max_depth).get(), Some(1)),
+            "max_keys" => integer_row(NonZeroU64::from(memory.max_keys).get(), Some(1)),
+            "max_key_chars" => integer_row(NonZeroU64::from(memory.max_key_chars).get(), Some(1)),
+            "reminder_soft_ratio" => float_row(memory.reminder_soft_ratio.get()),
+            "reminder_hard_ratio" => float_row(memory.reminder_hard_ratio.get()),
+            _ => (
+                RowControl::ReadOnly,
+                String::new(),
+                false,
+                Some("unsupported session memory setting".to_owned()),
                 None,
             ),
         }

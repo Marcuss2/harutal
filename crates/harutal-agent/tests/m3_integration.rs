@@ -21,6 +21,7 @@ use harutal_agent::{
     ApprovalChannel, ApprovalOutcome, ContextBudget, EventSink, FsExecutor, FsToolHandler,
     PolicyEngine, ProgramClockPause, SecretRedactor, StepContext, ToolPipeline, ToolPipelineConfig,
 };
+use harutal_config::schema::ShellPriority;
 use harutal_core::content::ProgramValue;
 use harutal_core::error::{NotTextReason, ToolError};
 use harutal_core::events::{
@@ -333,6 +334,7 @@ impl Harness {
                 sink: event_sink,
                 approvals: approval_channel,
                 permission_mode: mode,
+                shell_priority: ShellPriority::Low,
             });
             let descriptors = pipeline.descriptors().to_vec();
             let reset_sink: Arc<dyn ResetSink> = Arc::new(SessionResetSink {
@@ -389,6 +391,7 @@ impl Harness {
             timeout: Duration::from_secs(20),
             limits,
             state_owner: self.session_id,
+            memory: Default::default(),
         };
         self.runtime.run(spec, &self.host, CancelToken::new()).await
     }
@@ -1477,6 +1480,7 @@ async fn stop_kills_worker_and_shell_child_process_tree() {
         timeout: Duration::from_secs(30),
         limits: RunLimits::default(),
         state_owner: harness.session_id,
+        memory: Default::default(),
     };
     let task = tokio::spawn(async move { runtime.run(spec, &host, cancel_for_task).await });
     let shell_pid = wait_for_pid_file(
@@ -1651,6 +1655,7 @@ async fn stop_during_approval_wait_settles_cancelled_without_execution() {
         timeout: Duration::from_secs(30),
         limits: RunLimits::default(),
         state_owner: harness.session_id,
+        memory: Default::default(),
     };
     let task = tokio::spawn(async move { runtime.run(spec, &host, cancel_for_task).await });
     let prompt = wait_for_prompt(&harness.approvals, Duration::from_secs(20)).await;

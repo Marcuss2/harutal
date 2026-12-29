@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use harutal_config::schema::ShellPriority;
 use harutal_core::compaction::ContextStats;
 use harutal_core::error::{CompactionError, ToolError};
 use harutal_core::events::{
@@ -19,10 +20,10 @@ use harutal_core::policy::{
     ApprovalDecision, ApprovalPrompt, PermissionMode, PolicyDecision, SessionGrantKey, ToolContext,
 };
 use harutal_core::tools::{
-    ContextCompactArgs, ContextCompactRange, ContextRecallOutput, FsEditArgs, FsEditHunk,
-    FsEditOutput, FsGlobArgs, FsGlobOutput, FsGrepArgs, FsGrepMatch, FsGrepOutput, FsListArgs,
-    FsListEntry, FsListOutput, FsReadArgs, FsReadOutput, FsWriteArgs, FsWriteOutput, HostToolCall,
-    HostToolOutput, ShellExecArgs, ShellExecOutput, ToolDescriptor,
+    ContextCompactArgs, ContextCompactRange, ContextRecallOutput, ContextSourceOutput, FsEditArgs,
+    FsEditHunk, FsEditOutput, FsGlobArgs, FsGlobOutput, FsGrepArgs, FsGrepMatch, FsGrepOutput,
+    FsListArgs, FsListEntry, FsListOutput, FsReadArgs, FsReadOutput, FsWriteArgs, FsWriteOutput,
+    HostToolCall, HostToolOutput, ShellExecArgs, ShellExecOutput, ToolDescriptor,
 };
 use harutal_core::traits::{BindingHost, CancelToken, ToolExecutor};
 use harutal_runtime::protocol::{CallArguments, decode_tool_call};
@@ -157,6 +158,8 @@ pub struct ToolPipelineConfig {
     pub approvals: Arc<dyn ApprovalChannel>,
     /// Initial permission mode.
     pub permission_mode: PermissionMode,
+    /// Scheduling priority for `shell.exec` child process groups (ADR 0048).
+    pub shell_priority: ShellPriority,
 }
 
 struct SessionState {
@@ -302,6 +305,7 @@ pub struct ToolPipeline {
     approvals: Arc<dyn ApprovalChannel>,
     clock: Option<Arc<dyn ProgramClockPause>>,
     compactor: Option<Arc<dyn CompactionHandler>>,
+    pending_compaction: crate::compaction::pending::PendingCompaction,
     descriptors: Vec<ToolDescriptor>,
 }
 
@@ -312,9 +316,12 @@ impl ToolPipeline {
         let mut descriptors = config.fs.descriptors().to_vec();
         descriptors.push(shell::shell_descriptor());
         descriptors.extend(context_read::descriptors());
-        let shell = ShellExecutor::new(config.redactor.clone());
+        let shell =
+            ShellExecutor::new(config.redactor.clone()).with_priority(config.shell_priority);
+        let pending_compaction = crate::compaction::pending::new_pending();
         let context =
-            ContextTools::new(config.sessions_root, config.redactor.clone(), config.budget);
+            ContextTools::new(config.sessions_root, config.redactor.clone(), config.budget)
+                .with_pending(Arc::clone(&pending_compaction));
         Self {
             session_id: config.session_id,
             policy: config.policy,
@@ -331,8 +338,26 @@ impl ToolPipeline {
             approvals: config.approvals,
             clock: None,
             compactor: None,
+            pending_compaction,
             descriptors,
         }
+    }
+
+    /// Returns the shared per-program deferred compaction queue.
+    #[must_use]
+    pub fn pending_compaction(&self) -> crate::compaction::pending::PendingCompaction {
+        Arc::clone(&self.pending_compaction)
+    }
+
+    /// Takes all deferred compaction events queued by the current program.
+    #[must_use]
+    pub fn take_pending_compaction(&self) -> Vec<harutal_core::events::EventEnvelope> {
+        crate::compaction::pending::take_pending(&self.pending_compaction)
+    }
+
+    /// Discards all deferred compaction events queued by the current program.
+    pub fn clear_pending_compaction(&self) {
+        crate::compaction::pending::clear_pending(&self.pending_compaction);
     }
 
     /// Sets the program-clock pause hook used during approval waits.
@@ -365,6 +390,12 @@ impl ToolPipeline {
     #[must_use]
     pub fn permission_mode(&self) -> PermissionMode {
         self.lock_state().mode
+    }
+
+    /// Returns the scheduling priority applied to `shell.exec` child process groups (ADR 0048).
+    #[must_use]
+    pub fn shell_priority(&self) -> ShellPriority {
+        self.shell.priority()
     }
 
     /// Changes the permission mode, clearing exact session grants when the mode changes.
@@ -490,6 +521,9 @@ impl ToolPipeline {
             }
             HostToolCall::ContextRecall(args) => {
                 context_read::resolve_recall_window(args)?;
+            }
+            HostToolCall::ContextSource(args) => {
+                context_read::resolve_source_window(args)?;
             }
             _ => {}
         }
@@ -674,6 +708,10 @@ impl ToolPipeline {
                 .context
                 .recall(ctx, &args)
                 .map(HostToolOutput::ContextRecall),
+            HostToolCall::ContextSource(args) => self
+                .context
+                .source(ctx, &args)
+                .map(HostToolOutput::ContextSource),
             HostToolCall::ContextCompact(args) => match &self.compactor {
                 Some(compactor) => compactor
                     .compact(ctx, args)
@@ -685,15 +723,63 @@ impl ToolPipeline {
             call @ (HostToolCall::FsRead(_)
             | HostToolCall::FsList(_)
             | HostToolCall::FsGlob(_)
-            | HostToolCall::FsGrep(_)
-            | HostToolCall::FsWrite(_)
-            | HostToolCall::FsEdit(_)) => {
+            | HostToolCall::FsGrep(_)) => {
                 if cancel.is_cancelled() {
                     return Err(ToolError::Cancelled);
                 }
+                self.dispatch_read_only_fs(ctx.clone(), call, cancel).await
+            }
+            call @ (HostToolCall::FsWrite(_) | HostToolCall::FsEdit(_)) => {
+                if cancel.is_cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                // Mutating file operations stay on the calling task: a detached blocking job
+                // could finish a write after the caller already settled the call as cancelled.
                 self.fs.execute(ctx, call, cancel)
             }
         }
+    }
+
+    /// Runs a read-only filesystem call on the blocking pool so the program driver can observe
+    /// Stop, timeouts, output limits, and memory signals while a scan is in progress.
+    ///
+    /// The scan receives a child of the call token, so parent cancellation reaches its
+    /// per-chunk checks without polling this future. Dropping the future cancels that child as
+    /// well; the blocking closure stops at its next bounded cancellation check instead of being
+    /// detached to traverse the rest of the fixture.
+    async fn dispatch_read_only_fs(
+        &self,
+        ctx: ToolContext,
+        call: HostToolCall,
+        cancel: &CancelToken,
+    ) -> Result<HostToolOutput, ToolError> {
+        let fs = Arc::clone(&self.fs);
+        let task_cancel = cancel.child();
+        let worker_cancel = task_cancel.clone();
+        let mut handle =
+            tokio::task::spawn_blocking(move || fs.execute(&ctx, call, &worker_cancel));
+        let _cancel_on_drop = CancelBlockingOnDrop { token: task_cancel };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(ToolError::Cancelled),
+            joined = &mut handle => match joined {
+                Ok(result) => result,
+                Err(error) => Err(ToolError::Io {
+                    message: format!("filesystem tool task failed: {error}"),
+                }),
+            },
+        }
+    }
+}
+
+/// Cancels a blocking filesystem call when the awaiting future is dropped or returns.
+struct CancelBlockingOnDrop {
+    token: CancelToken,
+}
+
+impl Drop for CancelBlockingOnDrop {
+    fn drop(&mut self) {
+        self.token.cancel();
     }
 }
 
@@ -813,6 +899,7 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
             drop_images_before: args.drop_images_before,
         }),
         HostToolCall::ContextRecall(args) => HostToolCall::ContextRecall(args),
+        HostToolCall::ContextSource(args) => HostToolCall::ContextSource(args),
     }
 }
 
@@ -885,6 +972,16 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
             total_chars: out.total_chars,
             truncated: out.truncated,
         }),
+        HostToolOutput::ContextSource(out) => HostToolOutput::ContextSource(ContextSourceOutput {
+            source: out.source,
+            state: out.state,
+            tag: out.tag,
+            text: redactor.redact(&out.text),
+            offset: out.offset,
+            total_chars: out.total_chars,
+            truncated: out.truncated,
+            redacted: out.redacted,
+        }),
     }
 }
 
@@ -919,6 +1016,11 @@ fn redact_tool_error(redactor: &SecretRedactor, error: ToolError) -> ToolError {
         },
         ToolError::Io { message } => ToolError::Io {
             message: redactor.redact(&message),
+        },
+        ToolError::UnknownSource { seq } => ToolError::UnknownSource { seq },
+        ToolError::SourceKindMismatch { seq } => ToolError::SourceKindMismatch { seq },
+        ToolError::SourceUnavailable { reason } => ToolError::SourceUnavailable {
+            reason: redactor.redact(&reason),
         },
         ToolError::Compaction(error) => ToolError::Compaction(match error {
             CompactionError::Noop { reason } => CompactionError::Noop {

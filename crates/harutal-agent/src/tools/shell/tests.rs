@@ -435,6 +435,195 @@ async fn stop_cancellation_kills_child_and_grandchild_process_tree() {
     assert_process_gone(pid).await;
 }
 
+#[cfg(unix)]
+fn host_nice() -> i32 {
+    rustix::process::getpriority_process(None).unwrap_or(0)
+}
+
+fn parse_nice(output: &str) -> Vec<i32> {
+    output
+        .lines()
+        .map(|line| {
+            line.trim()
+                .parse::<i32>()
+                .unwrap_or_else(|_error| panic!("expected a nice value, got `{line}`"))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn low_priority_raises_child_niceness_and_children_inherit_it() {
+    let executor = ShellExecutor::new(SecretRedactor::empty());
+    assert_eq!(
+        executor.priority(),
+        ShellPriority::Low,
+        "low priority is the default"
+    );
+    let workspace = workspace();
+    let ctx = context(workspace.path());
+    let host = host_nice();
+    let expected = host.max(LOW_PRIORITY_NICE);
+    // The shell sleeps first so the host's post-spawn `setpriority_pgrp` lands before the shell
+    // and its grandchild report their own nice values.
+    let output = run(
+        &executor,
+        &ctx,
+        r#"sleep 0.2; ps -o ni= -p $$; /bin/sh -c 'ps -o ni= -p $$'"#,
+    )
+    .await;
+    assert_eq!(output.exit_code, Some(0), "stderr: {}", output.stderr);
+    let values = parse_nice(&output.stdout);
+    assert_eq!(
+        values.len(),
+        2,
+        "the shell and its grandchild both report a nice value: {:?}",
+        output.stdout
+    );
+    for value in &values {
+        assert!(
+            *value >= expected,
+            "nice {value} must be at least {expected} (host nice {host})"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn normal_priority_preserves_host_niceness_without_ionice_wrapping() {
+    let executor = ShellExecutor::new(SecretRedactor::empty()).with_priority(ShellPriority::Normal);
+    assert_eq!(executor.priority(), ShellPriority::Normal);
+    assert!(
+        executor.ionice_wrapper().is_none(),
+        "normal priority never wraps the shell in ionice"
+    );
+    let workspace = workspace();
+    let ctx = context(workspace.path());
+    let output = run(&executor, &ctx, r#"sleep 0.2; ps -o ni= -p $$"#).await;
+    assert_eq!(output.exit_code, Some(0), "stderr: {}", output.stderr);
+    assert_eq!(
+        parse_nice(&output.stdout),
+        vec![host_nice()],
+        "normal priority leaves the child at the host's nice value"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn low_priority_sets_linux_io_priority_and_missing_ionice_still_runs() {
+    let workspace = workspace();
+    let ctx = context(workspace.path());
+    let low = ShellExecutor::new(SecretRedactor::empty());
+    let normal = ShellExecutor::new(SecretRedactor::empty()).with_priority(ShellPriority::Normal);
+    let without_ionice = ShellExecutor::new(SecretRedactor::empty()).with_ionice(None);
+    assert!(
+        without_ionice.ionice_wrapper().is_none(),
+        "an explicitly disabled ionice helper is never used"
+    );
+
+    // Probe whether this environment permits `ioprio_set` at all; containers and sandboxes
+    // frequently deny it with EPERM.
+    let probe = run(
+        &normal,
+        &ctx,
+        r#"ionice -c 2 -n 7 -t /bin/bash --noprofile --norc -c 'ionice -p $$'"#,
+    )
+    .await;
+    let io_priority_supported =
+        probe.exit_code == Some(0) && probe.stdout.contains("best-effort: prio 7");
+
+    if low.ionice_wrapper().is_none() {
+        let output = run(&low, &ctx, "printf ok").await;
+        assert_eq!(output.exit_code, Some(0), "stderr: {}", output.stderr);
+        assert_eq!(
+            output.stdout, "ok",
+            "a host without ionice still runs commands"
+        );
+    } else {
+        let output = run(&low, &ctx, r#"sleep 0.2; ionice -p $$"#).await;
+        assert_eq!(output.exit_code, Some(0), "stderr: {}", output.stderr);
+        if io_priority_supported {
+            assert!(
+                output.stdout.contains("best-effort: prio 7"),
+                "expected best-effort I/O priority 7, got `{}`",
+                output.stdout.trim()
+            );
+        }
+    }
+
+    let fallback = run(&without_ionice, &ctx, r#"sleep 0.2; printf ok"#).await;
+    assert_eq!(fallback.exit_code, Some(0), "stderr: {}", fallback.stderr);
+    assert_eq!(
+        fallback.stdout, "ok",
+        "a missing ionice path falls back to /bin/bash"
+    );
+}
+
+#[tokio::test]
+async fn low_priority_still_terminates_the_whole_process_group_on_timeout_and_stop() {
+    let workspace = workspace();
+    let executor = ShellExecutor::new(SecretRedactor::empty()).with_priority(ShellPriority::Low);
+    let ctx = context(workspace.path());
+
+    let command = r#"sleep 60 & echo $! > grandchild.pid; sleep 60"#;
+    let started = Instant::now();
+    let timed_out = executor
+        .execute(
+            &ctx,
+            ShellExecArgs {
+                command: command.to_owned(),
+                cwd: None,
+                timeout_ms: Some(300),
+            },
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "low-priority timeout returns promptly"
+    );
+    assert!(timed_out.timed_out, "timed_out is set");
+    assert_eq!(timed_out.exit_code, None);
+    let pid: u32 = std::fs::read_to_string(workspace.path().join("grandchild.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_process_gone(pid).await;
+
+    let cancel = CancelToken::new();
+    let cancel_task = cancel.clone();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel_task.cancel();
+    });
+    let started = Instant::now();
+    let stopped = executor
+        .execute(
+            &ctx,
+            ShellExecArgs {
+                command: command.to_owned(),
+                cwd: None,
+                timeout_ms: Some(20_000),
+            },
+            &cancel,
+        )
+        .await;
+    canceller.await.unwrap();
+    assert!(matches!(stopped, Err(ToolError::Cancelled)));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "low-priority Stop settles promptly"
+    );
+    let pid: u32 = std::fs::read_to_string(workspace.path().join("grandchild.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_process_gone(pid).await;
+}
+
 async fn assert_process_gone(pid: u32) {
     let proc_path = format!("/proc/{pid}");
     for _ in 0..100 {

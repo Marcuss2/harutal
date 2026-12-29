@@ -20,6 +20,7 @@ use harutal_core::llm::{
     DiscoveredModel, ModelCapabilities, Provenance, ReasoningCapability,
     ReasoningReplayRequirement, RequestProtocol, Resolved, ResponsesRequestState,
 };
+use harutal_core::memory::MemoryLimits;
 use harutal_core::policy::PermissionMode;
 use harutal_core::tools::RunLimits;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -63,6 +64,20 @@ pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 10_485_760;
 pub const DEFAULT_MAX_IMAGES_PER_MESSAGE: u32 = 8;
 /// Default maximum total raw image bytes per user message.
 pub const DEFAULT_MAX_MESSAGE_IMAGE_BYTES: u64 = 20_971_520;
+/// Default session memory maximum bytes for one value.
+pub const DEFAULT_SESSION_MEMORY_MAX_VALUE_BYTES: u64 = 16_384;
+/// Default session memory maximum total bytes.
+pub const DEFAULT_SESSION_MEMORY_MAX_TOTAL_BYTES: u64 = 65_536;
+/// Default session memory maximum value nesting depth.
+pub const DEFAULT_SESSION_MEMORY_MAX_DEPTH: u32 = 8;
+/// Default session memory maximum top-level keys.
+pub const DEFAULT_SESSION_MEMORY_MAX_KEYS: u32 = 256;
+/// Default session memory maximum key characters.
+pub const DEFAULT_SESSION_MEMORY_MAX_KEY_CHARS: u32 = 128;
+/// Default session memory soft reminder ratio.
+pub const DEFAULT_SESSION_MEMORY_REMINDER_SOFT_RATIO: f64 = 0.60;
+/// Default session memory hard reminder ratio.
+pub const DEFAULT_SESSION_MEMORY_REMINDER_HARD_RATIO: f64 = 0.85;
 
 /// Hard ceiling for program, shell, maximum, and provider timeout settings (600,000 ms).
 pub const MAX_TIMEOUT_MS_CEILING: u64 = 600_000;
@@ -373,6 +388,38 @@ fn default_max_message_image_bytes() -> u64 {
     DEFAULT_MAX_MESSAGE_IMAGE_BYTES
 }
 
+fn default_session_memory_max_value_bytes() -> NonZeroU64 {
+    nonzero(DEFAULT_SESSION_MEMORY_MAX_VALUE_BYTES)
+}
+
+fn default_session_memory_max_total_bytes() -> NonZeroU64 {
+    nonzero(DEFAULT_SESSION_MEMORY_MAX_TOTAL_BYTES)
+}
+
+fn default_session_memory_max_depth() -> NonZeroU32 {
+    NonZeroU32::new(DEFAULT_SESSION_MEMORY_MAX_DEPTH).unwrap_or(NonZeroU32::MIN)
+}
+
+fn default_session_memory_max_keys() -> NonZeroU32 {
+    NonZeroU32::new(DEFAULT_SESSION_MEMORY_MAX_KEYS).unwrap_or(NonZeroU32::MIN)
+}
+
+fn default_session_memory_max_key_chars() -> NonZeroU32 {
+    NonZeroU32::new(DEFAULT_SESSION_MEMORY_MAX_KEY_CHARS).unwrap_or(NonZeroU32::MIN)
+}
+
+#[expect(clippy::expect_used, reason = "static default ratio is in (0, 1)")]
+fn default_session_memory_reminder_soft_ratio() -> Ratio {
+    Ratio::try_new(DEFAULT_SESSION_MEMORY_REMINDER_SOFT_RATIO)
+        .expect("static default ratio is in (0, 1)")
+}
+
+#[expect(clippy::expect_used, reason = "static default ratio is in (0, 1)")]
+fn default_session_memory_reminder_hard_ratio() -> Ratio {
+    Ratio::try_new(DEFAULT_SESSION_MEMORY_REMINDER_HARD_RATIO)
+        .expect("static default ratio is in (0, 1)")
+}
+
 fn default_api_protocol() -> ApiProtocol {
     ApiProtocol::Responses
 }
@@ -431,6 +478,43 @@ impl ResponseState {
     #[must_use]
     pub const fn is_responses_only(self) -> bool {
         matches!(self, Self::Stateful)
+    }
+}
+
+/// Scheduling priority for `shell.exec` child process groups (ADR 0048).
+///
+/// `low` is the default: the child process group runs at `nice +10` and, on Linux, under
+/// best-effort I/O class 2 priority 7. `normal` runs the child at the host's own priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellPriority {
+    /// Default low priority: `nice +10` and Linux best-effort I/O priority 7 (ADR 0048).
+    #[default]
+    Low,
+    /// Host priority: no nice or `ionice` adjustment.
+    Normal,
+}
+
+impl ShellPriority {
+    /// Returns the canonical lowercase TOML value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+        }
+    }
+
+    /// Returns whether the host lowers the child process group's priority.
+    #[must_use]
+    pub const fn is_low(self) -> bool {
+        matches!(self, Self::Low)
+    }
+}
+
+impl fmt::Display for ShellPriority {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -568,6 +652,71 @@ impl CompactionConfig {
     }
 }
 
+/// Session-scoped JSON memory dict caps and reminder ratios (ADR 0042).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMemoryConfig {
+    /// Maximum exact bytes for one value.
+    #[serde(default = "default_session_memory_max_value_bytes")]
+    pub max_value_bytes: NonZeroU64,
+    /// Maximum exact bytes for the whole dict.
+    #[serde(default = "default_session_memory_max_total_bytes")]
+    pub max_total_bytes: NonZeroU64,
+    /// Maximum container nesting depth of one value.
+    #[serde(default = "default_session_memory_max_depth")]
+    pub max_depth: NonZeroU32,
+    /// Maximum top-level keys.
+    #[serde(default = "default_session_memory_max_keys")]
+    pub max_keys: NonZeroU32,
+    /// Maximum Unicode characters in a top-level key.
+    #[serde(default = "default_session_memory_max_key_chars")]
+    pub max_key_chars: NonZeroU32,
+    /// Soft reminder ratio of the caps.
+    #[serde(default = "default_session_memory_reminder_soft_ratio")]
+    pub reminder_soft_ratio: Ratio,
+    /// Hard reminder ratio of the caps.
+    #[serde(default = "default_session_memory_reminder_hard_ratio")]
+    pub reminder_hard_ratio: Ratio,
+}
+
+impl Default for SessionMemoryConfig {
+    fn default() -> Self {
+        Self {
+            max_value_bytes: default_session_memory_max_value_bytes(),
+            max_total_bytes: default_session_memory_max_total_bytes(),
+            max_depth: default_session_memory_max_depth(),
+            max_keys: default_session_memory_max_keys(),
+            max_key_chars: default_session_memory_max_key_chars(),
+            reminder_soft_ratio: default_session_memory_reminder_soft_ratio(),
+            reminder_hard_ratio: default_session_memory_reminder_hard_ratio(),
+        }
+    }
+}
+
+impl SessionMemoryConfig {
+    /// Builds validated core memory limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `reminder_soft_ratio < reminder_hard_ratio` is violated.
+    pub fn limits(&self) -> Result<MemoryLimits, ConfigError> {
+        if self.reminder_soft_ratio.get() >= self.reminder_hard_ratio.get() {
+            return Err(ConfigError::validation(
+                "session_memory",
+                "session memory ratios must satisfy 0 < reminder_soft_ratio < reminder_hard_ratio <= 1",
+            ));
+        }
+        Ok(MemoryLimits {
+            max_value_bytes: self.max_value_bytes,
+            max_total_bytes: self.max_total_bytes,
+            max_depth: self.max_depth,
+            max_keys: self.max_keys,
+            max_key_chars: self.max_key_chars,
+            reminder_soft_ratio: self.reminder_soft_ratio,
+            reminder_hard_ratio: self.reminder_hard_ratio,
+        })
+    }
+}
+
 /// Runtime, tool, shell, and image limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LimitsConfig {
@@ -592,6 +741,9 @@ pub struct LimitsConfig {
     /// Maximum captured shell output bytes.
     #[serde(default = "default_max_shell_output_bytes")]
     pub max_shell_output_bytes: u64,
+    /// Scheduling priority for `shell.exec` child process groups (default `low`, ADR 0048).
+    #[serde(default)]
+    pub shell_priority: ShellPriority,
     /// Maximum bytes per user image.
     #[serde(default = "default_max_image_bytes")]
     pub max_image_bytes: u64,
@@ -613,6 +765,7 @@ impl Default for LimitsConfig {
             max_tool_calls: default_max_tool_calls(),
             shell_timeout_ms: default_shell_timeout_ms(),
             max_shell_output_bytes: default_max_shell_output_bytes(),
+            shell_priority: ShellPriority::Low,
             max_image_bytes: default_max_image_bytes(),
             max_images_per_message: default_max_images_per_message(),
             max_message_image_bytes: default_max_message_image_bytes(),
@@ -773,6 +926,9 @@ pub struct ConfigV1 {
     /// Runtime, tool, shell, and image limits.
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// Session memory dict caps and reminder ratios (ADR 0042).
+    #[serde(default)]
+    pub session_memory: SessionMemoryConfig,
     /// Configured providers keyed by provider id.
     #[serde(default)]
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
@@ -786,6 +942,7 @@ impl Default for ConfigV1 {
             permissions: PermissionsConfig::default(),
             compaction: CompactionConfig::default(),
             limits: LimitsConfig::default(),
+            session_memory: SessionMemoryConfig::default(),
             providers: BTreeMap::new(),
         }
     }
@@ -837,6 +994,14 @@ impl ConfigV1 {
         }
 
         self.validate_limits(&mut issues);
+        if self.session_memory.reminder_soft_ratio.get()
+            >= self.session_memory.reminder_hard_ratio.get()
+        {
+            issues.push(ConfigIssue::new(
+                "session_memory",
+                "session memory ratios must satisfy 0 < reminder_soft_ratio < reminder_hard_ratio <= 1",
+            ));
+        }
 
         if let Some(level) = &self.agent.reasoning {
             self.validate_agent_reasoning(level, &mut issues);
@@ -1147,11 +1312,11 @@ impl ConfigV1 {
             match provider.response_state {
                 ResponseState::Stateful => warnings.push(ConfigDiagnostic::warning(
                     provider_path(provider_id, "response_state"),
-                    "stateful Responses stores provider-side response state; provider retention and privacy policies apply (stateless is available for ZDR-sensitive work)",
+                    "stateful Responses sends a minimal synthetic preflight probe before the first stateful request and stores provider-side response state; provider retention and privacy policies apply (stateless is available for ZDR-sensitive work)",
                 )),
                 ResponseState::Autodetect => warnings.push(ConfigDiagnostic::warning(
                     provider_path(provider_id, "response_state"),
-                    "autodetect starts stateful and falls back to stateless when the provider rejects chain continuation; provider retention and privacy policies apply while the chain is stateful",
+                    "autodetect starts stateful, probes with a minimal synthetic preflight request, and falls back to stateless when the provider rejects or ignores chain continuation; provider retention and privacy policies apply while the chain is stateful",
                 )),
                 ResponseState::Stateless => {}
             }

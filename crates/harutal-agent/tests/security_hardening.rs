@@ -35,6 +35,7 @@ use harutal_agent::{
     FsToolHandler, PolicyEngine, SecretRedactor, SessionActor, SessionGrantStore, ShellEnvironment,
     ShellExecutor, StepContext, ToolPipeline, ToolPipelineConfig, UiEvent, UserImageAttachment,
 };
+use harutal_config::schema::ShellPriority;
 use harutal_config::xdg::XdgRoots;
 use harutal_core::SecretString;
 use harutal_core::content::{
@@ -343,6 +344,7 @@ impl ToolHarness {
             sink: sink_trait,
             approvals: approvals_trait,
             permission_mode: mode,
+            shell_priority: ShellPriority::Low,
         }));
         pipeline.set_step_context(StepContext {
             turn_id,

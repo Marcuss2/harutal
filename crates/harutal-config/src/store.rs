@@ -51,6 +51,7 @@ const LIMITS_KEYS: &[&str] = &[
     "max_tool_calls",
     "shell_timeout_ms",
     "max_shell_output_bytes",
+    "shell_priority",
     "max_image_bytes",
     "max_images_per_message",
     "max_message_image_bytes",

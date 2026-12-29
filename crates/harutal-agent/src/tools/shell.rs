@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use harutal_config::schema::ShellPriority;
 use harutal_core::error::ToolError;
 use harutal_core::ids::ToolName;
 use harutal_core::policy::ToolContext;
@@ -29,6 +30,23 @@ pub const SHELL_OUTPUT_CAP_BYTES: usize = 1_048_576;
 /// Grace period between `SIGTERM` and `SIGKILL` on timeout or Stop.
 pub const KILL_GRACE: Duration = Duration::from_millis(350);
 
+/// Nice value applied to `shell.exec` child process groups under `ShellPriority::Low` (ADR 0048).
+///
+/// `nice +10` is a share of the CPU under contention, not an idle class: a build still makes
+/// progress when the machine is busy, and finishes at nearly the same wall-clock time when the
+/// machine is idle.
+pub const LOW_PRIORITY_NICE: i32 = 10;
+
+/// Linux best-effort I/O class and priority for `ShellPriority::Low` (`ionice -c 2 -n 7 -t`).
+pub const LOW_PRIORITY_IO_CLASS: &str = "2";
+/// Linux best-effort I/O priority level for `ShellPriority::Low`.
+pub const LOW_PRIORITY_IO_LEVEL: &str = "7";
+
+/// Absolute paths searched for the Linux `ionice` helper before the child `PATH` is consulted.
+const IONICE_CANDIDATES: &[&str] = &["/usr/bin/ionice", "/bin/ionice"];
+
+/// The shell binary every `shell.exec` command runs under.
+const SHELL_PATH: &str = "/bin/bash";
 const TRUNCATION_MARKER_RESERVE_BYTES: usize = 128;
 const READ_CHUNK_BYTES: usize = 8_192;
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -85,7 +103,7 @@ impl ShellEnvironment {
             ("USER", self.user.clone()),
             ("LANG", self.lang.clone()),
             ("TMPDIR", self.tmpdir.clone()),
-            ("SHELL", OsString::from("/bin/bash")),
+            ("SHELL", OsString::from(SHELL_PATH)),
             ("TERM", OsString::from("dumb")),
             ("NO_COLOR", OsString::from("1")),
             ("PAGER", OsString::from("cat")),
@@ -202,25 +220,69 @@ pub fn shell_descriptor() -> ToolDescriptor {
 pub struct ShellExecutor {
     redactor: SecretRedactor,
     environment: ShellEnvironment,
+    priority: ShellPriority,
+    ionice: Option<PathBuf>,
 }
 
 impl ShellExecutor {
     /// Creates an executor using the host environment allowlist.
+    ///
+    /// Child process groups run at [`ShellPriority::Low`] unless [`ShellExecutor::with_priority`]
+    /// overrides it (ADR 0048).
     #[must_use]
     pub fn new(redactor: SecretRedactor) -> Self {
+        let environment = ShellEnvironment::from_host();
+        let ionice = resolve_ionice(&environment);
         Self {
             redactor,
-            environment: ShellEnvironment::from_host(),
+            environment,
+            priority: ShellPriority::Low,
+            ionice,
         }
     }
 
     /// Creates an executor with an explicit minimal environment.
     #[must_use]
     pub fn with_environment(redactor: SecretRedactor, environment: ShellEnvironment) -> Self {
+        let ionice = resolve_ionice(&environment);
         Self {
             redactor,
             environment,
+            priority: ShellPriority::Low,
+            ionice,
         }
+    }
+
+    /// Sets the scheduling priority applied to child process groups (ADR 0048).
+    #[must_use]
+    pub fn with_priority(mut self, priority: ShellPriority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Overrides the resolved `ionice` helper path (`None` disables the Linux I/O wrapper).
+    ///
+    /// The default resolution probes `/usr/bin/ionice`, `/bin/ionice`, then the child `PATH`.
+    #[must_use]
+    pub fn with_ionice(mut self, ionice: Option<PathBuf>) -> Self {
+        self.ionice = ionice;
+        self
+    }
+
+    /// Returns the scheduling priority applied to child process groups.
+    #[must_use]
+    pub fn priority(&self) -> ShellPriority {
+        self.priority
+    }
+
+    /// Returns the `ionice` helper wrapping the shell under [`ShellPriority::Low`], if any.
+    ///
+    /// I/O priority is Linux-only, so other Unix hosts only lower the CPU nice value.
+    fn ionice_wrapper(&self) -> Option<&Path> {
+        if !cfg!(target_os = "linux") || !self.priority.is_low() {
+            return None;
+        }
+        self.ionice.as_deref()
     }
 
     /// Returns the deterministic `shell.exec` descriptor.
@@ -231,8 +293,11 @@ impl ShellExecutor {
 
     /// Runs one command with `/bin/bash --noprofile --norc -c <command>`.
     ///
-    /// The child runs in its own Linux process group with `stdin` attached to `/dev/null` and the
-    /// minimal non-interactive environment. `stdout` and `stderr` are drained concurrently past
+    /// The child runs in its own process group with `stdin` attached to `/dev/null` and the
+    /// minimal non-interactive environment. Under [`ShellPriority::Low`] (the default) the group
+    /// is reniced to [`LOW_PRIORITY_NICE`] right after spawn and, on Linux, wrapped in
+    /// `ionice -c 2 -n 7 -t` when an `ionice` helper is available (ADR 0048); priority handling is
+    /// best-effort and never fails the call. `stdout` and `stderr` are drained concurrently past
     /// the 1 MiB cap, lossily decoded as UTF-8, cleaned of `\r` progress frames and ANSI CSI/OSC
     /// sequences, and bounded 1/3 head + 2/3 tail on line boundaries with an exact omitted
     /// lines/bytes marker. On timeout the whole process group receives `SIGTERM`, then `SIGKILL`
@@ -255,7 +320,22 @@ impl ShellExecutor {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let mut command = Command::new("/bin/bash");
+        let mut command = match self.ionice_wrapper() {
+            Some(ionice) => {
+                // `ionice -c 2 -n 7 -t` sets best-effort I/O priority 7 and `exec`s bash in place,
+                // so the child pid stays the process-group id (ADR 0048).
+                let mut command = Command::new(ionice);
+                command
+                    .arg("-c")
+                    .arg(LOW_PRIORITY_IO_CLASS)
+                    .arg("-n")
+                    .arg(LOW_PRIORITY_IO_LEVEL)
+                    .arg("-t")
+                    .arg(SHELL_PATH);
+                command
+            }
+            None => Command::new(SHELL_PATH),
+        };
         command
             .arg("--noprofile")
             .arg("--norc")
@@ -272,9 +352,10 @@ impl ShellExecutor {
             command.env(key, value);
         }
         let mut child = command.spawn().map_err(|error| ToolError::Io {
-            message: format!("failed to spawn /bin/bash: {error}"),
+            message: format!("failed to spawn {SHELL_PATH}: {error}"),
         })?;
         let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        apply_low_cpu_priority(self.priority, pgid);
         let mut guard = GroupKillGuard::new(pgid);
         let stdout = child.stdout.take().ok_or_else(|| ToolError::Io {
             message: "shell stdout pipe was not available".to_owned(),
@@ -402,6 +483,66 @@ impl Drop for GroupKillGuard {
 fn signal_group(pgid: i32, signal: Signal) -> bool {
     killpg(Pid::from_raw(pgid), signal).is_ok()
 }
+
+/// Resolves the Linux `ionice` helper from the fixed candidate paths, then the child `PATH`.
+fn resolve_ionice(environment: &ShellEnvironment) -> Option<PathBuf> {
+    IONICE_CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .chain(std::env::split_paths(&environment.path).map(|dir| dir.join("ionice")))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Applies the configured scheduling priority to a freshly spawned child process group.
+fn apply_low_cpu_priority(priority: ShellPriority, pgid: Option<i32>) {
+    if !priority.is_low() {
+        return;
+    }
+    let Some(pgid) = pgid else {
+        return;
+    };
+    lower_process_group_nice(pgid);
+}
+
+/// Lowers one process group's CPU nice value to [`LOW_PRIORITY_NICE`] (ADR 0048).
+///
+/// The group is reniced only when the host process itself runs at a lower nice value, so a
+/// process that is already at or below [`LOW_PRIORITY_NICE`] never has its priority raised
+/// (`setpriority` would need `CAP_SYS_NICE` to do that anyway). The adjustment is best-effort:
+/// `ESRCH` (a fast command that already exited) and `EPERM` (a restricted container or sandbox)
+/// are ignored so priority handling can never break `shell.exec`.
+#[cfg(unix)]
+fn lower_process_group_nice(pgid: i32) {
+    let Some(pid) = rustix::process::Pid::from_raw(pgid) else {
+        return;
+    };
+    let current_nice = rustix::process::getpriority_process(None).unwrap_or(0);
+    if current_nice >= LOW_PRIORITY_NICE {
+        return;
+    }
+    let _ignored = rustix::process::setpriority_pgrp(Some(pid), LOW_PRIORITY_NICE);
+}
+
+#[cfg(not(unix))]
+fn lower_process_group_nice(_pgid: i32) {}
 
 #[expect(
     clippy::too_many_arguments,

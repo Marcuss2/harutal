@@ -458,6 +458,88 @@ fn reminder_interval_tokens_row_round_trips_through_config() {
 }
 
 #[test]
+fn shell_priority_is_low_by_default_and_applies_normal_and_reset() {
+    let env = TestEnv::new(BASE_CONFIG);
+    let mut state = env.open();
+    let row = state
+        .static_rows(SettingsTab::Limits)
+        .into_iter()
+        .find(|row| row.schema_path == "limits.shell_priority")
+        .expect("shell_priority row");
+    assert!(row.editable);
+    assert_eq!(row.effective, "low");
+    assert_eq!(row.default_text, "low");
+    assert_eq!(row.provenance, Provenance::Default);
+    assert!(!row.can_reset, "the default has nothing to reset");
+    assert!(matches!(
+        &row.control,
+        RowControl::Enum { options, selected } if options == &vec!["low".to_owned(), "normal".to_owned()] && selected == "low"
+    ));
+    assert!(
+        row.help.contains("nice +10"),
+        "the help explains the priority: {}",
+        row.help
+    );
+
+    assert_eq!(
+        state.set_field(
+            &["limits", "shell_priority"],
+            SettingInput::Text("normal".to_owned()),
+        ),
+        CommitOutcome::Applied
+    );
+    assert!(
+        env.config_text().contains("shell_priority = \"normal\""),
+        "the priority is written to config: {}",
+        env.config_text()
+    );
+    let row = state
+        .static_rows(SettingsTab::Limits)
+        .into_iter()
+        .find(|row| row.schema_path == "limits.shell_priority")
+        .expect("shell_priority row");
+    assert_eq!(row.effective, "normal");
+    assert_eq!(row.provenance, Provenance::User);
+    assert!(row.can_reset, "a user override can be reset");
+    assert!(matches!(
+        &row.control,
+        RowControl::Enum { selected, .. } if selected == "normal"
+    ));
+
+    let before = env.config_text();
+    assert!(matches!(
+        state.set_field(
+            &["limits", "shell_priority"],
+            SettingInput::Text("idle".to_owned()),
+        ),
+        CommitOutcome::Rejected(message) if message.contains("low or normal")
+    ));
+    assert_eq!(env.config_text(), before, "a rejected value writes nothing");
+
+    assert_eq!(
+        state.reset_field(&["limits", "shell_priority"]),
+        CommitOutcome::Applied
+    );
+    assert!(!env.config_text().contains("shell_priority"));
+    let row = state
+        .static_rows(SettingsTab::Limits)
+        .into_iter()
+        .find(|row| row.schema_path == "limits.shell_priority")
+        .expect("shell_priority row");
+    assert_eq!(row.effective, "low");
+    assert_eq!(row.provenance, Provenance::Default);
+
+    assert_eq!(
+        state.set_field(
+            &["limits", "shell_priority"],
+            SettingInput::Text("low".to_owned()),
+        ),
+        CommitOutcome::Applied
+    );
+    assert!(env.config_text().contains("shell_priority = \"low\""));
+}
+
+#[test]
 fn prompt_cache_key_is_off_by_default_and_opt_in_per_provider() {
     let env = TestEnv::new(BASE_CONFIG);
     let mut state = env.open();
@@ -567,11 +649,14 @@ credential = "credential:openai"
         "autodetect is the default Responses state mode"
     );
     assert_eq!(row.provenance, Provenance::Default);
+    let warning = row.warning.as_deref().expect("autodetect warning");
     assert!(
-        row.warning
-            .as_deref()
-            .is_some_and(|warning| warning.contains("falls back to stateless")),
-        "autodetect explains the fallback before any detection exists"
+        warning.contains("falls back to stateless") && warning.contains("preflight probe"),
+        "autodetect explains the probe and fallback before any detection exists: {warning}"
+    );
+    assert!(
+        warning.contains("retention"),
+        "autodetect states the retention caveat before the first send: {warning}"
     );
     assert!(matches!(
         &row.control,
@@ -641,7 +726,8 @@ credential = "credential:openai"
             .unwrap_or_default()
     };
     assert!(note(&state).contains("falls back to stateless"));
-    let detected = r#"{"version":1,"providers":{"openai":{"base_url":"https://api.openai.com/v1","api":"responses","resolved_response_state":"stateless","detected_at_unix_secs":1}}}"#;
+    assert!(note(&state).contains("preflight probe"));
+    let detected = r#"{"version":2,"providers":{"openai":{"base_url":"https://api.openai.com/v1","api":"responses","models":{"gpt-5.2":{"resolved_response_state":"stateless","detected_at_unix_secs":1}}}}}"#;
     fs::create_dir_all(env.xdg.cache_dir()).unwrap();
     fs::write(env.xdg.response_state_cache_file(), detected).unwrap();
     state.refresh_detected_response_states();
@@ -665,7 +751,7 @@ api = "responses"
 credential = "credential:openai"
 "#;
     let env = TestEnv::new(config);
-    let detected = r#"{"version":1,"providers":{"openai":{"base_url":"https://api.openai.com/v1","api":"responses","resolved_response_state":"stateless","detected_at_unix_secs":1}}}"#;
+    let detected = r#"{"version":2,"providers":{"openai":{"base_url":"https://api.openai.com/v1","api":"responses","models":{"gpt-5.2":{"resolved_response_state":"stateless","detected_at_unix_secs":1}}}}}"#;
     fs::create_dir_all(env.xdg.cache_dir()).unwrap();
     fs::write(env.xdg.response_state_cache_file(), detected).unwrap();
     let state = env.open();
@@ -680,7 +766,12 @@ credential = "credential:openai"
         warning.contains("Autodetected"),
         "the setting explains what was autodetected: {warning}"
     );
-    assert!(warning.contains("stateless"));
+    assert!(
+        warning.contains("did not validate")
+            && warning.contains("stateless")
+            && warning.contains("store: false"),
+        "after fallback the setting says requests are stateless: {warning}"
+    );
     let about = state.about();
     assert_eq!(
         about.response_state_cache_file,
@@ -702,7 +793,13 @@ api = "responses"
 credential = "credential:openai"
 "#;
     let env = TestEnv::new(config);
-    let detected = r#"{"version":1,"providers":{"openai":{"base_url":"https://api.openai.com/v1","api":"responses","resolved_response_state":"stateful","detected_at_unix_secs":1}}}"#;
+    let detected_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let detected = format!(
+        r#"{{"version":2,"providers":{{"openai":{{"base_url":"https://api.openai.com/v1","api":"responses","models":{{"gpt-5.2":{{"resolved_response_state":"stateful","detected_at_unix_secs":{detected_at}}}}}}}}}}}"#
+    );
     fs::create_dir_all(env.xdg.cache_dir()).unwrap();
     fs::write(env.xdg.response_state_cache_file(), detected).unwrap();
     let state = env.open();
@@ -768,6 +865,10 @@ fn credential_is_write_only_with_fallback_warning_and_stale_cleanup() {
     assert_eq!(state.save_credential("openai"), CommitOutcome::Applied);
     let display = state.credential_display("openai").unwrap();
     assert_eq!(display.source, Some(CredentialSource::Keychain));
+    assert_eq!(display.save_destination, Some(SaveDestination::Keychain));
+    assert!(display.masked.contains("5678"));
+    assert!(!display.masked.contains("sk-second-secret-5678"));
+    assert!(!format!("{display:?}").contains("sk-second-secret-5678"));
     assert_eq!(
         display.stale_cleanup,
         Some(FallbackCleanup::Removed {
@@ -1160,6 +1261,215 @@ fn compaction_preview_recomputes_thresholds_and_warns_below_baseline() {
 }
 
 #[test]
+fn budget_preview_reports_provenance_remaining_input_and_collapsed_tiers() {
+    let env = TestEnv::new(BASE_CONFIG);
+    let mut state = env.open();
+
+    // Unknown model metadata: fallback window/output and default requested reserve.
+    let preview = state.compaction_preview();
+    assert_eq!(preview.context_window, 1_000_000);
+    assert_eq!(preview.context_window_provenance, Provenance::Default);
+    assert_eq!(preview.max_output_tokens, 128_000);
+    assert_eq!(preview.max_output_tokens_provenance, Provenance::Default);
+    assert_eq!(preview.requested_output_limit, 128_000);
+    assert_eq!(
+        preview.requested_output_limit_provenance,
+        Provenance::Default
+    );
+    assert_eq!(preview.output_limit, 128_000);
+    assert_eq!(preview.output_limit_provenance, Provenance::Default);
+    assert!(!preview.output_limit_clamped);
+    assert_eq!(preview.remaining_input_tokens(), 869_952);
+    assert!(preview.capped_tiers.is_empty());
+    assert!(preview.recovery_hint().is_none());
+
+    // Discovered lower max output clamps the reserve and changes provenance.
+    state.discovered.insert(
+        ProviderId::try_new("openai".to_owned()).unwrap(),
+        vec![DiscoveredModel {
+            id: ModelId::try_new("gpt-5.2".to_owned()).unwrap(),
+            context_window: Some(NonZeroU64::new(131_072).unwrap()),
+            max_output_tokens: Some(NonZeroU64::new(8_192).unwrap()),
+            tool_calling: Some(true),
+            image_input: None,
+            reasoning: None,
+            reasoning_replay: None,
+        }],
+    );
+    let preview = state.compaction_preview();
+    assert_eq!(preview.context_window, 131_072);
+    assert_eq!(preview.context_window_provenance, Provenance::Discovered);
+    assert_eq!(preview.max_output_tokens, 8_192);
+    assert_eq!(preview.max_output_tokens_provenance, Provenance::Discovered);
+    assert_eq!(preview.requested_output_limit, 128_000);
+    assert_eq!(preview.output_limit, 8_192);
+    assert_eq!(preview.output_limit_provenance, Provenance::Discovered);
+    assert!(preview.output_limit_clamped);
+    assert_eq!(preview.remaining_input_tokens(), 120_832);
+    assert!(preview.capped_tiers.is_empty());
+
+    // Explicit user overrides win over discovery and keep user provenance.
+    assert_eq!(
+        state.set_field(
+            &[
+                "providers",
+                "openai",
+                "models",
+                "gpt-5.2",
+                "max_output_tokens"
+            ],
+            SettingInput::Integer(4_096),
+        ),
+        CommitOutcome::Applied
+    );
+    let preview = state.compaction_preview();
+    assert_eq!(preview.max_output_tokens, 4_096);
+    assert_eq!(preview.max_output_tokens_provenance, Provenance::User);
+    assert_eq!(preview.output_limit, 4_096);
+    assert_eq!(preview.output_limit_provenance, Provenance::User);
+    assert_eq!(preview.remaining_input_tokens(), 131_072 - 4_096 - 2_048);
+
+    // A zero-budget window collapses all four tiers and exposes a recovery path.
+    let zero_env = TestEnv::new(
+        r#"version = 1
+
+[agent]
+provider = "openai"
+model = "gpt-5.2"
+
+[providers.openai]
+display_name = "OpenAI"
+base_url = "https://api.openai.com/v1"
+api = "responses"
+response_state = "stateless"
+credential = "credential:openai"
+
+[providers.openai.models."gpt-5.2"]
+context_window = 32768
+"#,
+    );
+    let mut state = zero_env.open();
+    let preview = state.compaction_preview();
+    assert_eq!(preview.context_window, 32_768);
+    assert_eq!(preview.context_window_provenance, Provenance::User);
+    assert_eq!(preview.max_output_tokens, 128_000);
+    assert_eq!(preview.max_output_tokens_provenance, Provenance::Default);
+    assert_eq!(preview.output_limit, 128_000);
+    assert_eq!(preview.remaining_input_tokens(), 0);
+    assert!(preview.has_zero_input());
+    assert_eq!(
+        preview.capped_tiers,
+        vec![
+            CompactionTier::Soft,
+            CompactionTier::Hard,
+            CompactionTier::Enforced,
+            CompactionTier::Complete,
+        ]
+    );
+    assert!(preview.warnings.iter().any(|warning| matches!(
+        warning,
+        CompactionWarning::OutputLimitExceedsInputBudget { .. }
+    )));
+    let hint = preview.recovery_hint().unwrap();
+    assert!(hint.contains("agent.output_limit_tokens"), "{hint}");
+    assert!(hint.contains("context_window"), "{hint}");
+    assert!(hint.contains("not blocked"), "{hint}");
+
+    // Correcting the reserve in Settings updates the preview without a restart.
+    assert_eq!(
+        state.set_field(
+            &["agent", "output_limit_tokens"],
+            SettingInput::Integer(8_192),
+        ),
+        CommitOutcome::Applied
+    );
+    let preview = state.compaction_preview();
+    assert_eq!(preview.requested_output_limit, 8_192);
+    assert_eq!(preview.requested_output_limit_provenance, Provenance::User);
+    assert_eq!(preview.output_limit, 8_192);
+    assert_eq!(preview.output_limit_provenance, Provenance::User);
+    assert!(!preview.output_limit_clamped);
+    assert_eq!(preview.remaining_input_tokens(), 32_768 - 8_192 - 2_048);
+    assert_eq!(preview.capped_tiers, vec![CompactionTier::Complete]);
+    assert!(preview.recovery_hint().is_none());
+}
+
+#[test]
+fn budget_preview_matches_header_and_context_statistics_after_switching_models() {
+    let config = r#"version = 1
+
+[agent]
+provider = "openai"
+model = "large"
+
+[providers.openai]
+display_name = "OpenAI"
+base_url = "https://api.openai.com/v1"
+api = "responses"
+response_state = "stateless"
+credential = "credential:openai"
+
+[providers.openai.models.small]
+context_window = 131072
+max_output_tokens = 8192
+"#;
+    let env = TestEnv::new(config);
+    let mut state = env.open();
+
+    let check = |state: &SettingsState| {
+        let preview = state.compaction_preview();
+        let config = state.config();
+        let discovered = config
+            .agent
+            .model
+            .as_ref()
+            .and_then(|model| state.discovered_for(&config.agent.provider, model));
+        let capabilities = config
+            .resolve_agent_capabilities(discovered)
+            .unwrap_or_else(|_| ModelCapabilities::conservative_fallback());
+        let summary = crate::view_model::ConfigSummary::from_config(config, &capabilities).unwrap();
+        let budget = summary.context_budget();
+        assert_eq!(preview.context_window, summary.context_window.get());
+        assert_eq!(preview.output_limit, summary.output_limit_tokens.get());
+        assert_eq!(
+            preview.remaining_input_tokens(),
+            budget
+                .policy
+                .effective_input_budget(budget.context_window, budget.output_limit_tokens)
+        );
+    };
+
+    // Unknown model: fallback window/output.
+    let preview = state.compaction_preview();
+    assert_eq!(preview.context_window, 1_000_000);
+    assert_eq!(preview.output_limit, 128_000);
+    assert_eq!(preview.remaining_input_tokens(), 869_952);
+    check(&state);
+
+    // Switch to the configured smaller model; every surface recomputes from its limits.
+    assert_eq!(
+        state.set_field(&["agent", "model"], SettingInput::Text("small".to_owned())),
+        CommitOutcome::Applied
+    );
+    let preview = state.compaction_preview();
+    assert_eq!(preview.context_window, 131_072);
+    assert_eq!(preview.max_output_tokens, 8_192);
+    assert_eq!(preview.output_limit, 8_192);
+    assert_eq!(preview.remaining_input_tokens(), 120_832);
+    check(&state);
+
+    // Switch back and confirm no stale budget remains.
+    assert_eq!(
+        state.set_field(&["agent", "model"], SettingInput::Text("large".to_owned())),
+        CommitOutcome::Applied
+    );
+    let preview = state.compaction_preview();
+    assert_eq!(preview.context_window, 1_000_000);
+    assert_eq!(preview.remaining_input_tokens(), 869_952);
+    check(&state);
+}
+
+#[test]
 fn limits_rows_have_no_image_token_estimator() {
     let env = TestEnv::new(BASE_CONFIG);
     let mut state = env.open();
@@ -1169,7 +1479,7 @@ fn limits_rows_have_no_image_token_estimator() {
         .filter(|spec| spec.section == SettingSection::Limits)
         .collect();
     assert_eq!(rows.len(), specs.len());
-    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.len(), 11);
     for row in &rows {
         let text = format!(
             "{} {} {} {:?}",
@@ -1178,7 +1488,14 @@ fn limits_rows_have_no_image_token_estimator() {
         assert!(!text.contains("image_token"));
         assert!(!text.to_lowercase().contains("estimate"));
         assert!(row.editable);
-        assert!(matches!(row.control, RowControl::Integer { .. }));
+        if row.schema_path == "limits.shell_priority" {
+            assert!(
+                matches!(row.control, RowControl::Enum { .. }),
+                "shell_priority is an enum control"
+            );
+        } else {
+            assert!(matches!(row.control, RowControl::Integer { .. }));
+        }
     }
     let before = env.config_text();
     let outcome = state.set_field(

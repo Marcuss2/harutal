@@ -28,6 +28,7 @@ use harutal_agent::{
     PolicyEngine, ProgramClockPause, SecretRedactor, ShellEnvironment, ShellExecutor, StepContext,
     ToolPipeline, ToolPipelineConfig,
 };
+use harutal_config::schema::ShellPriority;
 use harutal_core::content::ProgramValue;
 use harutal_core::error::{NotTextReason, ToolError};
 use harutal_core::events::{
@@ -430,6 +431,7 @@ impl ToolHarness {
             sink,
             approvals: approvals_channel,
             permission_mode: mode,
+            shell_priority: ShellPriority::Low,
         })
         .with_clock(clock);
         pipeline.set_step_context(StepContext {
@@ -467,6 +469,7 @@ impl ToolHarness {
             timeout: Duration::from_secs(30),
             limits: RunLimits::default(),
             state_owner: self.env.session_id,
+            memory: Default::default(),
         };
         self.env.runtime.run(spec, &self.host, cancel).await
     }
@@ -2561,6 +2564,7 @@ async fn e5_stop_sigterm_to_sigkill_kills_sleep60_grandchild() {
         timeout: Duration::from_secs(30),
         limits: RunLimits::default(),
         state_owner: harness.env.session_id,
+        memory: Default::default(),
     };
     let task = tokio::spawn(async move { runtime.run(spec, &host, cancel_for_task).await });
     let shell_pid = wait_for_pid_file(

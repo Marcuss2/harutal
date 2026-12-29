@@ -18,14 +18,15 @@ use harutal_config::credentials::{
 };
 use harutal_config::schema::{
     self, ConfigDiagnostic, ConfigError, ConfigV1, ModelConfig, ProviderConfig, ResponseState,
-    SettingDefault, SettingSection, SettingSpec, SettingType, default_model_display_name,
+    SettingDefault, SettingSection, SettingSpec, SettingType, ShellPriority,
+    default_model_display_name,
 };
 use harutal_config::store::{ConfigStore, LoadedConfig};
 use harutal_config::xdg::XdgRoots;
 use harutal_core::SecretString;
 use harutal_core::compaction::{
-    CONTEXT_WINDOW_BASELINE, CompactionThreshold, CompactionWarning, DEFAULT_OUTPUT_LIMIT_TOKENS,
-    Ratio,
+    CONTEXT_WINDOW_BASELINE, CompactionThreshold, CompactionTier, CompactionWarning,
+    DEFAULT_OUTPUT_LIMIT_TOKENS, DEFAULT_SAFETY_MARGIN_TOKENS, Ratio,
 };
 use harutal_core::ids::{ApiProtocol, BaseUrl, ModelId, ProviderId, ReasoningLevel};
 use harutal_core::llm::{
@@ -340,7 +341,14 @@ impl SettingsState {
             .model
             .as_ref()
             .and_then(|model| self.discovered_for(&config.agent.provider, model));
-        CompactionPreview::from_config(config, discovered)
+        let requested_provenance = self.provenance_for(&["agent", "output_limit_tokens"]);
+        let safety_provenance = self.provenance_for(&["compaction", "safety_margin_tokens"]);
+        CompactionPreview::from_config_with_provenance(
+            config,
+            discovered,
+            requested_provenance,
+            safety_provenance,
+        )
     }
 
     /// Returns the queued next-request configuration snapshots for `SessionCommand::UpdateSettings`.
@@ -633,6 +641,14 @@ impl SettingsState {
         }
     }
 
+    /// Returns the cached `autodetect` result for one provider model, if any.
+    #[must_use]
+    pub fn detected_response_state(&self, provider: &ProviderId, model: &ModelId) -> Option<&str> {
+        self.detected_response_states
+            .get(&(provider.clone(), model.clone()))
+            .map(String::as_str)
+    }
+
     /// Reloads detected `response_state = "autodetect"` results from the rebuildable cache.
     ///
     /// The read is skipped while the cache file is unchanged, so the settings panel can refresh
@@ -650,17 +666,42 @@ impl SettingsState {
         if !path.is_file() {
             return;
         }
-        let providers: Vec<(ProviderId, BaseUrl, ApiProtocol)> = self
+        let routes: Vec<(ProviderId, ModelId, BaseUrl, ApiProtocol)> = self
             .config()
             .providers
             .iter()
-            .map(|(id, provider)| (id.clone(), provider.base_url.clone(), provider.api))
+            .flat_map(|(id, provider)| {
+                self.model_ids(id)
+                    .into_iter()
+                    .map(move |model| (id.clone(), model, provider.base_url.clone(), provider.api))
+            })
             .collect();
-        for (id, base_url, api) in providers {
-            if let Some(resolved) = cached_resolved_response_state(&path, &id, &base_url, api) {
-                self.detected_response_states.insert(id, resolved);
+        for (id, model, base_url, api) in routes {
+            if let Some(resolved) =
+                cached_resolved_response_state(&path, &id, &model, &base_url, api)
+            {
+                self.detected_response_states.insert((id, model), resolved);
             }
         }
+    }
+
+    /// Returns the model whose detected Responses state the provider row describes.
+    ///
+    /// The editor's selected model wins for the selected provider; otherwise the agent's model
+    /// is used when it belongs to that provider, and any configured model otherwise.
+    fn effective_model_for(&self, provider_id: &ProviderId) -> Option<ModelId> {
+        if self.selected_provider.as_ref() == Some(provider_id)
+            && let Some(model) = self.selected_model.clone()
+        {
+            return Some(model);
+        }
+        let config = self.config();
+        if config.agent.provider == *provider_id
+            && let Some(model) = config.agent.model.clone()
+        {
+            return Some(model);
+        }
+        self.model_ids(provider_id).into_iter().next()
     }
 
     fn load_response_state_cache(&mut self) {
@@ -744,6 +785,12 @@ impl SettingsState {
         self.loaded
             .as_ref()
             .map_or(Provenance::Default, |loaded| loaded.provenance(&refs))
+    }
+
+    fn provenance_for(&self, segments: &[&str]) -> Provenance {
+        self.loaded
+            .as_ref()
+            .map_or(Provenance::Default, |loaded| loaded.provenance(segments))
     }
 
     fn writes_blocked_reason(&self) -> Option<String> {

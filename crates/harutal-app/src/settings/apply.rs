@@ -35,6 +35,7 @@ pub(super) fn apply_input(
         SettingSection::Permissions => apply_permissions_input(config, input, edits),
         SettingSection::Compaction => apply_compaction_input(config, spec, input, edits),
         SettingSection::Limits => apply_limits_input(config, spec, input, edits),
+        SettingSection::SessionMemory => apply_session_memory_input(config, spec, input, edits),
         SettingSection::Provider => {
             apply_provider_input(config, spec, segments, input, edits, refresh)
         }
@@ -243,6 +244,17 @@ pub(super) fn apply_limits_input(
     input: SettingInput,
     edits: &mut Vec<DocEdit>,
 ) -> Result<(), String> {
+    if spec.key == "shell_priority" {
+        let raw = input_text(input)?;
+        let priority =
+            parse_shell_priority(raw.trim()).ok_or_else(|| "must be low or normal".to_owned())?;
+        config.limits.shell_priority = priority;
+        edits.push(DocEdit::SetValue {
+            segments: vec!["limits".to_owned(), "shell_priority".to_owned()],
+            value: Value::from(priority.as_str().to_owned()),
+        });
+        return Ok(());
+    }
     let value = input_u64(input)?;
     let segments = vec!["limits".to_owned(), spec.key.to_owned()];
     match spec.key {
@@ -268,6 +280,65 @@ pub(super) fn apply_limits_input(
         segments,
         value: integer_value(value)?,
     });
+    Ok(())
+}
+
+pub(super) fn apply_session_memory_input(
+    config: &mut ConfigV1,
+    spec: &SettingSpec,
+    input: SettingInput,
+    edits: &mut Vec<DocEdit>,
+) -> Result<(), String> {
+    let segments = vec!["session_memory".to_owned(), spec.key.to_owned()];
+    match spec.key {
+        "max_value_bytes" | "max_total_bytes" => {
+            let value = input_u64(input)?;
+            let nonzero =
+                NonZeroU64::new(value).ok_or_else(|| "must be greater than 0".to_owned())?;
+            if spec.key == "max_value_bytes" {
+                config.session_memory.max_value_bytes = nonzero;
+            } else {
+                config.session_memory.max_total_bytes = nonzero;
+            }
+            edits.push(DocEdit::SetValue {
+                segments,
+                value: integer_value(value)?,
+            });
+        }
+        "max_depth" | "max_keys" | "max_key_chars" => {
+            let value = input_u64(input)?;
+            let raw = u32::try_from(value).map_err(|_error| "value is too large".to_owned())?;
+            let nonzero =
+                NonZeroU32::new(raw).ok_or_else(|| "must be greater than 0".to_owned())?;
+            match spec.key {
+                "max_depth" => config.session_memory.max_depth = nonzero,
+                "max_keys" => config.session_memory.max_keys = nonzero,
+                _ => config.session_memory.max_key_chars = nonzero,
+            }
+            edits.push(DocEdit::SetValue {
+                segments,
+                value: integer_value(value)?,
+            });
+        }
+        "reminder_soft_ratio" | "reminder_hard_ratio" => {
+            let value = ratio_value(input)?;
+            if spec.key == "reminder_soft_ratio" {
+                config.session_memory.reminder_soft_ratio = value;
+            } else {
+                config.session_memory.reminder_hard_ratio = value;
+            }
+            edits.push(DocEdit::SetValue {
+                segments,
+                value: Value::from(value.get()),
+            });
+        }
+        _ => {
+            return Err(format!(
+                "unsupported session memory setting `{}`",
+                spec.path
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -676,6 +747,9 @@ pub(super) fn apply_reset(
                 "max_shell_output_bytes" => {
                     config.limits.max_shell_output_bytes = defaults.max_shell_output_bytes;
                 }
+                "shell_priority" => {
+                    config.limits.shell_priority = defaults.shell_priority;
+                }
                 "max_image_bytes" => {
                     config.limits.max_image_bytes = defaults.max_image_bytes;
                 }
@@ -686,6 +760,38 @@ pub(super) fn apply_reset(
                     config.limits.max_message_image_bytes = defaults.max_message_image_bytes;
                 }
                 _ => return Err(format!("unsupported limit setting `{}`", spec.path)),
+            }
+            edits.push(DocEdit::Remove {
+                segments: segments.to_vec(),
+            });
+            Ok(())
+        }
+        SettingSection::SessionMemory => {
+            let defaults = harutal_config::schema::SessionMemoryConfig::default();
+            match spec.key {
+                "max_value_bytes" => {
+                    config.session_memory.max_value_bytes = defaults.max_value_bytes;
+                }
+                "max_total_bytes" => {
+                    config.session_memory.max_total_bytes = defaults.max_total_bytes;
+                }
+                "max_depth" => config.session_memory.max_depth = defaults.max_depth,
+                "max_keys" => config.session_memory.max_keys = defaults.max_keys,
+                "max_key_chars" => {
+                    config.session_memory.max_key_chars = defaults.max_key_chars;
+                }
+                "reminder_soft_ratio" => {
+                    config.session_memory.reminder_soft_ratio = defaults.reminder_soft_ratio;
+                }
+                "reminder_hard_ratio" => {
+                    config.session_memory.reminder_hard_ratio = defaults.reminder_hard_ratio;
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported session memory setting `{}`",
+                        spec.path
+                    ));
+                }
             }
             edits.push(DocEdit::Remove {
                 segments: segments.to_vec(),
@@ -893,6 +999,14 @@ pub(super) fn parse_permission_mode(raw: &str) -> Option<PermissionMode> {
         "read-only" => Some(PermissionMode::ReadOnly),
         "workspace-write" => Some(PermissionMode::WorkspaceWrite),
         "danger-full-access" => Some(PermissionMode::DangerFullAccess),
+        _ => None,
+    }
+}
+
+pub(super) fn parse_shell_priority(raw: &str) -> Option<ShellPriority> {
+    match raw {
+        "low" => Some(ShellPriority::Low),
+        "normal" => Some(ShellPriority::Normal),
         _ => None,
     }
 }
