@@ -169,10 +169,14 @@ fn classify_tool_call(call: &HostToolCall, cats: &mut ActivityCategories) {
         | HostToolCall::FsGlob(_)
         | HostToolCall::FsGrep(_)
         | HostToolCall::ContextStats(_)
-        | HostToolCall::ContextRecall(_) => cats.read_files = true,
+        | HostToolCall::ContextRecall(_)
+        | HostToolCall::ContextSource(_) => cats.read_files = true,
         HostToolCall::ShellExec(_) => cats.ran_commands = true,
         HostToolCall::FsWrite(_) | HostToolCall::FsEdit(_) => cats.edited_files = true,
-        HostToolCall::ContextCompact(_) => {}
+        HostToolCall::ContextCompact(_)
+        | HostToolCall::AgentsQuery(_)
+        | HostToolCall::AgentsSpawnRlm(_)
+        | HostToolCall::AgentsSetResult(_) => {}
     }
 }
 
@@ -318,7 +322,7 @@ impl RowBlock {
     pub(super) fn copy_hint(self) -> String {
         match self {
             Self::Block(block_id) => {
-                format!("Click to copy {block_id} · context.recall(block_id=\"{block_id}\")")
+                format!("Click to copy {block_id} for context.recall(block_id=\"{block_id}\")")
             }
             Self::Blocks(first, last) => format!(
                 "Click to copy blocks {}–{}",
@@ -357,20 +361,43 @@ pub(super) struct TimelineCacheKey {
     pub(super) session_notices_len: usize,
     pub(super) app_notices_len: usize,
     pub(super) options: TimelineOptions,
+    pub(super) chars_per_line: usize,
 }
 
 pub(super) struct CachedTimelineRows {
     pub(super) key: TimelineCacheKey,
     pub(super) rows: Vec<RowKind>,
     pub(super) turn_entries: Vec<(usize, String)>,
+    /// Estimated row heights computed once per cache build, read in `O(1)` while scrolling.
+    pub(super) estimated_heights: Vec<f32>,
 }
 
+#[cfg(test)]
 pub(super) fn cached_timeline_rows(
     ctx: &egui::Context,
     app: &AppViewModel,
     session: &SessionViewModel,
     options: TimelineOptions,
 ) -> Arc<CachedTimelineRows> {
+    let viewport_width = ctx.content_rect().width();
+    let viewport_width = if viewport_width < 120.0 {
+        READING_MAX_WIDTH
+    } else {
+        viewport_width
+    };
+    let min_pad = if viewport_width < 560.0 { 8.0 } else { 16.0 };
+    let content_width = (viewport_width - min_pad * 2.0).clamp(120.0, READING_MAX_WIDTH);
+    cached_timeline_rows_for_width(ctx, app, session, options, content_width)
+}
+
+pub(super) fn cached_timeline_rows_for_width(
+    ctx: &egui::Context,
+    app: &AppViewModel,
+    session: &SessionViewModel,
+    options: TimelineOptions,
+    content_width: f32,
+) -> Arc<CachedTimelineRows> {
+    let chars_per_line = chars_per_line_for_width(content_width);
     let key = TimelineCacheKey {
         session_id: session.session_id,
         durable_revision: session.durable_revision(),
@@ -382,6 +409,7 @@ pub(super) fn cached_timeline_rows(
         session_notices_len: session.notices.len(),
         app_notices_len: app.notices.len(),
         options,
+        chars_per_line,
     };
     let cache_id = egui::Id::unique(("harutal_timeline_rows_cache", session.session_id));
     if let Some(cached) = ctx.data(|data| data.get_temp::<Arc<CachedTimelineRows>>(cache_id))
@@ -399,10 +427,15 @@ pub(super) fn cached_timeline_rows(
             turn_entries.push((index, turn_preview(content)));
         }
     }
+    let estimated_heights = rows
+        .iter()
+        .map(|row| estimated_display_row_height_for_width(row, session, chars_per_line))
+        .collect();
     let built = Arc::new(CachedTimelineRows {
         key,
         rows,
         turn_entries,
+        estimated_heights,
     });
     ctx.data_mut(|data| data.insert_temp(cache_id, Arc::clone(&built)));
     built
@@ -461,6 +494,8 @@ pub(super) fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<Row
             | UiTimelineItem::Retry { seq, .. }
             | UiTimelineItem::RequestFailure { seq, .. }
             | UiTimelineItem::Reminder { seq, .. }
+            | UiTimelineItem::AgentQuery { seq, .. }
+            | UiTimelineItem::Subagent { seq, .. }
             | UiTimelineItem::Diagnostic { seq, .. } => block_for_seq(session, *seq),
             UiTimelineItem::Compaction(_) => None,
         },
@@ -1066,7 +1101,16 @@ fn ensure_turn_for_call(
     }
 }
 
+#[cfg(test)]
 pub(super) fn estimated_row_height(row: &RowKind, session: &SessionViewModel) -> f32 {
+    estimated_row_height_for_width(row, session, APPROX_CHARS_PER_LINE)
+}
+
+pub(super) fn estimated_row_height_for_width(
+    row: &RowKind,
+    session: &SessionViewModel,
+    chars_per_line: usize,
+) -> f32 {
     match row {
         RowKind::TurnHeader { .. }
         | RowKind::ActivityCluster { .. }
@@ -1078,7 +1122,9 @@ pub(super) fn estimated_row_height(row: &RowKind, session: &SessionViewModel) ->
         RowKind::AssistantText { item, part } => match session.timeline().get(*item) {
             Some(UiTimelineItem::AssistantMessage { content, .. }) => match content.get(*part) {
                 Some(AssistantPart::Text { text }) => {
-                    MESSAGE_BLOCK_TOP_MARGIN + 10.0 + estimated_markdown_lines(text) * 18.0
+                    MESSAGE_BLOCK_TOP_MARGIN
+                        + 10.0
+                        + estimated_markdown_lines(text, chars_per_line) * 18.0
                 }
                 _ => 28.0,
             },
@@ -1091,12 +1137,33 @@ pub(super) fn estimated_row_height(row: &RowKind, session: &SessionViewModel) ->
                 UiTimelineItem::Program { .. }
                 | UiTimelineItem::HostTool { .. }
                 | UiTimelineItem::Compaction(_)
-                | UiTimelineItem::RuntimeReset { .. }
-                | UiTimelineItem::Retry { .. }
                 | UiTimelineItem::Reminder { .. }
                 | UiTimelineItem::Diagnostic { .. },
             ) => 32.0,
-            Some(UiTimelineItem::Approval { .. } | UiTimelineItem::RequestFailure { .. }) => 72.0,
+            Some(UiTimelineItem::RuntimeReset {
+                reason, shadowed, ..
+            }) => {
+                let lines = estimated_markdown_lines(&runtime_notice_text(*reason), chars_per_line);
+                let shadow_line = if *shadowed { 18.0 } else { 0.0 };
+                (46.0 + lines * 18.0 + shadow_line).max(64.0)
+            }
+            Some(UiTimelineItem::Retry { error, .. }) => {
+                let lines = estimated_markdown_lines(
+                    &super::cards::error_summary_line(error),
+                    chars_per_line,
+                );
+                64.0 + lines * 18.0
+            }
+            Some(UiTimelineItem::RequestFailure { error, .. }) => {
+                let lines = estimated_markdown_lines(
+                    &super::cards::error_summary_line(error),
+                    chars_per_line,
+                );
+                88.0 + lines * 18.0
+            }
+            Some(UiTimelineItem::Approval { .. }) => 72.0,
+            Some(UiTimelineItem::AgentQuery { .. }) => 38.0,
+            Some(UiTimelineItem::Subagent { .. }) => 64.0,
             None => DEFAULT_ROW_HEIGHT,
         },
         RowKind::Streaming => 120.0,

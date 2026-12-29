@@ -1168,6 +1168,7 @@ fn exact_usage_clears_on_committed_compaction_and_measured_tokens_are_exact() {
         images: ImageAggregate::default(),
         compactable: CompactableAggregate::default(),
         summaries: SummaryAggregate::default(),
+        memory: None,
     });
     let events = log.envelopes();
     let history = ProjectionEngine::derive_model_history(&events, &origin(), Some(turn_id()));
@@ -1693,6 +1694,7 @@ fn ui_projection_exposes_timeline_approvals_compaction_and_context() {
         images: ImageAggregate::default(),
         compactable: CompactableAggregate::default(),
         summaries: SummaryAggregate::default(),
+        memory: None,
     });
     log.push(SessionEvent::Diagnostic(SessionDiagnostic::Warning(
         DiagnosticWarning::ContextWindowBelowBaseline {
@@ -2372,6 +2374,7 @@ fn checkpoint_events_reconstruct_live_context_after_compaction() {
         SessionEvent::ContextCheckpoint {
             source_seq: Seq(events.len() as u64 - 1),
             events: live,
+            memory: None,
         },
     );
     let reconstructed =

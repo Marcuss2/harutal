@@ -22,6 +22,8 @@ use harutal_core::llm::{
 };
 use harutal_core::memory::MemoryLimits;
 use harutal_core::policy::PermissionMode;
+use harutal_core::subagent::DEFAULT_MAX_DATA_BYTES;
+pub use harutal_core::subagent::WorktreeCargoTarget;
 use harutal_core::tools::RunLimits;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -64,6 +66,26 @@ pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 10_485_760;
 pub const DEFAULT_MAX_IMAGES_PER_MESSAGE: u32 = 8;
 /// Default maximum total raw image bytes per user message.
 pub const DEFAULT_MAX_MESSAGE_IMAGE_BYTES: u64 = 20_971_520;
+/// Default maximum RLM subagent recursion depth (ADR 0049).
+pub const DEFAULT_SUBAGENT_MAX_DEPTH: u32 = 2;
+/// Hard ceiling for RLM subagent recursion depth.
+pub const MAX_SUBAGENT_DEPTH_CEILING: u32 = 8;
+/// Default maximum active child subagents per root tree (ADR 0049).
+pub const DEFAULT_SUBAGENT_MAX_ACTIVE: u32 = 8;
+/// Hard ceiling for active child subagents per root tree.
+pub const MAX_SUBAGENT_ACTIVE_CEILING: u32 = 32;
+/// Default maximum concurrent `tools.agents.query` leaf completions per root tree (ADR 0049).
+pub const DEFAULT_SUBAGENT_MAX_PARALLEL_QUERIES: u32 = 16;
+/// Hard ceiling for concurrent `tools.agents.query` leaf completions.
+pub const MAX_SUBAGENT_PARALLEL_QUERIES_CEILING: u32 = 64;
+/// Default maximum bytes for one subagent `context` or `data` payload (8 MiB, ADR 0049).
+pub const DEFAULT_SUBAGENT_MAX_DATA_BYTES: u64 = DEFAULT_MAX_DATA_BYTES;
+/// Hard ceiling for one subagent `context` or `data` payload (64 MiB).
+pub const MAX_SUBAGENT_DATA_BYTES_CEILING: u64 = 67_108_864;
+/// Default step limit per `tools.agents.spawn_rlm` invocation (ADR 0049).
+pub const DEFAULT_SUBAGENT_DEFAULT_MAX_STEPS: u32 = 40;
+/// Hard ceiling for `subagent_default_max_steps`.
+pub const MAX_SUBAGENT_DEFAULT_MAX_STEPS_CEILING: u32 = 1_000;
 /// Default session memory maximum bytes for one value.
 pub const DEFAULT_SESSION_MEMORY_MAX_VALUE_BYTES: u64 = 16_384;
 /// Default session memory maximum total bytes.
@@ -388,6 +410,26 @@ fn default_max_message_image_bytes() -> u64 {
     DEFAULT_MAX_MESSAGE_IMAGE_BYTES
 }
 
+fn default_subagent_max_depth() -> NonZeroU32 {
+    NonZeroU32::new(DEFAULT_SUBAGENT_MAX_DEPTH).unwrap_or(NonZeroU32::MIN)
+}
+
+fn default_subagent_max_active() -> NonZeroU32 {
+    NonZeroU32::new(DEFAULT_SUBAGENT_MAX_ACTIVE).unwrap_or(NonZeroU32::MIN)
+}
+
+fn default_subagent_max_parallel_queries() -> NonZeroU32 {
+    NonZeroU32::new(DEFAULT_SUBAGENT_MAX_PARALLEL_QUERIES).unwrap_or(NonZeroU32::MIN)
+}
+
+fn default_subagent_max_data_bytes() -> NonZeroU64 {
+    nonzero(DEFAULT_SUBAGENT_MAX_DATA_BYTES)
+}
+
+fn default_subagent_default_max_steps() -> NonZeroU32 {
+    NonZeroU32::new(DEFAULT_SUBAGENT_DEFAULT_MAX_STEPS).unwrap_or(NonZeroU32::MIN)
+}
+
 fn default_session_memory_max_value_bytes() -> NonZeroU64 {
     nonzero(DEFAULT_SESSION_MEMORY_MAX_VALUE_BYTES)
 }
@@ -547,6 +589,9 @@ pub struct AgentConfig {
     /// Maximum top-level steps in one turn before ending with reason `limit`.
     #[serde(default = "default_max_steps_per_turn")]
     pub max_steps_per_turn: NonZeroU32,
+    /// Whether RLM subagents (`tools.agents.*`) are exposed in the SDK and harness prompt (ADR 0049).
+    #[serde(default = "default_true")]
+    pub subagents_enabled: bool,
 }
 
 impl Default for AgentConfig {
@@ -558,6 +603,7 @@ impl Default for AgentConfig {
             system_prompt: default_system_prompt(),
             output_limit_tokens: default_output_limit_tokens(),
             max_steps_per_turn: default_max_steps_per_turn(),
+            subagents_enabled: true,
         }
     }
 }
@@ -753,6 +799,24 @@ pub struct LimitsConfig {
     /// Maximum total raw image bytes per user message.
     #[serde(default = "default_max_message_image_bytes")]
     pub max_message_image_bytes: u64,
+    /// Maximum RLM subagent nesting depth (default 2, ADR 0049).
+    #[serde(default = "default_subagent_max_depth")]
+    pub subagent_max_depth: NonZeroU32,
+    /// Maximum active child subagents per root tree (default 8, ADR 0049).
+    #[serde(default = "default_subagent_max_active")]
+    pub subagent_max_active: NonZeroU32,
+    /// Maximum concurrent `tools.agents.query` leaf completions per root tree (default 16, ADR 0049).
+    #[serde(default = "default_subagent_max_parallel_queries")]
+    pub subagent_max_parallel_queries: NonZeroU32,
+    /// Maximum serialized JSON bytes for one subagent `context` or `data` payload (default 8 MiB).
+    #[serde(default = "default_subagent_max_data_bytes")]
+    pub subagent_max_data_bytes: NonZeroU64,
+    /// Default maximum steps per `tools.agents.spawn_rlm` invocation (default 40, ADR 0049).
+    #[serde(default = "default_subagent_default_max_steps")]
+    pub subagent_default_max_steps: NonZeroU32,
+    /// Whether worktree subagents share `<root_workspace>/target` via `CARGO_TARGET_DIR` (default `shared`).
+    #[serde(default)]
+    pub worktree_cargo_target: WorktreeCargoTarget,
 }
 
 impl Default for LimitsConfig {
@@ -769,6 +833,12 @@ impl Default for LimitsConfig {
             max_image_bytes: default_max_image_bytes(),
             max_images_per_message: default_max_images_per_message(),
             max_message_image_bytes: default_max_message_image_bytes(),
+            subagent_max_depth: default_subagent_max_depth(),
+            subagent_max_active: default_subagent_max_active(),
+            subagent_max_parallel_queries: default_subagent_max_parallel_queries(),
+            subagent_max_data_bytes: default_subagent_max_data_bytes(),
+            subagent_default_max_steps: default_subagent_default_max_steps(),
+            worktree_cargo_target: WorktreeCargoTarget::Shared,
         }
     }
 }
@@ -1119,6 +1189,40 @@ impl ConfigV1 {
             issues.push(ConfigIssue::new(
                 "limits.max_message_image_bytes",
                 "max message image bytes must be at least the per-image limit",
+            ));
+        }
+        if limits.subagent_max_depth.get() > MAX_SUBAGENT_DEPTH_CEILING {
+            issues.push(ConfigIssue::new(
+                "limits.subagent_max_depth",
+                format!("subagent max depth must be in 1..={MAX_SUBAGENT_DEPTH_CEILING}"),
+            ));
+        }
+        if limits.subagent_max_active.get() > MAX_SUBAGENT_ACTIVE_CEILING {
+            issues.push(ConfigIssue::new(
+                "limits.subagent_max_active",
+                format!("subagent max active must be in 1..={MAX_SUBAGENT_ACTIVE_CEILING}"),
+            ));
+        }
+        if limits.subagent_max_parallel_queries.get() > MAX_SUBAGENT_PARALLEL_QUERIES_CEILING {
+            issues.push(ConfigIssue::new(
+                "limits.subagent_max_parallel_queries",
+                format!(
+                    "subagent max parallel queries must be in 1..={MAX_SUBAGENT_PARALLEL_QUERIES_CEILING}"
+                ),
+            ));
+        }
+        if limits.subagent_max_data_bytes.get() > MAX_SUBAGENT_DATA_BYTES_CEILING {
+            issues.push(ConfigIssue::new(
+                "limits.subagent_max_data_bytes",
+                format!("subagent max data bytes must be in 1..={MAX_SUBAGENT_DATA_BYTES_CEILING}"),
+            ));
+        }
+        if limits.subagent_default_max_steps.get() > MAX_SUBAGENT_DEFAULT_MAX_STEPS_CEILING {
+            issues.push(ConfigIssue::new(
+                "limits.subagent_default_max_steps",
+                format!(
+                    "subagent default max steps must be in 1..={MAX_SUBAGENT_DEFAULT_MAX_STEPS_CEILING}"
+                ),
             ));
         }
     }

@@ -2415,7 +2415,7 @@ async fn cancelled_step_with_committed_compaction_resets_enforcement() -> Harnes
             "resp_1",
             "call_1",
             "fc_1",
-            "res = await tools.context.compact(ranges=[{\"from\": \"b0\", \"to\": \"b0\", \"remove_block\": True, \"summary\": \"S\"}])\nawait tools.shell.exec(command=\"echo wait\")\nreturn res",
+            "res = await tools.context.compact(ranges=[{\"from\": \"b0\", \"to\": \"b0\", \"remove_block\": True, \"summary\": \"S\"}])\nreturn res[\"chars_freed\"]",
             1000,
         )),
     );
@@ -2425,6 +2425,16 @@ async fn cancelled_step_with_committed_compaction_resets_enforcement() -> Harnes
             "resp_2",
             "call_2",
             "fc_2",
+            "await tools.shell.exec(command=\"echo wait\")\nreturn \"waited\"",
+            1000,
+        )),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&tool_call_sse(
+            "resp_3",
+            "call_3",
+            "fc_3",
             "return \"b\"",
             1000,
         )),

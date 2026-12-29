@@ -130,6 +130,14 @@ pub(super) fn apply_agent_input(
                 value: integer_value(u64::from(value))?,
             });
         }
+        "subagents_enabled" => {
+            let enabled = input_bool(input)?;
+            config.agent.subagents_enabled = enabled;
+            edits.push(DocEdit::SetValue {
+                segments: segments.to_vec(),
+                value: Value::from(enabled),
+            });
+        }
         _ => return Err(format!("unsupported agent setting `{}`", spec.path)),
     }
     Ok(())
@@ -255,6 +263,17 @@ pub(super) fn apply_limits_input(
         });
         return Ok(());
     }
+    if spec.key == "worktree_cargo_target" {
+        let raw = input_text(input)?;
+        let target = parse_worktree_cargo_target(raw.trim())
+            .ok_or_else(|| "must be shared or isolated".to_owned())?;
+        config.limits.worktree_cargo_target = target;
+        edits.push(DocEdit::SetValue {
+            segments: vec!["limits".to_owned(), "worktree_cargo_target".to_owned()],
+            value: Value::from(target.as_str().to_owned()),
+        });
+        return Ok(());
+    }
     let value = input_u64(input)?;
     let segments = vec!["limits".to_owned(), spec.key.to_owned()];
     match spec.key {
@@ -274,6 +293,30 @@ pub(super) fn apply_limits_input(
                 u32::try_from(value).map_err(|_error| "value is too large".to_owned())?;
         }
         "max_message_image_bytes" => config.limits.max_message_image_bytes = value,
+        "subagent_max_depth" => {
+            let v = u32::try_from(value).map_err(|_error| "value is too large".to_owned())?;
+            config.limits.subagent_max_depth =
+                NonZeroU32::new(v).ok_or_else(|| "must be greater than 0".to_owned())?;
+        }
+        "subagent_max_active" => {
+            let v = u32::try_from(value).map_err(|_error| "value is too large".to_owned())?;
+            config.limits.subagent_max_active =
+                NonZeroU32::new(v).ok_or_else(|| "must be greater than 0".to_owned())?;
+        }
+        "subagent_max_parallel_queries" => {
+            let v = u32::try_from(value).map_err(|_error| "value is too large".to_owned())?;
+            config.limits.subagent_max_parallel_queries =
+                NonZeroU32::new(v).ok_or_else(|| "must be greater than 0".to_owned())?;
+        }
+        "subagent_max_data_bytes" => {
+            config.limits.subagent_max_data_bytes =
+                NonZeroU64::new(value).ok_or_else(|| "must be greater than 0".to_owned())?;
+        }
+        "subagent_default_max_steps" => {
+            let v = u32::try_from(value).map_err(|_error| "value is too large".to_owned())?;
+            config.limits.subagent_default_max_steps =
+                NonZeroU32::new(v).ok_or_else(|| "must be greater than 0".to_owned())?;
+        }
         _ => return Err(format!("unsupported limit setting `{}`", spec.path)),
     }
     edits.push(DocEdit::SetValue {
@@ -684,6 +727,9 @@ pub(super) fn apply_reset(
                         NonZeroU32::new(schema::DEFAULT_MAX_STEPS_PER_TURN)
                             .ok_or_else(|| "invalid default max steps".to_owned())?;
                 }
+                "subagents_enabled" => {
+                    config.agent.subagents_enabled = true;
+                }
                 _ => return Err(format!("unsupported agent setting `{}`", spec.path)),
             }
             edits.push(DocEdit::Remove {
@@ -758,6 +804,25 @@ pub(super) fn apply_reset(
                 }
                 "max_message_image_bytes" => {
                     config.limits.max_message_image_bytes = defaults.max_message_image_bytes;
+                }
+                "subagent_max_depth" => {
+                    config.limits.subagent_max_depth = defaults.subagent_max_depth;
+                }
+                "subagent_max_active" => {
+                    config.limits.subagent_max_active = defaults.subagent_max_active;
+                }
+                "subagent_max_parallel_queries" => {
+                    config.limits.subagent_max_parallel_queries =
+                        defaults.subagent_max_parallel_queries;
+                }
+                "subagent_max_data_bytes" => {
+                    config.limits.subagent_max_data_bytes = defaults.subagent_max_data_bytes;
+                }
+                "subagent_default_max_steps" => {
+                    config.limits.subagent_default_max_steps = defaults.subagent_default_max_steps;
+                }
+                "worktree_cargo_target" => {
+                    config.limits.worktree_cargo_target = defaults.worktree_cargo_target;
                 }
                 _ => return Err(format!("unsupported limit setting `{}`", spec.path)),
             }
@@ -1007,6 +1072,16 @@ pub(super) fn parse_shell_priority(raw: &str) -> Option<ShellPriority> {
     match raw {
         "low" => Some(ShellPriority::Low),
         "normal" => Some(ShellPriority::Normal),
+        _ => None,
+    }
+}
+
+pub(super) fn parse_worktree_cargo_target(
+    raw: &str,
+) -> Option<harutal_config::schema::WorktreeCargoTarget> {
+    match raw {
+        "shared" => Some(harutal_config::schema::WorktreeCargoTarget::Shared),
+        "isolated" => Some(harutal_config::schema::WorktreeCargoTarget::Isolated),
         _ => None,
     }
 }

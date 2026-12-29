@@ -143,23 +143,6 @@ pub fn format_count(value: u64) -> String {
     out
 }
 
-/// Characters per token assumed by [`estimated_tokens`].
-///
-/// Provider-reported `usage` token counts remain the only authority for context budgets,
-/// compaction thresholds, and meter readouts. This ratio exists solely for surfaces that hold
-/// exact character counts and no token telemetry (the Context Tape hover card), and its result
-/// is always labelled as an estimate.
-pub const ESTIMATE_CHARS_PER_TOKEN: u64 = 4;
-
-/// Returns an approximate token count for an exact character count.
-///
-/// Rounds up so any non-empty text shows at least one token. Never use this for compaction
-/// thresholds, budget checks, or usage readouts — those use exact provider-reported counts.
-#[must_use]
-pub fn estimated_tokens(chars: u64) -> u64 {
-    chars.div_ceil(ESTIMATE_CHARS_PER_TOKEN)
-}
-
 /// Returns the exact last input token count, or [`UNMEASURED`] when unavailable.
 #[must_use]
 pub fn last_input_tokens_text(stats: &ContextStats) -> String {
@@ -256,15 +239,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn estimated_tokens_rounds_up_at_four_characters_per_token() {
-        assert_eq!(estimated_tokens(0), 0);
-        assert_eq!(estimated_tokens(1), 1);
-        assert_eq!(estimated_tokens(4), 1);
-        assert_eq!(estimated_tokens(5), 2);
-        assert_eq!(estimated_tokens(19_968), 4_992);
-    }
-
     fn stats(last: Option<u64>, window: u64, output: u64) -> ContextStats {
         let policy = CompactionPolicy::default();
         let window = NonZeroU64::new(window).unwrap();
@@ -288,6 +262,7 @@ mod tests {
             images: ImageAggregate::default(),
             compactable: CompactableAggregate::default(),
             summaries: SummaryAggregate::default(),
+            memory: None,
             range: None,
             chars_freed: None,
         }

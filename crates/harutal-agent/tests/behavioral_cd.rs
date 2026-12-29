@@ -21,6 +21,7 @@ use harutal_agent::{
 };
 use harutal_config::credentials::CredentialRef;
 use harutal_config::schema::{ConfigV1, ModelConfig, ProviderConfig, ResponseState};
+use harutal_config::store::ConfigStore;
 use harutal_config::xdg::XdgRoots;
 use harutal_core::SecretString;
 use harutal_core::error::{
@@ -39,7 +40,7 @@ use harutal_core::llm::{
 };
 use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::test_support::MockResponse;
-use harutal_llm::{HttpLlmClient, ProviderResolver};
+use harutal_llm::{HttpLlmClient, ProviderResolver, ResponseStateCache};
 use harutal_runtime::{MontyRuntime, MontyRuntimeConfig};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::JsonlLog;
@@ -179,6 +180,43 @@ fn final_text_sse(response_id: &str, text: &str, input_tokens: u64) -> String {
         }),
     ));
     sse.push_str(&completed_frame(response_id, input_tokens));
+    sse
+}
+
+fn chat_usage_chunk(input_tokens: u64) -> String {
+    let chunk = json!({
+        "id": "chatcmpl-matrix",
+        "object": "chat.completion.chunk",
+        "choices": [],
+        "usage": {
+            "prompt_tokens": input_tokens,
+            "completion_tokens": 2,
+            "total_tokens": input_tokens + 2,
+        },
+    });
+    format!("data: {chunk}\n\n")
+}
+
+fn chat_final_text_sse(text: &str, input_tokens: u64) -> String {
+    let mut sse = String::new();
+    sse.push_str(&format!(
+        "data: {}\n\n",
+        json!({
+            "id": "chatcmpl-matrix",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": null}],
+        }),
+    ));
+    sse.push_str(&format!(
+        "data: {}\n\n",
+        json!({
+            "id": "chatcmpl-matrix",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }),
+    ));
+    sse.push_str(&chat_usage_chunk(input_tokens));
+    sse.push_str("data: [DONE]\n\n");
     sse
 }
 
@@ -1482,6 +1520,303 @@ async fn autodetect_probe_validated_caches_stateful_and_uses_stateful() -> Harne
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn omitted_response_state_defaults_to_autodetect_and_separates_probe_from_first_user_request()
+-> HarnessResult<()> {
+    let mut environment = HarnessEnvironment::new(HarnessOptions {
+        protocol: ApiProtocol::Responses,
+        response_state: ResponseState::Autodetect,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    let provider_id = ProviderId::try_new("mock".to_owned())?;
+    let base_url = environment.config.providers[&provider_id]
+        .base_url
+        .as_str()
+        .to_owned();
+    let config_path = environment.workspace.join("omitted-response-state.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "version = 1\n[agent]\nprovider = \"mock\"\nmodel = \"mock-model\"\n[providers.mock]\nbase_url = \"{base_url}\"\napi = \"responses\"\ncredential = \"credential:offline\"\ntimeout_ms = 5000\nmax_retries = 0\n[providers.mock.models.\"mock-model\"]\nimage_input = true\nreasoning_replay = \"none\"\n"
+        ),
+    )?;
+    let loaded = ConfigStore::new(&config_path).load()?;
+    assert_eq!(
+        loaded.config().providers[&provider_id].response_state,
+        ResponseState::Autodetect,
+        "an omitted response_state loads as the autodetect default"
+    );
+    environment.config = loaded.into_config();
+    let cache_file = environment.xdg.response_state_cache_file();
+    assert!(
+        !cache_file.exists(),
+        "cold cache before the first stateful request"
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::json(
+            404,
+            json!({"error": {"type": "invalid_request_error", "code": "previous_response_not_found", "param": "previous_response_id", "message": "Previous response not found"}}),
+        ),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_1", "One.", 100)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("hello", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete]);
+    assert_eq!(
+        request_header_ids(&events).len(),
+        1,
+        "the probe is not a session request"
+    );
+    assert_eq!(
+        usage_inputs(&events),
+        vec![100],
+        "probe usage is not logged"
+    );
+    assert_eq!(stateful_previous_ids(&events), vec![None]);
+    let cached = std::fs::read_to_string(&cache_file)?;
+    assert!(cached.contains("\"resolved_response_state\": \"stateful\""));
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 2, "one probe and one real request");
+    let probe = &bodies[0];
+    assert_eq!(probe["store"], json!(true));
+    assert_eq!(probe["max_output_tokens"], json!(1));
+    assert!(probe.get("tools").is_none());
+    assert_eq!(probe["instructions"], json!("Reply with one period."));
+    let probe_previous = probe["previous_response_id"]
+        .as_str()
+        .ok_or("probe previous_response_id")?;
+    assert!(probe_previous.starts_with("resp_harutal_stateful_probe"));
+    let probe_text = probe["input"].to_string();
+    assert!(probe_text.contains("ping"));
+    assert!(
+        !probe_text.contains("hello"),
+        "the probe never carries user content: {probe_text}"
+    );
+    let first = &bodies[1];
+    assert_eq!(first["store"], json!(true));
+    assert!(
+        first.get("previous_response_id").is_none(),
+        "the first real request starts a new stateful chain"
+    );
+    assert_ne!(first["instructions"], probe["instructions"]);
+    let first_text = first["input"].to_string();
+    assert!(
+        first_text.contains("hello"),
+        "the first real request carries the user message: {first_text}"
+    );
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_stateless_never_probes_or_sends_provider_state() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        protocol: ApiProtocol::Responses,
+        response_state: ResponseState::Stateless,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_1", "One.", 100)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_2", "Two.", 110)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.send_message("two", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 2]);
+    assert!(chain_resets(&events).is_empty());
+    assert_eq!(
+        request_header_ids(&events).len(),
+        2,
+        "explicit stateless sends no probe"
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(bodies.len(), 2, "explicit stateless sends no probe");
+    for body in &bodies {
+        assert_eq!(body["store"], json!(false));
+        assert!(body.get("previous_response_id").is_none());
+        assert!(!body.to_string().contains("resp_harutal_stateful_probe"));
+        assert_ne!(body["instructions"], json!("Reply with one period."));
+    }
+    assert!(bodies[0]["input"].to_string().contains("one"));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_completions_autodetect_is_inert_and_never_probes() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        protocol: ApiProtocol::ChatCompletions,
+        response_state: ResponseState::Autodetect,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    environment.server().push(
+        "/v1/chat/completions",
+        MockResponse::sse(&chat_final_text_sse("One.", 100)),
+    );
+    environment.server().push(
+        "/v1/chat/completions",
+        MockResponse::sse(&chat_final_text_sse("Two.", 110)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.send_message("two", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 2]);
+    assert_eq!(request_header_ids(&events).len(), 2);
+    let captured = harness.captured_requests();
+    assert_eq!(captured.len(), 2, "Chat Completions never probes");
+    assert!(
+        captured
+            .iter()
+            .all(|request| request.path == "/v1/chat/completions")
+    );
+    let bodies = harness.request_json()?;
+    for body in &bodies {
+        assert_eq!(body["store"], json!(false));
+        assert!(body.get("previous_response_id").is_none());
+        assert!(!body.to_string().contains("resp_harutal_stateful_probe"));
+        assert_ne!(
+            body["messages"][0]["content"],
+            json!("Reply with one period.")
+        );
+    }
+    assert!(bodies[0]["messages"].to_string().contains("one"));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_stateless_fallback_skips_probe_and_starts_stateless() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        protocol: ApiProtocol::Responses,
+        response_state: ResponseState::Autodetect,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    let provider_id = ProviderId::try_new("mock".to_owned())?;
+    let model_id = environment
+        .config
+        .agent
+        .model
+        .clone()
+        .ok_or("agent model")?;
+    let provider = environment.config.providers[&provider_id].clone();
+    ResponseStateCache::new(environment.xdg.cache_dir()).record_stateful_unsupported(
+        &provider_id,
+        &model_id,
+        &provider.base_url,
+        provider.api,
+    )?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_1", "One.", 100)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_2", "Two.", 110)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.send_message("two", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 2]);
+    assert_eq!(request_header_ids(&events).len(), 2);
+    assert!(chain_resets(&events).is_empty());
+    let bodies = harness.request_json()?;
+    assert_eq!(
+        bodies.len(),
+        2,
+        "a cached stateless fallback sends no probe"
+    );
+    for body in &bodies {
+        assert_eq!(body["store"], json!(false));
+        assert!(body.get("previous_response_id").is_none());
+        assert!(!body.to_string().contains("resp_harutal_stateful_probe"));
+    }
+    assert!(bodies[0]["input"].to_string().contains("one"));
+    let cached = std::fs::read_to_string(harness.environment().xdg.response_state_cache_file())?;
+    assert!(cached.contains("\"resolved_response_state\": \"stateless\""));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_stateful_validation_skips_probe_and_continues_stateful() -> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions {
+        protocol: ApiProtocol::Responses,
+        response_state: ResponseState::Autodetect,
+        ..HarnessOptions::default()
+    })
+    .await?;
+    let provider_id = ProviderId::try_new("mock".to_owned())?;
+    let model_id = environment
+        .config
+        .agent
+        .model
+        .clone()
+        .ok_or("agent model")?;
+    let provider = environment.config.providers[&provider_id].clone();
+    ResponseStateCache::new(environment.xdg.cache_dir()).record_stateful_supported(
+        &provider_id,
+        &model_id,
+        &provider.base_url,
+        provider.api,
+    )?;
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_1", "One.", 100)),
+    );
+    environment.server().push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_2", "Two.", 110)),
+    );
+    let actor = SessionActor::new(environment.actor_config())?;
+    let harness = environment.into_actor_harness(actor);
+    harness.send_message("one", Vec::new()).await?;
+    harness.send_message("two", Vec::new()).await?;
+    harness.assert_gap_free()?;
+    let events = harness.events()?;
+    assert_eq!(turn_ends(&events), vec![TurnEndReason::Complete; 2]);
+    assert_eq!(request_header_ids(&events).len(), 2);
+    assert_eq!(
+        stateful_previous_ids(&events),
+        vec![None, Some("resp_1".to_owned())]
+    );
+    let bodies = harness.request_json()?;
+    assert_eq!(
+        bodies.len(),
+        2,
+        "a cached stateful validation sends no probe"
+    );
+    assert_eq!(bodies[0]["store"], json!(true));
+    assert!(bodies[0].get("previous_response_id").is_none());
+    assert_eq!(bodies[1]["store"], json!(true));
+    assert_eq!(bodies[1]["previous_response_id"], json!("resp_1"));
+    harness.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn autodetect_probe_explicit_unsupported_switches_to_stateless() -> HarnessResult<()> {
     let environment = HarnessEnvironment::new(HarnessOptions {
         protocol: ApiProtocol::Responses,
@@ -1672,8 +2007,14 @@ async fn explicit_stateful_probe_validated_caches_stateful_and_proceeds() -> Har
     assert!(cached.contains("\"resolved_response_state\": \"stateful\""));
     let bodies = harness.request_json()?;
     assert_eq!(bodies.len(), 3, "one probe and two stateful requests");
+    assert_eq!(bodies[0]["max_output_tokens"], json!(1));
+    assert!(
+        !bodies[0]["input"].to_string().contains("one"),
+        "the probe carries only synthetic input"
+    );
     assert_eq!(bodies[1]["store"], json!(true));
     assert!(bodies[1].get("previous_response_id").is_none());
+    assert!(bodies[1]["input"].to_string().contains("one"));
     assert_eq!(bodies[2]["store"], json!(true));
     assert_eq!(bodies[2]["previous_response_id"], json!("resp_1"));
     harness.close().await?;

@@ -448,7 +448,7 @@ pub struct RecoveryOutcome {
 ///
 /// Returns a store error when the log is not intact or the append fails.
 pub fn recover_writer(log: &JsonlLog, now: Timestamp) -> Result<RecoveryOutcome, StoreError> {
-    let prefix = log.read_context_prefix()?.prefix;
+    let prefix = log.read_active_prefix()?;
     let plan = RecoveryScanner::scan(&prefix);
     let appended = plan.apply_to_log(log, now)?;
     Ok(RecoveryOutcome { plan, appended })

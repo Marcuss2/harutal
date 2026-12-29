@@ -148,6 +148,39 @@ impl FromStr for Sha256Digest {
 #[serde(transparent)]
 pub struct Seq(pub u64);
 
+/// A reference to one original `user/message` event by its 0-based event sequence number.
+///
+/// Block ids and user-message refs are distinct address spaces: a user message is never given a
+/// synthetic `block N` id (ADR 0046).
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, From, AsRef, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct UserMessageRef(
+    /// The 0-based `user/message` event sequence number.
+    pub Seq,
+);
+
+impl UserMessageRef {
+    /// Creates a user-message reference from an event sequence.
+    #[must_use]
+    pub const fn new(seq: Seq) -> Self {
+        Self(seq)
+    }
+
+    /// Returns the referenced event sequence.
+    #[must_use]
+    pub const fn seq(self) -> Seq {
+        self.0
+    }
+}
+
+impl fmt::Display for UserMessageRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "user seq {}", self.0.0)
+    }
+}
+
 /// A 0-based block identifier displayed canonically as `block 0`, `block 1`, `block 2`, and so on.
 ///
 /// Parsing also accepts the legacy `b0` spelling and an omitted space (`block14`). Leading zeros
@@ -382,6 +415,14 @@ host_uuid_id!(
     /// A host-generated `UUIDv7` stateful response chain identifier.
     ChainId,
     "chain"
+);
+
+host_uuid_id!(
+    /// Type-level marker for leaf `agents.query` identifiers.
+    QueryIdKind,
+    /// A host-generated `UUIDv7` identifier for one leaf `agents.query` call (ADR 0049).
+    QueryId,
+    "query"
 );
 
 macro_rules! non_empty_string_id {

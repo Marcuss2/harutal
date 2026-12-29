@@ -712,6 +712,15 @@ impl SettingsState {
                     None,
                 )
             }
+            "subagents_enabled" => (
+                RowControl::Bool {
+                    value: config.agent.subagents_enabled,
+                },
+                config.agent.subagents_enabled.to_string(),
+                true,
+                None,
+                None,
+            ),
             _ => (
                 RowControl::ReadOnly,
                 String::new(),
@@ -873,6 +882,19 @@ impl SettingsState {
                 None,
             );
         }
+        if spec.key == "worktree_cargo_target" {
+            let selected = config.limits.worktree_cargo_target.as_str().to_owned();
+            return (
+                RowControl::Enum {
+                    options: vec!["shared".to_owned(), "isolated".to_owned()],
+                    selected: selected.clone(),
+                },
+                selected,
+                true,
+                None,
+                None,
+            );
+        }
         let value = match spec.key {
             "program_timeout_ms" => Some(config.limits.program_timeout_ms),
             "max_timeout_ms" => Some(config.limits.max_timeout_ms),
@@ -884,6 +906,17 @@ impl SettingsState {
             "max_image_bytes" => Some(config.limits.max_image_bytes),
             "max_images_per_message" => Some(u64::from(config.limits.max_images_per_message)),
             "max_message_image_bytes" => Some(config.limits.max_message_image_bytes),
+            "subagent_max_depth" => Some(NonZeroU64::from(config.limits.subagent_max_depth).get()),
+            "subagent_max_active" => {
+                Some(NonZeroU64::from(config.limits.subagent_max_active).get())
+            }
+            "subagent_max_parallel_queries" => {
+                Some(NonZeroU64::from(config.limits.subagent_max_parallel_queries).get())
+            }
+            "subagent_max_data_bytes" => Some(config.limits.subagent_max_data_bytes.get()),
+            "subagent_default_max_steps" => {
+                Some(NonZeroU64::from(config.limits.subagent_default_max_steps).get())
+            }
             _ => None,
         };
         match value {

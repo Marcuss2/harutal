@@ -16,6 +16,7 @@ use harutal_store::projection::UiApprovalCard;
 
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme};
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
+use crate::view_model::PendingApproval;
 
 /// Host-owned data for one pending approval card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +50,30 @@ impl ApprovalCardData {
             },
             grant_key: card.grant_key.clone(),
         }
+    }
+
+    /// Builds review data from a projected pending approval, when it carries both identifiers.
+    ///
+    /// Returns `None` for a live prompt-only approval that has not yet been persisted with an
+    /// [`ApprovalId`] and [`SessionGrantKey`]; such a prompt is not actionable.
+    #[must_use]
+    pub fn from_pending(pending: &PendingApproval) -> Option<Self> {
+        let approval_id = pending.approval_id?;
+        let grant_key = pending.grant_key.clone()?;
+        let reason = pending
+            .reason
+            .clone()
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or_else(|| default_reason(&pending.call));
+        Some(Self {
+            approval_id,
+            prompt: ApprovalPrompt {
+                tool: pending.tool.clone(),
+                call: pending.call.clone(),
+                reason,
+            },
+            grant_key,
+        })
     }
 }
 
@@ -277,6 +302,85 @@ pub fn session_grant_explanation(data: &ApprovalCardData) -> String {
     }
 }
 
+/// Renders the host-owned approval header, plain-language reason, and exact argument well.
+///
+/// Shared by the pinned approval card and Mission Control's full approval review so both
+/// surfaces show the same redacted command, resolved working directory, and reason.
+pub(crate) fn show_approval_header_and_arguments(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    data: &ApprovalCardData,
+    args_max_height: f32,
+    args_salt: &'static str,
+) {
+    let fields = argument_fields(data);
+    let reason = format!("Reason: {}", reason_text(data));
+    let tool_line = format!("Tool: {}", data.prompt.tool.as_ref());
+
+    // Header row: amber pill + mono tool name + right-aligned redaction indicator.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        theme.paint_pill(
+            ui,
+            "Approval required",
+            theme.warn,
+            theme.warn_soft,
+            theme.warn_border,
+        );
+        ui.label(
+            RichText::new(&tool_line)
+                .monospace()
+                .strong()
+                .color(theme.fg),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new("Secrets redacted")
+                    .small()
+                    .color(theme.fg_muted),
+            );
+        });
+    });
+
+    ui.add(egui::Label::new(RichText::new(&reason).small().color(theme.fg_sec)).wrap());
+
+    // Recessed code well with horizontal scrolling for exact, untruncated arguments.
+    egui::Frame::new()
+        .fill(theme.code_bg)
+        .stroke(Stroke::new(1.0, theme.hairline))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ScrollArea::both()
+                .id_salt((args_salt, data.approval_id))
+                .max_height(args_max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    for field in &fields {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{}:", field.label))
+                                    .small()
+                                    .color(theme.fg_muted),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&field.value)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg),
+                                )
+                                .selectable(true)
+                                .extend(),
+                            );
+                        });
+                    }
+                });
+        });
+}
+
 /// Renders the host-rendered approval card into `ui`.
 ///
 /// The caller pins this card at the bottom of the timeline. The card traps keyboard focus while
@@ -360,9 +464,6 @@ pub fn show_approval_card_with_tooltips(
         state.focused_button = button;
     }
 
-    let fields = argument_fields(data);
-    let reason = format!("Reason: {}", reason_text(data));
-    let tool_line = format!("Tool: {}", data.prompt.tool.as_ref());
     let caveat = no_sandbox_caveat(&data.prompt.call);
     let explanation = session_grant_explanation(data);
     let mut clicked: Option<ApprovalDecision> = None;
@@ -378,68 +479,7 @@ pub fn show_approval_card_with_tooltips(
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
 
-            // Header row: amber pill + mono tool name + right-aligned redaction indicator.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                theme.paint_pill(
-                    ui,
-                    "Approval required",
-                    theme.warn,
-                    theme.warn_soft,
-                    theme.warn_border,
-                );
-                ui.label(
-                    RichText::new(&tool_line)
-                        .monospace()
-                        .strong()
-                        .color(theme.fg),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("Secrets redacted")
-                            .small()
-                            .color(theme.fg_muted),
-                    );
-                });
-            });
-
-            ui.add(egui::Label::new(RichText::new(&reason).small().color(theme.fg_sec)).wrap());
-
-            // Recessed code well with horizontal scrolling for exact, untruncated arguments.
-            egui::Frame::new()
-                .fill(theme.code_bg)
-                .stroke(Stroke::new(1.0, theme.hairline))
-                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ScrollArea::both()
-                        .id_salt(("harutal_approval_args", data.approval_id))
-                        .max_height(96.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            for field in &fields {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{}:", field.label))
-                                            .small()
-                                            .color(theme.fg_muted),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&field.value)
-                                                .monospace()
-                                                .small()
-                                                .color(theme.fg),
-                                        )
-                                        .selectable(true)
-                                        .extend(),
-                                    );
-                                });
-                            }
-                        });
-                });
+            show_approval_header_and_arguments(ui, &theme, data, 96.0, "harutal_approval_args");
 
             ui.add(egui::Label::new(RichText::new(&caveat).small().color(theme.warn)).wrap());
             ui.add(
@@ -521,7 +561,7 @@ pub fn show_approval_card_with_tooltips(
     None
 }
 
-fn paint_kbd_hint(ui: &mut Ui, theme: &HarutalTheme, key: &str, action: &str) {
+pub(crate) fn paint_kbd_hint(ui: &mut Ui, theme: &HarutalTheme, key: &str, action: &str) {
     let key_font = egui::FontId::monospace(theme.meta_px());
     let action_font = egui::FontId::proportional(theme.meta_px());
     let key_galley = ui

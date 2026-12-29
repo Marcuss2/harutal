@@ -19,8 +19,13 @@ use harutal_core::events::{
     ToolResultPayload,
 };
 use harutal_core::llm::ProviderErrorSummary;
+use harutal_core::memory::{
+    MemoryEntry, MemoryKey, MemoryManifest, MemoryOp, MemoryReminder, MemorySessionCommit,
+    MemorySessionRejected, MemorySessionSnapshot, total_bytes,
+};
 use harutal_core::policy::SessionGrantKey;
 use harutal_core::redactor::SecretRedactor;
+use harutal_core::subagent::{DataPayloadRef, DataShape, WorktreeDiffSummary};
 use harutal_core::tools::{HostToolCall, HostToolOutput};
 
 use crate::protocol::UiEvent;
@@ -120,7 +125,9 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
         | SessionEvent::RuntimeReset { .. }
         | SessionEvent::ApprovalDecided { .. }
         | SessionEvent::CompactionStart { .. }
-        | SessionEvent::CompactionViolation { .. } => {}
+        | SessionEvent::CompactionSummarizer { .. }
+        | SessionEvent::CompactionViolation { .. }
+        | SessionEvent::SourceReattach { .. } => {}
         SessionEvent::UserMessage { content, .. } => {
             for part in content {
                 redact_user_part(redactor, part);
@@ -157,6 +164,14 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
             }
         }
         SessionEvent::CompactionPrune { action, .. } => redact_prune_action(redactor, action),
+        SessionEvent::MemorySessionCommit(commit) => redact_memory_commit(redactor, commit),
+        SessionEvent::MemorySessionSnapshot(snapshot) => {
+            redact_memory_snapshot(redactor, snapshot);
+        }
+        SessionEvent::MemorySessionRejected(rejected) => {
+            redact_memory_rejected(redactor, rejected);
+        }
+        SessionEvent::MemoryReminder(reminder) => redact_memory_reminder(redactor, reminder),
         SessionEvent::CompactionSummary {
             text,
             chars,
@@ -178,9 +193,30 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
                 redact_str(redactor, error);
             }
         }
-        SessionEvent::ContextCheckpoint { events, .. } => {
+        SessionEvent::ContextCheckpoint { events, memory, .. } => {
             for event in events {
                 redact_event_in_place(&mut event.event, redactor);
+            }
+            if let Some(snapshot) = memory {
+                redact_memory_snapshot(redactor, snapshot);
+            }
+        }
+        SessionEvent::AgentQuery { context_ref, .. }
+        | SessionEvent::SubagentSpawned { context_ref, .. } => {
+            if let Some(payload) = context_ref {
+                redact_data_payload_ref(redactor, payload);
+            }
+        }
+        SessionEvent::SubagentSettled {
+            diff_summary,
+            data_ref,
+            ..
+        } => {
+            if let Some(summary) = diff_summary {
+                redact_worktree_diff_summary(redactor, summary);
+            }
+            if let Some(payload) = data_ref {
+                redact_data_payload_ref(redactor, payload);
             }
         }
         SessionEvent::Diagnostic(diagnostic) => redact_diagnostic(redactor, diagnostic),
@@ -253,7 +289,10 @@ fn redact_program_value(redactor: &SecretRedactor, value: &mut ProgramValue) {
                 map.insert(key, item);
             }
         }
-        ProgramValue::Bool(_) | ProgramValue::Int(_) | ProgramValue::Float(_) => {}
+        ProgramValue::Null
+        | ProgramValue::Bool(_)
+        | ProgramValue::Int(_)
+        | ProgramValue::Float(_) => {}
     }
 }
 
@@ -311,13 +350,30 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
             redact_str(redactor, &mut args.command);
             redact_opt(redactor, &mut args.cwd);
         }
-        HostToolCall::ContextStats(_) | HostToolCall::ContextRecall(_) => {}
+        HostToolCall::ContextStats(_)
+        | HostToolCall::ContextRecall(_)
+        | HostToolCall::ContextSource(_) => {}
         HostToolCall::ContextCompact(args) => {
             if let Some(ranges) = &mut args.ranges {
                 for range in ranges {
                     redact_opt(redactor, &mut range.summary);
                 }
             }
+        }
+        HostToolCall::AgentsQuery(args) => {
+            redact_str(redactor, &mut args.prompt);
+            if let Some(context) = &mut args.context {
+                redact_data_payload_ref(redactor, context);
+            }
+        }
+        HostToolCall::AgentsSpawnRlm(args) => {
+            redact_str(redactor, &mut args.prompt);
+            if let Some(context) = &mut args.context {
+                redact_data_payload_ref(redactor, context);
+            }
+        }
+        HostToolCall::AgentsSetResult(args) => {
+            redact_data_payload_ref(redactor, &mut args.value);
         }
     }
 }
@@ -365,6 +421,52 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
             redact_context_stats(redactor, stats);
         }
         HostToolOutput::ContextRecall(output) => redact_str(redactor, &mut output.text),
+        HostToolOutput::ContextSource(output) => redact_str(redactor, &mut output.text),
+        HostToolOutput::AgentsQuery(output) => redact_str(redactor, &mut output.text),
+        HostToolOutput::AgentsSpawnRlm(output) => {
+            redact_str(redactor, &mut output.text);
+            if let Some(data) = &mut output.data {
+                redact_data_payload_ref(redactor, data);
+            }
+            if let Some(summary) = &mut output.diff_summary {
+                redact_worktree_diff_summary(redactor, summary);
+            }
+        }
+        HostToolOutput::AgentsSetResult(output) => {
+            redact_data_payload_ref(redactor, &mut output.stored);
+        }
+    }
+}
+
+pub(crate) fn redact_data_payload_ref(redactor: &SecretRedactor, payload: &mut DataPayloadRef) {
+    match payload {
+        DataPayloadRef::Inline {
+            value,
+            bytes,
+            shape,
+        } => {
+            redact_memory_value(redactor, value);
+            if let Ok(encoded) = serde_json::to_vec(value) {
+                *bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+            }
+            *shape = DataShape::from_value(value);
+        }
+        DataPayloadRef::Blob { shape, .. } => {
+            if let DataShape::Dict { sample_keys, .. } = shape {
+                for key in sample_keys {
+                    redact_str(redactor, key);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn redact_worktree_diff_summary(
+    redactor: &SecretRedactor,
+    summary: &mut WorktreeDiffSummary,
+) {
+    for path in &mut summary.paths {
+        redact_path(redactor, path);
     }
 }
 
@@ -374,6 +476,113 @@ fn redact_context_stats(redactor: &SecretRedactor, stats: &mut ContextStats) {
             redact_str(redactor, &mut block.preview);
         }
     }
+    if let Some(manifest) = &mut stats.memory {
+        redact_memory_manifest(redactor, manifest);
+    }
+}
+
+fn redact_memory_key(redactor: &SecretRedactor, key: &mut MemoryKey) {
+    let redacted = redactor.redact(key.as_str());
+    if redacted != key.as_str()
+        && let Ok(replacement) = MemoryKey::try_new(redacted)
+    {
+        *key = replacement;
+    }
+}
+
+fn redact_memory_value(redactor: &SecretRedactor, value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => redact_str(redactor, text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_memory_value(redactor, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (mut key, mut item) in entries {
+                redact_str(redactor, &mut key);
+                redact_memory_value(redactor, &mut item);
+                map.insert(key, item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_memory_entry(redactor: &SecretRedactor, entry: &mut MemoryEntry) {
+    redact_memory_key(redactor, &mut entry.key);
+    redact_memory_value(redactor, &mut entry.value);
+}
+
+fn redact_memory_op(redactor: &SecretRedactor, op: &mut MemoryOp) {
+    match op {
+        MemoryOp::Set { key, value } => {
+            redact_memory_key(redactor, key);
+            redact_memory_value(redactor, value);
+        }
+        MemoryOp::Delete { key } => redact_memory_key(redactor, key),
+    }
+}
+
+fn redact_memory_commit(redactor: &SecretRedactor, commit: &mut MemorySessionCommit) {
+    for op in &mut commit.ops {
+        redact_memory_op(redactor, op);
+    }
+}
+
+fn redact_memory_snapshot(redactor: &SecretRedactor, snapshot: &mut MemorySessionSnapshot) {
+    let mut entries: Vec<MemoryEntry> = Vec::with_capacity(snapshot.entries.len());
+    for mut entry in std::mem::take(&mut snapshot.entries) {
+        redact_memory_entry(redactor, &mut entry);
+        if let Some(existing) = entries.iter_mut().find(|item| item.key == entry.key) {
+            existing.value = entry.value;
+        } else {
+            entries.push(entry);
+        }
+    }
+    snapshot.entries = entries;
+    let mut updated = std::collections::BTreeMap::new();
+    for (mut key, stamp) in std::mem::take(&mut snapshot.updated) {
+        redact_memory_key(redactor, &mut key);
+        updated.insert(key, stamp);
+    }
+    snapshot.updated = updated;
+    snapshot.keys = u32::try_from(snapshot.entries.len()).unwrap_or(u32::MAX);
+    snapshot.bytes = total_bytes(&snapshot.entries);
+}
+
+fn redact_memory_rejected(redactor: &SecretRedactor, rejected: &mut MemorySessionRejected) {
+    match &mut rejected.reason {
+        harutal_core::memory::MemoryRejectReason::NotADict => {}
+        harutal_core::memory::MemoryRejectReason::InvalidKey { label, .. } => {
+            redact_opt(redactor, label);
+        }
+        harutal_core::memory::MemoryRejectReason::InvalidValue { key, .. } => {
+            redact_memory_key(redactor, key);
+        }
+        harutal_core::memory::MemoryRejectReason::LimitExceeded { key, .. } => {
+            if let Some(key) = key {
+                redact_memory_key(redactor, key);
+            }
+        }
+    }
+}
+
+fn redact_memory_manifest(redactor: &SecretRedactor, manifest: &mut MemoryManifest) {
+    for row in &mut manifest.rows {
+        redact_memory_key(redactor, &mut row.key);
+    }
+}
+
+fn redact_memory_reminder(redactor: &SecretRedactor, reminder: &mut MemoryReminder) {
+    for key in &mut reminder.largest {
+        redact_memory_key(redactor, key);
+    }
+    for key in &mut reminder.oldest {
+        redact_memory_key(redactor, key);
+    }
+    redact_str(redactor, &mut reminder.message);
 }
 
 fn redact_tool_error(redactor: &SecretRedactor, error: &mut ToolError) {
@@ -381,11 +590,15 @@ fn redact_tool_error(redactor: &SecretRedactor, error: &mut ToolError) {
         ToolError::NotText { path, .. } | ToolError::PathEscape { path } => {
             redact_path(redactor, path);
         }
-        ToolError::PermissionDenied { reason, .. } => redact_str(redactor, reason),
+        ToolError::PermissionDenied { reason, .. } | ToolError::SourceUnavailable { reason } => {
+            redact_str(redactor, reason);
+        }
         ToolError::ApprovalDenied { .. }
         | ToolError::ToolCallLimit { .. }
         | ToolError::Cancelled
-        | ToolError::Interrupted => {}
+        | ToolError::Interrupted
+        | ToolError::UnknownSource { .. }
+        | ToolError::SourceKindMismatch { .. } => {}
         ToolError::Validation { message } | ToolError::Io { message } => {
             redact_str(redactor, message);
         }

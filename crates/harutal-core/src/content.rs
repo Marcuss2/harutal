@@ -105,12 +105,15 @@ pub enum AssistantPart {
 
 /// A deterministic JSON-compatible value returned from a Python program.
 ///
-/// Maps use [`BTreeMap`] for deterministic key ordering. Python `None` is represented by an
-/// outer `None` (`Option<ProgramValue>`), not by a variant. Non-finite floats cannot be represented
-/// in JSON and fail serialization instead of silently becoming `null`.
+/// Maps use [`BTreeMap`] for deterministic key ordering. A top-level Python `None` is represented
+/// by the outer `None` (`Option<ProgramValue>`); a nested `None` is [`ProgramValue::Null`].
+/// Non-finite floats cannot be represented in JSON and fail serialization instead of silently
+/// becoming `null`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum ProgramValue {
+    /// Python `None` nested inside a list or map (the top-level `None` is the outer `Option`).
+    Null,
     /// A boolean value.
     Bool(bool),
     /// A signed 64-bit integer value.
@@ -128,6 +131,7 @@ pub enum ProgramValue {
 impl PartialEq for ProgramValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Null, Self::Null) => true,
             (Self::Bool(left), Self::Bool(right)) => left == right,
             (Self::Int(left), Self::Int(right)) => left == right,
             (Self::Float(left), Self::Float(right)) => left == right,
@@ -145,6 +149,7 @@ impl Serialize for ProgramValue {
         S: Serializer,
     {
         match self {
+            Self::Null => serializer.serialize_unit(),
             Self::Bool(value) => serializer.serialize_bool(*value),
             Self::Int(value) => serializer.serialize_i64(*value),
             Self::Float(value) => {
@@ -391,6 +396,7 @@ mod tests {
             ]),
         );
         let values = vec![
+            ProgramValue::Null,
             ProgramValue::Bool(false),
             ProgramValue::Int(i64::MIN),
             ProgramValue::Int(i64::MAX),
@@ -421,6 +427,12 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ProgramValue::Map(map)).unwrap(),
             "{\"a\":2,\"m\":3,\"z\":1}"
+        );
+        let mut nested = BTreeMap::new();
+        nested.insert("none".to_owned(), ProgramValue::Null);
+        assert_eq!(
+            serde_json::to_string(&ProgramValue::Map(nested)).unwrap(),
+            "{\"none\":null}"
         );
         let int_value: ProgramValue = serde_json::from_str("1").unwrap();
         let float_value: ProgramValue = serde_json::from_str("1.0").unwrap();

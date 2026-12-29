@@ -4,12 +4,20 @@
 //! unified diff card, block provenance jump (`block N ↗`), and click-any-line inline review
 //! comments that stage onto the composer dock.
 
+use std::collections::BTreeMap;
+
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_phosphor::regular as icon;
-use harutal_core::ids::{BlockId, TurnId};
+use harutal_core::ids::{BlockId, Seq, TurnId};
 
 use crate::inspector::{ChangeScope, ScopedFileChange, SessionFileChange, scoped_file_changes};
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, mix_color};
+use crate::view_model::SourceCandidate;
+
+/// Width of the review changed-files rail in logical pixels.
+pub const REVIEW_FILE_RAIL_WIDTH: f32 = 224.0;
+/// Inner horizontal padding of the changed-files rail.
+pub const REVIEW_FILE_RAIL_PAD_X: i8 = 8;
 
 /// Persistent UI state for the full-width Diff Review view.
 #[derive(Debug, Default)]
@@ -47,6 +55,8 @@ pub enum ReviewAction {
         /// Full feedback text sent with the next prompt.
         prompt_text: String,
     },
+    /// Open the bounded verbatim viewer for an original user-message source.
+    OpenSource(Seq),
 }
 
 /// Renders the full-width Diff Review view.
@@ -56,6 +66,7 @@ pub fn show_review(
     theme: &HarutalTheme,
     changes: &[SessionFileChange],
     active_turn_id: Option<TurnId>,
+    sources: &BTreeMap<BlockId, Vec<SourceCandidate>>,
 ) -> Vec<ReviewAction> {
     let mut actions = Vec::new();
     let narrow = ui.available_width() < 720.0;
@@ -74,12 +85,12 @@ pub fn show_review(
     } else {
         egui::Panel::left("harutal_review_files")
             .resizable(false)
-            .exact_size(224.0)
+            .exact_size(REVIEW_FILE_RAIL_WIDTH)
             .show_separator_line(true)
             .frame(
                 egui::Frame::new()
                     .fill(theme.win_alt)
-                    .inner_margin(Margin::symmetric(8, 12)),
+                    .inner_margin(Margin::symmetric(REVIEW_FILE_RAIL_PAD_X, 12)),
             )
             .show(ui, |ui| {
                 render_file_list_vertical(ui, state, theme, &scoped);
@@ -97,17 +108,24 @@ pub fn show_review(
         });
         return actions;
     }
-    render_review_diff_main(ui, state, theme, &scoped, &mut actions);
+    render_review_diff_main(ui, state, theme, &scoped, sources, &mut actions);
 
     actions
 }
 
 fn render_scope_switch(ui: &mut Ui, state: &mut ReviewState, theme: &HarutalTheme) {
+    let gap = 4.0;
+    let total_w = ui.available_width().max(120.0);
+    let seg_w = ((total_w - gap) * 0.5).max(60.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new("Diff scope").small().color(theme.fg_muted));
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.spacing_mut().button_padding = egui::vec2(4.0, 3.0);
         if ui
-            .add(theme.quiet_button("This turn", state.scope == ChangeScope::Turn))
+            .add(
+                theme
+                    .quiet_button("This turn", state.scope == ChangeScope::Turn)
+                    .min_size(egui::vec2(seg_w, 24.0)),
+            )
             .on_hover_text("Successful changes made during the latest or active turn")
             .clicked()
         {
@@ -115,7 +133,11 @@ fn render_scope_switch(ui: &mut Ui, state: &mut ReviewState, theme: &HarutalThem
             state.cancel_comment();
         }
         if ui
-            .add(theme.quiet_button("Whole session", state.scope == ChangeScope::Session))
+            .add(
+                theme
+                    .quiet_button("Whole session", state.scope == ChangeScope::Session)
+                    .min_size(egui::vec2(seg_w, 24.0)),
+            )
             .on_hover_text("Every successful recorded edit in this session")
             .clicked()
         {
@@ -251,6 +273,7 @@ fn render_review_diff_main(
     state: &mut ReviewState,
     theme: &HarutalTheme,
     changes: &[ScopedFileChange<'_>],
+    sources: &BTreeMap<BlockId, Vec<SourceCandidate>>,
     actions: &mut Vec<ReviewAction>,
 ) {
     let Some(file) = state
@@ -305,8 +328,35 @@ fn render_review_diff_main(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.spacing_mut().item_spacing.x = 8.0;
-                                            if let Some(bid) = file.block_id
-                                                && ui
+                                            if let Some(bid) = file.block_id {
+                                                if let Some(candidates) = sources.get(&bid) {
+                                                    for candidate in candidates {
+                                                        if ui
+                                                            .add(
+                                                                theme
+                                                                    .quiet_button(
+                                                                        format!(
+                                                                            "source {} ({})",
+                                                                            candidate.source.seq().0,
+                                                                            candidate.state.label()
+                                                                        ),
+                                                                        false,
+                                                                    )
+                                                                    .min_size(egui::vec2(0.0, 24.0)),
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "{} — click to inspect the original user message before reattaching",
+                                                                candidate.preview(160)
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            actions.push(ReviewAction::OpenSource(
+                                                                candidate.source.seq(),
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                if ui
                                                     .add(
                                                         theme
                                                             .quiet_button(
@@ -320,8 +370,9 @@ fn render_review_diff_main(
                                                         "Jump to the block that produced this edit",
                                                     )
                                                     .clicked()
-                                            {
-                                                actions.push(ReviewAction::JumpToBlock(bid));
+                                                {
+                                                    actions.push(ReviewAction::JumpToBlock(bid));
+                                                }
                                             }
                                             ui.label(
                                                 RichText::new(format!("-{}", file.removed))

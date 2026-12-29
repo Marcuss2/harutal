@@ -5,13 +5,16 @@
 //! click-to-jump, and Shift-click range selection.
 
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
+use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_phosphor::regular as icon;
-use harutal_core::ids::{BlockId, Seq};
+use harutal_core::ids::{BlockId, Seq, SessionId};
 use harutal_store::projection::{UiCompactionSummary, UiTimelineItem};
 
-use crate::context_meter::{ContextMeterModel, estimated_tokens, format_count, percent_text};
+use crate::context_meter::{ContextMeterModel, format_count, percent_text};
 use crate::inspector::SessionFileChange;
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, mix_color};
 use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
@@ -111,6 +114,7 @@ enum TapeSegKind {
         from: u64,
         to: u64,
         chars: u64,
+        user_sources: Vec<Seq>,
     },
     /// Older blocks folded into one display segment when the session has many blocks.
     FoldedBlocks {
@@ -130,6 +134,56 @@ enum TapeSegKind {
 struct TapeSegment {
     kind: TapeSegKind,
     weight: f32,
+}
+
+/// Cache key for the Context Tape prefix metadata and segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TapeCacheKey {
+    session_id: SessionId,
+    durable_revision: u64,
+    file_changes_len: usize,
+    edited_blocks: BTreeSet<u64>,
+    system_prompt_hash: u64,
+}
+
+/// Cached Context Tape inputs derived from one session revision.
+struct CachedTape {
+    key: TapeCacheKey,
+    prefixes: Vec<PrefixSection>,
+    segments: Vec<TapeSegment>,
+}
+
+fn cached_tape(
+    ctx: &egui::Context,
+    session: &SessionViewModel,
+    configured_system_prompt: &str,
+    edited_blocks: &BTreeSet<u64>,
+    file_changes_len: usize,
+) -> Arc<CachedTape> {
+    let mut hasher = DefaultHasher::new();
+    configured_system_prompt.hash(&mut hasher);
+    let key = TapeCacheKey {
+        session_id: session.session_id,
+        durable_revision: session.durable_revision(),
+        file_changes_len,
+        edited_blocks: edited_blocks.clone(),
+        system_prompt_hash: hasher.finish(),
+    };
+    let cache_id = egui::Id::unique(("harutal_context_tape_cache", session.session_id));
+    if let Some(cached) = ctx.data(|data| data.get_temp::<Arc<CachedTape>>(cache_id))
+        && cached.key == key
+    {
+        return cached;
+    }
+    let prefixes = extract_prefix_sections(session, configured_system_prompt);
+    let segments = build_segments(&prefixes, session, edited_blocks);
+    let built = Arc::new(CachedTape {
+        key,
+        prefixes,
+        segments,
+    });
+    ctx.data_mut(|data| data.insert_temp(cache_id, Arc::clone(&built)));
+    built
 }
 
 /// Renders the Context Tape bar directly below the session top bar.
@@ -154,7 +208,6 @@ pub fn show_context_tape(
     min_pad: f32,
 ) -> Vec<ContextTapeAction> {
     let mut actions = Vec::new();
-    let prefixes = extract_prefix_sections(session, configured_system_prompt);
     let edited_blocks: BTreeSet<u64> = changes
         .iter()
         .flat_map(|c| {
@@ -163,7 +216,15 @@ pub fn show_context_tape(
                 .filter_map(|b| b.block_id.map(BlockId::as_u64))
         })
         .collect();
-    let segments = build_segments(&prefixes, session, &edited_blocks);
+    let cached = cached_tape(
+        ui.ctx(),
+        session,
+        configured_system_prompt,
+        &edited_blocks,
+        changes.len(),
+    );
+    let prefixes = &cached.prefixes;
+    let segments = &cached.segments;
 
     let harness_col = mix_color(theme.fg_muted, theme.win_alt, 0.25);
     let agents_col = mix_color(theme.accent, Color32::from_rgb(0x9b, 0x72, 0xcf), 0.72);
@@ -195,7 +256,7 @@ pub fn show_context_tape(
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            for p in &prefixes {
+                            for p in prefixes {
                                 let swatch = match p.kind {
                                     PrefixPromptKind::Harness => harness_col,
                                     PrefixPromptKind::AgentsMd => agents_col,
@@ -256,23 +317,40 @@ pub fn show_context_tape(
                 let mut x = track_rect.left();
                 let mut hovered_info: Option<SegmentTooltip> = None;
 
-                let used_fraction = meter
-                    .and_then(|m| {
-                        let w = m.stats.context_window.get();
-                        let used = m.stats.last_input_tokens?;
-                        Some((used as f32 / w.max(1) as f32).clamp(0.05, 1.0))
-                    })
-                    .unwrap_or(0.65);
-                let fill_w = (track_w * used_fraction).max(track_w.min(220.0));
+                let used_fraction = meter.and_then(|m| {
+                    let w = m.stats.context_window.get();
+                    let used = m.stats.last_input_tokens?;
+                    Some((used as f32 / w.max(1) as f32).clamp(0.05, 1.0))
+                });
+                let fill_w = if let Some(fraction) = used_fraction {
+                    (track_w * fraction).max(track_w.min(220.0))
+                } else {
+                    // No provider usage yet: keep the filled strip to the compact prefix
+                    // segments (capped at 15% of the track) instead of inventing 65%.
+                    let prefix_min_w: f32 = segments
+                        .iter()
+                        .filter(|seg| matches!(seg.kind, TapeSegKind::Prefix(_)))
+                        .map(|_| 14.0)
+                        .sum();
+                    prefix_min_w.min(track_w * 0.15)
+                };
+                let fill_right = if used_fraction.is_some() {
+                    track_rect.right()
+                } else {
+                    (track_rect.left() + fill_w).min(track_rect.right())
+                };
 
                 for (idx, seg) in segments.iter().enumerate() {
+                    if x >= fill_right {
+                        break;
+                    }
                     let raw_w = (seg.weight / total_weight) * fill_w;
                     let min_w = match seg.kind {
                         TapeSegKind::Prefix(_) => 14.0,
                         TapeSegKind::Summary { .. } | TapeSegKind::FoldedBlocks { .. } => 18.0,
                         TapeSegKind::Block { .. } => 8.0,
                     };
-                    let seg_w = raw_w.max(min_w).min((track_rect.right() - x).max(0.0));
+                    let seg_w = raw_w.max(min_w).min((fill_right - x).max(0.0));
                     if seg_w <= 1.0 {
                         continue;
                     }
@@ -361,7 +439,7 @@ pub fn show_context_tape(
                     }
 
                     if seg_resp.hovered() {
-                        hovered_info = Some(describe_segment(seg, &prefixes, seg_rect));
+                        hovered_info = Some(describe_segment(seg, prefixes, seg_rect));
                     }
 
                     if seg_resp.clicked() {
@@ -473,24 +551,11 @@ pub fn show_context_tape(
                                             );
                                         },
                                     );
-                                    egui::Sides::new().spacing(8.0).shrink_left().show(
-                                        ui,
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(tip.chars_label)
-                                                    .monospace()
-                                                    .small()
-                                                    .color(theme.fg_sec),
-                                            );
-                                        },
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(tip.tokens_label)
-                                                    .monospace()
-                                                    .small()
-                                                    .color(theme.fg_muted),
-                                            );
-                                        },
+                                    ui.label(
+                                        RichText::new(tip.chars_label)
+                                            .monospace()
+                                            .small()
+                                            .color(theme.fg_sec),
                                     );
                                     if !tip.detail.is_empty() {
                                         ui.label(
@@ -505,7 +570,7 @@ pub fn show_context_tape(
                 if let Some(open_kind) = state.open_prefix
                     && let Some(section) = prefixes.iter().find(|p| p.kind == open_kind)
                 {
-                    render_prefix_viewer(ui, state, theme, &prefixes, section, &mut actions);
+                    render_prefix_viewer(ui, state, theme, prefixes, section, &mut actions);
                 } else if !state.selected_blocks.is_empty() {
                     render_selection_action_bar(ui, state, theme, &mut actions);
                 }
@@ -896,13 +961,28 @@ fn build_segments(
             weight,
         });
     }
+    let user_message_seqs: BTreeSet<Seq> = session
+        .raw_events()
+        .iter()
+        .filter_map(|envelope| match &envelope.event {
+            harutal_core::events::SessionEvent::UserMessage { .. } => Some(envelope.seq),
+            _ => None,
+        })
+        .collect();
     for summary in live_summaries(session) {
+        let user_sources: Vec<Seq> = summary
+            .shadowed_seqs
+            .iter()
+            .copied()
+            .filter(|seq| user_message_seqs.contains(seq))
+            .collect();
         segs.push(TapeSegment {
             kind: TapeSegKind::Summary {
                 seq: summary.seq,
                 from: summary.block_range.from.as_u64(),
                 to: summary.block_range.to.as_u64(),
                 chars: summary.chars,
+                user_sources,
             },
             weight: (summary.chars as f32).clamp(2_000.0, 40_000.0),
         });
@@ -964,57 +1044,52 @@ struct SegmentTooltip {
     reference: String,
     /// Exact projected character count.
     chars_label: String,
-    /// Approximate token count derived from the character count.
-    tokens_label: String,
     /// Preview or click hint.
     detail: String,
 }
 
 fn describe_segment(seg: &TapeSegment, prefixes: &[PrefixSection], rect: Rect) -> SegmentTooltip {
-    let sizes = |chars: u64| {
-        (
-            format!("{} chars (exact)", format_count(chars)),
-            format!("≈ {} tokens", format_count(estimated_tokens(chars))),
-        )
-    };
+    let chars_label = |chars: u64| format!("{} chars (exact)", format_count(chars));
     match &seg.kind {
         TapeSegKind::Prefix(kind) => {
             let p = prefixes.iter().find(|p| p.kind == *kind);
             let chars = p.map_or(0, |p| p.chars as u64);
-            let (chars_label, tokens_label) = sizes(chars);
             SegmentTooltip {
                 rect,
                 title: kind.full_label().to_owned(),
                 reference: "before block 0".to_owned(),
-                chars_label,
-                tokens_label,
+                chars_label: chars_label(chars),
                 detail: "Click to toggle verbatim prompt".to_owned(),
             }
         }
         TapeSegKind::Summary {
-            from, to, chars, ..
+            from,
+            to,
+            chars,
+            user_sources,
+            ..
         } => {
-            let (chars_label, tokens_label) = sizes(*chars);
+            let sources = if user_sources.is_empty() {
+                "no shadowed user sources".to_owned()
+            } else {
+                let list: Vec<String> = user_sources.iter().map(|seq| seq.0.to_string()).collect();
+                format!("shadowed user sources seq {}", list.join(", "))
+            };
             SegmentTooltip {
                 rect,
                 title: format!("[summary block {from}–{to}]"),
                 reference: "summary".to_owned(),
-                chars_label,
-                tokens_label,
-                detail: "Click to jump to this summary".to_owned(),
+                chars_label: chars_label(*chars),
+                detail: format!("{sources}; click to jump to this summary"),
             }
         }
-        TapeSegKind::FoldedBlocks { from, to, chars } => {
-            let (chars_label, tokens_label) = sizes(*chars);
-            SegmentTooltip {
-                rect,
-                title: format!("blocks {from}–{to}"),
-                reference: "folded".to_owned(),
-                chars_label,
-                tokens_label,
-                detail: format!("Click to jump to block {from}"),
-            }
-        }
+        TapeSegKind::FoldedBlocks { from, to, chars } => SegmentTooltip {
+            rect,
+            title: format!("blocks {from}–{to}"),
+            reference: "folded".to_owned(),
+            chars_label: chars_label(*chars),
+            detail: format!("Click to jump to block {from}"),
+        },
         TapeSegKind::Block {
             id,
             chars,
@@ -1022,7 +1097,6 @@ fn describe_segment(seg: &TapeSegment, prefixes: &[PrefixSection], rect: Rect) -
             preview,
             ..
         } => {
-            let (chars_label, tokens_label) = sizes(*chars);
             let note = if *has_edit {
                 format!("Edited files. {preview}")
             } else {
@@ -1032,8 +1106,7 @@ fn describe_segment(seg: &TapeSegment, prefixes: &[PrefixSection], rect: Rect) -
                 rect,
                 title: format!("block {}", id.as_u64()),
                 reference: if *has_edit { "edit" } else { "completed" }.to_owned(),
-                chars_label,
-                tokens_label,
+                chars_label: chars_label(*chars),
                 detail: note,
             }
         }
@@ -1193,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_card_reports_exact_chars_and_estimated_tokens() {
+    fn hover_card_reports_exact_chars_only() {
         let session = session_with_two_live_summaries();
         let segments = build_segments(&[], &session, &BTreeSet::new());
         let summary = segments
@@ -1203,7 +1276,7 @@ mod tests {
         let tip = describe_segment(summary, &[], Rect::ZERO);
         assert_eq!(tip.title, "[summary block 0–3]");
         assert_eq!(tip.chars_label, "13 chars (exact)");
-        assert_eq!(tip.tokens_label, "≈ 4 tokens");
+        assert!(!tip.chars_label.contains('≈'));
 
         let block = TapeSegment {
             kind: TapeSegKind::Block {
@@ -1217,11 +1290,11 @@ mod tests {
         };
         let tip = describe_segment(&block, &[], Rect::ZERO);
         assert_eq!(tip.chars_label, "19,968 chars (exact)");
-        assert_eq!(tip.tokens_label, "≈ 4,992 tokens");
+        assert!(!tip.chars_label.contains("tokens"));
     }
 
     #[test]
-    fn hovering_a_segment_paints_chars_and_tokens_in_the_popover() {
+    fn hovering_a_segment_paints_exact_chars_in_the_popover() {
         let session = session_with_two_live_summaries();
         let mut state = ContextTapeState::default();
         let mut harness = egui_kittest::Harness::builder()
@@ -1250,8 +1323,8 @@ mod tests {
             collect_track_rect(&clipped.shape, theme.code_bg, &mut track);
         }
         let track = track.expect("the context tape track is painted");
-        // Segments fill the first 65% of the track; the last one is the second summary.
-        let hover_x = track.left() + track.width() * 0.65 - 12.0;
+        // Unknown provider usage sizes the filled strip to the compact prefix segments only.
+        let hover_x = track.left() + 6.0;
         harness
             .input_mut()
             .events
@@ -1263,16 +1336,16 @@ mod tests {
         harness.step();
         let painted = collect_painted_text(&harness.output().shapes);
         assert!(
-            painted.contains("[summary block 7–9]"),
-            "hovering the last summary segment shows its card: {painted}"
+            painted.contains("Harness prompt"),
+            "hovering the first prefix segment shows its card: {painted}"
         );
         assert!(
-            painted.contains("14 chars (exact)"),
+            painted.contains("chars (exact)"),
             "hover card keeps the exact character count: {painted}"
         );
         assert!(
-            painted.contains("≈ 4 tokens"),
-            "hover card adds the estimated token count: {painted}"
+            !painted.contains('≈'),
+            "hover card never renders approximate token counts: {painted}"
         );
     }
 
@@ -1357,6 +1430,7 @@ mod tests {
                 images: ImageAggregate::default(),
                 compactable: CompactableAggregate::default(),
                 summaries: SummaryAggregate::default(),
+                memory: None,
                 range: None,
                 chars_freed: None,
             },
@@ -1399,6 +1473,8 @@ mod tests {
                 model_display: Some("mock-model".to_owned()),
                 reasoning: None,
                 stateful_responses: false,
+                response_state_mode: "stateless",
+                detected_response_state: None,
                 agents_md_files: Vec::new(),
                 agents_md_chars: 0,
                 workspace_path: None,
@@ -1538,6 +1614,7 @@ mod tests {
                     from,
                     to,
                     chars,
+                    ..
                 } => Some((seq, from, to, chars)),
                 _ => None,
             })

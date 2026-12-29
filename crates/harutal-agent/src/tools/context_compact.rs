@@ -14,6 +14,7 @@ use harutal_store::jsonl::JsonlLog;
 use harutal_store::projection::{ProjectionEngine, expand_context_checkpoints};
 
 use crate::compaction::apply::{apply_plan, next_compaction_id};
+use crate::compaction::pending::{PendingCompaction, append_pending, view_events};
 use crate::compaction::validate::{projection_origin, validate_compaction};
 use crate::prompt::PromptManager;
 use crate::tools::context_read::ContextBudget;
@@ -33,6 +34,7 @@ pub struct ContextCompactHandler {
     sink: Arc<dyn EventSink>,
     budget: ContextBudget,
     prompt: Arc<Mutex<PromptManager>>,
+    pending: Option<PendingCompaction>,
 }
 
 impl ContextCompactHandler {
@@ -51,7 +53,15 @@ impl ContextCompactHandler {
             sink,
             budget,
             prompt,
+            pending: None,
         }
+    }
+
+    /// Defers compaction events to the current program's end through the shared queue.
+    #[must_use]
+    pub fn with_pending(mut self, pending: PendingCompaction) -> Self {
+        self.pending = Some(pending);
+        self
     }
 
     /// Returns the configured context budget exposed by the handler.
@@ -66,16 +76,21 @@ impl ContextCompactHandler {
         self.session_id
     }
 
-    fn read_events(&self, session_id: SessionId) -> Result<Vec<EventEnvelope>, ToolError> {
+    fn read_log_events(&self, session_id: SessionId) -> Result<Vec<EventEnvelope>, ToolError> {
         let dir = SessionDir::for_session(&self.sessions_root, &session_id);
         let log = JsonlLog::for_session(&dir);
-        let prefix = log
-            .read_context_prefix()
-            .map_err(|error| ToolError::Io {
-                message: format!("failed to read session log: {error}"),
-            })?
-            .prefix;
+        let prefix = log.read_active_prefix().map_err(|error| ToolError::Io {
+            message: format!("failed to read session log: {error}"),
+        })?;
         Ok(expand_context_checkpoints(&prefix.events))
+    }
+
+    fn read_events(&self, session_id: SessionId) -> Result<Vec<EventEnvelope>, ToolError> {
+        let log_events = self.read_log_events(session_id)?;
+        Ok(match &self.pending {
+            Some(pending) => view_events(&log_events, pending),
+            None => log_events,
+        })
     }
 
     /// Exact projected character count of the current model-visible history.
@@ -114,6 +129,7 @@ impl ContextCompactHandler {
             images: history.images,
             compactable: history.compactable_aggregate(),
             summaries: history.summary_aggregate(),
+            memory: history.memory_manifest(),
             range: None,
             chars_freed: None,
         }
@@ -126,7 +142,11 @@ impl CompactionHandler for ContextCompactHandler {
         ctx: &ToolContext,
         args: ContextCompactArgs,
     ) -> Result<ContextStats, ToolError> {
-        let events = self.read_events(ctx.session_id)?;
+        let log_events = self.read_log_events(ctx.session_id)?;
+        let events = match &self.pending {
+            Some(pending) => view_events(&log_events, pending),
+            None => log_events.clone(),
+        };
         let before_chars = Self::projected_chars(&events);
         let compaction_id = next_compaction_id();
         let plan = validate_compaction(
@@ -135,6 +155,12 @@ impl CompactionHandler for ContextCompactHandler {
             self.budget.policy.max_summary_chars,
             compaction_id,
         )?;
+        if let Some(pending) = &self.pending {
+            let combined = append_pending(&log_events, pending, plan.events);
+            let mut stats = self.stats_from_events(&combined);
+            stats.chars_freed = Some(before_chars.saturating_sub(Self::projected_chars(&combined)));
+            return Ok(stats);
+        }
         apply_plan(self.sink.as_ref(), &plan)?;
         if plan.replaced_head {
             let (snapshot, warnings) = {

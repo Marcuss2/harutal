@@ -15,3 +15,9 @@
 Deliver the evidence and owning design decision before adding tools or events. Do not change the meaning of block IDs or use automatic full-transcript injection.
 
 **Parallel Harutal sessions:** [coordinate first](README.md#parallel-harutal-sessions). Own correction fixtures and design. Coordinate Review with 04/05, archive access with 13 and memory experiments with 17/18. Keep the baseline measurable without a new dictionary.
+
+## Resolution (2026-12-29)
+
+ADR 0046 is accepted and implemented. `context.source(seq, offset, limit)` returns typed `live` / `summarized` / `archived` states with bounded redacted Unicode pages and `SOURCE_UNAVAILABLE` for missing or corrupt sealed history; `context.stats(range=...)` lists shadowed `user_sources` (including archived user-message provenance resolved lazily from sealed segments without a full-prefix read); explicit reattachment stages a removable composer chip and appends a `source/reattach` audit event.
+
+The GUI now opens a bounded verbatim paginated viewer from Review or timeline source navigation before anything is staged, shows the exact redacted page that will be sent, disables staging with a visible reason when archived sealed history is unavailable, and uses the live resolved-credential redactor for both display and staging. State-to-view tests cover navigation, pagination, unavailable state, and staging; wgpu snapshots cover the same states. `user_corrections_evidence.rs` includes explicit cross-session isolation for an existing `user/message` seq in another session.

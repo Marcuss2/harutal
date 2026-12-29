@@ -1607,6 +1607,7 @@ fn reminder_records(events: &[EventEnvelope]) -> Vec<ReminderRecord> {
                 images,
                 compactable,
                 summaries,
+                memory: _,
             } => Some(ReminderRecord {
                 tier: *tier,
                 message: message.clone(),
@@ -2831,8 +2832,8 @@ return out"#,
         "first NOOP appends no compaction/start"
     );
     assert!(
-        end_seqs[0].0 < errors[1].0.0,
-        "second NOOP is caught after the committed drop"
+        errors[1].0.0 < end_seqs[0].0,
+        "second NOOP is caught against the pending drop and the deferred commit lands after program work"
     );
     assert!(
         summary_records(&events).is_empty(),

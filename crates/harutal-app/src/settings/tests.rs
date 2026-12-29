@@ -1479,7 +1479,7 @@ fn limits_rows_have_no_image_token_estimator() {
         .filter(|spec| spec.section == SettingSection::Limits)
         .collect();
     assert_eq!(rows.len(), specs.len());
-    assert_eq!(rows.len(), 11);
+    assert_eq!(rows.len(), 17);
     for row in &rows {
         let text = format!(
             "{} {} {} {:?}",
@@ -1488,10 +1488,13 @@ fn limits_rows_have_no_image_token_estimator() {
         assert!(!text.contains("image_token"));
         assert!(!text.to_lowercase().contains("estimate"));
         assert!(row.editable);
-        if row.schema_path == "limits.shell_priority" {
+        if row.schema_path == "limits.shell_priority"
+            || row.schema_path == "limits.worktree_cargo_target"
+        {
             assert!(
                 matches!(row.control, RowControl::Enum { .. }),
-                "shell_priority is an enum control"
+                "{} is an enum control",
+                row.schema_path
             );
         } else {
             assert!(matches!(row.control, RowControl::Integer { .. }));

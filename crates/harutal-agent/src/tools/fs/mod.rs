@@ -249,6 +249,8 @@ mod edit;
 mod read;
 mod schema;
 mod search;
+#[cfg(test)]
+pub(crate) mod test_hooks;
 mod write;
 
 use edit::*;

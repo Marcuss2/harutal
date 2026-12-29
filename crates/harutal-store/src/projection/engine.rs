@@ -274,6 +274,18 @@ pub(super) fn project(
         .as_ref()
         .map(|(_, instructions)| instructions.clone());
 
+    let memory = MemoryState::from_events(events);
+    let runtime_notices: BTreeMap<Seq, String> = events
+        .iter()
+        .filter_map(|env| {
+            if let SessionEvent::RuntimeReset { reason } = &env.event {
+                let state = MemoryState::at_seq(events, env.seq);
+                Some((env.seq, runtime_notice_text_with_memory(*reason, &state)))
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut outer_calls_by_step: HashMap<StepId, Vec<(Seq, OuterRunCodeCall)>> = HashMap::new();
     for env in events {
         if let SessionEvent::ToolCall {
@@ -363,6 +375,7 @@ pub(super) fn project(
                     &outer_calls_by_step,
                     &block_aux,
                     &last_outer_result,
+                    &runtime_notices,
                     origin,
                     emit,
                     &mut items,
@@ -483,6 +496,7 @@ pub(super) fn project(
         active_reminder_tier,
         open_turn,
         provider_item_drops,
+        memory,
     }
 }
 
@@ -506,6 +520,7 @@ pub(super) fn process_model_event(
     outer_calls_by_step: &HashMap<StepId, Vec<(Seq, OuterRunCodeCall)>>,
     block_aux: &BTreeMap<BlockId, BlockAux>,
     last_outer_result: &BTreeMap<BlockId, Seq>,
+    runtime_notices: &BTreeMap<Seq, String>,
     origin: Option<&OriginIdentity>,
     emit: bool,
     items: &mut Vec<HistoryItem>,
@@ -671,7 +686,10 @@ pub(super) fn process_model_event(
             if !emit || compaction.shadowed_seqs.contains(&seq) {
                 return;
             }
-            let notice = runtime_notice_text(*reason);
+            let notice = runtime_notices
+                .get(&seq)
+                .cloned()
+                .unwrap_or_else(|| runtime_notice_text(*reason));
             if let Some(HistoryItem::ToolResult { suffix_notices, .. }) = items.last_mut() {
                 suffix_notices.push(notice);
             } else {

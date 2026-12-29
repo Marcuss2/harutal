@@ -1,6 +1,6 @@
 //! Session actor construction, command handling, and the shared lazy durable event sink.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -12,10 +12,13 @@ use harutal_core::compaction::CompactionWarning;
 use harutal_core::content::UserContentPart;
 use harutal_core::error::{DiagnosticWarning, ImageError, SessionDiagnostic, ToolError};
 use harutal_core::events::{
-    CompactionStatus, CompactionTrigger, EventEnvelope, ResetReason, SessionEvent, SessionHeader,
+    ApprovalActor, CompactionStatus, CompactionTrigger, EventEnvelope, ResetReason, SessionEvent,
+    SessionHeader,
 };
-use harutal_core::ids::{ApprovalId, Seq, SessionId, Sha256Digest};
-use harutal_core::policy::{ApprovalDecision, ApprovalPrompt};
+use harutal_core::ids::{ApprovalId, CallId, Seq, SessionId, Sha256Digest};
+use harutal_core::policy::{ApprovalDecision, ApprovalPrompt, SessionGrantKey};
+use harutal_core::subagent::{SubagentLineage, SubagentName};
+use harutal_core::tools::HostToolCall;
 use harutal_core::traits::{BlobReader, CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::{ProviderResolver, ResponseStateCache};
 use harutal_runtime::ResetSink;
@@ -28,6 +31,7 @@ use harutal_store::projection::{ProjectionEngine, expand_context_checkpoints};
 use harutal_store::recovery::recover_writer;
 use jiff::Timestamp;
 use secrecy::ExposeSecret as _;
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::compaction::complete::{CompleteCompactionConfig, CompleteCompactionDriver};
@@ -42,6 +46,10 @@ use crate::redact::{
     SharedRedactor, redact_event, redact_events, redact_ui_event, replace_redactor, shared_redactor,
 };
 use crate::redactor::SecretRedactor;
+use crate::tools::agents::{
+    AgentToolsHandler, SubagentOrchestrator, SubagentOrchestratorConfig, SubagentResultSlot,
+    SubagentTreeState,
+};
 use crate::tools::context_compact::ContextCompactHandler;
 use crate::tools::context_read::ContextBudget;
 use crate::tools::fs::FsExecutor;
@@ -148,17 +156,42 @@ impl ResetSink for SessionResetSink {
     }
 }
 
+/// Forwarding handle from a child subagent to its root session's approval queue.
+pub(crate) struct ForwardedApprovals {
+    pub(crate) parent: Arc<ActorApprovals>,
+    pub(crate) child_name: SubagentName,
+}
+
+/// Optional child-session wiring passed by [`SubagentOrchestrator`].
+pub(crate) struct ChildSessionOptions {
+    pub(crate) lineage: SubagentLineage,
+    pub(crate) tree: Arc<SubagentTreeState>,
+    pub(crate) forwarded_approvals: ForwardedApprovals,
+    pub(crate) subagent_context: Option<Value>,
+    pub(crate) result_slot: SubagentResultSlot,
+    pub(crate) cargo_target_dir: Option<PathBuf>,
+}
+
 struct RuntimeDeps {
     session_id: SessionId,
     workspace: PathBuf,
     xdg: XdgRoots,
+    worker_binary: PathBuf,
     policy: PolicyEngine,
     fs: Arc<dyn FsToolHandler>,
     sink: Arc<ActorSink>,
+    log: JsonlLog,
     approvals: Arc<ActorApprovals>,
+    root_approvals: Arc<ActorApprovals>,
     clock: Arc<dyn ProgramClockPause>,
     resolver: Arc<dyn ProviderResolver>,
+    llm: Arc<dyn LlmClient>,
+    runtime: Arc<dyn CodeRuntime>,
     redactor: SharedRedactor,
+    lineage: Option<SubagentLineage>,
+    tree: Arc<SubagentTreeState>,
+    result_slot: SubagentResultSlot,
+    cargo_target_dir: Option<PathBuf>,
 }
 
 impl RuntimeDeps {
@@ -207,6 +240,31 @@ impl RuntimeDeps {
         let sink: Arc<dyn EventSink> = sink_ref;
         let approvals_ref: Arc<ActorApprovals> = Arc::clone(&self.approvals);
         let approvals: Arc<dyn ApprovalChannel> = approvals_ref;
+        let depth = self
+            .lineage
+            .as_ref()
+            .map_or(0, |lineage| lineage.depth.get());
+        let agents_handler: Arc<dyn AgentToolsHandler> =
+            Arc::new(SubagentOrchestrator::new(SubagentOrchestratorConfig {
+                session_id: self.session_id,
+                depth,
+                workspace: self.workspace.clone(),
+                cargo_target_dir: self.cargo_target_dir.clone(),
+                xdg: self.xdg.clone(),
+                config: config.clone(),
+                worker_binary: self.worker_binary.clone(),
+                resolver: Arc::clone(&self.resolver),
+                llm: Arc::clone(&self.llm),
+                runtime: Arc::clone(&self.runtime),
+                clock: Arc::clone(&self.clock),
+                sink: Arc::clone(&sink),
+                log: self.log.clone(),
+                blobs: Arc::clone(&blobs),
+                redactor: Arc::clone(&self.redactor),
+                tree: Arc::clone(&self.tree),
+                parent_approvals: Arc::clone(&self.root_approvals),
+                result_slot: Arc::clone(&self.result_slot),
+            }));
         let pipeline = ToolPipeline::new(ToolPipelineConfig {
             session_id: self.session_id,
             policy: self.policy.clone(),
@@ -219,7 +277,12 @@ impl RuntimeDeps {
             permission_mode: config.permission_mode(),
             shell_priority: config.limits.shell_priority,
         })
-        .with_clock(Arc::clone(&self.clock));
+        .with_clock(Arc::clone(&self.clock))
+        .with_blobs(Arc::clone(&blobs))
+        .with_max_data_bytes(config.limits.subagent_max_data_bytes.get())
+        .with_cargo_target_dir(self.cargo_target_dir.clone())
+        .with_subagents_enabled(config.agent.subagents_enabled)
+        .with_agents_handler(agents_handler);
         let prompt = match existing_prompt {
             Some(existing) => {
                 let rebuilt = lock(existing).rebuild_with_pinned_state(
@@ -303,6 +366,7 @@ pub struct SessionActor {
     warning_watchdog: Arc<Mutex<WarningWatchdog>>,
     live_sender: Option<mpsc::UnboundedSender<UiEvent>>,
     settings_rx: Option<Arc<Mutex<mpsc::UnboundedReceiver<ConfigV1>>>>,
+    subagent_context: Option<Value>,
     deps: RuntimeDeps,
     active: Option<ActiveTurn>,
     closed: bool,
@@ -338,12 +402,19 @@ impl SessionActor {
     /// Returns a typed error when configuration validation fails, the session lock is held, or
     /// the session log cannot be opened or recovered.
     pub fn new(config: SessionActorConfig) -> Result<Self, AgentError> {
+        Self::new_with_child_options(config, None)
+    }
+
+    pub(crate) fn new_with_child_options(
+        config: SessionActorConfig,
+        child: Option<ChildSessionOptions>,
+    ) -> Result<Self, AgentError> {
         let SessionActorConfig {
             session_id,
             workspace: configured_workspace,
             xdg,
             config: initial_config,
-            worker_binary: _,
+            worker_binary,
             resolver,
             llm,
             runtime,
@@ -359,6 +430,29 @@ impl SessionActor {
         let policy = PolicyEngine::with_xdg_roots(&configured_workspace, &xdg)
             .map_err(|error| ConfigError::validation("workspace", error.to_string()))?;
         let workspace = policy.workspace_root().to_path_buf();
+        let (lineage, tree, forwarded_approvals, subagent_context, result_slot, cargo_target_dir) =
+            match child {
+                Some(options) => (
+                    Some(options.lineage),
+                    options.tree,
+                    Some(options.forwarded_approvals),
+                    options.subagent_context,
+                    options.result_slot,
+                    options.cargo_target_dir,
+                ),
+                None => (
+                    None,
+                    Arc::new(SubagentTreeState::new(
+                        session_id,
+                        workspace.clone(),
+                        initial_config.limits.subagent_max_parallel_queries,
+                    )),
+                    None,
+                    None,
+                    Arc::new(Mutex::new(None)),
+                    None,
+                ),
+            };
         let log = JsonlLog::for_session(&dir);
         if log.path().exists() {
             let header = log.read_header()?;
@@ -368,16 +462,24 @@ impl SessionActor {
                 ));
             }
         } else {
-            log.create(&SessionHeader::new(
+            let mut header = SessionHeader::new(
                 session_id,
                 Timestamp::now(),
                 workspace.clone(),
                 env!("CARGO_PKG_VERSION"),
-            ))?;
+            );
+            if let Some(child_lineage) = &lineage {
+                header = header.with_lineage(Some(child_lineage.clone()));
+            }
+            log.create(&header)?;
         }
         recover_writer(&log, Timestamp::now())?;
-        let pending_approval = Arc::new(Mutex::new(None));
-        let approvals = Arc::new(ActorApprovals::new(Arc::clone(&pending_approval)));
+        let pending_approval = Arc::new(Mutex::new(VecDeque::new()));
+        let approvals = Arc::new(ActorApprovals::new(
+            Arc::clone(&pending_approval),
+            forwarded_approvals,
+        ));
+        let root_approvals = approvals.root_target();
         let redactor = shared_redactor(SecretRedactor::empty());
         let warning_watchdog = Arc::new(Mutex::new(WarningWatchdog::new()));
         let sink = Arc::new(ActorSink::new(
@@ -392,13 +494,22 @@ impl SessionActor {
             session_id,
             workspace: workspace.clone(),
             xdg,
+            worker_binary,
             policy,
             fs,
             sink: Arc::clone(&sink),
+            log: log.clone(),
             approvals: Arc::clone(&approvals),
+            root_approvals,
             clock,
             resolver: Arc::clone(&resolver),
+            llm: Arc::clone(&llm),
+            runtime: Arc::clone(&runtime),
             redactor,
+            lineage,
+            tree,
+            result_slot,
+            cargo_target_dir,
         };
         let session = Arc::new(Mutex::new(deps.build(&initial_config, None)?));
         let prompt = {
@@ -456,6 +567,7 @@ impl SessionActor {
             warning_watchdog,
             live_sender: None,
             settings_rx: None,
+            subagent_context,
             deps,
             active: None,
             closed: false,
@@ -612,6 +724,7 @@ impl SessionActor {
                 AgentError::InvalidState("session actor writer lock is unavailable".to_owned())
             })?,
             cancel: cancel.clone(),
+            subagent_context: self.subagent_context.clone(),
         };
         let (done_tx, done_rx) = oneshot::channel();
         let task = runtime_handle.spawn(async move {
@@ -657,12 +770,22 @@ impl SessionActor {
                 if self.active.is_none() {
                     return Err(AgentError::InvalidState("no active turn".to_owned()));
                 }
-                if !self.approvals.decide(&approval_id, decision) {
+                let Some(was_forwarded) = self.approvals.decide(&approval_id, decision) else {
                     return Err(AgentError::InvalidState(
                         "no pending approval matches this id".to_owned(),
                     ));
-                }
+                };
                 if let Some(active) = self.active.as_ref() {
+                    if was_forwarded {
+                        push_ui(
+                            &active.events,
+                            UiEvent::EventAppended(SessionEvent::ApprovalDecided {
+                                approval_id,
+                                decision,
+                                decided_by: ApprovalActor::User,
+                            }),
+                        );
+                    }
                     push_ui(
                         &active.events,
                         UiEvent::StatusChanged(SessionStatus::RunningTurn),
@@ -1094,6 +1217,9 @@ impl SessionActor {
                     drain_live(events, out, self.live_sender.as_ref());
                     if last_notified.as_ref() != Some(&notice.approval_id) {
                         *last_notified = Some(notice.approval_id);
+                        if let Some(forwarded_event) = notice.forwarded_request {
+                            push_live(out, self.live_sender.as_ref(), UiEvent::EventAppended(forwarded_event));
+                        }
                         push_live(out, self.live_sender.as_ref(), UiEvent::ApprovalRequired(notice.prompt));
                         return Ok(DriveStatus::AwaitingApproval);
                     }
@@ -1262,28 +1388,49 @@ fn push_live(
     out.push(event);
 }
 
-struct PendingApproval {
+#[derive(Debug, Clone)]
+struct RecordedApprovalRequest {
     approval_id: ApprovalId,
+    call_id: CallId,
+    call: HostToolCall,
+    grant_key: SessionGrantKey,
+}
+
+struct PendingApproval {
     decision: oneshot::Sender<ApprovalOutcome>,
+    forwarded: bool,
 }
 
 struct ApprovalNotice {
     approval_id: ApprovalId,
     prompt: ApprovalPrompt,
+    forwarded_request: Option<SessionEvent>,
 }
 
-struct ActorApprovals {
-    pending: Mutex<Option<PendingApproval>>,
-    pending_approval: Arc<Mutex<Option<ApprovalId>>>,
+pub(crate) struct ActorApprovals {
+    pending: Mutex<BTreeMap<ApprovalId, PendingApproval>>,
+    pending_requests: Arc<Mutex<VecDeque<RecordedApprovalRequest>>>,
     notifier: Mutex<Option<mpsc::UnboundedSender<ApprovalNotice>>>,
+    forwarded: Option<ForwardedApprovals>,
 }
 
 impl ActorApprovals {
-    fn new(pending_approval: Arc<Mutex<Option<ApprovalId>>>) -> Self {
+    fn new(
+        pending_requests: Arc<Mutex<VecDeque<RecordedApprovalRequest>>>,
+        forwarded: Option<ForwardedApprovals>,
+    ) -> Self {
         Self {
-            pending: Mutex::new(None),
-            pending_approval,
+            pending: Mutex::new(BTreeMap::new()),
+            pending_requests,
             notifier: Mutex::new(None),
+            forwarded,
+        }
+    }
+
+    fn root_target(self: &Arc<Self>) -> Arc<Self> {
+        match &self.forwarded {
+            Some(forwarded) => Arc::clone(&forwarded.parent),
+            None => Arc::clone(self),
         }
     }
 
@@ -1291,23 +1438,62 @@ impl ActorApprovals {
         *lock(&self.notifier) = notifier;
     }
 
-    fn decide(&self, approval_id: &ApprovalId, decision: ApprovalDecision) -> bool {
+    fn decide(&self, approval_id: &ApprovalId, decision: ApprovalDecision) -> Option<bool> {
         let mut pending = lock(&self.pending);
-        if pending
-            .as_ref()
-            .is_some_and(|entry| entry.approval_id == *approval_id)
-            && let Some(entry) = pending.take()
-        {
+        if let Some(entry) = pending.remove(approval_id) {
+            let forwarded = entry.forwarded;
             let _ignored = entry.decision.send(ApprovalOutcome::Decided(decision));
-            return true;
+            return Some(forwarded);
         }
-        false
+        None
     }
 
     fn cancel_pending(&self) {
-        let entry = lock(&self.pending).take();
-        if let Some(entry) = entry {
+        let entries = std::mem::take(&mut *lock(&self.pending));
+        for (_, entry) in entries {
             let _ignored = entry.decision.send(ApprovalOutcome::Cancelled);
+        }
+    }
+
+    async fn await_on_channel(
+        &self,
+        approval_id: ApprovalId,
+        prompt: ApprovalPrompt,
+        forwarded_request: Option<SessionEvent>,
+        cancel: CancelToken,
+    ) -> ApprovalOutcome {
+        let is_forwarded = forwarded_request.is_some();
+        let (decision_tx, decision_rx) = oneshot::channel();
+        lock(&self.pending).insert(
+            approval_id,
+            PendingApproval {
+                decision: decision_tx,
+                forwarded: is_forwarded,
+            },
+        );
+        let _clear = ClearPendingOnDrop {
+            approvals: self,
+            approval_id,
+        };
+        let Some(notifier) = lock(&self.notifier).clone() else {
+            return ApprovalOutcome::Cancelled;
+        };
+        if notifier
+            .send(ApprovalNotice {
+                approval_id,
+                prompt,
+                forwarded_request,
+            })
+            .is_err()
+        {
+            return ApprovalOutcome::Cancelled;
+        }
+        let cancelled = cancel.cancelled();
+        tokio::pin!(cancelled);
+        tokio::select! {
+            biased;
+            () = &mut cancelled => ApprovalOutcome::Cancelled,
+            outcome = decision_rx => outcome.unwrap_or(ApprovalOutcome::Cancelled),
         }
     }
 }
@@ -1319,61 +1505,45 @@ struct ClearPendingOnDrop<'a> {
 
 impl Drop for ClearPendingOnDrop<'_> {
     fn drop(&mut self) {
-        let mut pending = lock(&self.approvals.pending);
-        if pending
-            .as_ref()
-            .is_some_and(|entry| entry.approval_id == self.approval_id)
-        {
-            *pending = None;
-        }
+        lock(&self.approvals.pending).remove(&self.approval_id);
     }
 }
 
 impl ApprovalChannel for ActorApprovals {
     fn request<'a>(
         &'a self,
-        prompt: ApprovalPrompt,
+        mut prompt: ApprovalPrompt,
         cancel: CancelToken,
     ) -> Pin<Box<dyn Future<Output = ApprovalOutcome> + Send + 'a>> {
         Box::pin(async move {
-            let Some(approval_id) = *lock(&self.pending_approval) else {
+            let Some(recorded) = lock(&self.pending_requests).pop_front() else {
                 return ApprovalOutcome::Cancelled;
             };
-            let (decision_tx, decision_rx) = oneshot::channel();
-            *lock(&self.pending) = Some(PendingApproval {
-                approval_id,
-                decision: decision_tx,
-            });
-            let _clear = ClearPendingOnDrop {
-                approvals: self,
-                approval_id,
-            };
-            let Some(notifier) = lock(&self.notifier).clone() else {
-                return ApprovalOutcome::Cancelled;
-            };
-            if notifier
-                .send(ApprovalNotice {
-                    approval_id,
-                    prompt,
-                })
-                .is_err()
-            {
-                return ApprovalOutcome::Cancelled;
+            if let Some(forwarded) = &self.forwarded {
+                let tagged_reason =
+                    format!("[subagent:{}] {}", forwarded.child_name, prompt.reason);
+                prompt.reason = tagged_reason.clone();
+                let forwarded_event = SessionEvent::ApprovalRequested {
+                    approval_id: recorded.approval_id,
+                    call_id: recorded.call_id,
+                    call: recorded.call,
+                    grant_key: recorded.grant_key,
+                    reason: Some(tagged_reason),
+                };
+                return forwarded
+                    .parent
+                    .await_on_channel(recorded.approval_id, prompt, Some(forwarded_event), cancel)
+                    .await;
             }
-            let cancelled = cancel.cancelled();
-            tokio::pin!(cancelled);
-            tokio::select! {
-                biased;
-                () = &mut cancelled => ApprovalOutcome::Cancelled,
-                outcome = decision_rx => outcome.unwrap_or(ApprovalOutcome::Cancelled),
-            }
+            self.await_on_channel(recorded.approval_id, prompt, None, cancel)
+                .await
         })
     }
 }
 
 struct ActorSink {
     inner: Arc<dyn EventSink>,
-    pending_approval: Arc<Mutex<Option<ApprovalId>>>,
+    pending_requests: Arc<Mutex<VecDeque<RecordedApprovalRequest>>>,
     ui: Mutex<Option<Arc<Mutex<Vec<UiEvent>>>>>,
     redactor: SharedRedactor,
     watchdog: Arc<Mutex<WarningWatchdog>>,
@@ -1382,13 +1552,13 @@ struct ActorSink {
 impl ActorSink {
     fn new(
         inner: Arc<dyn EventSink>,
-        pending_approval: Arc<Mutex<Option<ApprovalId>>>,
+        pending_requests: Arc<Mutex<VecDeque<RecordedApprovalRequest>>>,
         redactor: SharedRedactor,
         watchdog: Arc<Mutex<WarningWatchdog>>,
     ) -> Self {
         Self {
             inner,
-            pending_approval,
+            pending_requests,
             ui: Mutex::new(None),
             redactor,
             watchdog,
@@ -1409,16 +1579,25 @@ impl EventSink for ActorSink {
         }
         let seqs = self.inner.append_batch(&events)?;
         {
-            let mut pending = lock(&self.pending_approval);
+            let mut pending = lock(&self.pending_requests);
             for event in &events {
                 match event {
-                    SessionEvent::ApprovalRequested { approval_id, .. } => {
-                        *pending = Some(*approval_id);
+                    SessionEvent::ApprovalRequested {
+                        approval_id,
+                        call_id,
+                        call,
+                        grant_key,
+                        ..
+                    } => {
+                        pending.push_back(RecordedApprovalRequest {
+                            approval_id: *approval_id,
+                            call_id: call_id.clone(),
+                            call: call.clone(),
+                            grant_key: grant_key.clone(),
+                        });
                     }
-                    SessionEvent::ApprovalDecided { approval_id, .. }
-                        if *pending == Some(*approval_id) =>
-                    {
-                        *pending = None;
+                    SessionEvent::ApprovalDecided { approval_id, .. } => {
+                        pending.retain(|entry| entry.approval_id != *approval_id);
                     }
                     _ => {}
                 }

@@ -29,6 +29,23 @@ pub(super) fn format_default(spec: &SettingSpec) -> String {
     }
 }
 
+pub(super) fn integer_row(
+    value: u64,
+    min: Option<u64>,
+) -> (RowControl, String, bool, Option<String>, Option<String>) {
+    (
+        RowControl::Integer {
+            value,
+            min,
+            max: None,
+        },
+        value.to_string(),
+        true,
+        None,
+        None,
+    )
+}
+
 pub(super) fn float_row(value: f64) -> (RowControl, String, bool, Option<String>, Option<String>) {
     (
         RowControl::Float { value },
@@ -49,6 +66,28 @@ pub(super) fn threshold_row(
         None,
         None,
     )
+}
+
+/// Returns whether a row's current value actually differs from its schema default.
+///
+/// `can_reset` only reflects user provenance; this check keeps the Settings UI quiet by
+/// hiding bright reset buttons on rows whose effective value already equals the default.
+pub(super) fn row_differs_from_default(row: &SettingRow) -> bool {
+    match &row.control {
+        RowControl::Bool { value } => value.to_string() != row.default_text,
+        RowControl::Integer { value, .. } => value.to_string() != row.default_text,
+        RowControl::Float { value } => format!("{value:.2}") != row.default_text,
+        RowControl::Threshold { value } => value.display_label() != row.default_text,
+        RowControl::Enum { selected, .. } | RowControl::Choice { selected, .. } => {
+            selected != &row.default_text
+        }
+        RowControl::ReasoningLevel { selected, .. } => selected != &row.default_text,
+        RowControl::Text { value, .. } | RowControl::Url { value } => value != &row.default_text,
+        RowControl::StringList { values } => values.join(", ") != row.default_text,
+        RowControl::Group | RowControl::ReadOnly | RowControl::CredentialReference { .. } => {
+            row.effective != row.default_text
+        }
+    }
 }
 
 pub(super) fn render_effective_default_meta(
@@ -152,7 +191,7 @@ pub(super) fn compaction_warning_text(warning: &CompactionWarning) -> String {
             output_limit,
             safety_margin_tokens,
         } => format!(
-            "Output limit {} is at least W - B ({} - {} = {}); the effective input budget is zero.",
+            "Output limit {} is at least W - B ({} - {} = {}); the effective input budget is zero. Lower agent.output_limit_tokens or raise the model's context_window / max_output_tokens in Settings before sending.",
             output_limit.get(),
             context_window.get(),
             safety_margin_tokens,

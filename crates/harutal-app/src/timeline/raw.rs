@@ -187,7 +187,7 @@ pub(super) fn format_retry_delay(delay: Duration) -> String {
     let millis = delay.as_millis();
     if millis < 1_000 {
         format!("{millis}ms")
-    } else if millis % 1_000 == 0 {
+    } else if millis.is_multiple_of(1_000) {
         format!("{}s", millis / 1_000)
     } else {
         format!("{:.1}s", millis as f64 / 1_000.0)

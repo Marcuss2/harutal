@@ -6,6 +6,8 @@
 
 > **Decision update (2026-12-23):** [ADR 0004](../adr/0004-openai-wire-protocol.md) is accepted, amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, and ADR 0026, with the v1 reductions in [ADR 0017](../adr/0017-v1-bootstrap-scope.md). The `auto` protocol selector, blind fallback, and provider-hosted options discussed below are superseded: explicit `responses` (default) or `chat_completions` with no automatic protocol fallback; retries default 3 with a 2s exponential base + jitter honoring `Retry-After`; per-provider `response_state` is `stateless` (default) or opt-in `stateful` Responses (`store: true` + `previous_response_id`, chain resets, one logged expiry recovery; ADR 0026); provider reasoning items replay block-scoped under origin/config identity (ADR 0025); reminders are appended only at the request tail; model capabilities come from live discovery metadata and user overrides with provenance — no bundled presets or catalog; Stop works on every wait (no Resume UI). See the ADRs and [docs/design/llm.md](../design/llm.md). Audio/video wire facts and effort are revised in [media-support.md](media-support.md).
 
+> **Decision update (2026-12-27):** [ADR 0031](../adr/0031-autodetect-responses-state.md), [ADR 0037](../adr/0037-stateful-unsupported-fallback.md), and [ADR 0038](../adr/0038-stateful-preflight-probe.md) supersede the `stateless` default statements in this note: per-provider `response_state` now defaults to `autodetect`, which starts stateful, sends one synthetic preflight probe before the first stateful request when no positive cache entry exists, falls back to stateless on explicit rejection or an ignored probe, and caches the resolved mode per provider; explicit `stateless` never probes and never sends `store: true`/`previous_response_id`. See [design/llm.md](../design/llm.md) and [design/security.md](../design/security.md).
+
 > **Wire-layer update (2026-12-23):** [ADR 0019](../adr/0019-own-openai-wire-crate.md) settles the wire-layer choice: Harutal implements its own API-only wire crate (`reqwest` + `serde_json`, hand-rolled SSE parser, no catalog, no provider modules, no Anthropic code). Third-party provider frameworks are excluded (see the license and dependency notes in the research index).
 
 > **Naming note.** OpenAI's docs moved from `platform.openai.com` to `developers.openai.com`; documentation pages have Markdown twins by appending `.md` to the page URL. Current flagship model in examples is `gpt-6.3-astra`; the API also exposes `gpt-6.2-sol`, `gpt-6-luna`, and the `gpt-5.6` family. The Assistants API was sunset on 2026-08-26 ([migration guide](https://developers.openai.com/api/docs/guides/migrate-to-responses)).
@@ -279,6 +281,53 @@ The matrix below records what each provider's first-party docs say about the Ope
 | **Fireworks** | Yes | Yes (stateful; reasoning, tools, MCP, streaming) | Stateful persisted responses per docs | Yes | Yes (JSON schema + grammars) | `reasoning_content` in chat/training schema | `max_tokens` auto-truncated to fit context (`context_length_exceeded_behavior`, default `truncate`); streaming usage in final chunk by default |
 | **OpenCode Console / Go** | Yes (`/inference[/go]/openai/v1/chat/completions`) | Yes (`/inference[/go]/openai/v1/responses`) | Translation layer; state details not documented here | Yes (translated per model) | Not documented here | Per-model `capabilities.reasoning.effort` in the model list | Text generation requires `x-opencode-session: ses_...` (400 `MissingSessionID` without it) and a product User-Agent; base URLs `/inference` (pay-as-you-go) and `/inference/go` (Go) |
 
+### Mixed-model routes behind one endpoint (finding 09, 2026-12-30)
+
+One base URL can serve several models with different `previous_response_id` behavior, so the
+response-state detection cache is scoped to provider, base URL, protocol, **and model**
+(ADR 0043). The matrix below was measured with the deterministic loopback in
+`crates/harutal-agent/tests/route_capabilities.rs`, which stores each response it creates with the
+user markers it actually saw, so "the first marker survived the second request" is asserted on the
+provider side rather than inferred from HTTP 200.
+
+| Synthetic route | Behavior | `autodetect`, cold cache | `autodetect`, warm cache | explicit `stateful` | explicit `stateless` |
+|---|---|---|---|---|---|
+| `route-honors` | Validates `previous_response_id`; unknown id → 404 `previous_response_not_found`; known id → restores the stored chain | probe → 404 (`stateful` cached); the next turn sends `previous_response_id` and the first marker survives | no probe; continues statefully | probe validated, then stateful | no probe; `store: false`, full history |
+| `route-ignores` | 200; silently ignores `previous_response_id` (delta input only) | probe → normal response → switches to stateless + runtime warning; real requests `store: false` with full history | no probe; stays stateless | probe ignored → turn ends `Error`, no real request, no cache entry | no probe; `store: false` |
+| `route-rejects` | 400 `does not support 'previous_response_id' or 'store'` | probe → `StatefulUnsupported` → stateless + warning | no probe; stays stateless | probe unsupported → turn ends `Error`, no real request, no cache entry | no probe; `store: false` |
+
+Controls in the same suite: valid continuation (the marker survives), chain expiry (one
+`response/chain-reset { expiry_recovery }` then a full-history retry; a single expiry keeps
+stateful), inconclusive probe (500 → the real request stays stateful and nothing is cached), and
+both explicit modes above. Cancellation and the probe's non-logging rules are covered by
+`crates/harutal-agent/tests/behavioral_cd.rs`.
+
+Invariants demonstrated across the A → B → A and B → A runs, cold, warm, and after reopening the
+session:
+
+- **No `previous_response_id` ever crossed models.** Every captured request continued only a
+  response created by its own model; a model switch logs `response/chain-reset { model_change }`
+  and the first request after it resends the full history.
+- **One probe per route.** Each model probes once on a cold cache, and a reopened session reuses
+  both cached resolutions without probing again.
+- **Each model's markers survived its own second request.** Before ADR 0043 the provider-scoped
+  cache let model A's positive result suppress model B's probe, so B's second request carried only
+  the newest marker; and a stateless resolution learned from B forced A stateless forever.
+
+**Live combinations: unknown.** No live provider or gateway conformance run was performed for this
+finding. A live check belongs behind explicit opt-in with synthetic inputs only, and must report
+per model id rather than per endpoint. Endpoints whose documented behavior differs per route today
+are the ones to watch: OpenRouter and OpenCode Console (stateless only, explicit 400), llama.cpp
+server (stateless; rejects `previous_response_id`), DeepSeek (silently ignores `store` and
+`previous_response_id`), vLLM and LM Studio (stateful supported), Fireworks (stateful per model,
+but Nexus accounts never store). Whether any one of them behaves uniformly across all of its model
+ids is untested.
+
+**Support is not consent.** A validated `stateful` result proves the route checks
+`previous_response_id`; it says nothing about retention or consent. Fireworks Nexus, for example,
+accepts `store: true` with 200 and still stores nothing. `response_state = "stateless"` remains the
+explicit choice for ZDR and privacy-sensitive work.
+
 ### Provider notes and traps
 
 **OpenRouter** ([Responses overview](https://openrouter.ai/docs/api_reference/responses/overview), [compaction](https://openrouter.ai/docs/api_reference/responses/compaction), [error handling](https://openrouter.ai/docs/api_reference/responses/error-handling), [basic usage](https://openrouter.ai/docs/api_reference/responses/basic-usage), [models API](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties)):
@@ -478,7 +527,7 @@ Extending the capability record already proposed in the model-discovery note:
 
 1. **Two wire adapters, one canonical model.** Implement `ChatCompletionsAdapter` and `ResponsesAdapter` behind a single provider trait in `harutal-llm`. Canonical request/response/stream types live in `harutal-core`; adapters are the only code that knows wire field names.
 2. **Implement the wire layer in Harutal's own `harutal-llm` crate (ADR 0019).** Use `reqwest` + `serde_json` + a small SSE parser; keep canonical types and raw JSON capture in Harutal; no third-party provider framework. `async-openai` remains a schema/fixture reference; `genai` is avoided.
-3. **Stateless by default; stateful Responses explicit opt-in.** Per provider `response_state`: `stateless` sends the projected history with `store: false`; `stateful` (Responses only, ADR 0026) sends `store: true` + `previous_response_id` and only new input items, resets the chain on history/config changes, and does one logged full-history expiry recovery; Chat Completions is always stateless. No Conversations or background mode in v1.
+3. **Stateless by default; stateful Responses explicit opt-in.** (Superseded 2026-12-27 by ADR 0031/0037/0038: default is `autodetect`, which starts stateful with a preflight probe and falls back to stateless.) Per provider `response_state`: `stateless` sends the projected history with `store: false`; `stateful` (Responses only, ADR 0026) sends `store: true` + `previous_response_id` and only new input items, resets the chain on history/config changes, and does one logged full-history expiry recovery; Chat Completions is always stateless. No Conversations or background mode in v1.
 4. **Protocol selection.** Explicit per provider: `responses` (default) or `chat_completions`; no `auto` selector and no automatic fallback. On an unsupported-protocol error, tell the user to switch in Settings. Keep the in-flight request's snapshot.
 5. **Capability negotiation is a first-class record** (fallback < `/models` discovery < user override, with provenance; no bundled presets) and must cover at least: protocol, statefulness, compaction, reasoning levels/wire mapping/replay requirements, tools (`tool_choice`, parallel, strict), structured outputs (json_object/json_schema per protocol), modalities (url/base64/file_id, audio in/out, video defer), streaming usage, developer-role handling, and error shape.
 6. **Never infer capabilities from silent acceptance.** Several providers ignore unsupported fields; validate before sending and record observed evidence on failures.
@@ -495,7 +544,7 @@ Extending the capability record already proposed in the model-discovery note:
 ## 15. Open questions
 
 1. **Default protocol for OpenAI and Responses-capable providers:** resolved in ADR 0004: explicit per-provider `responses` (default) or `chat_completions`, no `auto` selector, and no automatic fallback; the user switches on an unsupported-protocol error.
-2. **Provider-side state policy:** resolved in ADR 0026: per-provider `response_state` is `stateless` (default) or opt-in `stateful` Responses (`store: true` + `previous_response_id`; no Conversations/provider compaction), with a retention/privacy caveat and persistent GUI indicator; stateless stays available for privacy/ZDR and media-heavy sessions are encouraged to opt in for payload/latency savings.
+2. **Provider-side state policy:** resolved in ADR 0026 and amended by ADR 0031/0037/0038: per-provider `response_state` is `autodetect` (default; starts stateful with a preflight probe and falls back to stateless), explicit `stateless`, or explicit `stateful` Responses (`store: true` + `previous_response_id`; no Conversations/provider compaction), with a retention/privacy caveat and persistent GUI indicator; stateless stays available for privacy/ZDR and media-heavy sessions are encouraged to opt in for payload/latency savings.
 3. **Hosted tools scope:** confirm function tools only in v1; hosted web search/code interpreter/MCP would bypass the host policy layer and conflict with code mode.
 4. **Opaque reasoning/compaction item retention:** store `encrypted_content` and compaction items in the session log? They are opaque but provider-encrypted user-derived data; retention/export/redaction rules need a decision. Also, how long to keep items after a model-family switch invalidates them?
 5. **Capability trust policy:** how much to trust provider `/models` metadata (DeepSeek/OpenRouter) vs bundled presets vs user overrides, and whether to expose opt-in active probing as a GUI action (the capability note recommends opt-in).

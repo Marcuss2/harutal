@@ -82,6 +82,7 @@ fn spec(session_id: SessionId, program: &str, timeout_ms: u64, limits: RunLimits
         timeout: Duration::from_millis(timeout_ms),
         limits,
         state_owner: session_id,
+        memory: Default::default(),
     }
 }
 
@@ -1078,5 +1079,156 @@ async fn taskgroup_reports_explicit_unsupported_feature_error() {
         }
     );
     assert_eq!(runtime.worker_pid(session_id), Some(pid));
+    runtime.close().await;
+}
+
+fn memory_entry(key: &str, value: serde_json::Value) -> harutal_core::memory::MemoryEntry {
+    harutal_core::memory::MemoryEntry {
+        key: harutal_core::memory::MemoryKey::try_new(key.to_owned()).unwrap(),
+        value,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_session_is_injected_synced_in_place_and_captured() {
+    let runtime = new_runtime(test_tools(), None).await;
+    let session_id = session(71);
+    let host = TestHost::new(session_id);
+    let mut input = harutal_core::memory::MemoryRunInput {
+        entries: vec![
+            memory_entry("a", serde_json::json!(1)),
+            memory_entry("b", serde_json::json!({"nested": [true]})),
+        ],
+        max_depth: 8,
+        subagent_context: None,
+    };
+    let mut first = spec(
+        session_id,
+        "alias = memory.session\nmemory.session['a'] = 3\nmemory.session['c'] = 2\nmemory.session['b']['nested'][0] = False\nlen(memory.session)",
+        5_000,
+        RunLimits::default(),
+    );
+    first.memory = input.clone();
+    let (outcome, capture) = runtime
+        .run_with_memory(first, &host, CancelToken::new())
+        .await;
+    assert_eq!(
+        outcome,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Int(3)),
+            logs: String::new(),
+        }
+    );
+    let Some(harutal_core::memory::MemoryCapture::Entries(entries)) = capture else {
+        panic!("expected captured entries, got {capture:?}");
+    };
+    let keys: Vec<&str> = entries.iter().map(|entry| entry.key.as_str()).collect();
+    assert_eq!(keys, vec!["a", "b", "c"]);
+    assert_eq!(entries[0].value, serde_json::json!(3));
+    assert_eq!(entries[1].value, serde_json::json!({"nested": [false]}));
+
+    input.entries = entries;
+    let mut second = spec(
+        session_id,
+        "alias is memory.session and alias['a'] == 3 and memory.session['c'] == 2",
+        5_000,
+        RunLimits::default(),
+    );
+    second.memory = input.clone();
+    let (outcome, _) = runtime
+        .run_with_memory(second, &host, CancelToken::new())
+        .await;
+    assert_eq!(
+        outcome,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Bool(true)),
+            logs: String::new(),
+        }
+    );
+
+    // Rebinding the module global is captured as NotADict, and the next sync restores the
+    // module binding and authoritative dict.
+    let mut rebound = spec(session_id, "memory = 42", 5_000, RunLimits::default());
+    rebound.memory = input.clone();
+    let (outcome, capture) = runtime
+        .run_with_memory(rebound, &host, CancelToken::new())
+        .await;
+    assert!(matches!(outcome, RunOutcome::Success { .. }));
+    assert_eq!(capture, Some(harutal_core::memory::MemoryCapture::NotADict));
+    let mut restored = spec(
+        session_id,
+        "isinstance(memory.session, dict) and memory.session['a'] == 3",
+        5_000,
+        RunLimits::default(),
+    );
+    restored.memory = input;
+    let (outcome, _) = runtime
+        .run_with_memory(restored, &host, CancelToken::new())
+        .await;
+    assert_eq!(
+        outcome,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Bool(true)),
+            logs: String::new(),
+        }
+    );
+    runtime.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_capture_rejects_tuples_cycles_nonfinite_and_non_string_keys() {
+    let runtime = new_runtime(test_tools(), None).await;
+    let session_id = session(72);
+    let host = TestHost::new(session_id);
+    for (program, expected) in [
+        (
+            "memory.session['t'] = (1, 2)",
+            harutal_core::memory::MemoryValueError::UnsupportedType,
+        ),
+        (
+            "memory.session['n'] = float('nan')",
+            harutal_core::memory::MemoryValueError::NonFiniteNumber,
+        ),
+        (
+            "memory.session['d'] = {1: 'x'}",
+            harutal_core::memory::MemoryValueError::NonStringKey,
+        ),
+    ] {
+        let mut run = spec(session_id, program, 5_000, RunLimits::default());
+        run.memory = harutal_core::memory::MemoryRunInput::default();
+        let (outcome, capture) = runtime
+            .run_with_memory(run, &host, CancelToken::new())
+            .await;
+        assert!(matches!(outcome, RunOutcome::Success { .. }), "{outcome:?}");
+        assert!(
+            matches!(
+                capture,
+                Some(harutal_core::memory::MemoryCapture::InvalidValue { error, .. })
+                    if error == expected
+            ),
+            "program {program}: {capture:?}"
+        );
+    }
+    let mut cyclic = spec(
+        session_id,
+        "d = []\nd.append(d)\nmemory.session['cycle'] = d",
+        5_000,
+        RunLimits::default(),
+    );
+    cyclic.memory = harutal_core::memory::MemoryRunInput::default();
+    let (outcome, capture) = runtime
+        .run_with_memory(cyclic, &host, CancelToken::new())
+        .await;
+    assert!(matches!(outcome, RunOutcome::Success { .. }));
+    assert!(
+        matches!(
+            capture,
+            Some(harutal_core::memory::MemoryCapture::InvalidValue {
+                error: harutal_core::memory::MemoryValueError::Cycle,
+                ..
+            })
+        ),
+        "{capture:?}"
+    );
     runtime.close().await;
 }

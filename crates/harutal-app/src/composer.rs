@@ -18,6 +18,7 @@ use egui::{
     Sense, Stroke, Ui,
 };
 use egui_phosphor::regular as icon;
+use harutal_agent::protocol::SourceReattachment;
 use harutal_agent::{SessionStatus, UserImageAttachment};
 use harutal_config::schema::LimitsConfig;
 use harutal_core::content::ImageMediaType;
@@ -68,6 +69,8 @@ pub const NO_PROVIDER_MODEL_REASON: &str =
 pub const WORK_ACTIVE_REASON: &str = "Stop the active work before composing another message.";
 /// Reason shown when the session is closed.
 pub const SESSION_CLOSED_REASON: &str = "This session is closed.";
+/// Reason shown when output reserve plus safety margin leaves no effective input budget.
+pub const NO_INPUT_BUDGET_REASON: &str = "No effective input budget: output reserve plus safety margin fills the context window. Lower agent.output_limit_tokens or raise the model's context_window / max_output_tokens in Settings before sending.";
 
 /// A composer validation or state error shown inline; rejected input is never sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +296,8 @@ pub struct ComposerEnvironment {
     pub provider_model_configured: bool,
     /// Resolved `image_input` capability of the active model.
     pub image_input: bool,
+    /// Remaining effective input budget `E = max(0, W - O - B)` for the active route.
+    pub effective_input_tokens: u64,
     /// Image limits from `[limits]` plus the fixed pixel cap.
     pub limits: ComposerImageLimits,
     /// Current session work state.
@@ -852,6 +857,8 @@ pub struct SendRequest {
     pub text: String,
     /// Raw validated user images.
     pub images: Vec<UserImageAttachment>,
+    /// Explicit source reattachments included in `text`, recorded as audit events.
+    pub reattachments: Vec<SourceReattachment>,
 }
 
 /// A staged review comment or `context.recall` reference chip attached above the composer.
@@ -861,6 +868,8 @@ pub struct StagedRef {
     pub label: String,
     /// Verbatim text prepended to the outgoing message on send.
     pub prompt_text: String,
+    /// Structured source reattachment provenance, when this chip reattaches a user source.
+    pub source: Option<SourceReattachment>,
 }
 
 /// Mutable composer state: draft text, pending images, staged refs, inline error, and IME state.
@@ -928,6 +937,21 @@ impl ComposerState {
         self.staged_refs.push(StagedRef {
             label: label.into(),
             prompt_text: prompt_text.into(),
+            source: None,
+        });
+    }
+
+    /// Stages one explicit user source reattachment with exact quote text and provenance.
+    pub fn push_staged_source(
+        &mut self,
+        label: impl Into<String>,
+        prompt_text: impl Into<String>,
+        reattachment: SourceReattachment,
+    ) {
+        self.staged_refs.push(StagedRef {
+            label: label.into(),
+            prompt_text: prompt_text.into(),
+            source: Some(reattachment),
         });
     }
 
@@ -1166,6 +1190,11 @@ impl ComposerState {
                 .attachments
                 .iter()
                 .map(PendingImage::to_attachment)
+                .collect(),
+            reattachments: self
+                .staged_refs
+                .iter()
+                .filter_map(|staged| staged.source.clone())
                 .collect(),
         };
         self.draft.clear();
@@ -1540,6 +1569,8 @@ pub struct ComposerOutput {
     pub open_settings: bool,
     /// The user asked to open Settings directly on the Models tab.
     pub open_models_settings: bool,
+    /// The user asked to open the Compaction budget preview to recover from zero input budget.
+    pub open_budget_settings: bool,
     /// The user selected a different permission mode from inside the composer box.
     pub permission_change: Option<PermissionMode>,
     /// The user selected a different `(provider, model)` from inside the composer box.
@@ -1655,7 +1686,8 @@ pub fn show_with_footer(
                                     .monospace()
                                     .small()
                                     .color(theme.fg),
-                            );
+                            )
+                            .on_hover_text(staged.prompt_text.clone());
                             if ui
                                 .add(
                                     theme
@@ -1831,6 +1863,22 @@ pub fn show_with_footer(
                             );
                             if ui.add(theme.quiet_button("Open Settings", false)).clicked() {
                                 output.open_settings = true;
+                            }
+                        });
+                    }
+
+                    if env.provider_model_configured && env.effective_input_tokens == 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(NO_INPUT_BUDGET_REASON)
+                                    .small()
+                                    .color(theme.danger),
+                            );
+                            if ui
+                                .add(theme.quiet_button("Open budget settings", false))
+                                .clicked()
+                            {
+                                output.open_budget_settings = true;
                             }
                         });
                     }

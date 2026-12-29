@@ -149,6 +149,7 @@ fn sidebar_emits_open_workspace_settings_new_session_and_select_actions() {
         preview_role: Some(PreviewRole::User),
         title: None,
         running: false,
+        lineage: None,
     }];
     assert_eq!(
         click_sidebar(&app, false, "+ New session"),
@@ -175,6 +176,7 @@ fn sidebar_renders_triage_groups_with_sanitized_preview_and_relative_time() {
         preview_role: Some(PreviewRole::User),
         title: None,
         running: true,
+        lineage: None,
     }];
     let text = render_ui_text(|ui| {
         let _ = show_sidebar(ui, &app, false);
@@ -216,6 +218,7 @@ fn sidebar_automatic_title_strips_markdown_and_role_prefix() {
         preview_role: Some(PreviewRole::Assistant),
         title: None,
         running: false,
+        lineage: None,
     }];
     let text = render_ui_text(|ui| {
         let _ = show_sidebar(ui, &app, false);
@@ -240,6 +243,7 @@ fn sidebar_delete_control_is_hidden_on_idle_rows() {
         preview_role: Some(PreviewRole::User),
         title: None,
         running: false,
+        lineage: None,
     }];
     let text = render_ui_text(|ui| {
         let _ = show_sidebar(ui, &app, false);
@@ -264,6 +268,7 @@ fn sidebar_prefers_custom_title_over_preview() {
         preview_role: Some(PreviewRole::User),
         title: Some("Release checklist".to_owned()),
         running: false,
+        lineage: None,
     }];
     let text = render_ui_text(|ui| {
         let _ = show_sidebar(ui, &app, false);
@@ -287,6 +292,7 @@ fn sidebar_double_click_title_edits_and_emits_rename() {
         preview_role: Some(PreviewRole::User),
         title: None,
         running: false,
+        lineage: None,
     }];
     let mut harness = Harness::builder()
         .with_step_dt(0.05)
@@ -353,6 +359,7 @@ fn sidebar_escape_cancels_title_editing_without_rename() {
         preview_role: Some(PreviewRole::User),
         title: None,
         running: false,
+        lineage: None,
     }];
     let mut harness = Harness::builder()
         .with_step_dt(0.05)
@@ -422,6 +429,7 @@ fn sidebar_delete_button_requires_a_full_hold_and_cancels_on_early_release() {
         preview_role: Some(PreviewRole::User),
         title: None,
         running: false,
+        lineage: None,
     }];
     let mut harness = Harness::builder()
         .with_step_dt(0.05)

@@ -15,7 +15,7 @@ use harutal_core::ids::{
 };
 use harutal_core::tools::ContextCompactArgs;
 use harutal_store::projection::{
-    ActiveCompactionMap, CommittedTxSet, ProjectedHistory, ProjectionEngine, runtime_notice_text,
+    ActiveCompactionMap, CommittedTxSet, ProjectedHistory, ProjectionEngine, runtime_notice_text_at,
 };
 
 use crate::compaction::apply::CompactionPlan;
@@ -241,8 +241,9 @@ pub fn build_summary_span(
             }
             SessionEvent::RuntimeReset { reason } => {
                 shadowed.insert(env.seq);
-                removed_chars =
-                    removed_chars.saturating_add(char_count(&runtime_notice_text(*reason)));
+                removed_chars = removed_chars.saturating_add(char_count(&runtime_notice_text_at(
+                    events, env.seq, *reason,
+                )));
             }
             _ => {}
         }
@@ -278,8 +279,9 @@ pub fn build_summary_span(
                 }
                 SessionEvent::RuntimeReset { reason } => {
                     shadowed.insert(env.seq);
-                    removed_chars =
-                        removed_chars.saturating_add(char_count(&runtime_notice_text(*reason)));
+                    removed_chars = removed_chars.saturating_add(char_count(
+                        &runtime_notice_text_at(events, env.seq, *reason),
+                    ));
                 }
                 SessionEvent::AssistantMessage { .. }
                 | SessionEvent::ToolCall { .. }

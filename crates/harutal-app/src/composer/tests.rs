@@ -66,6 +66,7 @@ fn env() -> ComposerEnvironment {
     ComposerEnvironment {
         provider_model_configured: true,
         image_input: true,
+        effective_input_tokens: 869_952,
         limits: default_limits(),
         work: WorkState::Idle,
     }
@@ -148,6 +149,13 @@ fn last_stop(state: &TestApp) -> bool {
 
 fn last_open_settings(state: &TestApp) -> bool {
     state.outputs.iter().any(|output| output.open_settings)
+}
+
+fn last_open_budget_settings(state: &TestApp) -> bool {
+    state
+        .outputs
+        .iter()
+        .any(|output| output.open_budget_settings)
 }
 
 struct TestApp {
@@ -1067,6 +1075,34 @@ fn disabled_composer_settings_button_requests_open_settings() {
 }
 
 #[test]
+fn zero_input_budget_warns_before_send_and_links_to_budget_settings() {
+    let zero_env = ComposerEnvironment {
+        effective_input_tokens: 0,
+        ..env()
+    };
+    let mut app = TestApp::new(ComposerState::new(), zero_env);
+    app.composer.set_draft("send me");
+    let mut harness = harness(app);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains(NO_INPUT_BUDGET_REASON)
+            .is_some(),
+        "zero input budget is surfaced in the composer before sending"
+    );
+    harness.get_by_label("Open budget settings").click();
+    harness.run();
+    assert!(
+        last_open_budget_settings(harness.state()),
+        "recovery button opens the budget preview"
+    );
+    assert!(
+        harness.query_by_label("Send").is_some(),
+        "deliberate zero-budget settings are not blocked automatically"
+    );
+}
+
+#[test]
 fn capability_disabled_shows_settings_reason_and_disables_attach() {
     let picker_calls = Rc::new(Cell::new(0));
     let services = ComposerServices::new(Box::new(FakePicker {
@@ -1157,6 +1193,8 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
                 model_display: None,
                 reasoning: None,
                 stateful_responses: false,
+                response_state_mode: "stateless",
+                detected_response_state: None,
                 agents_md_files: Vec::new(),
                 agents_md_chars: 0,
                 workspace_path: None,
@@ -1280,6 +1318,8 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
                 model_display: Some("model-a".to_owned()),
                 reasoning: None,
                 stateful_responses: false,
+                response_state_mode: "stateless",
+                detected_response_state: None,
                 agents_md_files: Vec::new(),
                 agents_md_chars: 0,
                 workspace_path: None,
@@ -1697,5 +1737,40 @@ fn composer_keeps_inline_controls_inside_the_box_without_a_bottom_telemetry_bar(
         harness.query_by_label_contains("Context ").is_none()
             && harness.query_by_label_contains("turns").is_none(),
         "the composer renders no bottom telemetry bar: context telemetry lives on the top Context Tape"
+    );
+}
+
+#[test]
+fn staged_source_reattachment_carries_provenance_and_exact_prompt_text() {
+    let env = env();
+    let mut composer = ComposerState::new();
+    let reattachment = SourceReattachment {
+        source: harutal_core::ids::UserMessageRef::new(harutal_core::ids::Seq(3)),
+        state: harutal_core::source::SourceState::Summarized {
+            summary_seq: harutal_core::ids::Seq(7),
+            block_range: harutal_core::ids::BlockRange::new(
+                harutal_core::ids::BlockId::new(0),
+                harutal_core::ids::BlockId::new(1),
+            )
+            .unwrap(),
+        },
+        quote: "use CRLF".to_owned(),
+        truncated: false,
+        redacted: false,
+    };
+    let prompt_text =
+        "Reattached user source (seq 3, summarized; exact text):\n> use CRLF\n\nPlease reapply.";
+    composer.push_staged_source(
+        "reattach user seq 3 · summarized",
+        prompt_text,
+        reattachment.clone(),
+    );
+    let sent = composer.submit(&env).unwrap();
+    assert_eq!(sent.reattachments, vec![reattachment]);
+    assert!(sent.text.starts_with(prompt_text));
+    assert!(sent.text.contains("Please reapply."));
+    assert!(
+        composer.staged_refs.is_empty(),
+        "staged source cleared on send"
     );
 }

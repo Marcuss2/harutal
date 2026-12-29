@@ -15,10 +15,11 @@ use harutal_core::error::{CompactionError, ToolError};
 use harutal_core::events::{
     ApprovalActor, SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload,
 };
-use harutal_core::ids::{ApprovalId, CallId, Seq, SessionId, StepId, TurnId};
+use harutal_core::ids::{ApprovalId, CallId, Seq, SessionId, Sha256Digest, StepId, TurnId};
 use harutal_core::policy::{
     ApprovalDecision, ApprovalPrompt, PermissionMode, PolicyDecision, SessionGrantKey, ToolContext,
 };
+use harutal_core::subagent::{DEFAULT_MAX_DATA_BYTES, DataPayloadRef, INLINE_DATA_LIMIT_BYTES};
 use harutal_core::tools::{
     ContextCompactArgs, ContextCompactRange, ContextRecallOutput, ContextSourceOutput, FsEditArgs,
     FsEditHunk, FsEditOutput, FsGlobArgs, FsGlobOutput, FsGrepArgs, FsGrepMatch, FsGrepOutput,
@@ -28,10 +29,13 @@ use harutal_core::tools::{
 use harutal_core::traits::{BindingHost, CancelToken, ToolExecutor};
 use harutal_runtime::protocol::{CallArguments, decode_tool_call};
 use harutal_runtime::worker::{MontyRuntime, PauseGuard};
+use harutal_store::blobs::BlobStore;
 use serde_json::Value;
 
 use crate::policy::{PolicyEngine, SessionGrantStore};
+use crate::redact::{redact_data_payload_ref, redact_worktree_diff_summary};
 use crate::redactor::SecretRedactor;
+use crate::tools::agents::{self, AgentToolsHandler};
 use crate::tools::context_read::{self, ContextBudget, ContextTools};
 use crate::tools::fs::FsExecutor;
 use crate::tools::shell::{self, ShellExecutor};
@@ -305,6 +309,10 @@ pub struct ToolPipeline {
     approvals: Arc<dyn ApprovalChannel>,
     clock: Option<Arc<dyn ProgramClockPause>>,
     compactor: Option<Arc<dyn CompactionHandler>>,
+    agents: Option<Arc<dyn AgentToolsHandler>>,
+    blobs: Option<Arc<BlobStore>>,
+    subagents_enabled: bool,
+    max_data_bytes: u64,
     pending_compaction: crate::compaction::pending::PendingCompaction,
     descriptors: Vec<ToolDescriptor>,
 }
@@ -338,6 +346,10 @@ impl ToolPipeline {
             approvals: config.approvals,
             clock: None,
             compactor: None,
+            agents: None,
+            blobs: None,
+            subagents_enabled: false,
+            max_data_bytes: DEFAULT_MAX_DATA_BYTES,
             pending_compaction,
             descriptors,
         }
@@ -371,6 +383,46 @@ impl ToolPipeline {
     #[must_use]
     pub fn with_compactor(mut self, compactor: Arc<dyn CompactionHandler>) -> Self {
         self.compactor = Some(compactor);
+        self
+    }
+
+    /// Enables or disables RLM subagent tools (`agents.*`) in this pipeline (ADR 0049).
+    #[must_use]
+    pub fn with_subagents_enabled(mut self, enabled: bool) -> Self {
+        self.subagents_enabled = enabled;
+        self.descriptors
+            .retain(|descriptor| !descriptor.name.as_ref().starts_with("agents."));
+        if enabled {
+            self.descriptors.extend(agents::descriptors());
+        }
+        self
+    }
+
+    /// Sets the RLM subagent tool handler (`agents.query`, `agents.spawn_rlm`, `agents.set_result`).
+    #[must_use]
+    pub fn with_agents_handler(mut self, handler: Arc<dyn AgentToolsHandler>) -> Self {
+        self.agents = Some(handler);
+        self
+    }
+
+    /// Attaches the session's `BlobStore` for offloading and resolving `DataPayloadRef` blobs.
+    #[must_use]
+    pub fn with_blobs(mut self, blobs: Arc<BlobStore>) -> Self {
+        self.blobs = Some(blobs);
+        self
+    }
+
+    /// Sets the maximum serialized byte cap for structured RLM `context`/`data` payloads.
+    #[must_use]
+    pub fn with_max_data_bytes(mut self, max_data_bytes: u64) -> Self {
+        self.max_data_bytes = max_data_bytes;
+        self
+    }
+
+    /// Sets an optional `CARGO_TARGET_DIR` exported by `shell.exec` (ADR 0049).
+    #[must_use]
+    pub fn with_cargo_target_dir(mut self, cargo_target_dir: Option<PathBuf>) -> Self {
+        self.shell = self.shell.with_cargo_target_dir(cargo_target_dir);
         self
     }
 
@@ -483,6 +535,21 @@ impl ToolPipeline {
 
     fn validate_typed_call(&self, call: &HostToolCall) -> Result<HostToolCall, ToolError> {
         let tool = call.tool_name();
+        if matches!(
+            call,
+            HostToolCall::AgentsQuery(_)
+                | HostToolCall::AgentsSpawnRlm(_)
+                | HostToolCall::AgentsSetResult(_)
+        ) {
+            if !self.subagents_enabled {
+                return Err(ToolError::PermissionDenied {
+                    tool,
+                    reason: "RLM subagents are disabled (agent.subagents_enabled = false)"
+                        .to_owned(),
+                });
+            }
+            return self.validate_and_offload_agent_call(call.clone());
+        }
         let Some(descriptor) = self
             .descriptors
             .iter()
@@ -528,6 +595,78 @@ impl ToolPipeline {
             _ => {}
         }
         Ok(decoded)
+    }
+
+    fn validate_and_offload_agent_call(
+        &self,
+        call: HostToolCall,
+    ) -> Result<HostToolCall, ToolError> {
+        match call {
+            HostToolCall::AgentsQuery(mut args) => {
+                if args.prompt.trim().is_empty() {
+                    return Err(ToolError::Validation {
+                        message: "agents.query `prompt` must not be empty".to_owned(),
+                    });
+                }
+                if let Some(context) = args.context.take() {
+                    args.context = Some(self.prepare_data_payload(context)?);
+                }
+                Ok(HostToolCall::AgentsQuery(args))
+            }
+            HostToolCall::AgentsSpawnRlm(mut args) => {
+                if args.prompt.trim().is_empty() {
+                    return Err(ToolError::Validation {
+                        message: "agents.spawn_rlm `prompt` must not be empty".to_owned(),
+                    });
+                }
+                if args.fork && args.resume.is_some() {
+                    return Err(ToolError::Validation {
+                        message: "`fork=True` and `resume` are mutually exclusive".to_owned(),
+                    });
+                }
+                if args.timeout.is_some_and(|duration| duration.is_zero()) {
+                    return Err(ToolError::Validation {
+                        message: "agents.spawn_rlm `timeout_ms` must be positive".to_owned(),
+                    });
+                }
+                if let Some(context) = args.context.take() {
+                    args.context = Some(self.prepare_data_payload(context)?);
+                }
+                Ok(HostToolCall::AgentsSpawnRlm(args))
+            }
+            HostToolCall::AgentsSetResult(mut args) => {
+                args.value = self.prepare_data_payload(args.value)?;
+                Ok(HostToolCall::AgentsSetResult(args))
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn prepare_data_payload(
+        &self,
+        mut payload: DataPayloadRef,
+    ) -> Result<DataPayloadRef, ToolError> {
+        redact_data_payload_ref(&self.redactor, &mut payload);
+        if payload.bytes() > self.max_data_bytes {
+            return Err(ToolError::Validation {
+                message: format!(
+                    "structured data payload is {} bytes, exceeding the {}-byte limit",
+                    payload.bytes(),
+                    self.max_data_bytes
+                ),
+            });
+        }
+        if let DataPayloadRef::Inline { value, bytes, .. } = &payload
+            && *bytes > INLINE_DATA_LIMIT_BYTES
+            && let Some(blobs) = &self.blobs
+        {
+            return blobs
+                .store_data_payload(value.clone(), self.max_data_bytes)
+                .map_err(|error| ToolError::Io {
+                    message: format!("failed to store structured data blob: {error}"),
+                });
+        }
+        Ok(payload)
     }
 
     fn run_call<'a>(
@@ -737,6 +876,32 @@ impl ToolPipeline {
                 // could finish a write after the caller already settled the call as cancelled.
                 self.fs.execute(ctx, call, cancel)
             }
+            HostToolCall::AgentsQuery(args) => match &self.agents {
+                Some(handler) => handler
+                    .query(ctx, args, cancel.clone())
+                    .await
+                    .map(HostToolOutput::AgentsQuery),
+                None => Err(ToolError::Validation {
+                    message: "agents.query handler is not configured".to_owned(),
+                }),
+            },
+            HostToolCall::AgentsSpawnRlm(args) => match &self.agents {
+                Some(handler) => handler
+                    .spawn_rlm(ctx, args, cancel.clone())
+                    .await
+                    .map(|out| HostToolOutput::AgentsSpawnRlm(Box::new(out))),
+                None => Err(ToolError::Validation {
+                    message: "agents.spawn_rlm handler is not configured".to_owned(),
+                }),
+            },
+            HostToolCall::AgentsSetResult(args) => match &self.agents {
+                Some(handler) => handler
+                    .set_result(ctx, args)
+                    .map(HostToolOutput::AgentsSetResult),
+                None => Err(ToolError::Validation {
+                    message: "agents.set_result handler is not configured".to_owned(),
+                }),
+            },
         }
     }
 
@@ -816,6 +981,19 @@ impl BindingHost for ToolPipeline {
             )
         });
         self.run_call(Some(call_id), guard, ctx, call, cancel)
+    }
+
+    fn resolve_data_blob(&self, digest: &Sha256Digest) -> Result<Value, ToolError> {
+        let Some(blobs) = &self.blobs else {
+            return Err(ToolError::Io {
+                message: format!("no blob store configured to resolve data blob {digest}"),
+            });
+        };
+        blobs
+            .read_data_value(digest)
+            .map_err(|error| ToolError::Io {
+                message: format!("failed to load data blob {digest}: {error}"),
+            })
     }
 }
 
@@ -900,6 +1078,24 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
         }),
         HostToolCall::ContextRecall(args) => HostToolCall::ContextRecall(args),
         HostToolCall::ContextSource(args) => HostToolCall::ContextSource(args),
+        HostToolCall::AgentsQuery(mut args) => {
+            args.prompt = redact(&args.prompt);
+            if let Some(context) = &mut args.context {
+                redact_data_payload_ref(redactor, context);
+            }
+            HostToolCall::AgentsQuery(args)
+        }
+        HostToolCall::AgentsSpawnRlm(mut args) => {
+            args.prompt = redact(&args.prompt);
+            if let Some(context) = &mut args.context {
+                redact_data_payload_ref(redactor, context);
+            }
+            HostToolCall::AgentsSpawnRlm(args)
+        }
+        HostToolCall::AgentsSetResult(mut args) => {
+            redact_data_payload_ref(redactor, &mut args.value);
+            HostToolCall::AgentsSetResult(args)
+        }
     }
 }
 
@@ -982,6 +1178,24 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
             truncated: out.truncated,
             redacted: out.redacted,
         }),
+        HostToolOutput::AgentsQuery(mut out) => {
+            out.text = redactor.redact(&out.text);
+            HostToolOutput::AgentsQuery(out)
+        }
+        HostToolOutput::AgentsSpawnRlm(mut out) => {
+            out.text = redactor.redact(&out.text);
+            if let Some(data) = &mut out.data {
+                redact_data_payload_ref(redactor, data);
+            }
+            if let Some(summary) = &mut out.diff_summary {
+                redact_worktree_diff_summary(redactor, summary);
+            }
+            HostToolOutput::AgentsSpawnRlm(out)
+        }
+        HostToolOutput::AgentsSetResult(mut out) => {
+            redact_data_payload_ref(redactor, &mut out.stored);
+            HostToolOutput::AgentsSetResult(out)
+        }
     }
 }
 

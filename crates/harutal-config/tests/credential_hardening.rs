@@ -1019,3 +1019,264 @@ fn oversized_fallback_credentials_file_is_rejected_before_allocation() {
         "oversized fallback file must be rejected without reading it: {error:?}"
     );
 }
+
+#[test]
+fn credential_lifecycle_traces_missing_unavailable_recovery_replace_and_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let xdg = harutal_config::XdgRoots::for_home(temp.path()).unwrap();
+    let keychain = FakeKeychain::new(FakeMode::Available);
+    let store = CredentialStore::with_env(
+        xdg.credentials_file(),
+        Box::new(keychain.clone()),
+        Box::new(FakeEnv::new(&[])),
+    );
+    let name = credential_name("openai");
+    let reference = CredentialRef::KeychainOrFallback(name.clone());
+    let path = xdg.credentials_file();
+    assert_eq!(
+        path,
+        temp.path().join(".local/share/harutal/credentials.toml"),
+        "fallback file uses the isolated XDG data root default"
+    );
+    let first = "hrtl-lifecycle-sentinel-first-1111";
+    let second = "hrtl-lifecycle-sentinel-second-2222";
+    let third = "hrtl-lifecycle-sentinel-third-3333";
+    let fourth = "hrtl-lifecycle-sentinel-fourth-4444";
+
+    // Missing entry in both stores: typed error, not-configured preview, no file created.
+    let missing = store.resolve_with_source(&reference).unwrap_err();
+    assert!(
+        matches!(&missing, CredentialError::NotFound { name } if name.as_str() == "openai"),
+        "missing in both stores is a typed NotFound error"
+    );
+    assert!(!missing.to_string().contains(first));
+    let preview = store.preview(&reference).unwrap();
+    assert!(!preview.configured, "missing preview is not configured");
+    assert!(preview.source.is_none(), "missing preview has no source");
+    assert!(
+        preview.warnings.is_empty(),
+        "missing preview has no warnings"
+    );
+    assert!(
+        !path.exists(),
+        "resolving does not create the fallback file"
+    );
+    store.delete(&name).unwrap();
+
+    // Unavailable keychain with no fallback entry: typed error and warning preview.
+    keychain.set_mode(FakeMode::Unavailable);
+    let unavailable = store.resolve_with_source(&reference).unwrap_err();
+    assert!(
+        matches!(
+            &unavailable,
+            CredentialError::KeychainUnavailable {
+                name,
+                keychain: KeychainError::Unavailable,
+            } if name.as_str() == "openai"
+        ),
+        "unavailable keychain without a fallback entry is typed"
+    );
+    assert!(!unavailable.to_string().contains(first));
+    let preview = store.preview(&reference).unwrap();
+    assert!(!preview.configured, "unavailable preview is not configured");
+    assert_eq!(
+        preview.warnings,
+        vec![CredentialWarning::KeychainUnavailable],
+        "unavailable preview carries the keychain warning"
+    );
+
+    // Save falls back to the isolated XDG data file with both warnings.
+    let outcome = store.save(&name, &secret(first)).unwrap();
+    assert_eq!(
+        outcome.destination,
+        SaveDestination::FallbackFile,
+        "unavailable keychain save lands in the fallback file"
+    );
+    assert_eq!(outcome.fallback_path.as_deref(), Some(path.as_path()));
+    assert_eq!(outcome.keychain_error, Some(KeychainError::Unavailable));
+    assert_eq!(outcome.fallback_cleanup, None);
+    assert!(
+        outcome
+            .warnings
+            .contains(&CredentialWarning::KeychainUnavailable)
+    );
+    assert!(
+        outcome
+            .warnings
+            .contains(&CredentialWarning::FallbackFileUnencrypted { path: path.clone() })
+    );
+    assert_eq!(file_mode(&path), 0o600, "fallback file is 0600");
+    assert_eq!(
+        file_mode(path.parent().unwrap()),
+        0o700,
+        "fallback parent directory is user-only"
+    );
+    let resolved = store.resolve_with_source(&reference).unwrap();
+    assert_eq!(resolved.source(), CredentialSource::File);
+    assert_eq!(resolved.fallback_path(), Some(path.as_path()));
+    assert_eq!(resolved.secret().expose_secret(), first);
+    assert_eq!(
+        resolved.warnings(),
+        &[CredentialWarning::FallbackFileUnencrypted { path: path.clone() }],
+        "file resolution reports the unencrypted warning"
+    );
+    let preview = store.preview(&reference).unwrap();
+    assert!(preview.configured, "saved fallback preview is configured");
+    assert_eq!(preview.source, Some(CredentialSource::File));
+    assert_eq!(preview.fallback_path.as_deref(), Some(path.as_path()));
+    assert_eq!(preview.last_4.as_deref(), Some("1111"));
+    assert_eq!(preview.len, first.chars().count());
+    let preview_debug = format!("{preview:?}");
+    assert!(
+        !preview_debug.contains(first),
+        "preview debug never contains the sentinel"
+    );
+
+    // Replace while still unavailable rewrites the same fallback entry.
+    let outcome = store.save(&name, &secret(second)).unwrap();
+    assert_eq!(outcome.destination, SaveDestination::FallbackFile);
+    let resolved = store.resolve_with_source(&reference).unwrap();
+    assert_eq!(resolved.source(), CredentialSource::File);
+    assert_eq!(resolved.secret().expose_secret(), second);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains(second), "new fallback value is stored");
+    assert!(
+        !raw.contains(first),
+        "replacement removes the previous fallback value"
+    );
+
+    // Keychain recovery: the fallback entry remains authoritative until a keychain save.
+    keychain.set_mode(FakeMode::Available);
+    let resolved = store.resolve_with_source(&reference).unwrap();
+    assert_eq!(
+        resolved.source(),
+        CredentialSource::File,
+        "latest fallback save wins after keychain recovery"
+    );
+    assert_eq!(resolved.secret().expose_secret(), second);
+
+    let outcome = store.save(&name, &secret(third)).unwrap();
+    assert_eq!(outcome.destination, SaveDestination::Keychain);
+    assert_eq!(
+        outcome.fallback_cleanup,
+        Some(FallbackCleanup::Removed { path: path.clone() }),
+        "keychain save removes the stale fallback entry"
+    );
+    assert!(outcome.warnings.is_empty());
+    assert_eq!(keychain.get_raw("openai").as_deref(), Some(third));
+    let resolved = store.resolve_with_source(&reference).unwrap();
+    assert_eq!(resolved.source(), CredentialSource::Keychain);
+    assert_eq!(resolved.secret().expose_secret(), third);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains(second), "stale fallback value is gone");
+    assert!(
+        !raw.contains(third),
+        "keychain value is not written to the file"
+    );
+
+    // Delete removes Harutal-owned entries from both stores.
+    keychain.set_mode(FakeMode::Unavailable);
+    store.save(&name, &secret(fourth)).unwrap();
+    keychain.set_mode(FakeMode::Available);
+    let resolved = store.resolve_with_source(&reference).unwrap();
+    assert_eq!(resolved.source(), CredentialSource::File);
+    assert_eq!(resolved.secret().expose_secret(), fourth);
+    store.delete(&name).unwrap();
+    assert_eq!(
+        keychain.get_raw("openai"),
+        None,
+        "delete removes the keychain entry"
+    );
+    let missing = store.resolve_with_source(&reference).unwrap_err();
+    assert!(
+        matches!(missing, CredentialError::NotFound { .. }),
+        "delete removes the fallback entry too"
+    );
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains(fourth));
+    assert!(!raw.contains(third));
+    store.delete(&name).unwrap();
+}
+
+#[test]
+fn readable_stale_fallback_cleanup_write_failure_keeps_file_authoritative_until_retry() {
+    let fixture = Fixture::new(FakeMode::Unavailable);
+    let openai = credential_name("openai");
+    let stale = "hrtl-stale-file-sentinel-5555";
+    let newer = "hrtl-keychain-newer-sentinel-6666";
+    let newest = "hrtl-keychain-newest-sentinel-7777";
+    fixture.store.save(&openai, &secret(stale)).unwrap();
+    let path = fixture.credentials_path();
+    let parent = fixture.parent();
+    let pid = std::process::id();
+    // Force the cleanup rewrite to fail after a successful keychain save by occupying every
+    // O_EXCL temp-file candidate while leaving the existing 0600 fallback file readable.
+    let mut blockers = Vec::new();
+    for sequence in 0..2048u64 {
+        let candidate = parent.join(format!(".credentials.toml.tmp.{pid}.{sequence}"));
+        std::fs::write(&candidate, "blocker").unwrap();
+        blockers.push(candidate);
+    }
+
+    fixture.keychain.set_mode(FakeMode::Available);
+    let outcome = fixture.store.save(&openai, &secret(newer)).unwrap();
+    assert_eq!(
+        outcome.destination,
+        SaveDestination::Keychain,
+        "keychain save itself succeeds"
+    );
+    match outcome.fallback_cleanup {
+        Some(FallbackCleanup::Failed {
+            path: failed_path,
+            error,
+        }) => {
+            assert_eq!(failed_path, path, "cleanup failure names the fallback file");
+            assert!(
+                error.contains("unique temporary credentials file"),
+                "cleanup failure explains the write refusal: {error}"
+            );
+            assert!(!error.contains(stale), "cleanup failure has no sentinel");
+            assert!(!error.contains(newer), "cleanup failure has no sentinel");
+        }
+        other => panic!("expected surfaced cleanup failure, got {other:?}"),
+    }
+    assert_eq!(
+        fixture.keychain.get_raw("openai").as_deref(),
+        Some(newer),
+        "newer keychain value was stored"
+    );
+    // The readable stale fallback entry still wins resolution until cleanup succeeds.
+    let resolved = fixture
+        .store
+        .resolve_with_source(&CredentialRef::KeychainOrFallback(openai.clone()))
+        .unwrap();
+    assert_eq!(
+        resolved.source(),
+        CredentialSource::File,
+        "stale fallback copy remains authoritative after failed cleanup"
+    );
+    assert_eq!(resolved.secret().expose_secret(), stale);
+    assert!(
+        resolved
+            .warnings()
+            .contains(&CredentialWarning::FallbackFileUnencrypted { path: path.clone() }),
+        "stale file still warns while it is used"
+    );
+
+    for blocker in &blockers {
+        std::fs::remove_file(blocker).unwrap();
+    }
+    let outcome = fixture.store.save(&openai, &secret(newest)).unwrap();
+    assert_eq!(outcome.destination, SaveDestination::Keychain);
+    assert_eq!(
+        outcome.fallback_cleanup,
+        Some(FallbackCleanup::Removed { path: path.clone() }),
+        "next keychain save retries cleanup successfully"
+    );
+    let resolved = fixture
+        .store
+        .resolve_with_source(&CredentialRef::KeychainOrFallback(openai))
+        .unwrap();
+    assert_eq!(resolved.source(), CredentialSource::Keychain);
+    assert_eq!(resolved.secret().expose_secret(), newest);
+}

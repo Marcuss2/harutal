@@ -483,13 +483,14 @@ impl SettingsState {
                 let tool_row = find("tool_calling").cloned();
                 let replay_row = find("reasoning_replay").cloned();
 
-                ui.add_space(2.0);
+                ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 24.0;
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.spacing_mut().item_spacing.y = 6.0;
                         ui.label(RichText::new("Input types").small().color(theme.fg_muted));
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().interact_size.y = 20.0;
                             ui.spacing_mut().item_spacing.x = 10.0;
                             let mut text = true;
                             ui.add_enabled(false, egui::Checkbox::new(&mut text, "Text"));
@@ -500,9 +501,10 @@ impl SettingsState {
                     });
 
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.spacing_mut().item_spacing.y = 6.0;
                         ui.label(RichText::new("Capabilities").small().color(theme.fg_muted));
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().interact_size.y = 20.0;
                             ui.spacing_mut().item_spacing.x = 12.0;
                             if let Some(row) = &tool_row {
                                 render_compact_bool_toggle(ui, theme, "Tool calling", row, actions);
@@ -587,6 +589,7 @@ impl SettingsState {
             },
             |ui| {
                 if row.can_reset
+                    && row_differs_from_default(row)
                     && ui
                         .add(
                             theme
@@ -696,6 +699,7 @@ impl SettingsState {
             },
             |ui| {
                 if row.can_reset
+                    && row_differs_from_default(row)
                     && ui
                         .add(
                             theme
@@ -787,6 +791,7 @@ impl SettingsState {
                     "Enable reasoning effort levels for this model. Toggle off to disable reasoning controls.",
                 );
                 if supported_row.can_reset
+                    && row_differs_from_default(supported_row)
                     && ui
                         .add(
                             theme
@@ -1038,8 +1043,8 @@ impl SettingsState {
         let mut query_changed = false;
         let screen_width = ctx.content_rect().width();
         egui::Modal::new(egui::Id::unique("harutal-model-picker")).show(ctx, |ui| {
-            ui.set_min_width((screen_width - 64.0).clamp(300.0, 520.0));
-            ui.set_max_width((screen_width - 32.0).clamp(320.0, 620.0));
+            ui.set_min_width((screen_width - 64.0).clamp(300.0, 680.0));
+            ui.set_max_width((screen_width - 32.0).clamp(320.0, 720.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.label(
                 RichText::new("Add models")
@@ -1176,13 +1181,13 @@ impl SettingsState {
                 } else {
                     format!("Add selected ({selection_count})")
                 };
-                if ui
-                    .add_enabled(
-                        selection_count > 0 && editable,
-                        theme.primary_button(&label),
-                    )
-                    .clicked()
-                {
+                let can_add = selection_count > 0 && editable;
+                let add_button = if can_add {
+                    theme.primary_button(&label)
+                } else {
+                    theme.disabled_primary_button(&label)
+                };
+                if ui.add_enabled(can_add, add_button).clicked() {
                     actions.push(UiAction::ConfirmModelPicker);
                 }
                 if ui.add(theme.secondary_button("Cancel")).clicked() {
@@ -1252,6 +1257,7 @@ fn render_compact_bool_toggle(
             render_provenance_pill(ui, theme, row.provenance);
         }
         if row.can_reset
+            && row_differs_from_default(row)
             && ui
                 .add(
                     theme
@@ -1299,6 +1305,7 @@ fn render_compact_enum_selector(
             render_provenance_pill(ui, theme, row.provenance);
         }
         if row.can_reset
+            && row_differs_from_default(row)
             && ui
                 .add(
                     theme

@@ -4,11 +4,11 @@
 
 Harutal ships built-in, local-first memory tools. It lets the model persist durable facts, preferences, decisions, and constraints across compaction and across sessions without depending on a provider-side memory feature or an external service. Research and comparisons are in [memory-server.md](../research/memory-server.md); the decision is [ADR 0011](../adr/0011-builtin-memory-server.md).
 
-## Session memory dict (designed surface; implementation pending)
+## Session memory dict
 
 The first memory surface is the session-scoped `memory.session` dict ([ADR 0042](../adr/0042-session-memory-dict.md)), not the tool/store design below. It is always present, has no mode setting, and lives in the session log rather than a database.
 
-> **Status:** ADR 0042 is accepted; the code implementation is pending. The behavior below is the design target, not a description of shipped code.
+> **Status:** Implemented (ADR 0042). The behavior below describes shipped code.
 
 - **Surface.** A worker global: a `memory` module whose `session` attribute is a plain Python `dict`, injected as a program input. Reads and writes are synchronous and consume no host-tool calls. The top level is always a dict; rebinding `memory` or `memory.session` to a non-dict is rejected. Monty has no `del`, so removal is `.pop()` / `.clear()`.
 - **Values.** JSON data model only: `None`, `bool`, `int`, `float`, `str`, `list`, `dict` with `str` keys. Rejected: `NaN`/`Infinity`, cycles, non-string nested keys, `set`, `bytes`, tuples, and anything over the configured depth or byte caps. Top-level key order is preserved exactly; nested object key order is normalized.

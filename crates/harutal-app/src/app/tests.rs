@@ -13,13 +13,18 @@ use harutal_config::schema::{ModelConfig, ProviderConfig, ResponseState};
 use harutal_core::content::{AssistantPart, UserContentPart};
 use harutal_core::error::ToolError;
 use harutal_core::events::{
-    CompactionStatus, EventEnvelope, SessionEvent, SessionHeader, ToolCallPayload, ToolOutcome,
-    ToolResultPayload, TurnEndReason,
+    CompactionStatus, CompactionTrigger, EventEnvelope, SessionEvent, SessionHeader,
+    ToolCallPayload, ToolOutcome, ToolResultPayload, TurnEndReason,
 };
 use harutal_core::ids::{ApiProtocol, BaseUrl};
-use harutal_core::ids::{BlockId, CallId, Seq, Sha256Digest, StepId, ToolName, TurnId};
+use harutal_core::ids::{
+    ApprovalId, BlockId, BlockRange, CallId, CompactionId, Seq, Sha256Digest, StepId, ToolName,
+    TurnId,
+};
+use harutal_core::policy::SessionGrantKey;
 use harutal_core::tools::{
     FsEditArgs, FsEditOutput, FsWriteArgs, FsWriteOutput, HostToolCall, HostToolOutput,
+    ShellExecArgs,
 };
 use harutal_llm::test_support::{MockOpenAiServer, MockResponse};
 use harutal_store::projection::UiTimelineItem;
@@ -28,7 +33,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::composer::LocalImageCandidate;
-use crate::view_model::NoticeLevel;
+use crate::view_model::{NoticeLevel, PendingApproval, PreviewRole};
 
 struct NoKeychain;
 
@@ -658,6 +663,7 @@ fn idle_settings_change_applies_to_next_turn_first_request() {
         SendRequest {
             text: "first message".to_owned(),
             images: Vec::new(),
+            reattachments: Vec::new(),
         },
         &ctx,
     );
@@ -679,6 +685,7 @@ fn idle_settings_change_applies_to_next_turn_first_request() {
         SendRequest {
             text: "second message".to_owned(),
             images: Vec::new(),
+            reattachments: Vec::new(),
         },
         &ctx,
     );
@@ -1381,8 +1388,8 @@ fn blueprint_layout_geometry_keeps_composer_inside_central_pane_and_docks_inspec
         "composer must stay inside CentralPanel to the right of sidebar: attach={attach_rect:?}, sidebar_settings={settings_rect:?}"
     );
     assert!(
-        send_rect.right() < session_mode_rect.left(),
-        "composer must stay to the left of the top-bar mode switch: send={send_rect:?}, mode={session_mode_rect:?}"
+        send_rect.right() <= 1440.0 && send_rect.left() > settings_rect.right(),
+        "composer must stay inside the central pane: send={send_rect:?}, mode={session_mode_rect:?}"
     );
 
     // The Context card owns the workspace instructions readout (there is no Context stage).
@@ -1747,6 +1754,7 @@ fn mid_session_model_switch_confirms_on_the_session_screen_without_opening_setti
         SendRequest {
             text: "first message".to_owned(),
             images: Vec::new(),
+            reattachments: Vec::new(),
         },
         &ctx,
     );
@@ -1849,6 +1857,7 @@ fn mid_session_cross_provider_model_switch_applies_provider_and_model_together()
         SendRequest {
             text: "first message".to_owned(),
             images: Vec::new(),
+            reattachments: Vec::new(),
         },
         &ctx,
     );
@@ -1948,6 +1957,382 @@ fn clicking_the_attached_composer_image_opens_the_lightbox_preview() {
     assert!(
         harness.state().lightbox_image.is_none(),
         "Escape closes the lightbox preview"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[derive(Clone, Default)]
+struct CommandLog(Arc<Mutex<Vec<SessionCommand>>>);
+
+struct RecordingActor {
+    log: CommandLog,
+}
+
+impl harutal_agent::protocol::SessionCommandHandler for RecordingActor {
+    fn handle<'a>(
+        &'a mut self,
+        command: SessionCommand,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Vec<UiEvent>, harutal_agent::protocol::AgentError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.log.0.lock().unwrap().push(command);
+            Ok(Vec::new())
+        })
+    }
+
+    fn close<'a>(
+        &'a mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(), harutal_agent::protocol::AgentError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn synthetic_pending_session(
+    workspace: &Path,
+    title: &str,
+    command: &str,
+    resolved_cwd: &str,
+    approval_id: ApprovalId,
+    updated_at: jiff::Timestamp,
+) -> (SessionId, SessionListItem, SessionViewModel) {
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 301, 0));
+    let call = HostToolCall::ShellExec(ShellExecArgs {
+        command: command.to_owned(),
+        cwd: Some("./relative".to_owned()),
+        timeout_ms: Some(5_000),
+    });
+    let events = vec![
+        EventEnvelope::new(Seq(0), updated_at, SessionEvent::TurnStart { turn_id }),
+        EventEnvelope::new(
+            Seq(1),
+            updated_at,
+            SessionEvent::UserMessage {
+                turn_id,
+                content: vec![UserContentPart::Text {
+                    text: title.to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            updated_at,
+            SessionEvent::ApprovalRequested {
+                approval_id,
+                call_id: CallId::try_new(format!("call_{}", title.replace(' ', "_"))).unwrap(),
+                call,
+                grant_key: SessionGrantKey::shell_exec(command, resolved_cwd),
+                reason: Some(format!("Run {title}")),
+            },
+        ),
+    ];
+    let item = SessionListItem {
+        session_id,
+        workspace: workspace.to_path_buf(),
+        created_at: updated_at,
+        updated_at,
+        preview: Some(title.to_owned()),
+        preview_role: Some(PreviewRole::User),
+        title: Some(title.to_owned()),
+        running: true,
+        lineage: None,
+    };
+    let view = SessionViewModel::from_events(session_id, workspace.to_path_buf(), &events);
+    (session_id, item, view)
+}
+
+fn mission_pending_approval(_session_id: SessionId, approval_id: ApprovalId) -> PendingApproval {
+    PendingApproval {
+        approval_id: Some(approval_id),
+        call_id: Some(CallId::try_new("call_replacement".to_owned()).unwrap()),
+        tool: ToolName::try_new("shell.exec").unwrap(),
+        call: HostToolCall::ShellExec(ShellExecArgs {
+            command: "echo replaced".to_owned(),
+            cwd: Some("./relative".to_owned()),
+            timeout_ms: Some(5_000),
+        }),
+        grant_key: Some(SessionGrantKey::shell_exec(
+            "echo replaced",
+            "/tmp/mission-workspace/replaced",
+        )),
+        reason: Some("Replacement".to_owned()),
+        requested_seq: Some(Seq(10)),
+    }
+}
+
+#[test]
+fn mission_review_decision_stays_bound_to_displayed_session_and_approval() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let now = jiff::Timestamp::now();
+    let later = jiff::Timestamp::from_second(now.as_second() - 10).unwrap();
+    let alpha_approval = ApprovalId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 401, 0));
+    let beta_approval = ApprovalId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 402, 0));
+    let (alpha_id, alpha_item, alpha_view) = synthetic_pending_session(
+        &env.workspace,
+        "Alpha session",
+        "echo alpha\npwd",
+        "/tmp/mission-workspace/alpha",
+        alpha_approval,
+        now,
+    );
+    let (beta_id, beta_item, beta_view) = synthetic_pending_session(
+        &env.workspace,
+        "Beta session",
+        "echo beta\npwd",
+        "/tmp/mission-workspace/beta",
+        beta_approval,
+        later,
+    );
+    let alpha_log = CommandLog::default();
+    let beta_log = CommandLog::default();
+    {
+        let app = harness.state_mut();
+        let runtime = app.runtime.clone();
+        let ctx = app.ctx.clone();
+        app.bridges.insert(
+            alpha_id,
+            SessionBridge::spawn(
+                RecordingActor {
+                    log: alpha_log.clone(),
+                },
+                &runtime,
+                ctx.clone(),
+                Arc::new(Mutex::new(CancelToken::new())),
+            ),
+        );
+        app.bridges.insert(
+            beta_id,
+            SessionBridge::spawn(
+                RecordingActor {
+                    log: beta_log.clone(),
+                },
+                &runtime,
+                ctx,
+                Arc::new(Mutex::new(CancelToken::new())),
+            ),
+        );
+        app.view.set_sessions(vec![alpha_item, beta_item]);
+        app.view.upsert_session(alpha_view);
+        app.view.upsert_session(beta_view);
+        app.view.select_session(alpha_id);
+        app.workspace_mode = WorkspaceMode::Mission;
+    }
+    harness.step();
+    harness.step();
+
+    harness
+        .get_all_by_label("Review request…")
+        .next()
+        .expect("alpha tile review button")
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness.state().mission_review.target(),
+        Some(crate::mission::MissionApprovalTarget {
+            session_id: alpha_id,
+            approval_id: alpha_approval,
+        })
+    );
+
+    // Switching the active session must not retarget the open review.
+    harness.state_mut().view.select_session(beta_id);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().view.active_session_id, Some(beta_id));
+
+    click_button(&mut harness, "Allow once");
+    pump_until(&mut harness, Duration::from_secs(2), |_| {
+        !alpha_log.0.lock().unwrap().is_empty()
+    });
+    for _ in 0..3 {
+        harness.step();
+    }
+    let alpha_commands = alpha_log.0.lock().unwrap().clone();
+    assert_eq!(
+        alpha_commands,
+        vec![SessionCommand::DecideApproval {
+            approval_id: alpha_approval,
+            decision: ApprovalDecision::Once,
+        }],
+        "the displayed session received exactly one bound decision"
+    );
+    assert!(
+        beta_log.0.lock().unwrap().is_empty(),
+        "the newly active session never receives the decision"
+    );
+    assert!(
+        harness
+            .state()
+            .view
+            .session(beta_id)
+            .unwrap()
+            .pending_approval()
+            .is_some(),
+        "the other session's pending approval stays untouched"
+    );
+    assert!(
+        harness
+            .state()
+            .view
+            .session(alpha_id)
+            .unwrap()
+            .pending_approval()
+            .is_none(),
+        "only the displayed approval is resolved"
+    );
+    assert!(!harness.state().mission_review.is_open());
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn mission_review_escape_cancel_and_replacement_never_approve_a_different_call() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let now = jiff::Timestamp::now();
+    let alpha_approval = ApprovalId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 501, 0));
+    let replacement_approval =
+        ApprovalId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 502, 0));
+    let (alpha_id, alpha_item, alpha_view) = synthetic_pending_session(
+        &env.workspace,
+        "Alpha session",
+        "echo alpha\npwd",
+        "/tmp/mission-workspace/alpha",
+        alpha_approval,
+        now,
+    );
+    let alpha_log = CommandLog::default();
+    {
+        let app = harness.state_mut();
+        let runtime = app.runtime.clone();
+        let ctx = app.ctx.clone();
+        app.bridges.insert(
+            alpha_id,
+            SessionBridge::spawn(
+                RecordingActor {
+                    log: alpha_log.clone(),
+                },
+                &runtime,
+                ctx,
+                Arc::new(Mutex::new(CancelToken::new())),
+            ),
+        );
+        app.view.set_sessions(vec![alpha_item]);
+        app.view.upsert_session(alpha_view);
+        app.view.select_session(alpha_id);
+        app.workspace_mode = WorkspaceMode::Mission;
+    }
+    harness.step();
+    harness.step();
+
+    harness
+        .get_all_by_label("Review request…")
+        .next()
+        .unwrap()
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert!(harness.state().mission_review.is_open());
+
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    harness.step();
+    assert!(!harness.state().mission_review.is_open());
+    assert_eq!(
+        harness.state().workspace_mode,
+        WorkspaceMode::Mission,
+        "Escape closes the review without leaving Mission Control"
+    );
+    assert!(alpha_log.0.lock().unwrap().is_empty());
+
+    // Reopen, then cancel the displayed request while the review is open.
+    harness
+        .get_all_by_label("Review request…")
+        .next()
+        .unwrap()
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    harness
+        .state_mut()
+        .view
+        .session_mut(alpha_id)
+        .unwrap()
+        .pending_approvals
+        .clear();
+    harness.step();
+    harness.step();
+    assert!(!harness.state().mission_review.is_open());
+    assert!(alpha_log.0.lock().unwrap().is_empty());
+
+    // Replace the pending request with a new approval id, open its review, then replace again
+    // while it is displayed: the stale review must close and dispatch nothing.
+    harness
+        .state_mut()
+        .view
+        .session_mut(alpha_id)
+        .unwrap()
+        .pending_approvals = vec![mission_pending_approval(alpha_id, replacement_approval)];
+    harness.step();
+    harness.step();
+    harness
+        .get_all_by_label("Review request…")
+        .next()
+        .unwrap()
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness.state().mission_review.target().unwrap().approval_id,
+        replacement_approval
+    );
+    let newest_approval = ApprovalId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 503, 0));
+    harness
+        .state_mut()
+        .view
+        .session_mut(alpha_id)
+        .unwrap()
+        .pending_approvals = vec![mission_pending_approval(alpha_id, newest_approval)];
+    harness.step();
+    harness.step();
+    assert!(!harness.state().mission_review.is_open());
+    assert!(alpha_log.0.lock().unwrap().is_empty());
+
+    // The fresh review binds the newest id only.
+    harness
+        .get_all_by_label("Review request…")
+        .next()
+        .unwrap()
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    click_button(&mut harness, "Allow once");
+    pump_until(&mut harness, Duration::from_secs(2), |_| {
+        !alpha_log.0.lock().unwrap().is_empty()
+    });
+    assert_eq!(
+        alpha_log.0.lock().unwrap().clone(),
+        vec![SessionCommand::DecideApproval {
+            approval_id: newest_approval,
+            decision: ApprovalDecision::Once,
+        }]
     );
     harness.state_mut().shutdown();
 }
@@ -2275,6 +2660,570 @@ fn review_outcomes_scopes_and_pending_settlement_match_recorded_successes() {
     assert!(reopened.query_by_label("pending.md").is_some());
     assert!(reopened.query_by_label("notes.md").is_some());
     reopened.state_mut().shutdown();
+}
+
+fn write_source_viewer_session(env: &TestEnv, text: &str) -> (SessionId, Seq) {
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    let ts = jiff::Timestamp::from_second(1_800_000_100).unwrap();
+    log.create(&SessionHeader::new(
+        session_id,
+        ts,
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+    let turn1 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 41, 0));
+    let turn2 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 42, 0));
+    let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 43, 0));
+    let compaction_id: CompactionId = "0190f3a0-7c1e-7b2a-9d55-000000000041".parse().unwrap();
+    let events = vec![
+        EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id: turn1 }),
+        EventEnvelope::new(
+            Seq(1),
+            ts,
+            SessionEvent::UserMessage {
+                turn_id: turn1,
+                content: vec![UserContentPart::Text {
+                    text: text.to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            ts,
+            SessionEvent::AssistantMessage {
+                turn_id: turn1,
+                step_id,
+                content: vec![AssistantPart::Text {
+                    text: "ok".to_owned(),
+                }],
+                provider_items: vec![],
+                finish_reason: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            ts,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(0),
+                first_seq: Seq(2),
+                last_seq: Seq(2),
+                chars: 2,
+                tool_results: 0,
+                tools: BTreeMap::new(),
+                preview: "ok".to_owned(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(4),
+            ts,
+            SessionEvent::TurnEnd {
+                turn_id: turn1,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(5),
+            ts,
+            SessionEvent::CompactionStart {
+                compaction_id,
+                trigger: CompactionTrigger::ModelBlocks,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(6),
+            ts,
+            SessionEvent::CompactionSummary {
+                compaction_id,
+                block_range: BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+                anchor_seq: Seq(1),
+                shadowed_seqs: vec![Seq(1), Seq(2)],
+                text: "summary".to_owned(),
+                chars: 7,
+                chars_freed: None,
+                model: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(7),
+            ts,
+            SessionEvent::CompactionEnd {
+                compaction_id,
+                status: CompactionStatus::Ok,
+            },
+        ),
+        EventEnvelope::new(Seq(8), ts, SessionEvent::TurnStart { turn_id: turn2 }),
+        EventEnvelope::new(
+            Seq(9),
+            ts,
+            SessionEvent::UserMessage {
+                turn_id: turn2,
+                content: vec![UserContentPart::Text {
+                    text: "Current request".to_owned(),
+                }],
+            },
+        ),
+    ];
+    log.append_batch(&events).unwrap();
+    (session_id, Seq(1))
+}
+
+fn write_review_source_session(env: &TestEnv, text: &str) -> SessionId {
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    let ts = jiff::Timestamp::from_second(1_800_000_150).unwrap();
+    log.create(&SessionHeader::new(
+        session_id,
+        ts,
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+    let turn1 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 44, 0));
+    let turn2 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 45, 0));
+    let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 46, 0));
+    let compaction_id: CompactionId = "0190f3a0-7c1e-7b2a-9d55-000000000044".parse().unwrap();
+    let edit_args = FsEditArgs {
+        path: "src/lib.rs".to_owned(),
+        old_string: Some("old".to_owned()),
+        new_string: Some("new".to_owned()),
+        replace_all: Some(false),
+        edits: None,
+        expected_sha256: None,
+    };
+    let events = vec![
+        EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id: turn1 }),
+        EventEnvelope::new(
+            Seq(1),
+            ts,
+            SessionEvent::UserMessage {
+                turn_id: turn1,
+                content: vec![UserContentPart::Text {
+                    text: text.to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            ts,
+            SessionEvent::ToolCall {
+                turn_id: turn1,
+                step_id,
+                call_id: CallId::try_new("call_edit".to_owned()).unwrap(),
+                payload: ToolCallPayload::HostTool {
+                    parent_call_id: CallId::try_new("call_prog".to_owned()).unwrap(),
+                    call: HostToolCall::FsEdit(edit_args),
+                },
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            ts,
+            SessionEvent::ToolResult {
+                call_id: CallId::try_new("call_edit".to_owned()).unwrap(),
+                duration: Duration::from_millis(4),
+                outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(
+                    FsEditOutput {
+                        replacements: 1,
+                        diff: "@@ -1 +1 @@\n-old\n+new\n".to_owned(),
+                        first_changed_line: Some(1),
+                        sha256: Sha256Digest::from_bytes(b"new"),
+                    },
+                ))),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(4),
+            ts,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(0),
+                first_seq: Seq(2),
+                last_seq: Seq(3),
+                chars: 10,
+                tool_results: 1,
+                tools: BTreeMap::new(),
+                preview: "fs.edit src/lib.rs".to_owned(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(5),
+            ts,
+            SessionEvent::TurnEnd {
+                turn_id: turn1,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(6),
+            ts,
+            SessionEvent::CompactionStart {
+                compaction_id,
+                trigger: CompactionTrigger::ModelBlocks,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(7),
+            ts,
+            SessionEvent::CompactionSummary {
+                compaction_id,
+                block_range: BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+                anchor_seq: Seq(1),
+                shadowed_seqs: vec![Seq(1), Seq(2), Seq(3)],
+                text: "summary".to_owned(),
+                chars: 7,
+                chars_freed: None,
+                model: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(8),
+            ts,
+            SessionEvent::CompactionEnd {
+                compaction_id,
+                status: CompactionStatus::Ok,
+            },
+        ),
+        EventEnvelope::new(Seq(9), ts, SessionEvent::TurnStart { turn_id: turn2 }),
+        EventEnvelope::new(
+            Seq(10),
+            ts,
+            SessionEvent::UserMessage {
+                turn_id: turn2,
+                content: vec![UserContentPart::Text {
+                    text: "Current request".to_owned(),
+                }],
+            },
+        ),
+    ];
+    log.append_batch(&events).unwrap();
+    session_id
+}
+
+#[test]
+fn review_source_navigation_opens_the_verbatim_viewer() {
+    let env = TestEnv::new();
+    let session_id = write_review_source_session(&env, "Use CRLF for the export.");
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.state_mut().workspace_mode = WorkspaceMode::Review;
+    harness.step();
+    harness.step();
+    click_button(&mut harness, "Whole session");
+    harness.step();
+    harness.step();
+    assert!(harness.query_by_label("source 1 (summarized)").is_some());
+    click_button(&mut harness, "source 1 (summarized)");
+    harness.step();
+    harness.step();
+    let viewer = harness
+        .state()
+        .source_viewer
+        .as_ref()
+        .expect("review source button opens the viewer");
+    assert_eq!(viewer.seq, Seq(1));
+    assert_eq!(
+        viewer.output.as_ref().map(|output| output.text.as_str()),
+        Some("Use CRLF for the export.")
+    );
+    assert!(
+        harness
+            .state()
+            .composers
+            .get(&session_id)
+            .is_none_or(|composer| composer.staged_refs.is_empty()),
+        "review source selection does not stage before confirmation"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn source_navigation_opens_redacted_verbatim_viewer_and_stages_only_on_confirm() {
+    let env = TestEnv::new();
+    let (session_id, seq) =
+        write_source_viewer_session(&env, "Use CRLF with offline-test-secret for the export.");
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.step();
+    scroll_timeline_to_top(&mut harness);
+
+    let reattach = harness
+        .get_all_by_label("Reattach")
+        .next()
+        .expect("shadowed user message offers source navigation");
+    reattach.click_accesskit();
+    harness.step();
+    harness.step();
+    assert!(
+        harness.state().source_viewer.is_some(),
+        "selecting a source opens the verbatim viewer"
+    );
+    assert!(
+        harness
+            .state()
+            .composers
+            .get(&session_id)
+            .is_none_or(|composer| composer.staged_refs.is_empty()),
+        "selecting a source must not stage or send anything before explicit confirmation"
+    );
+    let viewer = harness.state().source_viewer.as_ref().unwrap();
+    let output = viewer.output.as_ref().expect("source page loaded");
+    assert_eq!(viewer.seq, seq);
+    assert_eq!(output.text, "Use CRLF with [REDACTED] for the export.");
+    assert!(output.redacted);
+    assert!(has_label_contains(&harness, "User source seq 1"));
+    assert!(has_label_contains(&harness, "State: summarized"));
+    assert!(has_label_contains(&harness, "[REDACTED]"));
+
+    click_button(&mut harness, "Stage reattach");
+    harness.step();
+    assert!(harness.state().source_viewer.is_none());
+    let composer = harness
+        .state()
+        .composers
+        .get(&session_id)
+        .expect("composer for the active session");
+    assert_eq!(composer.staged_refs.len(), 1);
+    let staged = &composer.staged_refs[0];
+    assert!(
+        !staged.prompt_text.contains("offline-test-secret"),
+        "resolved secrets are redacted before staging"
+    );
+    assert!(staged.prompt_text.contains("[REDACTED]"));
+    assert!(staged.prompt_text.contains("Reattached user source (seq 1"));
+    let reattachment = staged.source.as_ref().expect("source provenance");
+    assert!(!reattachment.quote.contains("offline-test-secret"));
+    assert!(reattachment.redacted);
+    assert!(composer.draft().is_empty(), "staging does not send");
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn source_viewer_paginates_multibyte_text_and_stages_the_displayed_page() {
+    let env = TestEnv::new();
+    let long_text = "é中".repeat(4_100);
+    let (session_id, seq) = write_source_viewer_session(&env, &long_text);
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .open_source_viewer(session_id, seq, &ctx);
+    harness.step();
+    harness.step();
+    let first = harness
+        .state()
+        .source_viewer
+        .as_ref()
+        .and_then(|viewer| viewer.output.clone())
+        .expect("first page loaded");
+    assert_eq!(first.offset, 0);
+    assert_eq!(first.text.chars().count(), 8_000);
+    assert!(first.truncated);
+    assert_eq!(
+        first.total_chars,
+        u64::try_from(long_text.chars().count()).unwrap()
+    );
+    click_button(&mut harness, "Next page");
+    harness.step();
+    let second = harness
+        .state()
+        .source_viewer
+        .as_ref()
+        .and_then(|viewer| viewer.output.clone())
+        .expect("second page loaded");
+    assert_eq!(second.offset, 8_000);
+    assert_eq!(second.text.chars().count(), 200);
+    assert!(!second.truncated);
+    assert_eq!(format!("{}{}", first.text, second.text), long_text);
+    click_button(&mut harness, "Previous page");
+    harness.step();
+    let back = harness
+        .state()
+        .source_viewer
+        .as_ref()
+        .and_then(|viewer| viewer.output.clone())
+        .expect("first page reloaded");
+    assert_eq!(back.offset, 0);
+    click_button(&mut harness, "Stage reattach");
+    harness.step();
+    let composer = harness
+        .state()
+        .composers
+        .get(&session_id)
+        .expect("composer for the active session");
+    let staged = &composer.staged_refs[0];
+    assert!(staged.prompt_text.contains("truncated to first page"));
+    assert!(
+        staged
+            .source
+            .as_ref()
+            .is_some_and(|reattachment| reattachment.truncated)
+    );
+    harness.state_mut().shutdown();
+}
+
+fn write_archived_unavailable_session(env: &TestEnv) -> SessionId {
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    let ts = jiff::Timestamp::from_second(1_800_000_200).unwrap();
+    log.create(&SessionHeader::new(
+        session_id,
+        ts,
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 51, 0));
+    let compaction_id: CompactionId = "0190f3a0-7c1e-7b2a-9d55-000000000051".parse().unwrap();
+    log.append_batch(&[
+        EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id }),
+        EventEnvelope::new(
+            Seq(1),
+            ts,
+            SessionEvent::UserMessage {
+                turn_id,
+                content: vec![UserContentPart::Text {
+                    text: "archived correction".to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            ts,
+            SessionEvent::AssistantMessage {
+                turn_id,
+                step_id: StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 52, 0)),
+                content: vec![AssistantPart::Text {
+                    text: "old answer".to_owned(),
+                }],
+                provider_items: vec![],
+                finish_reason: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            ts,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(0),
+                first_seq: Seq(2),
+                last_seq: Seq(2),
+                chars: 9,
+                tool_results: 0,
+                tools: BTreeMap::new(),
+                preview: "old answer".to_owned(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(4),
+            ts,
+            SessionEvent::CompactionStart {
+                compaction_id,
+                trigger: CompactionTrigger::ModelBlocks,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(5),
+            ts,
+            SessionEvent::CompactionSummary {
+                compaction_id,
+                block_range: BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+                anchor_seq: Seq(1),
+                shadowed_seqs: vec![Seq(1), Seq(2)],
+                text: "old summary".to_owned(),
+                chars: 11,
+                chars_freed: None,
+                model: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(6),
+            ts,
+            SessionEvent::CompactionEnd {
+                compaction_id,
+                status: CompactionStatus::Ok,
+            },
+        ),
+    ])
+    .unwrap();
+    let report = log
+        .split_after_compaction(6, ts)
+        .unwrap()
+        .expect("session splits into sealed history");
+    let segment_file = dir
+        .events_path()
+        .parent()
+        .unwrap()
+        .join(&report.segment_path);
+    fs::remove_file(&segment_file).unwrap();
+    session_id
+}
+
+#[test]
+fn archived_unavailable_source_disables_reattach_with_a_clear_reason() {
+    let env = TestEnv::new();
+    let session_id = write_archived_unavailable_session(&env);
+
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.step();
+    assert!(
+        harness.state().view.session(session_id).is_some(),
+        "active checkpoint still loads without the sealed segment"
+    );
+    assert!(harness.state().view.session_load_error.is_none());
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .open_source_viewer(session_id, Seq(1), &ctx);
+    harness.step();
+    harness.step();
+    let viewer = harness.state().source_viewer.as_ref().unwrap();
+    assert!(viewer.output.is_none());
+    assert!(viewer.unavailable.is_some());
+    assert!(has_label_contains(&harness, "Archived source unavailable"));
+    assert!(has_label_contains(&harness, "Reattach disabled:"));
+    let stage = harness
+        .query_by_label("Stage reattach")
+        .expect("stage control remains visible but disabled");
+    stage.click_accesskit();
+    harness.step();
+    assert!(
+        harness
+            .state()
+            .composers
+            .get(&session_id)
+            .is_none_or(|composer| composer.staged_refs.is_empty()),
+        "unavailable archived history never stages or substitutes summary text"
+    );
+    assert!(harness.state().source_viewer.is_some());
+    harness.state_mut().shutdown();
 }
 
 mod visual_parity {

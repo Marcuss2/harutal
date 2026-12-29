@@ -4,7 +4,7 @@
 //! `harutal-store` UI projection and live `harutal-agent` UI events and produces render-ready
 //! state for the sidebar, top bar, timeline, composer, approval card, and context meter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,15 +18,19 @@ use harutal_core::compaction::{
     CONTEXT_WINDOW_BASELINE, CacheUsage, CompactionPolicy, CompactionWarning, ContextStats,
     DEFAULT_OUTPUT_LIMIT_TOKENS,
 };
+use harutal_core::content::UserContentPart;
 use harutal_core::events::{
     ChainResetReason, CompactionStatus, EventEnvelope, ReminderTier, SessionEvent, TurnEndReason,
     ViolationReason,
 };
 use harutal_core::ids::{
     ApiProtocol, ApprovalId, BlockId, CallId, RequestId, Seq, SessionId, StepId, ToolName, TurnId,
+    UserMessageRef,
 };
 use harutal_core::llm::{ModelCapabilities, ProviderErrorSummary};
 use harutal_core::policy::{ApprovalPrompt, PermissionMode, SessionGrantKey};
+use harutal_core::source::SourceState;
+use harutal_core::subagent::SubagentLineage;
 use harutal_core::tools::HostToolCall;
 use harutal_store::projection::{
     ChainTip, InstructionsData, ProjectionEngine, SessionSummary, SummaryMessageRole,
@@ -446,6 +450,8 @@ pub struct SessionListItem {
     pub title: Option<String>,
     /// Whether the log has an open turn.
     pub running: bool,
+    /// Optional child subagent lineage (`None` for root sessions, ADR 0049).
+    pub lineage: Option<SubagentLineage>,
 }
 
 impl From<&SessionSummary> for SessionListItem {
@@ -463,6 +469,7 @@ impl From<&SessionSummary> for SessionListItem {
             }),
             title: summary.title.clone(),
             running: summary.running,
+            lineage: summary.lineage.clone(),
         }
     }
 }
@@ -522,6 +529,100 @@ impl PartialEq for RevisionCounter {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
+}
+
+/// One candidate original user message for navigation/reattachment from a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCandidate {
+    /// Typed reference to the original `user/message` event.
+    pub source: UserMessageRef,
+    /// Current visibility/storage state of the source.
+    pub state: SourceState,
+    /// Exact original text when loaded in the current view (absent for unavailable archived history).
+    pub text: Option<String>,
+    /// Whether the source is the protected current user message.
+    pub protected: bool,
+    /// Whether the source is shadowed by a committed summary.
+    pub shadowed: bool,
+}
+
+impl SourceCandidate {
+    /// Returns a short single-line preview of the source text.
+    #[must_use]
+    pub fn preview(&self, max_chars: usize) -> String {
+        let Some(text) = &self.text else {
+            return match self.state {
+                SourceState::Archived => "(archived source; open to inspect)".to_owned(),
+                _ => "(source text unavailable)".to_owned(),
+            };
+        };
+        let mut preview: String = text.chars().take(max_chars).collect();
+        if text.chars().count() > max_chars {
+            preview.push('…');
+        }
+        preview.replace('\n', " ")
+    }
+}
+
+/// Formats one explicit user reattachment as visible text for the outgoing user message.
+#[must_use]
+pub fn format_reattached_source_block(
+    source: UserMessageRef,
+    state: SourceState,
+    text: &str,
+    offset: u64,
+    truncated: bool,
+    redacted: bool,
+) -> String {
+    let state_detail = match state {
+        SourceState::Live => "live".to_owned(),
+        SourceState::Summarized {
+            summary_seq,
+            block_range,
+        } => format!(
+            "summarized in summary seq {} (block {}–{})",
+            summary_seq.0,
+            block_range.from.as_u64(),
+            block_range.to.as_u64()
+        ),
+        SourceState::Archived => "archived".to_owned(),
+    };
+    let mut header = format!(
+        "Reattached user source (seq {}, {state_detail}; exact text{}",
+        source.seq().0,
+        if redacted { ", redacted" } else { "" }
+    );
+    if offset > 0 {
+        header.push_str(&format!(", from char {offset}"));
+    }
+    if truncated {
+        if offset == 0 {
+            header.push_str(", truncated to first page");
+        } else {
+            header.push_str(", truncated page");
+        }
+    }
+    header.push_str("):");
+    let mut out = String::new();
+    out.push_str(&header);
+    out.push('\n');
+    for line in text.lines() {
+        out.push_str("> ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    if text.is_empty() {
+        out.push_str("> \n");
+    }
+    if truncated {
+        out.push_str("[truncated; use context.source(seq=");
+        out.push_str(&source.seq().0.to_string());
+        if offset > 0 {
+            out.push_str(&format!(", offset={offset}"));
+        }
+        out.push_str(") with offset/limit for more]\n");
+    }
+    out.trim_end().to_owned()
 }
 
 /// Render-ready state for one session, reduced from its UI projection and live UI events.
@@ -820,6 +921,272 @@ impl SessionViewModel {
         &self.raw_events
     }
 
+    /// Returns the current state of one original user-message source, when resolvable.
+    #[must_use]
+    pub fn source_state_for(&self, seq: Seq) -> Option<SourceState> {
+        let timeline_state = self.projection.timeline.iter().find_map(|item| match item {
+            UiTimelineItem::UserMessage {
+                seq: item_seq,
+                shadowed,
+                ..
+            } if *item_seq == seq => Some(*shadowed),
+            _ => None,
+        });
+        if let Some(shadowed) = timeline_state {
+            if !shadowed {
+                return Some(SourceState::Live);
+            }
+            return self.projection.timeline.iter().find_map(|item| match item {
+                UiTimelineItem::Compaction(card) => card.summaries.iter().find_map(|summary| {
+                    (summary.active && summary.shadowed_seqs.contains(&seq)).then_some(
+                        SourceState::Summarized {
+                            summary_seq: summary.seq,
+                            block_range: summary.block_range,
+                        },
+                    )
+                }),
+                _ => None,
+            });
+        }
+        // Not present in the live/loaded projection: only archived history can hold it.
+        let in_raw = self.raw_events.iter().any(|envelope| envelope.seq == seq);
+        if in_raw {
+            None
+        } else {
+            Some(SourceState::Archived)
+        }
+    }
+
+    fn user_message_text(&self, seq: Seq) -> Option<String> {
+        self.raw_events
+            .iter()
+            .find_map(|envelope| match &envelope.event {
+                SessionEvent::UserMessage { content, .. } if envelope.seq == seq => {
+                    let mut text = String::new();
+                    for part in content {
+                        match part {
+                            UserContentPart::Text { text: part_text } => text.push_str(part_text),
+                            UserContentPart::Image(_) => text.push_str("[image omitted]"),
+                        }
+                    }
+                    Some(text)
+                }
+                _ => None,
+            })
+    }
+
+    /// Builds one candidate view for an original user-message source.
+    #[must_use]
+    pub fn source_candidate(&self, seq: Seq) -> SourceCandidate {
+        let timeline = self.projection.timeline.iter().find_map(|item| match item {
+            UiTimelineItem::UserMessage {
+                seq: item_seq,
+                shadowed,
+                protected,
+                ..
+            } if *item_seq == seq => Some((*shadowed, *protected)),
+            _ => None,
+        });
+        let state = self.source_state_for(seq).unwrap_or(SourceState::Archived);
+        SourceCandidate {
+            source: UserMessageRef::new(seq),
+            state,
+            text: self.user_message_text(seq),
+            protected: timeline.is_some_and(|(_, protected)| protected),
+            shadowed: timeline.is_some_and(|(shadowed, _)| shadowed)
+                || matches!(state, SourceState::Summarized { .. }),
+        }
+    }
+
+    /// Returns candidate original user-message sources for a reviewed block.
+    ///
+    /// Candidates are the `user/message` seqs of the block's turn plus, when the block is
+    /// shadowed by a live summary, every shadowed `user/message` seq in that summary's closure.
+    #[must_use]
+    pub fn source_candidates_for_block(&self, block_id: BlockId) -> Vec<SourceCandidate> {
+        let mut block_ids = std::collections::BTreeSet::new();
+        block_ids.insert(block_id);
+        self.source_candidates_for_blocks(&block_ids)
+            .remove(&block_id)
+            .unwrap_or_default()
+    }
+
+    /// Returns candidate original user-message sources for many reviewed blocks in one pass.
+    ///
+    /// The event log and projected timeline are indexed once, so reviewing a long session with
+    /// many edited blocks stays `O(raw_events + timeline + blocks)` instead of scanning the raw
+    /// event log twice per block.
+    #[must_use]
+    pub fn source_candidates_for_blocks(
+        &self,
+        block_ids: &std::collections::BTreeSet<BlockId>,
+    ) -> BTreeMap<BlockId, Vec<SourceCandidate>> {
+        let mut result: BTreeMap<BlockId, Vec<SourceCandidate>> =
+            block_ids.iter().map(|id| (*id, Vec::new())).collect();
+        if block_ids.is_empty() {
+            return result;
+        }
+        let mut raw_by_seq: HashMap<Seq, &EventEnvelope> = HashMap::new();
+        let mut user_text_by_seq: HashMap<Seq, String> = HashMap::new();
+        let mut turn_user_seqs: HashMap<TurnId, Vec<Seq>> = HashMap::new();
+        for envelope in &self.raw_events {
+            raw_by_seq.entry(envelope.seq).or_insert(envelope);
+            if let SessionEvent::UserMessage {
+                turn_id, content, ..
+            } = &envelope.event
+            {
+                turn_user_seqs
+                    .entry(*turn_id)
+                    .or_default()
+                    .push(envelope.seq);
+                let mut text = String::new();
+                for part in content {
+                    match part {
+                        UserContentPart::Text { text: part_text } => text.push_str(part_text),
+                        UserContentPart::Image(_) => text.push_str("[image omitted]"),
+                    }
+                }
+                user_text_by_seq.entry(envelope.seq).or_insert(text);
+            }
+        }
+        let mut timeline_user: HashMap<Seq, (bool, bool)> = HashMap::new();
+        let mut summary_for_seq: HashMap<Seq, (Seq, harutal_core::ids::BlockRange)> =
+            HashMap::new();
+        let mut active_summary_ranges: Vec<(&harutal_core::ids::BlockRange, &Vec<Seq>)> =
+            Vec::new();
+        let mut summary_seqs: BTreeSet<Seq> = BTreeSet::new();
+        for item in &self.projection.timeline {
+            let UiTimelineItem::Compaction(card) = item else {
+                continue;
+            };
+            for summary in &card.summaries {
+                summary_seqs.insert(summary.seq);
+                if !summary.active {
+                    continue;
+                }
+                active_summary_ranges.push((&summary.block_range, &summary.shadowed_seqs));
+                for seq in &summary.shadowed_seqs {
+                    summary_for_seq
+                        .entry(*seq)
+                        .or_insert((summary.seq, summary.block_range));
+                }
+            }
+        }
+        for item in &self.projection.timeline {
+            if let UiTimelineItem::UserMessage {
+                seq,
+                shadowed,
+                protected,
+                ..
+            } = item
+            {
+                timeline_user.entry(*seq).or_insert((*shadowed, *protected));
+            }
+        }
+        let mut block_ranges: Vec<(Seq, Seq)> = self
+            .block_summaries
+            .values()
+            .map(|block| (block.first_seq, block.last_seq))
+            .collect();
+        block_ranges.sort_unstable();
+        let mut merged_ranges: Vec<(Seq, Seq)> = Vec::with_capacity(block_ranges.len());
+        for (first, last) in block_ranges {
+            if let Some((_, previous_last)) = merged_ranges.last_mut()
+                && first <= *previous_last
+            {
+                if last > *previous_last {
+                    *previous_last = last;
+                }
+            } else {
+                merged_ranges.push((first, last));
+            }
+        }
+        let known_non_user = |seq: Seq| -> bool {
+            if summary_seqs.contains(&seq) {
+                return true;
+            }
+            let index = merged_ranges.partition_point(|(first, _)| *first <= seq);
+            index > 0 && merged_ranges[index - 1].1 >= seq
+        };
+        let mut targets: Vec<(Seq, BlockId)> = block_ids
+            .iter()
+            .filter_map(|block_id| {
+                self.block_summaries
+                    .get(block_id)
+                    .map(|block| (block.first_seq, *block_id))
+            })
+            .collect();
+        targets.sort_unstable();
+        let mut event_index = 0_usize;
+        let mut current_turn: Option<TurnId> = None;
+        for (first_seq, block_id) in targets {
+            while event_index < self.raw_events.len()
+                && self.raw_events[event_index].seq <= first_seq
+            {
+                match &self.raw_events[event_index].event {
+                    SessionEvent::TurnStart { turn_id }
+                    | SessionEvent::UserMessage { turn_id, .. } => {
+                        current_turn = Some(*turn_id);
+                    }
+                    SessionEvent::TurnEnd { .. } => current_turn = None,
+                    _ => {}
+                }
+                event_index += 1;
+            }
+            let mut seqs: BTreeSet<Seq> = BTreeSet::new();
+            if let Some(turn_id) = current_turn
+                && let Some(turn_seqs) = turn_user_seqs.get(&turn_id)
+            {
+                seqs.extend(turn_seqs.iter().copied());
+            }
+            for (range, shadowed_seqs) in &active_summary_ranges {
+                if !range.contains(block_id) {
+                    continue;
+                }
+                for seq in *shadowed_seqs {
+                    if let Some(envelope) = raw_by_seq.get(seq) {
+                        if matches!(envelope.event, SessionEvent::UserMessage { .. }) {
+                            seqs.insert(*seq);
+                        }
+                    } else if !known_non_user(*seq) {
+                        // An active checkpoint keeps only live events; an archived user
+                        // message in this summary closure is still a selectable source whose
+                        // viewer resolves it lazily from sealed history.
+                        seqs.insert(*seq);
+                    }
+                }
+            }
+            let candidates = seqs
+                .into_iter()
+                .map(|seq| {
+                    let (timeline_shadowed, protected) =
+                        timeline_user.get(&seq).copied().unwrap_or((false, false));
+                    let state = match timeline_user.get(&seq) {
+                        Some((false, _)) => SourceState::Live,
+                        Some((true, _)) => summary_for_seq.get(&seq).map_or(
+                            SourceState::Archived,
+                            |(summary_seq, block_range)| SourceState::Summarized {
+                                summary_seq: *summary_seq,
+                                block_range: *block_range,
+                            },
+                        ),
+                        None => SourceState::Archived,
+                    };
+                    SourceCandidate {
+                        source: UserMessageRef::new(seq),
+                        state,
+                        text: user_text_by_seq.get(&seq).cloned(),
+                        protected,
+                        shadowed: timeline_shadowed
+                            || matches!(state, SourceState::Summarized { .. }),
+                    }
+                })
+                .collect();
+            result.insert(block_id, candidates);
+        }
+        result
+    }
+
     /// Monotonic counter incremented whenever durable timeline items, projection state, or notices change.
     #[must_use]
     pub const fn durable_revision(&self) -> u64 {
@@ -861,6 +1228,7 @@ impl SessionViewModel {
             images: self.projection.context.images,
             compactable: self.projection.context.compactable,
             summaries: self.projection.context.summaries,
+            memory: self.projection.context.memory.manifest(),
             range: None,
             chars_freed: None,
         }
@@ -1393,6 +1761,29 @@ impl AppViewModel {
     /// Opens one workspace path, replacing any previously open workspace.
     pub fn open_workspace(&mut self, workspace: PathBuf) {
         self.set_workspace(Some(workspace));
+    }
+
+    /// Returns the child subagent sessions belonging to `root_session_id`, sorted by depth
+    /// then creation time (ADR 0049).
+    #[must_use]
+    pub fn child_sessions(&self, root_session_id: SessionId) -> Vec<&SessionListItem> {
+        let mut children: Vec<&SessionListItem> = self
+            .sessions
+            .iter()
+            .filter(|item| {
+                item.lineage
+                    .as_ref()
+                    .is_some_and(|lineage| lineage.root_session_id == root_session_id)
+            })
+            .collect();
+        children.sort_by_key(|item| {
+            let depth = item
+                .lineage
+                .as_ref()
+                .map_or(0, |lineage| lineage.depth.get());
+            (depth, item.created_at)
+        });
+        children
     }
 
     /// Replaces the sidebar session list, sorted by most recently updated first.

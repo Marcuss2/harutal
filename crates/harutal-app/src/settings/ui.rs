@@ -104,12 +104,12 @@ impl SettingsState {
             | SettingsTab::Permissions
             | SettingsTab::Compaction
             | SettingsTab::Limits => {
+                if self.tab == SettingsTab::Compaction {
+                    self.render_compaction_preview(ui, theme);
+                }
                 let rows = self.static_rows(self.tab);
                 for row in &rows {
                     self.render_row(ui, theme, row, actions);
-                }
-                if self.tab == SettingsTab::Compaction {
-                    self.render_compaction_preview(ui, theme);
                 }
             }
             SettingsTab::DataAbout => self.render_data_about(ui, theme, tooltip_mode, actions),
@@ -260,55 +260,137 @@ impl SettingsState {
                     theme,
                 );
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    for (label, value) in [
-                        ("Window W", format_count(preview.context_window)),
-                        ("Reserve O", format_count(preview.output_limit)),
-                        ("Margin B", format_count(preview.safety_margin_tokens)),
-                        ("Live budget E", format_count(preview.effective_input_budget)),
-                    ] {
+                    ui.spacing_mut().item_spacing = egui::vec2(14.0, 4.0);
+                    let limits: Vec<(&str, String, Option<Provenance>, Option<String>)> = vec![
+                        (
+                            "Window W",
+                            format_count(preview.context_window),
+                            Some(preview.context_window_provenance),
+                            None,
+                        ),
+                        (
+                            "Max output",
+                            format_count(preview.max_output_tokens),
+                            Some(preview.max_output_tokens_provenance),
+                            None,
+                        ),
+                        (
+                            "Reserve O",
+                            format_count(preview.output_limit),
+                            Some(preview.output_limit_provenance),
+                            preview.output_limit_clamped.then(|| {
+                                format!(
+                                    "clamped from {} ({})",
+                                    format_count(preview.requested_output_limit),
+                                    provenance_label(preview.requested_output_limit_provenance)
+                                )
+                            }),
+                        ),
+                        (
+                            "Margin B",
+                            format_count(preview.safety_margin_tokens),
+                            Some(preview.safety_margin_tokens_provenance),
+                            None,
+                        ),
+                        (
+                            "Remaining input E",
+                            format_count(preview.remaining_input_tokens()),
+                            None,
+                            None,
+                        ),
+                    ];
+                    for (label, value, provenance, note) in limits {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label(RichText::new(label).small().color(theme.fg_muted));
-                            ui.label(
-                                RichText::new(value)
-                                    .monospace()
-                                    .small()
-                                    .color(theme.fg_sec),
-                            );
+                            ui.label(RichText::new(value).monospace().small().color(theme.fg_sec));
+                            if let Some(provenance) = provenance {
+                                render_provenance_pill(ui, theme, provenance);
+                            }
+                            if let Some(note) = note {
+                                ui.label(RichText::new(note).small().color(theme.warn));
+                            }
                         });
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    for (label, value) in [
-                        ("Reminder", format_count(preview.reminder_threshold)),
-                        ("Hard push", format_count(preview.hard_push_threshold)),
-                        ("Enforce", format_count(preview.enforce_threshold)),
-                        ("Complete", format_count(preview.complete_threshold)),
-                        ("Retain", format!("{:.2}", preview.retain_ratio)),
+                    ui.spacing_mut().item_spacing = egui::vec2(14.0, 4.0);
+                    for (label, resolved, raw) in [
+                        (
+                            "Reminder",
+                            preview.reminder_threshold,
+                            preview.raw_reminder_threshold,
+                        ),
+                        (
+                            "Hard push",
+                            preview.hard_push_threshold,
+                            preview.raw_hard_push_threshold,
+                        ),
+                        (
+                            "Enforce",
+                            preview.enforce_threshold,
+                            preview.raw_enforce_threshold,
+                        ),
+                        (
+                            "Complete",
+                            preview.complete_threshold,
+                            preview.raw_complete_threshold,
+                        ),
                     ] {
+                        let capped = resolved < raw;
+                        let value = if capped {
+                            format!("{} (raw {})", format_count(resolved), format_count(raw))
+                        } else {
+                            format_count(resolved)
+                        };
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label(RichText::new(label).small().color(theme.fg_muted));
-                            ui.label(
-                                RichText::new(value)
-                                    .monospace()
-                                    .small()
-                                    .color(theme.fg_muted),
-                            );
+                            ui.label(RichText::new(value).monospace().small().color(if capped {
+                                theme.warn
+                            } else {
+                                theme.fg_muted
+                            }));
                         });
                     }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new("Retain").small().color(theme.fg_muted));
+                        ui.label(
+                            RichText::new(format!("{:.2}", preview.retain_ratio))
+                                .monospace()
+                                .small()
+                                .color(theme.fg_muted),
+                        );
+                    });
                 });
-                if let Some(max_raw) = preview.max_threshold_exceeding_live_budget {
-                    ui.colored_label(
-                        theme.warn,
+                if !preview.capped_tiers.is_empty() {
+                    let names: Vec<&str> = preview
+                        .capped_tiers
+                        .iter()
+                        .map(|tier| match tier {
+                            CompactionTier::Soft => "reminder",
+                            CompactionTier::Hard => "hard push",
+                            CompactionTier::Enforced => "enforce",
+                            CompactionTier::Complete => "complete",
+                        })
+                        .collect();
+                    let message = if preview.capped_tiers.len() == 4 {
                         format!(
-                            "Threshold(s) up to {} exceed live input budget E = {} and are capped to E.",
-                            format_count(max_raw),
+                            "All four tiers collapsed to E = {}.",
+                            format_count(preview.effective_input_budget)
+                        )
+                    } else {
+                        format!(
+                            "Collapsed tiers capped to E = {}: {}.",
                             format_count(preview.effective_input_budget),
-                        ),
-                    );
+                            names.join(", ")
+                        )
+                    };
+                    ui.colored_label(theme.warn, message);
+                }
+                if let Some(hint) = preview.recovery_hint() {
+                    ui.colored_label(theme.danger, hint);
                 }
                 for warning in &preview.warnings {
                     ui.colored_label(theme.warn, compaction_warning_text(warning));
@@ -564,6 +646,7 @@ impl SettingsState {
                             .color(theme.fg_sec),
                     );
                     if row.can_reset
+                        && row_differs_from_default(row)
                         && ui
                             .add(theme.quiet_button("Reset to default", false))
                             .clicked()
@@ -629,6 +712,7 @@ impl SettingsState {
                             });
                     });
                     if row.can_reset
+                        && row_differs_from_default(row)
                         && ui
                             .add(theme.quiet_button("Reset to default", false))
                             .clicked()
@@ -671,6 +755,7 @@ impl SettingsState {
                             });
                     });
                     if row.can_reset
+                        && row_differs_from_default(row)
                         && ui
                             .add(theme.quiet_button("Reset to default", false))
                             .clicked()
@@ -719,6 +804,7 @@ impl SettingsState {
                             });
                     });
                     if row.can_reset
+                        && row_differs_from_default(row)
                         && ui
                             .add(theme.quiet_button("Reset to default", false))
                             .clicked()
@@ -778,7 +864,8 @@ impl SettingsState {
                     .drafts
                     .entry(path.clone())
                     .or_insert_with(|| initial.to_owned());
-                let field_w = (ui.available_width() - if row.can_reset { 224.0 } else { 84.0 })
+                let show_reset = row.can_reset && row_differs_from_default(row);
+                let field_w = (ui.available_width() - if show_reset { 224.0 } else { 84.0 })
                     .clamp(128.0, 260.0);
                 let response = if multiline {
                     ui.add_enabled(
@@ -805,6 +892,7 @@ impl SettingsState {
                 commit = true;
             }
             if row.can_reset
+                && row_differs_from_default(row)
                 && ui
                     .add(theme.quiet_button("Reset to default", false))
                     .clicked()
@@ -841,7 +929,8 @@ impl SettingsState {
                     .drafts
                     .entry(path.clone())
                     .or_insert_with(|| initial_text.clone());
-                let field_w = (ui.available_width() - if row.can_reset { 224.0 } else { 84.0 })
+                let show_reset = row.can_reset && row_differs_from_default(row);
+                let field_w = (ui.available_width() - if show_reset { 224.0 } else { 84.0 })
                     .clamp(128.0, 260.0);
                 let response = ui.add_enabled(
                     row.editable,
@@ -864,6 +953,7 @@ impl SettingsState {
                 commit = true;
             }
             if row.can_reset
+                && row_differs_from_default(row)
                 && ui
                     .add(theme.quiet_button("Reset to default", false))
                     .clicked()
@@ -1026,18 +1116,11 @@ impl SettingsState {
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    egui::Frame::new()
-                        .fill(theme.code_bg)
-                        .stroke(egui::Stroke::new(1.0, theme.hairline))
-                        .corner_radius(egui::CornerRadius::same(3))
-                        .inner_margin(egui::Margin::symmetric(5, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("Saved in {store_label}"))
-                                    .small()
-                                    .color(theme.fg_sec),
-                            );
-                        });
+                    ui.label(
+                        RichText::new(format!("Saved in {store_label}"))
+                            .small()
+                            .color(theme.fg_muted),
+                    );
                     ui.label(
                         RichText::new(&display.masked)
                             .monospace()
@@ -1083,16 +1166,26 @@ impl SettingsState {
                 FallbackCleanup::NothingToRemove => {}
             }
         }
-        if display.save_destination == Some(SaveDestination::FallbackFile)
-            && let Some(path) = &display.fallback_path
-        {
-            ui.colored_label(
-                theme.warn,
-                format!(
-                    "Saved to the unencrypted fallback credentials file {}.",
-                    path.display()
-                ),
-            );
+        match display.save_destination {
+            Some(SaveDestination::FallbackFile) => {
+                if let Some(path) = &display.fallback_path {
+                    ui.colored_label(
+                        theme.warn,
+                        format!(
+                            "Saved to the unencrypted fallback credentials file {}.",
+                            path.display()
+                        ),
+                    );
+                }
+            }
+            Some(SaveDestination::Keychain) => {
+                ui.label(
+                    RichText::new("Saved to the OS keychain.")
+                        .small()
+                        .color(theme.fg_muted),
+                );
+            }
+            None => {}
         }
     }
 

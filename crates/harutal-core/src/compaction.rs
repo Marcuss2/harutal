@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::CoreError;
 use crate::ids::{BlockId, BlockRange, Seq, ToolName, TurnId};
+use crate::memory::MemoryManifest;
 
 /// Baseline context window for unknown models: 1,000,000 tokens (ADR 0024).
 pub const CONTEXT_WINDOW_BASELINE: u64 = 1_000_000;
@@ -28,6 +29,9 @@ pub const DEFAULT_MAX_SUMMARY_CHARS: u64 = 128_000;
 
 /// Default minimum provider-reported input-token growth between repeated reminders (ADR 0034).
 pub const DEFAULT_REMINDER_INTERVAL_TOKENS: u64 = 50_000;
+
+/// Maximum number of shadowed user-message source seqs listed per summary row (ADR 0046).
+pub const MAX_SUMMARY_USER_SOURCES: u32 = 64;
 
 /// A finite ratio strictly between 0 and 1, used for compaction thresholds.
 #[nutype(
@@ -451,6 +455,18 @@ impl CompactionThresholds {
         }
     }
 
+    /// Returns the uncapped configured thresholds resolved against total native context window
+    /// `context_window` (`W`), before capping to the live input budget.
+    #[must_use]
+    pub fn raw_tier_thresholds(&self, context_window: u64) -> TierThresholds {
+        TierThresholds {
+            reminder: self.reminder.resolve_raw(context_window),
+            hard_push: self.hard_push.resolve_raw(context_window),
+            enforce: self.enforce.resolve_raw(context_window),
+            complete: self.complete.resolve_raw(context_window),
+        }
+    }
+
     /// Computes exact integer tier thresholds against total model native context `context_window`
     /// (`W`), capped monotonically against live available input budget `effective_input_budget`
     /// (`E = max(0, W - O - B)`) so compaction always triggers before exhausting `E`.
@@ -460,15 +476,12 @@ impl CompactionThresholds {
         context_window: u64,
         effective_input_budget: u64,
     ) -> TierThresholds {
-        let raw_reminder = self.reminder.resolve_raw(context_window);
-        let raw_hard_push = self.hard_push.resolve_raw(context_window);
-        let raw_enforce = self.enforce.resolve_raw(context_window);
-        let raw_complete = self.complete.resolve_raw(context_window);
+        let raw = self.raw_tier_thresholds(context_window);
 
-        let complete = raw_complete.min(effective_input_budget);
-        let enforce = raw_enforce.min(complete);
-        let hard_push = raw_hard_push.min(enforce);
-        let reminder = raw_reminder.min(hard_push);
+        let complete = raw.complete.min(effective_input_budget);
+        let enforce = raw.enforce.min(complete);
+        let hard_push = raw.hard_push.min(enforce);
+        let reminder = raw.reminder.min(hard_push);
 
         TierThresholds {
             reminder,
@@ -476,6 +489,32 @@ impl CompactionThresholds {
             enforce,
             complete,
         }
+    }
+
+    /// Returns the escalation tiers whose configured threshold exceeds live input budget `E` and
+    /// is therefore capped to `E` (in ascending tier order). When `E == 0`, every tier is capped
+    /// and all four thresholds collapse to zero.
+    #[must_use]
+    pub fn capped_tiers(
+        &self,
+        context_window: u64,
+        effective_input_budget: u64,
+    ) -> Vec<CompactionTier> {
+        let raw = self.raw_tier_thresholds(context_window);
+        let mut capped = Vec::new();
+        if raw.reminder > effective_input_budget {
+            capped.push(CompactionTier::Soft);
+        }
+        if raw.hard_push > effective_input_budget {
+            capped.push(CompactionTier::Hard);
+        }
+        if raw.enforce > effective_input_budget {
+            capped.push(CompactionTier::Enforced);
+        }
+        if raw.complete > effective_input_budget {
+            capped.push(CompactionTier::Complete);
+        }
+        capped
     }
 
     /// Returns the highest raw configured threshold that exceeds live input budget `E`, if any
@@ -792,6 +831,16 @@ pub struct SummaryStatsRow {
     pub block_range: BlockRange,
     /// Exact current projected character count of the summary.
     pub chars: u64,
+    /// Ascending seqs of shadowed `user/message` events in this summary's closure, capped at
+    /// [`MAX_SUMMARY_USER_SOURCES`].
+    #[serde(default)]
+    pub user_sources: Vec<Seq>,
+    /// Exact number of shadowed `user/message` events in this summary's closure.
+    #[serde(default)]
+    pub user_source_count: u32,
+    /// Whether `user_sources` omitted entries beyond [`MAX_SUMMARY_USER_SOURCES`].
+    #[serde(default)]
+    pub user_sources_truncated: bool,
 }
 
 /// Per-block and per-summary detail for a requested `context.stats` range.
@@ -993,6 +1042,9 @@ pub struct ContextStats {
     pub compactable: CompactableAggregate,
     /// Live summary aggregate.
     pub summaries: SummaryAggregate,
+    /// Capped, value-free `memory.session` key manifest; `None` when the dict is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryManifest>,
     /// Optional per-block and per-summary detail for a requested range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<RangeStats>,
@@ -1211,6 +1263,71 @@ mod tests {
     }
 
     #[test]
+    fn capped_tiers_report_collapsed_thresholds_against_live_budget() {
+        let policy = CompactionPolicy::default();
+
+        // W=131,072, O=8,192, B=2,048 -> E=120,832; 40/50/60/80% of W all fit.
+        let healthy_w = 131_072;
+        let healthy_e = policy.effective_input_budget(nonzero(healthy_w), nonzero(8_192));
+        assert_eq!(healthy_e, 120_832);
+        assert!(
+            policy
+                .thresholds
+                .capped_tiers(healthy_w, healthy_e)
+                .is_empty()
+        );
+
+        // W=131,072, O=128,000, B=2,048 -> E=1,024; every tier collapses to E.
+        let tight_e = policy.effective_input_budget(nonzero(healthy_w), nonzero(128_000));
+        assert_eq!(tight_e, 1_024);
+        assert_eq!(
+            policy.thresholds.capped_tiers(healthy_w, tight_e),
+            vec![
+                CompactionTier::Soft,
+                CompactionTier::Hard,
+                CompactionTier::Enforced,
+                CompactionTier::Complete,
+            ]
+        );
+        let resolved = policy.thresholds.tier_thresholds(healthy_w, tight_e);
+        assert_eq!(
+            resolved,
+            TierThresholds {
+                reminder: 1_024,
+                hard_push: 1_024,
+                enforce: 1_024,
+                complete: 1_024,
+            }
+        );
+
+        // W=32,768, O=128,000, B=2,048 -> E=0; all four tiers collapse to zero.
+        let zero_w = 32_768;
+        let zero_e = policy.effective_input_budget(nonzero(zero_w), nonzero(128_000));
+        assert_eq!(zero_e, 0);
+        assert_eq!(policy.thresholds.capped_tiers(zero_w, zero_e).len(), 4);
+        let resolved = policy.thresholds.tier_thresholds(zero_w, zero_e);
+        assert_eq!(resolved.reminder, 0);
+        assert_eq!(resolved.complete, 0);
+
+        // W=32,768, O=8,192, B=2,048 -> E=22,528; only the 80% complete tier caps.
+        let partial_e = policy.effective_input_budget(nonzero(zero_w), nonzero(8_192));
+        assert_eq!(partial_e, 22_528);
+        assert_eq!(
+            policy.thresholds.capped_tiers(zero_w, partial_e),
+            vec![CompactionTier::Complete]
+        );
+        let raw = policy.thresholds.raw_tier_thresholds(zero_w);
+        assert_eq!(raw.complete, 26_215);
+        assert_eq!(
+            policy
+                .thresholds
+                .tier_thresholds(zero_w, partial_e)
+                .complete,
+            partial_e
+        );
+    }
+
+    #[test]
     fn output_limit_at_or_above_window_minus_margin_warns_and_clamps_budget_to_zero() {
         let policy = CompactionPolicy::default();
         let w = nonzero(1_000_000);
@@ -1392,6 +1509,7 @@ mod tests {
                 count: 1,
                 chars: 7_200,
             },
+            memory: None,
             range: None,
             chars_freed: None,
         };
@@ -1492,6 +1610,7 @@ mod tests {
             images: ImageAggregate::default(),
             compactable: CompactableAggregate::default(),
             summaries: SummaryAggregate::default(),
+            memory: None,
             range: None,
             chars_freed: None,
         };

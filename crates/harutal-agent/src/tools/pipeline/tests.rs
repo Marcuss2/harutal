@@ -1345,8 +1345,8 @@ async fn run_real_program(
 
 const TEST_CHUNK_BYTES: usize = 64 * 1024;
 
-fn write_scan_fixture(workspace: &Path) {
-    let fixture = workspace.join("codemode-stop-fixture");
+fn write_scan_fixture(workspace: &Path, name: &str) {
+    let fixture = workspace.join(name);
     std::fs::create_dir_all(&fixture).unwrap();
     std::fs::write(
         fixture.join("a-big.txt"),
@@ -1368,7 +1368,7 @@ fn write_scan_fixture(workspace: &Path) {
 async fn code_mode_grep_cancellation_stops_mid_scan_and_settles_once() {
     let workspace = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
-    write_scan_fixture(workspace.path());
+    write_scan_fixture(workspace.path(), "codemode-stop-fixture");
     let session_a = session_id();
     let session_b = session_id_b();
     let (pipeline_a, sink_a) = real_pipeline(&workspace, &root, session_a);
@@ -1544,18 +1544,18 @@ async fn code_mode_grep_cancellation_stops_mid_scan_and_settles_once() {
 async fn code_mode_grep_completes_normally_without_cancel() {
     let workspace = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
-    write_scan_fixture(workspace.path());
+    write_scan_fixture(workspace.path(), "codemode-stop-fixture-normal");
     let session = session_id();
     let (pipeline, sink) = real_pipeline(&workspace, &root, session);
     let runtime = real_runtime(&pipeline).await;
-    let probe = test_hooks::install("codemode-stop-fixture", usize::MAX);
+    let probe = test_hooks::install("codemode-stop-fixture-normal", usize::MAX);
 
     let outcome = run_real_program(
         &runtime,
         workspace.path(),
         session,
         &pipeline,
-        "import asyncio\nresult = await tools.fs.grep(pattern='needle', path='codemode-stop-fixture')\nlen(result['matches'])",
+        "import asyncio\nresult = await tools.fs.grep(pattern='needle', path='codemode-stop-fixture-normal')\nlen(result['matches'])",
         CancelToken::new(),
     )
     .await;

@@ -35,7 +35,7 @@ use harutal_core::llm::{
 };
 use harutal_core::policy::PermissionMode;
 use harutal_core::traits::CancelToken;
-use harutal_llm::{ModelDiscovery, cached_resolved_response_state};
+use harutal_llm::{ModelDiscovery, cached_resolved_response_states};
 use harutal_store::jsonl::JsonlLog;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
@@ -49,6 +49,9 @@ use crate::paradox_tooltip::TooltipLockMode;
 mod types;
 
 pub use types::*;
+
+/// Minimum time between per-frame response-state cache metadata checks.
+const DETECTED_CACHE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl SettingsState {
     /// Opens Settings over the supplied stores and XDG roots.
@@ -80,6 +83,7 @@ impl SettingsState {
             discovered: BTreeMap::new(),
             detected_response_states: BTreeMap::new(),
             detected_cache_modified: Some(std::time::SystemTime::UNIX_EPOCH),
+            detected_cache_checked_at: None,
             refresh: RefreshState::Idle,
             next_refresh_generation: 0,
             pending_refresh_job: None,
@@ -651,9 +655,29 @@ impl SettingsState {
 
     /// Reloads detected `response_state = "autodetect"` results from the rebuildable cache.
     ///
-    /// The read is skipped while the cache file is unchanged, so the settings panel can refresh
-    /// the note on every frame without re-parsing JSON.
+    /// The read is skipped while the cache file is unchanged, and the cache document is parsed a
+    /// single time for every configured model instead of once per route.
     pub fn refresh_detected_response_states(&mut self) {
+        self.refresh_detected_response_states_inner();
+    }
+
+    /// Reloads detected response states at most once per throttle interval.
+    ///
+    /// The frame loop calls this every frame; the metadata check and any JSON re-parse are
+    /// skipped between intervals so an idle settings screen never touches the cache file per
+    /// frame.
+    pub fn refresh_detected_response_states_throttled(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.detected_cache_checked_at
+            && now.duration_since(last) < DETECTED_CACHE_CHECK_INTERVAL
+        {
+            return;
+        }
+        self.detected_cache_checked_at = Some(now);
+        self.refresh_detected_response_states_inner();
+    }
+
+    fn refresh_detected_response_states_inner(&mut self) {
         let path = self.about.response_state_cache_file.clone();
         let modified = fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
@@ -676,13 +700,7 @@ impl SettingsState {
                     .map(move |model| (id.clone(), model, provider.base_url.clone(), provider.api))
             })
             .collect();
-        for (id, model, base_url, api) in routes {
-            if let Some(resolved) =
-                cached_resolved_response_state(&path, &id, &model, &base_url, api)
-            {
-                self.detected_response_states.insert((id, model), resolved);
-            }
-        }
+        self.detected_response_states = cached_resolved_response_states(&path, &routes);
     }
 
     /// Returns the model whose detected Responses state the provider row describes.

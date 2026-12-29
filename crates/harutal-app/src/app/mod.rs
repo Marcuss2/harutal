@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Key, Margin, Modifiers, Order, Rect, RichText, Sense, Stroke};
 use egui_phosphor::regular as icon;
-use harutal_agent::protocol::{SessionCommand, SessionStatus, UiEvent};
+use harutal_agent::protocol::{SessionCommand, SessionStatus, SourceReattachment, UiEvent};
 use harutal_agent::tools::pipeline::{EventSink, ProgramClockPause};
 use harutal_agent::{
-    MontyRuntime, MontyRuntimeConfig, SessionActor, SessionActorConfig, SessionEventSink,
-    SessionResetSink,
+    ContextBudget, ContextTools, MontyRuntime, MontyRuntimeConfig, SecretRedactor, SessionActor,
+    SessionActorConfig, SessionEventSink, SessionResetSink,
 };
 use harutal_config::credentials::CredentialStore;
 use harutal_config::schema::{ConfigError, ConfigV1};
@@ -20,19 +20,22 @@ use harutal_config::store::ConfigStore;
 use harutal_config::xdg::XdgRoots;
 use harutal_core::SecretString;
 use harutal_core::content::ImageRef;
+use harutal_core::error::ToolError;
 use harutal_core::events::{EventEnvelope, SessionEvent, SessionHeader};
 use harutal_core::ids::Sha256Digest;
-use harutal_core::ids::{ModelId, ProviderId, SessionId};
+use harutal_core::ids::{BlockId, ModelId, ProviderId, Seq, SessionId};
 use harutal_core::llm::{
     DiscoveredModel, ModelCapabilities, ModelDiscoveryRequest, ProviderError, ProviderErrorKind,
 };
 use harutal_core::policy::{ApprovalDecision, PermissionMode};
+use harutal_core::tools::{ContextSourceArgs, ContextSourceOutput};
 use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::{HttpLlmClient, ModelDiscovery, ProviderResolver};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::{JsonlLog, JsonlWriter, LogCursor};
 use harutal_store::lock::SessionLock;
 use harutal_store::projection::{SessionSummary, read_session_summary};
+use secrecy::ExposeSecret as _;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -47,7 +50,7 @@ use crate::composer::{
 use crate::context_meter::{ContextMeterModel, FullCompactionOutcome, FullCompactionState};
 use crate::context_tape::{ContextTapeAction, ContextTapeState, show_context_tape};
 use crate::inspector::{collect_session_file_changes_for_workspace, latest_turn_id};
-use crate::mission::{MissionAction, show_mission_control};
+use crate::mission::{MissionAction, MissionApprovalReviewState, show_mission_control};
 use crate::os_theme::{
     BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, PortalAppearance, READING_MAX_WIDTH,
     SIDEBAR_DEFAULT_WIDTH, centered_column, install_fonts_for_theme, paint_brand_wordmark,
@@ -70,8 +73,11 @@ use crate::timeline::{
 };
 use crate::view_model::{
     AppViewModel, Notice, SessionListItem, SessionLoadError, SessionUiStatus, SessionViewModel,
+    SourceCandidate, format_reattached_source_block,
 };
 
+/// Unicode-character page size for the bounded verbatim user-source viewer.
+const SOURCE_VIEWER_PAGE_CHARS: u64 = 8_000;
 /// Shortest wait between two durable session reloads triggered by appended events.
 const RELOAD_MIN_INTERVAL: Duration = Duration::from_millis(120);
 /// A reload must be followed by this many times its own cost before the next one starts, so a
@@ -181,6 +187,26 @@ impl AppProviderResolver {
             Err(_) => self.capabilities_for(config, &config.agent.provider, model_id),
         }
     }
+
+    /// Builds the host redactor from every currently resolvable provider credential.
+    ///
+    /// Matches the actor's redactor initialization so GUI source retrieval and staging redact
+    /// the same resolved secret values before anything is shown or sent.
+    fn resolved_redactor(&self) -> Result<SecretRedactor, String> {
+        let config = self.config_snapshot();
+        let mut redactor = SecretRedactor::empty();
+        for provider_id in config.providers.keys() {
+            if let Ok(secret) = ProviderResolver::credential(self, provider_id) {
+                let value = secret.expose_secret();
+                if !value.is_empty() {
+                    redactor.add_secret(value).map_err(|error| {
+                        format!("failed to initialize the secret redactor: {error}")
+                    })?;
+                }
+            }
+        }
+        Ok(redactor)
+    }
 }
 
 impl ProviderResolver for AppProviderResolver {
@@ -244,6 +270,25 @@ struct AppParts {
     portal_theme_rx: Option<mpsc::UnboundedReceiver<PortalAppearance>>,
 }
 
+/// Bounded verbatim viewer state for one original user-message source.
+#[derive(Debug, Clone)]
+struct SourceViewer {
+    /// Session owning the source event.
+    session_id: SessionId,
+    /// Typed source event sequence being viewed.
+    seq: Seq,
+    /// Current Unicode-character page offset.
+    offset: u64,
+    /// Page size in Unicode characters.
+    limit: u64,
+    /// Last loaded page, when readable.
+    output: Option<ContextSourceOutput>,
+    /// Typed unavailable reason when archived sealed history cannot be read.
+    unavailable: Option<String>,
+    /// Other read error, shown without enabling staging.
+    error: Option<String>,
+}
+
 /// Image shown in the in-app lightbox preview modal.
 #[derive(Debug, Clone)]
 struct LightboxPreview {
@@ -300,6 +345,21 @@ struct CachedFileChanges {
     changes: Arc<Vec<crate::inspector::SessionFileChange>>,
 }
 
+/// Cached per-block review source candidates keyed on the session revision they were built from.
+struct CachedReviewSources {
+    session_id: SessionId,
+    durable_revision: u64,
+    timeline_len: usize,
+    block_ids: Vec<BlockId>,
+    sources: Arc<BTreeMap<BlockId, Vec<SourceCandidate>>>,
+}
+
+/// Cached composer reasoning levels keyed on the applied config revision.
+struct CachedReasoningLevels {
+    revision: u64,
+    levels: Vec<String>,
+}
+
 /// Native `eframe` application shell owning one open workspace and its session panels.
 pub struct HarutalApp {
     ctx: egui::Context,
@@ -313,12 +373,17 @@ pub struct HarutalApp {
     context_tape: ContextTapeState,
     review: ReviewState,
     cached_file_changes: Option<CachedFileChanges>,
+    cached_review_sources: Option<CachedReviewSources>,
+    cached_reasoning_levels: Option<CachedReasoningLevels>,
+    config_revision: u64,
     sidebar_drawer_open: bool,
     lightbox_image: Option<LightboxPreview>,
+    source_viewer: Option<SourceViewer>,
     tooltips: ParadoxTooltipState,
     composer_services: ComposerServices,
     composers: BTreeMap<SessionId, ComposerState>,
     approval_state: ApprovalCardState,
+    mission_review: MissionApprovalReviewState,
     runtime: tokio::runtime::Handle,
     owned_runtime: Option<tokio::runtime::Runtime>,
     worker_binary: PathBuf,
@@ -435,12 +500,17 @@ impl HarutalApp {
             context_tape: ContextTapeState::default(),
             review: ReviewState::default(),
             cached_file_changes: None,
+            cached_review_sources: None,
+            cached_reasoning_levels: None,
+            config_revision: 0,
             sidebar_drawer_open: false,
             lightbox_image: None,
+            source_viewer: None,
             tooltips: ParadoxTooltipState::default(),
             composer_services: ComposerServices::native(&runtime),
             composers: BTreeMap::new(),
             approval_state: ApprovalCardState::default(),
+            mission_review: MissionApprovalReviewState::default(),
             runtime,
             owned_runtime,
             worker_binary,
@@ -511,8 +581,7 @@ impl HarutalApp {
             return;
         };
         let sessions_root = self.xdg.sessions_dir();
-        let mut items: Vec<SessionListItem> = Vec::new();
-        let mut seen: BTreeSet<SessionId> = BTreeSet::new();
+        let mut all_summaries: Vec<SessionSummary> = Vec::new();
         match fs::read_dir(&sessions_root) {
             Ok(entries) => {
                 for entry in entries.flatten() {
@@ -557,10 +626,7 @@ impl HarutalApp {
                             summary
                         }
                     };
-                    if canonicalize_or(summary.workspace.clone()) == workspace {
-                        seen.insert(session_id);
-                        items.push(SessionListItem::from(&summary));
-                    }
+                    all_summaries.push(summary);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -568,6 +634,26 @@ impl HarutalApp {
                 self.view.push_notice(Notice::error(format!(
                     "Could not read sessions directory: {error}"
                 )));
+            }
+        }
+        let workspace_roots: BTreeSet<SessionId> = all_summaries
+            .iter()
+            .filter(|summary| {
+                summary.lineage.is_none() && canonicalize_or(summary.workspace.clone()) == workspace
+            })
+            .map(|summary| summary.session_id)
+            .collect();
+        let mut items: Vec<SessionListItem> = Vec::new();
+        let mut seen: BTreeSet<SessionId> = BTreeSet::new();
+        for summary in &all_summaries {
+            let belongs_to_workspace = canonicalize_or(summary.workspace.clone()) == workspace
+                || summary
+                    .lineage
+                    .as_ref()
+                    .is_some_and(|lineage| workspace_roots.contains(&lineage.root_session_id));
+            if belongs_to_workspace {
+                seen.insert(summary.session_id);
+                items.push(SessionListItem::from(summary));
             }
         }
         self.in_memory_sessions.retain(|id, _| !seen.contains(id));
@@ -594,6 +680,7 @@ impl HarutalApp {
             preview_role: None,
             title: None,
             running: false,
+            lineage: None,
         };
         self.in_memory_sessions.insert(session_id, item.clone());
         self.view.upsert_session_list_item(item);
@@ -675,8 +762,8 @@ impl HarutalApp {
     /// The GUI reloads durable state on every batch of appended events, so re-reading and
     /// re-parsing the whole `events.jsonl` each time is quadratic in the session length. The
     /// cursor makes that read proportional to what was appended; anything the cursor cannot
-    /// describe (a repaired, rewritten, or damaged log) falls back to a context read, which uses
-    /// the full chain when intact and the active checkpoint when sealed history is unavailable.
+    /// describe (a repaired, rewritten, or damaged log) falls back to an active-context read,
+    /// which uses only the active segment and never decompresses sealed history.
     fn reload_session(&mut self, session_id: SessionId) {
         let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
         let log = JsonlLog::for_session(&dir);
@@ -801,6 +888,9 @@ impl HarutalApp {
         let mut tools = harutal_agent::tools::fs::descriptors();
         tools.push(harutal_agent::tools::shell::shell_descriptor());
         tools.extend(harutal_agent::tools::context_read::descriptors());
+        if config.agent.subagents_enabled {
+            tools.extend(harutal_agent::tools::agents::descriptors());
+        }
         let worker_binary = self.worker_binary.clone();
         let runtime_handle = self.runtime.clone();
         let reset_sink_for_runtime = Arc::clone(&reset_sink);
@@ -1012,6 +1102,154 @@ impl HarutalApp {
         }
     }
 
+    /// Builds context tools with the live resolved-credential redactor.
+    fn source_tools(&self) -> Result<ContextTools, String> {
+        let redactor = self.resolver.resolved_redactor()?;
+        Ok(ContextTools::new(
+            self.xdg.sessions_dir(),
+            redactor,
+            ContextBudget::default(),
+        ))
+    }
+
+    /// Opens the bounded verbatim viewer for one original user-message source.
+    ///
+    /// Selecting a source never stages or sends text; the user must explicitly confirm in the
+    /// viewer after inspecting the exact redacted page that will be attached.
+    fn open_source_viewer(&mut self, session_id: SessionId, seq: Seq, ctx: &egui::Context) {
+        self.source_viewer = Some(SourceViewer {
+            session_id,
+            seq,
+            offset: 0,
+            limit: SOURCE_VIEWER_PAGE_CHARS,
+            output: None,
+            unavailable: None,
+            error: None,
+        });
+        self.load_source_viewer(ctx);
+    }
+
+    /// Loads the current viewer page with the host redactor applied before display/staging.
+    fn load_source_viewer(&mut self, ctx: &egui::Context) {
+        let Some((session_id, seq, offset, limit)) = self
+            .source_viewer
+            .as_ref()
+            .map(|viewer| (viewer.session_id, viewer.seq, viewer.offset, viewer.limit))
+        else {
+            return;
+        };
+        let tools = match self.source_tools() {
+            Ok(tools) => tools,
+            Err(error) => {
+                if let Some(viewer) = self.source_viewer.as_mut() {
+                    viewer.output = None;
+                    viewer.unavailable = None;
+                    viewer.error = Some(error);
+                }
+                return;
+            }
+        };
+        let result = tools.source_for_session(
+            session_id,
+            &ContextSourceArgs {
+                seq,
+                offset: Some(offset),
+                limit: Some(limit),
+            },
+        );
+        let Some(viewer) = self.source_viewer.as_mut() else {
+            return;
+        };
+        match result {
+            Ok(output) => {
+                viewer.output = Some(output);
+                viewer.unavailable = None;
+                viewer.error = None;
+            }
+            Err(error) => {
+                viewer.output = None;
+                if let ToolError::SourceUnavailable { reason } = &error {
+                    viewer.unavailable = Some(reason.clone());
+                    viewer.error = None;
+                } else {
+                    viewer.unavailable = None;
+                    viewer.error = Some(error.to_string());
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Moves the source viewer one bounded Unicode-character page forward or backward.
+    fn page_source_viewer(&mut self, forward: bool, ctx: &egui::Context) {
+        let Some(viewer) = self.source_viewer.as_mut() else {
+            return;
+        };
+        let Some(output) = &viewer.output else {
+            return;
+        };
+        if forward {
+            if !output.truncated {
+                return;
+            }
+            let returned = u64::try_from(output.text.chars().count()).unwrap_or(u64::MAX);
+            viewer.offset = viewer.offset.saturating_add(returned.max(1));
+        } else {
+            if viewer.offset == 0 {
+                return;
+            }
+            viewer.offset = viewer.offset.saturating_sub(viewer.limit);
+        }
+        self.load_source_viewer(ctx);
+    }
+
+    /// Explicitly stages the viewer's currently displayed redacted page on the composer.
+    fn stage_source_viewer(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = self.source_viewer.as_ref() else {
+            return;
+        };
+        if viewer.unavailable.is_some() || viewer.error.is_some() {
+            return;
+        }
+        let Some(output) = viewer.output.clone() else {
+            return;
+        };
+        let session_id = viewer.session_id;
+        let partial = output.truncated || output.offset > 0;
+        let prompt_text = format_reattached_source_block(
+            output.source,
+            output.state,
+            &output.text,
+            output.offset,
+            partial,
+            output.redacted,
+        );
+        let label = format!(
+            "reattach {} ({}){}{}",
+            output.source,
+            output.state.label(),
+            if output.offset > 0 {
+                format!(" (from char {})", output.offset)
+            } else {
+                String::new()
+            },
+            if output.truncated { " (truncated)" } else { "" }
+        );
+        let reattachment = SourceReattachment {
+            source: output.source,
+            state: output.state,
+            quote: output.text,
+            truncated: partial,
+            redacted: output.redacted,
+        };
+        if let Some(composer) = self.composers.get_mut(&session_id) {
+            composer.push_staged_source(label, prompt_text, reattachment);
+            composer.request_focus();
+        }
+        self.source_viewer = None;
+        ctx.request_repaint();
+    }
+
     fn dispatch_send(&mut self, request: SendRequest, ctx: &egui::Context) {
         let Some(session_id) = self.view.active_session_id else {
             self.view
@@ -1032,9 +1270,17 @@ impl HarutalApp {
             &UiEvent::StatusChanged(SessionStatus::RunningTurn),
         );
         self.view.set_session_running(session_id, true);
-        let command = SessionCommand::SendMessage {
-            text: request.text,
-            images: request.images,
+        let command = if request.reattachments.is_empty() {
+            SessionCommand::SendMessage {
+                text: request.text,
+                images: request.images,
+            }
+        } else {
+            SessionCommand::SendMessageWithSources {
+                text: request.text,
+                images: request.images,
+                reattachments: request.reattachments,
+            }
         };
         let failed = self
             .bridges
@@ -1066,10 +1312,20 @@ impl HarutalApp {
         decision: ApprovalDecision,
         ctx: &egui::Context,
     ) {
-        if let Some(view) = self.view.session_mut(session_id) {
-            view.pending_approvals
-                .retain(|pending| pending.approval_id != Some(approval_id));
+        let Some(view) = self.view.session_mut(session_id) else {
+            return;
+        };
+        if !view
+            .pending_approvals
+            .iter()
+            .any(|pending| pending.approval_id == Some(approval_id))
+        {
+            // The displayed approval was cancelled or replaced before this decision was
+            // dispatched; never retarget the decision to a different pending call.
+            return;
         }
+        view.pending_approvals
+            .retain(|pending| pending.approval_id != Some(approval_id));
         self.view.apply_ui_event(
             session_id,
             &UiEvent::StatusChanged(SessionStatus::RunningTurn),
@@ -1214,9 +1470,14 @@ impl HarutalApp {
         {
             work = WorkState::Compacting;
         }
+        let budget = summary.context_budget();
+        let effective_input_tokens = budget
+            .policy
+            .effective_input_budget(budget.context_window, budget.output_limit_tokens);
         ComposerEnvironment {
             provider_model_configured: summary.provider_model_configured,
             image_input: summary.image_input,
+            effective_input_tokens,
             limits: ComposerImageLimits::from(&config.limits),
             work,
         }
@@ -1299,16 +1560,26 @@ impl HarutalApp {
         options
     }
 
-    fn composer_reasoning_levels(&self) -> Vec<String> {
+    fn composer_reasoning_levels(&mut self) -> Vec<String> {
+        if let Some(cached) = &self.cached_reasoning_levels
+            && cached.revision == self.config_revision
+        {
+            return cached.levels.clone();
+        }
         let config = self.settings.config();
         let capabilities = self.resolver.agent_capabilities(config);
-        capabilities
+        let levels: Vec<String> = capabilities
             .reasoning
             .value
             .levels()
             .iter()
             .map(ToString::to_string)
-            .collect()
+            .collect();
+        self.cached_reasoning_levels = Some(CachedReasoningLevels {
+            revision: self.config_revision,
+            levels: levels.clone(),
+        });
+        levels
     }
 
     fn process_settings_effects(&mut self, ctx: &egui::Context) {
@@ -1352,6 +1623,17 @@ impl HarutalApp {
 
     fn apply_config_snapshot(&mut self, config: &ConfigV1) {
         self.resolver.set_config(config.clone());
+        let mut runtime_tools = harutal_agent::tools::fs::descriptors();
+        runtime_tools.push(harutal_agent::tools::shell::shell_descriptor());
+        runtime_tools.extend(harutal_agent::tools::context_read::descriptors());
+        if config.agent.subagents_enabled {
+            runtime_tools.extend(harutal_agent::tools::agents::descriptors());
+        }
+        for runtime in self.session_runtimes.values() {
+            runtime.set_tools(runtime_tools.clone());
+        }
+        self.config_revision = self.config_revision.saturating_add(1);
+        self.cached_reasoning_levels = None;
         let capabilities = self.resolver.agent_capabilities(config);
         if let Err(error) = self.view.apply_config(config, &capabilities) {
             self.view
@@ -1561,7 +1843,12 @@ impl HarutalApp {
                 }
             }
             UiEvent::EventAppended(session_event) => {
-                if matches!(session_event, SessionEvent::SessionRenamed { .. }) {
+                if matches!(
+                    session_event,
+                    SessionEvent::SessionRenamed { .. }
+                        | SessionEvent::SubagentSpawned { .. }
+                        | SessionEvent::SubagentSettled { .. }
+                ) {
                     *refresh_list = true;
                 }
                 let ends_turn = matches!(session_event, SessionEvent::TurnEnd { .. });
@@ -1717,6 +2004,48 @@ impl HarutalApp {
             changes: Arc::clone(&changes),
         });
         changes
+    }
+
+    fn cached_review_sources(
+        &mut self,
+        file_changes: &[crate::inspector::SessionFileChange],
+    ) -> Arc<BTreeMap<BlockId, Vec<SourceCandidate>>> {
+        let Some(session) = self.view.active_session() else {
+            self.cached_review_sources = None;
+            return Arc::new(BTreeMap::new());
+        };
+        let session_id = session.session_id;
+        let durable_revision = session.durable_revision();
+        let timeline_len = session.timeline().len();
+        let mut block_ids: Vec<BlockId> = Vec::new();
+        let mut seen: BTreeSet<BlockId> = BTreeSet::new();
+        for change in file_changes {
+            for block in &change.blocks {
+                if let Some(block_id) = block.block_id
+                    && seen.insert(block_id)
+                {
+                    block_ids.push(block_id);
+                }
+            }
+        }
+        if let Some(cached) = &self.cached_review_sources
+            && cached.session_id == session_id
+            && cached.durable_revision == durable_revision
+            && cached.timeline_len == timeline_len
+            && cached.block_ids == block_ids
+        {
+            return Arc::clone(&cached.sources);
+        }
+        let requested: BTreeSet<BlockId> = block_ids.iter().copied().collect();
+        let sources = Arc::new(session.source_candidates_for_blocks(&requested));
+        self.cached_review_sources = Some(CachedReviewSources {
+            session_id,
+            durable_revision,
+            timeline_len,
+            block_ids,
+            sources: Arc::clone(&sources),
+        });
+        sources
     }
 
     fn active_session_title(&self) -> String {

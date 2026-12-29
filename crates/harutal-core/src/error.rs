@@ -23,6 +23,12 @@ pub enum CoreError {
         /// Why the digest was rejected.
         reason: String,
     },
+    /// A Git commit OID was not 40 lowercase hex characters.
+    #[error("invalid git commit OID: {reason}")]
+    InvalidGitCommitOid {
+        /// Why the commit OID was rejected.
+        reason: String,
+    },
     /// A block identifier was not canonical `bN`.
     #[error("invalid block id: {reason}")]
     InvalidBlockId {
@@ -242,6 +248,12 @@ pub enum ToolErrorCode {
     SummaryNotSmaller,
     /// A compaction summary exceeded the maximum character count.
     SummaryTooLarge,
+    /// A source lookup named an unknown event sequence.
+    UnknownSource,
+    /// A source lookup named a non-user event sequence.
+    SourceKindMismatch,
+    /// A source lookup needed unavailable sealed history.
+    SourceUnavailable,
 }
 
 impl std::fmt::Display for ToolErrorCode {
@@ -263,6 +275,9 @@ impl std::fmt::Display for ToolErrorCode {
             Self::ProtectedBoundary => "PROTECTED_BOUNDARY",
             Self::SummaryNotSmaller => "SUMMARY_NOT_SMALLER",
             Self::SummaryTooLarge => "SUMMARY_TOO_LARGE",
+            Self::UnknownSource => "UNKNOWN_SOURCE",
+            Self::SourceKindMismatch => "SOURCE_KIND_MISMATCH",
+            Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
         })
     }
 }
@@ -339,6 +354,21 @@ pub enum ToolErrorDetails {
         /// The configured maximum summary character count.
         limit: NonZeroU64,
     },
+    /// Details for an unknown source event sequence.
+    UnknownSource {
+        /// The rejected event sequence.
+        seq: Seq,
+    },
+    /// Details for a source lookup that named a non-user event.
+    SourceKindMismatch {
+        /// The non-user event sequence.
+        seq: Seq,
+    },
+    /// Details for an unavailable archived source.
+    SourceUnavailable {
+        /// Sanitized reason sealed history could not be read.
+        reason: String,
+    },
 }
 
 /// The JSONL/Python wire representation of a [`ToolError`].
@@ -411,6 +441,24 @@ pub enum ToolError {
     /// A compaction request was rejected.
     #[error(transparent)]
     Compaction(#[from] CompactionError),
+    /// A source lookup named an unknown event sequence.
+    #[error("unknown source event seq {seq:?}")]
+    UnknownSource {
+        /// The rejected event sequence.
+        seq: Seq,
+    },
+    /// A source lookup named a non-user event sequence.
+    #[error("event seq {seq:?} is not a user message")]
+    SourceKindMismatch {
+        /// The non-user event sequence.
+        seq: Seq,
+    },
+    /// A source lookup required unavailable sealed history.
+    #[error("source history is unavailable: {reason}")]
+    SourceUnavailable {
+        /// Sanitized reason sealed history could not be read.
+        reason: String,
+    },
 }
 
 impl ToolError {
@@ -509,6 +557,20 @@ impl ToolError {
                     }),
                 ),
             },
+            Self::UnknownSource { seq } => (
+                ToolErrorCode::UnknownSource,
+                Some(ToolErrorDetails::UnknownSource { seq: *seq }),
+            ),
+            Self::SourceKindMismatch { seq } => (
+                ToolErrorCode::SourceKindMismatch,
+                Some(ToolErrorDetails::SourceKindMismatch { seq: *seq }),
+            ),
+            Self::SourceUnavailable { reason } => (
+                ToolErrorCode::SourceUnavailable,
+                Some(ToolErrorDetails::SourceUnavailable {
+                    reason: reason.clone(),
+                }),
+            ),
         };
         ToolErrorRecord {
             code,
@@ -589,6 +651,17 @@ impl ToolError {
                 summary_chars,
                 limit,
             }),
+            (ToolErrorCode::UnknownSource, Some(ToolErrorDetails::UnknownSource { seq })) => {
+                Self::UnknownSource { seq }
+            }
+            (
+                ToolErrorCode::SourceKindMismatch,
+                Some(ToolErrorDetails::SourceKindMismatch { seq }),
+            ) => Self::SourceKindMismatch { seq },
+            (
+                ToolErrorCode::SourceUnavailable,
+                Some(ToolErrorDetails::SourceUnavailable { reason }),
+            ) => Self::SourceUnavailable { reason },
             (code, details) => {
                 return Err(CoreError::InvalidToolErrorRecord {
                     reason: format!("code {code} does not match details {details:?}"),

@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 use harutal_core::content::ProgramValue;
 use harutal_core::error::{ToolError, ToolErrorRecord};
+use harutal_core::ids::Sha256Digest;
+use harutal_core::subagent::{BoardParticipation, DataPayloadRef, DataShape};
 use harutal_core::tools::{HostToolCall, HostToolOutput, ToolDescriptor};
 use monty_types::{CallArgs, ExcType, MontyException, MontyObject, ObjectRef};
 use serde_json::{Map, Value};
@@ -346,10 +348,199 @@ pub fn json_to_monty(value: &Value, max_depth: usize) -> Result<MontyObject, Con
     json_to_monty_inner(value, 0, max_depth)
 }
 
+/// Maximum nesting depth accepted while converting stored memory JSON into a Monty input.
+pub const MEMORY_VALUE_MAX_DEPTH: usize = 256;
+
+/// Converts authoritative ordered memory entries into a Monty dict preserving top-level order.
+///
+/// # Errors
+///
+/// Returns [`ConversionError`] when a stored value cannot be represented as a Monty value.
+pub fn memory_entries_to_monty(
+    entries: &[harutal_core::memory::MemoryEntry],
+) -> Result<MontyObject, ConversionError> {
+    let mut pairs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let value = json_to_monty(&entry.value, MEMORY_VALUE_MAX_DEPTH)?;
+        pairs.push((MontyObject::string(entry.key.as_str()), value));
+    }
+    Ok(MontyObject::dict(pairs))
+}
+
+/// Builds the hidden sync-feed inputs for `memory.session`: the authoritative state dict and a
+/// fresh `memory` module whose `session` attribute holds an equivalent dict.
+///
+/// # Errors
+///
+/// Returns [`ConversionError`] when a stored value cannot be represented as a Monty value.
+pub fn memory_sync_inputs(
+    input: &harutal_core::memory::MemoryRunInput,
+) -> Result<(MontyObject, MontyObject), ConversionError> {
+    let state = memory_entries_to_monty(&input.entries)?;
+    let module_state = memory_entries_to_monty(&input.entries)?;
+    let module = MontyObject::module(
+        "memory",
+        monty_types::MontyUuid::from_u128(0x6d65_6d6f_7279),
+        [(MontyObject::string("session"), module_state)],
+    );
+    Ok((state, module))
+}
+
+fn monty_memory_depth(value: ObjectRef<'_>) -> u64 {
+    match value.type_name() {
+        "list" => {
+            1 + value
+                .items()
+                .map(|items| items.into_iter().map(monty_memory_depth).max().unwrap_or(0))
+                .unwrap_or(0)
+        }
+        "dict" => {
+            1 + value
+                .pairs()
+                .map(|pairs| {
+                    pairs
+                        .into_iter()
+                        .map(|(_, item)| monty_memory_depth(item))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn convert_memory_value(
+    value: ObjectRef<'_>,
+) -> Result<Value, harutal_core::memory::MemoryValueError> {
+    use harutal_core::memory::MemoryValueError;
+    match value.type_name() {
+        "NoneType" => Ok(Value::Null),
+        "bool" => value
+            .as_bool()
+            .map(Value::Bool)
+            .ok_or(MemoryValueError::UnsupportedType),
+        "int" => value
+            .as_int()
+            .map(|number| Value::Number(number.into()))
+            .ok_or(MemoryValueError::UnsupportedType),
+        "float" => {
+            let number = value.as_float().ok_or(MemoryValueError::UnsupportedType)?;
+            if !number.is_finite() {
+                return Err(MemoryValueError::NonFiniteNumber);
+            }
+            serde_json::Number::from_f64(number)
+                .map(Value::Number)
+                .ok_or(MemoryValueError::NonFiniteNumber)
+        }
+        "str" => value
+            .as_str()
+            .map(|text| Value::String(text.to_owned()))
+            .ok_or(MemoryValueError::UnsupportedType),
+        "list" => {
+            let items = value.items().ok_or(MemoryValueError::UnsupportedType)?;
+            let mut array = Vec::with_capacity(items.len());
+            for item in items {
+                array.push(convert_memory_value(item)?);
+            }
+            Ok(Value::Array(array))
+        }
+        "dict" => {
+            let pairs = value.pairs().ok_or(MemoryValueError::UnsupportedType)?;
+            let mut object = Map::new();
+            for (key, item) in pairs {
+                let key_text = key.as_str().ok_or(MemoryValueError::NonStringKey)?;
+                let converted = convert_memory_value(item)?;
+                object.insert(key_text.to_owned(), converted);
+            }
+            Ok(Value::Object(object))
+        }
+        "cycle" => Err(MemoryValueError::Cycle),
+        _ => Err(MemoryValueError::UnsupportedType),
+    }
+}
+
+/// Converts the hidden capture-feed result into a typed [`harutal_core::memory::MemoryCapture`].
+#[must_use]
+pub fn monty_to_memory_capture(
+    value: &MontyObject,
+    max_depth: u32,
+) -> harutal_core::memory::MemoryCapture {
+    use harutal_core::memory::{
+        MemoryCapture, MemoryEntry, MemoryKey, MemoryLimit, MemoryValueError,
+    };
+    let root = value.as_ref();
+    if root.type_name() != "dict" {
+        return MemoryCapture::NotADict;
+    }
+    let Some(pairs) = root.pairs() else {
+        return MemoryCapture::NotADict;
+    };
+    if pairs
+        .iter()
+        .any(|(key, _)| key.as_str() == Some("__harutal_not_a_dict__"))
+    {
+        return MemoryCapture::NotADict;
+    }
+    let Some((_, inner)) = pairs
+        .iter()
+        .find(|(key, _)| key.as_str() == Some("__harutal_dict__"))
+    else {
+        return MemoryCapture::NotADict;
+    };
+    if inner.type_name() != "dict" {
+        return MemoryCapture::NotADict;
+    }
+    let Some(entries_pairs) = inner.pairs() else {
+        return MemoryCapture::NotADict;
+    };
+    let mut entries = Vec::with_capacity(entries_pairs.len());
+    for (key, item) in entries_pairs {
+        let Some(key_text) = key.as_str() else {
+            return MemoryCapture::InvalidKey {
+                label: None,
+                error: harutal_core::memory::MemoryKeyError::NotAString,
+            };
+        };
+        if key_text.is_empty() {
+            return MemoryCapture::InvalidKey {
+                label: Some(String::new()),
+                error: harutal_core::memory::MemoryKeyError::Empty,
+            };
+        }
+        let Ok(key) = MemoryKey::try_new(key_text.to_owned()) else {
+            return MemoryCapture::InvalidKey {
+                label: Some(harutal_core::memory::key_label_preview(key_text)),
+                error: harutal_core::memory::MemoryKeyError::Empty,
+            };
+        };
+        let depth = monty_memory_depth(item);
+        let max_depth = u64::from(max_depth);
+        if depth > max_depth {
+            return MemoryCapture::LimitExceeded {
+                limit: MemoryLimit::Depth,
+                key: Some(key),
+                actual: depth,
+                max: max_depth,
+            };
+        }
+        match convert_memory_value(item) {
+            Ok(json_value) => entries.push(MemoryEntry {
+                key,
+                value: json_value,
+            }),
+            Err(error) => return MemoryCapture::InvalidValue { key, error },
+        }
+    }
+    let _ = MemoryValueError::UnsupportedType;
+    MemoryCapture::Entries(entries)
+}
+
 /// Converts a deterministic program value back into a Monty value.
 #[must_use]
 pub fn program_value_to_monty(value: &ProgramValue) -> MontyObject {
     match value {
+        ProgramValue::Null => MontyObject::none(),
         ProgramValue::Bool(flag) => MontyObject::bool(*flag),
         ProgramValue::Int(int_value) => MontyObject::int(*int_value),
         ProgramValue::Float(float_value) => MontyObject::float(*float_value),
@@ -459,11 +650,10 @@ pub fn decode_tool_call(
     for (key, value) in &arguments.kwargs {
         args.insert(key.clone(), value.clone());
     }
+    let tool_name = descriptor.name.to_string();
+    normalize_subagent_kwargs(&tool_name, &mut args)?;
     let mut call = Map::new();
-    call.insert(
-        "tool".to_owned(),
-        Value::String(descriptor.name.to_string()),
-    );
+    call.insert("tool".to_owned(), Value::String(tool_name));
     call.insert("args".to_owned(), Value::Object(args));
     serde_json::from_value(Value::Object(call)).map_err(|error| ToolError::Validation {
         message: format!(
@@ -471,6 +661,58 @@ pub fn decode_tool_call(
             descriptor.name
         ),
     })
+}
+
+fn wrap_inline_payload(value: Value) -> Result<Value, ToolError> {
+    let encoded = serde_json::to_vec(&value).map_err(|error| ToolError::Validation {
+        message: format!("failed to encode structured Python payload: {error}"),
+    })?;
+    let bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    let shape = DataShape::from_value(&value);
+    let payload = DataPayloadRef::Inline {
+        value,
+        bytes,
+        shape,
+    };
+    serde_json::to_value(payload).map_err(|error| ToolError::Validation {
+        message: format!("failed to wrap structured payload: {error}"),
+    })
+}
+
+fn normalize_subagent_kwargs(
+    tool_name: &str,
+    args: &mut Map<String, Value>,
+) -> Result<(), ToolError> {
+    match tool_name {
+        "agents.query" => {
+            if let Some(raw) = args.remove("context")
+                && !raw.is_null()
+            {
+                args.insert("context".to_owned(), wrap_inline_payload(raw)?);
+            }
+        }
+        "agents.spawn_rlm" => {
+            if let Some(raw) = args.remove("context")
+                && !raw.is_null()
+            {
+                args.insert("context".to_owned(), wrap_inline_payload(raw)?);
+            }
+            if let Some(board_val) = args.get("board").and_then(Value::as_bool) {
+                let participation = BoardParticipation::from_bool(board_val);
+                let serialized =
+                    serde_json::to_value(participation).map_err(|error| ToolError::Validation {
+                        message: format!("invalid board participation flag: {error}"),
+                    })?;
+                args.insert("board".to_owned(), serialized);
+            }
+        }
+        "agents.set_result" => {
+            let raw = args.remove("value").unwrap_or(Value::Null);
+            args.insert("value".to_owned(), wrap_inline_payload(raw)?);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Converts a typed host tool result into the Python-visible Monty value.
@@ -487,11 +729,43 @@ pub fn host_output_to_monty(
     output: &HostToolOutput,
     max_bytes: u64,
 ) -> Result<MontyObject, ConversionError> {
-    let value = serde_json::to_value(output)
+    host_output_to_monty_with_blobs(output, max_bytes, |digest| {
+        Err(ToolError::Io {
+            message: format!("data blob {digest} could not be resolved"),
+        })
+    })
+}
+
+/// Converts a typed host tool result into a Python-visible Monty value, resolving any
+/// `BlobStore`-backed [`DataPayloadRef`] fields into native Python values (ADR 0049).
+///
+/// # Errors
+///
+/// Returns [`ConversionError`] when serialization, blob resolution, or size/depth limits fail.
+pub fn host_output_to_monty_with_blobs<F>(
+    output: &HostToolOutput,
+    max_bytes: u64,
+    resolve_blob: F,
+) -> Result<MontyObject, ConversionError>
+where
+    F: Fn(&Sha256Digest) -> Result<Value, ToolError>,
+{
+    let mut value = serde_json::to_value(output)
         .map_err(|error| ConversionError::InvalidValue(error.to_string()))?;
-    let result = value.get("result").ok_or_else(|| {
+    let result = value.get_mut("result").ok_or_else(|| {
         ConversionError::InvalidValue("tool output has no result payload".to_owned())
     })?;
+    if let HostToolOutput::AgentsSpawnRlm(spawn_out) = output
+        && let Value::Object(map) = result
+    {
+        let hydrated = match &spawn_out.data {
+            None => Value::Null,
+            Some(DataPayloadRef::Inline { value, .. }) => value.clone(),
+            Some(DataPayloadRef::Blob { digest, .. }) => resolve_blob(digest)
+                .map_err(|error| ConversionError::InvalidValue(error.to_string()))?,
+        };
+        map.insert("data".to_owned(), hydrated);
+    }
     let encoded = serde_json::to_vec(result)
         .map_err(|error| ConversionError::InvalidValue(error.to_string()))?;
     let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);

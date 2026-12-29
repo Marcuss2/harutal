@@ -38,8 +38,9 @@ image_token_estimate = 1024          # approximate context tokens per projected 
 display_name = "OpenAI"
 base_url = "https://api.openai.com/v1"
 api = "responses"                    # responses | chat_completions; explicit, no automatic fallback
-response_state = "stateful"         # stateless (default) | stateful; Responses only. Recommended for media-heavy use;
-                                     # stateful stores response state provider-side under its retention policy.
+response_state = "stateful"         # autodetect (default) | stateless | stateful; Responses only. Recommended for media-heavy use;
+                                     # stateful stores response state provider-side under its retention policy; autodetect
+                                     # starts stateful with a preflight probe and falls back to stateless; stateless never probes.
 credential = "credential:openai"     # OS keychain reference (0600 fallback file if unavailable), or "env:OPENAI_API_KEY"
 timeout_ms = 600000
 max_retries = 3

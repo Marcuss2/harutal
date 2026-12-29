@@ -208,6 +208,67 @@ fn apply_theme(harness: &mut Harness<'_, HarutalApp>, theme: HarutalTheme) {
     harness.state_mut().theme = theme;
 }
 
+fn collect_filled_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, Color32)> {
+    fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(Rect, Color32)>) {
+        match shape {
+            egui::epaint::Shape::Rect(rect) => out.push((rect.rect, rect.fill)),
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    walk(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn collect_line_segments(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Pos2, Pos2, Color32)> {
+    fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(Pos2, Pos2, Color32)>) {
+        match shape {
+            egui::epaint::Shape::LineSegment { points, stroke } => {
+                out.push((points[0], points[1], stroke.color));
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    walk(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
+fn assert_rect_contains_color_near(
+    img: &RgbaImage,
+    rect: Rect,
+    expected: Color32,
+    tol: u32,
+    label: &str,
+) {
+    let x0 = rect.left().floor().max(0.0) as u32;
+    let y0 = rect.top().floor().max(0.0) as u32;
+    let x1 = (rect.right().ceil().max(0.0) as u32).min(img.width().saturating_sub(1));
+    let y1 = (rect.bottom().ceil().max(0.0) as u32).min(img.height().saturating_sub(1));
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            if color_distance(pixel_at(img, x, y), expected) <= tol {
+                return;
+            }
+        }
+    }
+    panic!("{label}: rect {rect:?} contains no pixel near rgb({},{},{})", expected.r(), expected.g(), expected.b());
+}
+
 fn build_rich_session(env: &TestEnv) -> SessionId {
     let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
     let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
@@ -267,7 +328,7 @@ fn build_rich_session(env: &TestEnv) -> SessionId {
             turn_id,
             content: vec![
                 UserContentPart::Text {
-                    text: "Audit the native Qt theme loader and tighten the sidebar & inspector spacing so it matches the HTML blueprint.".to_owned(),
+                    text: "Audit native Qt theme loader and tighten the sidebar & inspector spacing so it matches the HTML blueprint.".to_owned(),
                 },
                 UserContentPart::Image(ImageRef {
                     sha256: digest,
@@ -545,6 +606,7 @@ fn seed_sidebar_triage_sessions(harness: &mut Harness<'_, HarutalApp>, active_id
         preview_role: Some(PreviewRole::User),
         title: None,
         running: false,
+        lineage: None,
     };
     let running_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 101, 0));
     let recent_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 102, 0));
@@ -557,6 +619,7 @@ fn seed_sidebar_triage_sessions(harness: &mut Harness<'_, HarutalApp>, active_id
         preview_role: Some(PreviewRole::Assistant),
         title: None,
         running: true,
+        lineage: None,
     };
     let recent_item = SessionListItem {
         session_id: recent_id,
@@ -567,6 +630,7 @@ fn seed_sidebar_triage_sessions(harness: &mut Harness<'_, HarutalApp>, active_id
         preview_role: Some(PreviewRole::User),
         title: None,
         running: false,
+        lineage: None,
     };
     harness
         .state_mut()
@@ -612,8 +676,8 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     assert_pixel_near(
         &img_dark,
-        1420,
-        860,
+        1436,
+        450,
         dark.win_bg,
         8,
         "full-width canvas extends to right edge without permanent right inspector",
@@ -659,6 +723,61 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         dark.accent,
         "sidebar 28x28 Pinch H logo",
     );
+    assert!(
+        harness.query_all_by_label("workspace").count() <= 2,
+        "single-workspace sidebar rows must not repeat the workspace name"
+    );
+    // Timeline rows share the widened session-stage column with the Context Tape.
+    {
+        let rects = collect_filled_rects(&harness.output().shapes);
+        let track = rects
+            .iter()
+            .filter(|(r, fill)| *fill == dark.code_bg && (r.height() - 18.0).abs() < 0.5)
+            .max_by(|a, b| {
+                a.0.width()
+                    .partial_cmp(&b.0.width())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(r, _)| *r)
+            .expect("context tape track painted");
+        let response = rects
+            .iter()
+            .filter(|(_, fill)| *fill == dark.response_surface)
+            .max_by(|a, b| {
+                a.0.width()
+                    .partial_cmp(&b.0.width())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(r, _)| *r)
+            .expect("assistant response surface painted");
+        assert!(
+            (response.left() - track.left()).abs() <= 1.5
+                && (response.right() - track.right()).abs() <= 1.5,
+            "timeline response surface {response:?} must align with tape track {track:?}"
+        );
+        assert!(
+            track.width() >= 1050.0,
+            "widened history column should fill most of the central pane: {track:?}"
+        );
+    }
+    // Top-bar `Review +A -D` uses semantic diff colors, not flat muted gray.
+    let review_mode_btn = harness
+        .query_by_label_contains("Review +")
+        .expect("top-bar Review +A -D mode button");
+    assert_rect_contains_color_near(
+        &img_dark,
+        review_mode_btn.rect(),
+        dark.pos,
+        90,
+        "Review +A uses theme.pos",
+    );
+    assert_rect_contains_color_near(
+        &img_dark,
+        review_mode_btn.rect(),
+        dark.danger,
+        90,
+        "Review -D uses theme.danger",
+    );
 
     // 1b. Focus/Tape/Mission/Review snapshots: prefix viewer (AGENTS.md), full-width Review, Mission Control, Context, Log.
     harness.state_mut().context_tape.open_prefix =
@@ -676,13 +795,83 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.step();
     let img_review = harness.render().expect("wgpu render review 1440");
     save_if_requested("27-review-dark-1440", &img_review);
+    assert!(
+        harness.query_by_label("Diff scope").is_none(),
+        "Review rail drops the redundant Diff scope label"
+    );
+    let this_turn = harness
+        .query_by_label("This turn")
+        .expect("Review This turn scope button");
+    let whole_session = harness
+        .query_by_label("Whole session")
+        .expect("Review Whole session scope button");
+    let rail_left = this_turn.rect().left() - f32::from(crate::review::REVIEW_FILE_RAIL_PAD_X);
+    let rail_content_right = rail_left + crate::review::REVIEW_FILE_RAIL_WIDTH
+        - f32::from(crate::review::REVIEW_FILE_RAIL_PAD_X);
+    assert!(
+        this_turn.rect().left() >= rail_left
+            && this_turn.rect().right() <= rail_content_right
+            && whole_session.rect().left() >= rail_left
+            && whole_session.rect().right() <= rail_content_right,
+        "both scope buttons must stay fully inside the 224 px rail: turn={:?}, whole={:?}, rail_left={rail_left}",
+        this_turn.rect(),
+        whole_session.rect()
+    );
+    assert!(
+        this_turn.rect().right() <= whole_session.rect().left() + 0.5
+            && (this_turn.rect().center().y - whole_session.rect().center().y).abs() <= 1.0,
+        "scope toggle segments must sit side by side without overlap: turn={:?}, whole={:?}",
+        this_turn.rect(),
+        whole_session.rect()
+    );
 
     harness.state_mut().workspace_mode = WorkspaceMode::Mission;
     harness.step();
     harness.step();
-    save_if_requested(
-        "28-mission-dark-1440",
-        &harness.render().expect("wgpu render mission 1440"),
+    let img_mission = harness.render().expect("wgpu render mission 1440");
+    save_if_requested("28-mission-dark-1440", &img_mission);
+    assert!(
+        harness.query_by_label("Toggle sidebar").is_some(),
+        "Mission Control utility top bar includes the desktop sidebar toggle"
+    );
+    let mission_lines = collect_line_segments(&harness.output().shapes);
+    let longest_header_hairline = mission_lines
+        .iter()
+        .filter(|(a, b, color)| {
+            *color == dark.hairline
+                && (a.y - b.y).abs() < 0.5
+                && a.x.min(b.x) > 260.0
+                && a.y > 80.0
+                && a.y < 220.0
+        })
+        .map(|(a, b, _)| (a.x - b.x).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        longest_header_hairline >= 900.0,
+        "Mission Control workspace header hairline must span the tile-grid width, got {longest_header_hairline}"
+    );
+    let project_label = harness
+        .query_all_by_label("workspace")
+        .filter(|node| node.rect().left() > 260.0 && node.rect().top() > 80.0)
+        .min_by(|a, b| {
+            a.rect()
+                .top()
+                .partial_cmp(&b.rect().top())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .expect("Mission Control project header label");
+    let project_bottom = project_label.rect().bottom();
+    let grid_top = collect_filled_rects(&harness.output().shapes)
+        .into_iter()
+        .filter(|(r, fill)| {
+            *fill == dark.view_bg && r.width() > 200.0 && r.left() > 260.0 && r.top() > project_bottom
+        })
+        .map(|(r, _)| r.top())
+        .fold(f32::INFINITY, f32::min);
+    let header_gap = grid_top - project_bottom;
+    assert!(
+        header_gap.is_finite() && header_gap <= 24.0,
+        "Mission Control gap above the tile grid must stay tight, got {header_gap} px"
     );
 
     harness.state_mut().workspace_mode = WorkspaceMode::Session;
@@ -842,7 +1031,11 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     assert!(
         harness
-            .query(By::new().role(egui::accesskit::Role::Button).label("Context"))
+            .query(
+                By::new()
+                    .role(egui::accesskit::Role::Button)
+                    .label("Context")
+            )
             .is_none()
             && harness
                 .query(By::new().role(egui::accesskit::Role::Button).label("Log"))
@@ -881,6 +1074,19 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         .render()
         .expect("wgpu render top-bar context tooltip 1440");
     save_if_requested("04b-topbar-context-tooltip-1440", &img_top_tip);
+    let settings_action = harness
+        .query_by_label("Compaction settings")
+        .expect("Context card settings action uses a Phosphor trailing icon, not raw ↗");
+    let compaction_action = harness
+        .query_by_label("Run full compaction")
+        .expect("Context card compaction action");
+    assert!(
+        (settings_action.rect().center().y - compaction_action.rect().center().y).abs() <= 1.0
+            && settings_action.rect().right() <= compaction_action.rect().left() + 0.5,
+        "dual Context card actions must sit side by side: settings={:?}, compaction={:?}",
+        settings_action.rect(),
+        compaction_action.rect()
+    );
     harness.state_mut().tooltips.close_all();
     harness.step();
 
@@ -991,6 +1197,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
                 preview_role: Some(PreviewRole::User),
                 title: None,
                 running: true,
+                lineage: None,
             },
         );
         app.view.set_sessions(sessions);
@@ -1023,6 +1230,47 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     let img_approval = harness.render().expect("wgpu render approval 1280");
     save_if_requested("05-approval-gate-1280", &img_approval);
+    // This session has no provider usage yet: the Context Tape must stay tightly bounded to
+    // the compact prefix segments (<= 15% of the track) instead of inventing 65% usage.
+    {
+        let rects = collect_filled_rects(&harness.output().shapes);
+        let track = rects
+            .iter()
+            .filter(|(r, fill)| *fill == dark.code_bg && (r.height() - 18.0).abs() < 0.5)
+            .max_by(|a, b| {
+                a.0.width()
+                    .partial_cmp(&b.0.width())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(r, _)| *r)
+            .expect("context tape track painted");
+        let filled: f32 = rects
+            .iter()
+            .filter(|(r, fill)| {
+                fill.a() > 0
+                    && *fill != dark.code_bg
+                    && (r.height() - 18.0).abs() < 0.5
+                    && (r.top() - track.top()).abs() < 1.0
+                    && r.left() >= track.left() - 1.0
+                    && r.right() <= track.right() + 1.0
+            })
+            .map(|(r, _)| r.width())
+            .sum();
+        assert!(filled > 0.0, "prefix tape segments must still paint");
+        assert!(
+            filled <= track.width() * 0.15 + 1.0,
+            "unknown-usage tape fill must stay <= 15% of the track, got {filled} of {}",
+            track.width()
+        );
+    }
+    assert!(
+        harness.query_by_label("pending").is_none(),
+        "timeline pending approval box is suppressed while the pinned gate is mounted"
+    );
+    assert!(
+        has_label_contains(&harness, "Approval required"),
+        "pinned approval gate remains visible"
+    );
     assert_hover_changes_widget_pixels(&mut harness, "Allow for session", None);
     assert_hover_changes_widget_pixels(&mut harness, "Deny", None);
 
@@ -1064,43 +1312,74 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     let complete_row = harness
         .query_by_label("Complete threshold")
         .expect("Settings Compaction renders all rows unclipped");
+    let complete_rect = complete_row.rect();
     assert!(
-        complete_row.rect().bottom() < 790.0,
-        "Settings Compaction rows clipped: {:?}",
-        complete_row.rect()
+        complete_rect.bottom() < 790.0,
+        "Settings Compaction rows clipped: {complete_rect:?}"
     );
     let img_settings_comp = harness.render().expect("wgpu render settings compaction");
     save_if_requested("07-settings-compaction-1280", &img_settings_comp);
+    assert!(
+        harness.query_by_label("Toggle sidebar").is_some(),
+        "Settings utility top bar includes the desktop sidebar toggle"
+    );
+    let resolved = harness
+        .query_by_label("Resolved thresholds")
+        .expect("Compaction threshold preview renders above the fold");
+    let resolved_rect = resolved.rect();
+    assert!(
+        resolved_rect.top() < complete_rect.top() && resolved_rect.bottom() < 790.0,
+        "Compaction preview must sit above the rows and inside 1280x800: preview={resolved_rect:?}, rows={complete_rect:?}"
+    );
+    assert_eq!(
+        harness.query_all_by_label("Reset to default").count(),
+        0,
+        "rows whose Effective == Default must not show bright Reset to default buttons"
+    );
 
-    // 7b. Focus a threshold input to capture the live typing tooltip above the field.
-    let first_input_center = harness
+    // 7b. Focus a Compaction threshold input (inside the Settings pane, not the sidebar
+    // `Filter sessions...` input) to capture the live typing tooltip above the field.
+    let threshold_input = harness
         .query_all_by_role(egui::accesskit::Role::TextInput)
-        .next()
-        .map(|node| node.rect().center());
-    if let Some(pt) = first_input_center {
-        harness
-            .input_mut()
-            .events
-            .push(egui::Event::PointerMoved(pt));
-        harness.input_mut().events.push(egui::Event::PointerButton {
-            pos: pt,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        });
-        harness.input_mut().events.push(egui::Event::PointerButton {
-            pos: pt,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        harness.step();
-        harness.step();
-        let img_tip_above = harness
-            .render()
-            .expect("wgpu render threshold typing tooltip");
-        save_if_requested("18-settings-threshold-tooltip-1280", &img_tip_above);
-    }
+        .find(|node| node.rect().left() > SIDEBAR_DEFAULT_WIDTH)
+        .expect("compaction threshold TextInput inside the Settings pane");
+    let input_rect = threshold_input.rect();
+    let pt = input_rect.center();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pt));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: pt,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: pt,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    harness.step();
+    let threshold_tip = harness
+        .query_by_label_contains("Enter % (or 0.xx)")
+        .expect("live threshold typing tooltip must render while the threshold input is focused");
+    assert!(
+        threshold_tip.rect().bottom() <= input_rect.top(),
+        "threshold typing tooltip {:?} must render above the focused input {:?}",
+        threshold_tip.rect(),
+        input_rect
+    );
+    assert!(
+        has_label_contains(&harness, "Examples:"),
+        "threshold typing tooltip shows monospace example chips"
+    );
+    let img_tip_above = harness
+        .render()
+        .expect("wgpu render threshold typing tooltip");
+    save_if_requested("18-settings-threshold-tooltip-1280", &img_tip_above);
 
     // 7c. Providers tab: API key input + derived env var checkbox (no raw env: text input).
     harness
@@ -1111,6 +1390,25 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.step();
     let img_settings_provider = harness.render().expect("wgpu render settings provider");
     save_if_requested("17-settings-provider-apikey-1280", &img_settings_provider);
+    assert!(
+        has_label_contains(&harness, "Saved in fallback file"),
+        "provider credential row shows the effective fallback-file destination"
+    );
+    assert!(
+        has_label_contains(&harness, "cret (19 chars)"),
+        "provider credential row shows the host-generated masked preview"
+    );
+    assert!(
+        has_label_contains(
+            &harness,
+            "unencrypted and protected only by user-only permissions"
+        ),
+        "provider credential row warns that the fallback file is unencrypted"
+    );
+    assert!(
+        !has_label_contains(&harness, "offline-test-secret"),
+        "Settings UI snapshots never contain the stored sentinel"
+    );
 
     // 7d. Models tab: accordion model cards + Refresh models searchable picker modal.
     harness.state_mut().settings.select_tab(SettingsTab::Models);
@@ -1200,6 +1498,31 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     let img_picker = harness.render().expect("wgpu render model picker 1280");
     save_if_requested("22-model-picker-1280", &img_picker);
+    let picker_model = harness
+        .query_by_label("accounts/fireworks/models/deepseek-v4p1-flash-1214")
+        .expect("long provider model id in picker");
+    assert!(
+        picker_model.rect().width() >= 300.0,
+        "widened model picker keeps long model ids readable, got {:?}",
+        picker_model.rect()
+    );
+    let add_selected = harness
+        .query_by_label("Add selected")
+        .expect("disabled Add selected button in picker");
+    let add_rect = add_selected.rect();
+    let add_bg = pixel_at(
+        &img_picker,
+        (add_rect.left() + 3.0).max(0.0) as u32,
+        add_rect.center().y.max(0.0) as u32,
+    );
+    assert!(
+        color_distance(add_bg, dark.btn_bg) <= 16
+            && color_distance(add_bg, dark.accent) > 100,
+        "disabled Add selected uses a clean neutral fill, got rgb({},{},{})",
+        add_bg.r(),
+        add_bg.g(),
+        add_bg.b()
+    );
 
     harness
         .get_by_label("accounts/fireworks/models/deepseek-v4p1-flash-1214")
@@ -1249,6 +1572,39 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     );
     let img_model_params = harness.render().expect("wgpu render model parameters 1280");
     save_if_requested("23-settings-model-parameters-1280", &img_model_params);
+    let ctx_label = harness
+        .query_by_label("Context window")
+        .expect("Context window label");
+    let input_types_label = harness
+        .query_by_label("Input types")
+        .expect("Input types section label");
+    let capabilities_label = harness
+        .query_by_label("Capabilities")
+        .expect("Capabilities section label");
+    assert!(
+        input_types_label.rect().top() - ctx_label.rect().bottom() >= 24.0,
+        "model parameter sections need breathing room below the numeric inputs: ctx={:?}, input_types={:?}",
+        ctx_label.rect(),
+        input_types_label.rect()
+    );
+    assert!(
+        (capabilities_label.rect().top() - input_types_label.rect().top()).abs() <= 1.0,
+        "Input types and Capabilities section labels must share a baseline: {:?} vs {:?}",
+        input_types_label.rect(),
+        capabilities_label.rect()
+    );
+    let text_cb = harness
+        .query_by_label("Text")
+        .expect("Text input-type checkbox");
+    let tool_cb = harness
+        .query_by_label("Tool calling")
+        .expect("Tool calling checkbox");
+    assert!(
+        (text_cb.rect().center().y - tool_cb.rect().center().y).abs() <= 2.0,
+        "Input types and Capabilities controls must share a clean baseline: {:?} vs {:?}",
+        text_cb.rect(),
+        tool_cb.rect()
+    );
 
     assert_hover_changes_widget_pixels(&mut harness, "Permissions", None);
 
@@ -1308,6 +1664,20 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         .push(egui::Event::PointerMoved(Pos2::new(476.0, 4.0)));
     harness.step();
     harness.step();
+    let drawer_grid = harness
+        .query_by_label("Grid")
+        .expect("portrait drawer keeps Mission Control Grid accessible beside close");
+    let drawer_close = harness
+        .query_by_label("Close sidebar")
+        .expect("portrait drawer close control");
+    assert!(
+        drawer_grid.rect().right() <= drawer_close.rect().left() + 0.5
+            && drawer_grid.rect().right() <= 480.0
+            && drawer_close.rect().right() <= 480.0,
+        "portrait drawer header must fit Grid beside close inside 480 px: grid={:?}, close={:?}",
+        drawer_grid.rect(),
+        drawer_close.rect()
+    );
     let img_portrait_drawer = harness.render().expect("wgpu render portrait drawer 480");
     save_if_requested("10-portrait-drawer-480", &img_portrait_drawer);
     harness.key_press(egui::Key::Escape);
@@ -1321,6 +1691,14 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.step();
     let img_empty = harness.render().expect("wgpu render empty workspace");
     save_if_requested("11-empty-workspace-1280", &img_empty);
+    assert!(
+        harness.query_by_label("Toggle sidebar").is_some(),
+        "Workspace utility top bar includes the desktop sidebar toggle"
+    );
+    assert!(
+        !has_label_contains(&harness, "Audit native Qt theme loader"),
+        "no-workspace sidebar must not show stale sessions from the previous workspace"
+    );
 
     // 10. Repairable truncated log recovery card (1280x800).
     harness.state_mut().view.workspace = Some(env.workspace.clone());
@@ -1334,6 +1712,10 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     harness.step();
     let img_recovery = harness.render().expect("wgpu render recovery card");
     save_if_requested("12-recovery-card-1280", &img_recovery);
+    assert!(
+        harness.query_by_label("Toggle sidebar").is_some(),
+        "Log recovery utility top bar includes the desktop sidebar toggle"
+    );
 
     harness.state_mut().shutdown();
 }
@@ -1575,6 +1957,7 @@ fn visual_parity_kde_dark_accent_many_files_and_danger_footer() {
             preview_role: Some(PreviewRole::Assistant),
             title: None,
             running: false,
+            lineage: None,
         }]);
         app.select_session(session_id);
         app.view.top_bar.permission_mode = PermissionMode::DangerFullAccess;
@@ -1885,8 +2268,8 @@ fn markdown_table_keeps_columns_unwrapped_and_aligned() {
 
 | Test | Covers |
 | --- | --- |
-| `turn_sync.rs::stop_during_complete_compaction_settles_cancelled` | semantics: `CompactionProgress{Cancelled}`, gap-free log, one `ManualComplete` |
-| `fault_injection.rs::stop_latency_complete_compaction_unblocks_promptly` | latency: < 5 s against a 30 s chunk delay, same log assertions, plus sequence order |
+| `turn_sync.rs::stop_during_complete_compaction_settles_cancelled` | semantics: `CompactionProgress{Cancelled}`, gap-free log, one `ManualComplete`, plus long trailing notes that push the table well past the 800 px reading column |
+| `fault_injection.rs::stop_latency_complete_compaction_unblocks_promptly` | latency: < 5 s against a 30 s chunk delay, same log assertions, plus sequence order and additional wide-column detail text |
 
 Following paragraph text should still wrap cleanly inside the 800 px reading column without forcing narrow table columns.";
     let events = vec![
@@ -1952,9 +2335,26 @@ Following paragraph text should still wrap cleanly inside the 800 px reading col
         first_cell.rect(),
         second_cell.rect()
     );
+    let table_bottom = second_cell.rect().bottom();
 
     let img = harness.render().expect("wgpu render markdown table");
     save_if_requested("16-markdown-table-1440", &img);
+    let dark = HarutalTheme::breeze_dark();
+    let rects = collect_filled_rects(&harness.output().shapes);
+    let scrollbar_handle = rects.iter().any(|(r, fill)| {
+        r.height() > 0.5
+            && r.height() <= 4.0
+            && r.width() >= 120.0
+            && r.top() >= table_bottom
+            && r.top() <= table_bottom + 40.0
+            && fill.a() > 0
+            && *fill != dark.win_bg
+            && *fill != dark.response_surface
+    });
+    assert!(
+        scrollbar_handle,
+        "overflowing Markdown tables must paint a visible horizontal scrollbar handle below the cells"
+    );
     harness.state_mut().shutdown();
 }
 
@@ -2418,7 +2818,6 @@ fn visual_double_click_session_title_opens_inline_editor_and_renames() {
     harness.state_mut().shutdown();
 }
 
-
 #[test]
 fn large_pasted_draft_scrolls_inside_a_capped_composer() {
     // A pasted document must never size the composer: the card lives in a bottom panel, so an
@@ -2467,7 +2866,7 @@ fn large_pasted_draft_scrolls_inside_a_capped_composer() {
     );
     // The timeline still has the rest of the pane: its first visible user message is laid out.
     let timeline_message = harness
-        .query_all_by_label_contains("Audit the native Qt theme loader")
+        .query_all_by_label_contains("Audit native Qt theme loader")
         .next()
         .expect("timeline still renders beside the capped composer")
         .rect();
@@ -2475,5 +2874,536 @@ fn large_pasted_draft_scrolls_inside_a_capped_composer() {
         timeline_message.bottom() <= idle_send.top(),
         "timeline row {timeline_message:?} must stay above the composer panel {idle_send:?}"
     );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn visual_parity_mission_control_approval_review_wide_and_portrait() {
+    let env = TestEnv::new();
+    let now = jiff::Timestamp::now();
+    let earlier = jiff::Timestamp::from_second(now.as_second() - 10).unwrap();
+    let alpha_approval = ApprovalId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 601, 0));
+    let beta_approval = ApprovalId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 602, 0));
+    let alpha_command = "printf 'alpha one\\nalpha two\\nalpha three'\npwd".to_owned();
+    let beta_command = "printf 'beta one\\nbeta two\\nbeta three'\npwd".to_owned();
+    let (alpha_id, alpha_item, alpha_view) = synthetic_pending_session(
+        &env.workspace,
+        "Alpha multiline command",
+        &alpha_command,
+        "/tmp/mission-workspace/alpha",
+        alpha_approval,
+        now,
+    );
+    let (_, beta_item, beta_view) = synthetic_pending_session(
+        &env.workspace,
+        "Beta multiline command",
+        &beta_command,
+        "/tmp/mission-workspace/beta",
+        beta_approval,
+        earlier,
+    );
+    let mut harness = env.harness(true);
+    apply_theme(&mut harness, HarutalTheme::breeze_dark());
+    {
+        let app = harness.state_mut();
+        app.view.set_sessions(vec![alpha_item, beta_item]);
+        app.view.upsert_session(alpha_view);
+        app.view.upsert_session(beta_view);
+        app.view.select_session(alpha_id);
+        app.workspace_mode = WorkspaceMode::Mission;
+    }
+
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+    assert_eq!(harness.query_all_by_label("Review request…").count(), 2);
+    assert!(harness.query_by_label("Allow once").is_none());
+    let tile_img = harness
+        .render()
+        .expect("wgpu render mission approvals 1440");
+    assert_eq!(tile_img.dimensions(), (1440, 900));
+    save_if_requested("29-mission-approvals-1440", &tile_img);
+
+    harness
+        .get_all_by_label("Review request…")
+        .next()
+        .expect("first mission tile review button")
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert!(harness.query_all_by_label("Allow once").next().is_some());
+    assert!(harness.query_by_label("Allow for session").is_none());
+    assert!(
+        harness
+            .query_all_by_label(alpha_command.as_str())
+            .next()
+            .is_some()
+    );
+    let review_wide = harness
+        .render()
+        .expect("wgpu render mission approval review 1440");
+    assert_eq!(review_wide.dimensions(), (1440, 900));
+    save_if_requested("30-mission-approval-review-1440", &review_wide);
+
+    harness.set_size(Vec2::new(480.0, 800.0));
+    harness.step();
+    harness.step();
+    let allow = harness
+        .query_all_by_label("Allow once")
+        .next()
+        .expect("portrait review Allow once")
+        .rect();
+    assert!(
+        allow.right() <= 478.0 && allow.bottom() <= 798.0,
+        "portrait mission review action clipped: {allow:?}"
+    );
+    let review_portrait = harness
+        .render()
+        .expect("wgpu render mission approval review 480");
+    assert_eq!(review_portrait.dimensions(), (480, 800));
+    save_if_requested("31-mission-approval-review-480", &review_portrait);
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    harness.step();
+    assert!(!harness.state().mission_review.is_open());
+    let tile_portrait = harness.render().expect("wgpu render mission approvals 480");
+    assert_eq!(tile_portrait.dimensions(), (480, 800));
+    save_if_requested("32-mission-approvals-480", &tile_portrait);
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn visual_parity_source_viewer_reattach_and_unavailable_states() {
+    let env = TestEnv::new();
+    let (session_id, _source_seq) =
+        write_source_viewer_session(&env, "Use CRLF with offline-test-secret for the export.");
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.step();
+    scroll_timeline_to_top(&mut harness);
+    let navigation = harness
+        .render()
+        .expect("wgpu render source navigation 1440");
+    assert_eq!(navigation.dimensions(), (1440, 900));
+    assert!(
+        harness.query_all_by_label("Reattach").next().is_some(),
+        "timeline source navigation control is visible"
+    );
+    save_if_requested("33-source-navigation-1440", &navigation);
+
+    harness
+        .get_all_by_label("Reattach")
+        .next()
+        .expect("timeline Reattach opens the viewer")
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert!(harness.state().source_viewer.is_some());
+    assert!(
+        harness
+            .query_all_by_label_contains("User source seq 1")
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("[REDACTED]")
+            .next()
+            .is_some()
+    );
+    let viewer = harness.render().expect("wgpu render source viewer 1440");
+    assert_eq!(viewer.dimensions(), (1440, 900));
+    save_if_requested("34-source-viewer-1440", &viewer);
+
+    harness
+        .get_all_by_label("Stage reattach")
+        .next()
+        .expect("explicit stage control")
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert!(harness.state().source_viewer.is_none());
+    assert!(
+        harness
+            .state()
+            .composers
+            .get(&session_id)
+            .is_some_and(|composer| !composer.staged_refs.is_empty()),
+        "confirming stages a removable reattach chip"
+    );
+    let staged = harness
+        .render()
+        .expect("wgpu render staged reattach chip 1440");
+    assert_eq!(staged.dimensions(), (1440, 900));
+    save_if_requested("35-source-reattach-chip-1440", &staged);
+    harness.state_mut().shutdown();
+
+    let unavailable_env = TestEnv::new();
+    let unavailable_session = write_archived_unavailable_session(&unavailable_env);
+    let mut unavailable = unavailable_env.harness(true);
+    unavailable.set_size(Vec2::new(1440.0, 900.0));
+    unavailable.step();
+    unavailable.step();
+    unavailable.state_mut().refresh_session_list();
+    unavailable.state_mut().select_session(unavailable_session);
+    unavailable.step();
+    unavailable.step();
+    let ctx = unavailable.ctx.clone();
+    unavailable
+        .state_mut()
+        .open_source_viewer(unavailable_session, Seq(1), &ctx);
+    unavailable.step();
+    unavailable.step();
+    assert!(
+        unavailable
+            .query_all_by_label_contains("Archived source unavailable")
+            .next()
+            .is_some()
+    );
+    assert!(
+        unavailable
+            .query_all_by_label_contains("Reattach disabled:")
+            .next()
+            .is_some()
+    );
+    assert!(unavailable.query_by_label("Stage reattach").is_some());
+    let disabled = unavailable
+        .render()
+        .expect("wgpu render unavailable source 1440");
+    assert_eq!(disabled.dimensions(), (1440, 900));
+    save_if_requested("36-source-unavailable-1440", &disabled);
+    unavailable.state_mut().shutdown();
+}
+#[test]
+fn visual_parity_portrait_480x840_keeps_history_tape_and_composer_aligned() {
+    let env = TestEnv::new();
+    let session_id = build_rich_session(&env);
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(480.0, 840.0));
+    let dark = HarutalTheme::breeze_dark();
+    apply_theme(&mut harness, dark.clone());
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.step();
+    harness.step();
+    let img = harness.render().expect("wgpu render portrait 480x840");
+    assert_eq!(img.dimensions(), (480, 840));
+    let rects = collect_filled_rects(&harness.output().shapes);
+    let track = rects
+        .iter()
+        .filter(|(rect, fill)| *fill == dark.code_bg && (rect.height() - 18.0).abs() < 0.5)
+        .max_by(|a, b| {
+            a.0.width()
+                .partial_cmp(&b.0.width())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(rect, _)| *rect)
+        .expect("context tape track painted");
+    let response = rects
+        .iter()
+        .filter(|(_, fill)| *fill == dark.response_surface)
+        .max_by(|a, b| {
+            a.0.width()
+                .partial_cmp(&b.0.width())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(rect, _)| *rect)
+        .expect("assistant response surface painted");
+    assert!(
+        (response.left() - track.left()).abs() <= 1.5
+            && (response.right() - track.right()).abs() <= 1.5,
+        "portrait response surface {response:?} must align with tape track {track:?}"
+    );
+    assert!(
+        track.width() >= 440.0,
+        "portrait history column should fill most of the 480 px pane: {track:?}"
+    );
+    let attach = harness.get_by_label("Attach images").rect();
+    let send = harness.get_by_label("Send").rect();
+    assert!(
+        attach.left() >= 8.0 && send.right() <= 472.0,
+        "portrait composer controls must stay inside the pane: attach={attach:?}, send={send:?}"
+    );
+    save_if_requested("37-portrait-480x840-aligned", &img);
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
+    use harutal_core::ids::{ModelId, ProviderId, QueryId};
+    use harutal_core::llm::{FinishReason, UsageStats};
+    use harutal_core::policy::SessionGrantKey;
+    use harutal_core::subagent::{
+        BoardParticipation, DataPayloadRef, DataShape, GitBranchName, GitCommitOid, SubagentDepth,
+        SubagentLineage, SubagentName, SubagentSeed, SubagentStatus, SubagentWorkspace,
+        WorktreeDiffSummary,
+    };
+    use harutal_core::tools::ShellExecArgs;
+
+    let env = TestEnv::new();
+    let root_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 200, 0));
+    let child_wt_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 201, 0));
+    let child_rev_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 202, 0));
+    let now = jiff::Timestamp::now();
+    let base_commit = GitCommitOid::from_hex(&"a".repeat(40)).unwrap();
+    let wt_lineage = SubagentLineage {
+        root_session_id: root_id,
+        parent_session_id: root_id,
+        depth: SubagentDepth::new(std::num::NonZeroU32::new(1).unwrap()),
+        name: SubagentName::try_new("impl-1").unwrap(),
+        workspace: SubagentWorkspace::Worktree {
+            branch: GitBranchName::try_new("harutal/0190root/impl-1").unwrap(),
+            base_commit,
+        },
+        board: BoardParticipation::Joined,
+    };
+    let rev_lineage = SubagentLineage {
+        root_session_id: root_id,
+        parent_session_id: root_id,
+        depth: SubagentDepth::new(std::num::NonZeroU32::new(1).unwrap()),
+        name: SubagentName::try_new("reviewer").unwrap(),
+        workspace: SubagentWorkspace::Inherit,
+        board: BoardParticipation::Isolated,
+    };
+
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 205, 0));
+    let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 206, 0));
+    let provider = ProviderId::try_new("fireworks").unwrap();
+    let model = ModelId::try_new("deepseek-v4-flash").unwrap();
+    let query_id = QueryId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let data_value = serde_json::json!({"files": 2, "passed": true});
+    let data_ref = DataPayloadRef::Inline {
+        bytes: 28,
+        shape: DataShape::from_value(&data_value),
+        value: data_value,
+    };
+
+    let root_events = vec![
+        EventEnvelope::new(Seq(0), now, SessionEvent::TurnStart { turn_id }),
+        EventEnvelope::new(
+            Seq(1),
+            now,
+            SessionEvent::UserMessage {
+                turn_id,
+                content: vec![UserContentPart::Text {
+                    text: "Implement RLM subagents in a worktree and review it.".to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            now,
+            SessionEvent::AgentQuery {
+                query_id,
+                provider: provider.clone(),
+                model: model.clone(),
+                reasoning: None,
+                usage: Some(UsageStats {
+                    input_tokens: 1_240,
+                    output_tokens: 185,
+                    reasoning_tokens: None,
+                    cached_input_tokens: None,
+                }),
+                duration: Duration::from_millis(640),
+                finish_reason: Some(FinishReason::Stop),
+                context_ref: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            now,
+            SessionEvent::SubagentSpawned {
+                child_session_id: child_wt_id,
+                lineage: wt_lineage.clone(),
+                provider: provider.clone(),
+                model: model.clone(),
+                reasoning: None,
+                seed: SubagentSeed::Fresh,
+                context_ref: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(4),
+            now,
+            SessionEvent::SubagentSettled {
+                child_session_id: child_wt_id,
+                name: wt_lineage.name.clone(),
+                status: SubagentStatus::Completed,
+                usage: UsageStats {
+                    input_tokens: 8_420,
+                    output_tokens: 1_310,
+                    reasoning_tokens: None,
+                    cached_input_tokens: Some(6_100),
+                },
+                duration: Duration::from_secs(14),
+                diff_summary: Some(WorktreeDiffSummary {
+                    files_changed: 3,
+                    insertions: 42,
+                    deletions: 7,
+                    paths: vec![PathBuf::from("crates/harutal-agent/src/tools/agents.rs")],
+                }),
+                data_ref: Some(data_ref),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(5),
+            now,
+            SessionEvent::SubagentSpawned {
+                child_session_id: child_rev_id,
+                lineage: rev_lineage.clone(),
+                provider,
+                model,
+                reasoning: None,
+                seed: SubagentSeed::Fresh,
+                context_ref: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(6),
+            now,
+            SessionEvent::AssistantMessage {
+                turn_id,
+                step_id,
+                content: vec![AssistantPart::Text {
+                    text: "Worktree subagent `impl-1` completed; `reviewer` is checking the diff."
+                        .to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(7),
+            now,
+            SessionEvent::TurnEnd {
+                turn_id,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+    ];
+
+    let approval_id = ApprovalId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 209, 0));
+    let call = HostToolCall::ShellExec(ShellExecArgs {
+        command: "cargo test -p harutal-agent".to_owned(),
+        cwd: None,
+        timeout_ms: None,
+    });
+    let rev_events = vec![
+        EventEnvelope::new(Seq(0), now, SessionEvent::TurnStart { turn_id }),
+        EventEnvelope::new(
+            Seq(1),
+            now,
+            SessionEvent::UserMessage {
+                turn_id,
+                content: vec![UserContentPart::Text {
+                    text: "Verify worktree diff with tests.".to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            now,
+            SessionEvent::ApprovalRequested {
+                approval_id,
+                call_id: CallId::try_new("call_rev_shell").unwrap(),
+                call: call.clone(),
+                grant_key: SessionGrantKey::shell_exec(
+                    "cargo test -p harutal-agent".to_owned(),
+                    env.workspace.clone(),
+                ),
+                reason: Some("[subagent:reviewer] run a shell command in the workspace".to_owned()),
+            },
+        ),
+    ];
+
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1280.0, 800.0));
+    apply_theme(&mut harness, HarutalTheme::breeze_dark());
+    {
+        let app = harness.state_mut();
+        let ws = env.workspace.clone();
+        app.view.upsert_session(SessionViewModel::from_events(
+            root_id,
+            ws.clone(),
+            &root_events,
+        ));
+        app.view.upsert_session(SessionViewModel::from_events(
+            child_wt_id,
+            ws.clone(),
+            &[],
+        ));
+        app.view.upsert_session(SessionViewModel::from_events(
+            child_rev_id,
+            ws.clone(),
+            &rev_events,
+        ));
+        app.view.set_sessions(vec![
+            SessionListItem {
+                session_id: root_id,
+                workspace: ws.clone(),
+                created_at: now,
+                updated_at: now,
+                preview: Some("Implement RLM subagents in a worktree".to_owned()),
+                preview_role: Some(PreviewRole::User),
+                title: Some("RLM Phase 1 Rollout".to_owned()),
+                running: true,
+                lineage: None,
+            },
+            SessionListItem {
+                session_id: child_wt_id,
+                workspace: ws.join(".worktrees/impl-1"),
+                created_at: now,
+                updated_at: now,
+                preview: Some("Worktree edits complete".to_owned()),
+                preview_role: Some(PreviewRole::Assistant),
+                title: None,
+                running: false,
+                lineage: Some(wt_lineage),
+            },
+            SessionListItem {
+                session_id: child_rev_id,
+                workspace: ws,
+                created_at: now,
+                updated_at: now,
+                preview: Some("Running verification checks".to_owned()),
+                preview_role: Some(PreviewRole::Assistant),
+                title: None,
+                running: true,
+                lineage: Some(rev_lineage),
+            },
+        ]);
+        app.view.select_session(root_id);
+        app.view.top_bar.permission_mode = PermissionMode::WorkspaceWrite;
+        app.workspace_mode = WorkspaceMode::Session;
+    }
+    harness.step();
+    harness.step();
+    assert!(harness.query_all_by_label_contains("Leaf query").next().is_some());
+    assert!(harness.query_all_by_label_contains("Subagent impl-1").next().is_some());
+    assert!(harness.query_all_by_label_contains("Subagent reviewer").next().is_some());
+    assert!(harness.query_all_by_label_contains("3 file(s) +42 -7").next().is_some());
+    let session_img = harness
+        .render()
+        .expect("wgpu render RLM subagents session view");
+    assert_eq!(session_img.dimensions(), (1280, 800));
+    save_if_requested("38-rlm-subagents-session-1280", &session_img);
+
+    // Switch to Mission Control and verify root tile groups both subagents.
+    harness.state_mut().workspace_mode = WorkspaceMode::Mission;
+    harness.step();
+    harness.step();
+    assert!(harness.query_all_by_label_contains("Subagents (2)").next().is_some());
+    assert!(harness.query_all_by_label_contains("impl-1").next().is_some());
+    assert!(harness.query_all_by_label_contains("reviewer").next().is_some());
+    let mission_img = harness
+        .render()
+        .expect("wgpu render RLM subagents Mission Control");
+    assert_eq!(mission_img.dimensions(), (1280, 800));
+    save_if_requested("39-rlm-subagents-mission-1280", &mission_img);
     harness.state_mut().shutdown();
 }

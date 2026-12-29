@@ -57,7 +57,7 @@ impl SettingsTab {
     pub const fn for_section(section: SettingSection) -> Self {
         match section {
             SettingSection::Root => Self::DataAbout,
-            SettingSection::Agent => Self::Agent,
+            SettingSection::Agent | SettingSection::SessionMemory => Self::Agent,
             SettingSection::Permissions => Self::Permissions,
             SettingSection::Compaction => Self::Compaction,
             SettingSection::Limits => Self::Limits,
@@ -501,27 +501,51 @@ pub struct SettingRow {
     pub warning: Option<String>,
 }
 
-/// Recomputed compaction thresholds and warnings preview.
+/// Recomputed compaction thresholds, provenance, and warnings preview.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionPreview {
     /// Effective model context window `W`.
     pub context_window: u64,
+    /// Where `W` came from (`default`, `discovered`, or `user`).
+    pub context_window_provenance: Provenance,
     /// Model maximum output tokens.
     pub max_output_tokens: u64,
+    /// Where the model maximum output came from.
+    pub max_output_tokens_provenance: Provenance,
+    /// Requested output reserve before clamping to the model maximum.
+    pub requested_output_limit: u64,
+    /// Where the requested `agent.output_limit_tokens` came from.
+    pub requested_output_limit_provenance: Provenance,
     /// Effective output reserve `O` after clamping.
     pub output_limit: u64,
+    /// Effective provenance of `O` (the requested source, or the model maximum when clamped).
+    pub output_limit_provenance: Provenance,
+    /// Whether the requested reserve was clamped to `max_output_tokens`.
+    pub output_limit_clamped: bool,
     /// Safety margin `B`.
     pub safety_margin_tokens: u64,
-    /// Effective input budget `E = max(0, W - O - B)`.
+    /// Where `compaction.safety_margin_tokens` came from.
+    pub safety_margin_tokens_provenance: Provenance,
+    /// Remaining input budget `E = max(0, W - O - B)`.
     pub effective_input_budget: u64,
-    /// Soft reminder token threshold.
+    /// Soft reminder token threshold (capped to `E`).
     pub reminder_threshold: u64,
-    /// Hard-push token threshold.
+    /// Hard-push token threshold (capped to `E`).
     pub hard_push_threshold: u64,
-    /// Enforcement token threshold.
+    /// Enforcement token threshold (capped to `E`).
     pub enforce_threshold: u64,
-    /// Complete-compaction token threshold.
+    /// Complete-compaction token threshold (capped to `E`).
     pub complete_threshold: u64,
+    /// Uncapped soft reminder threshold before capping to `E`.
+    pub raw_reminder_threshold: u64,
+    /// Uncapped hard-push threshold before capping to `E`.
+    pub raw_hard_push_threshold: u64,
+    /// Uncapped enforcement threshold before capping to `E`.
+    pub raw_enforce_threshold: u64,
+    /// Uncapped complete-compaction threshold before capping to `E`.
+    pub raw_complete_threshold: u64,
+    /// Escalation tiers whose configured threshold was capped to `E` (collapsed).
+    pub capped_tiers: Vec<CompactionTier>,
     /// Retain ratio.
     pub retain_ratio: f64,
     /// Highest configured raw threshold exceeding live input budget `E` (capped to `E`), if any.
@@ -534,32 +558,119 @@ impl CompactionPreview {
     /// Computes the preview for a configuration and optional discovered model metadata.
     #[must_use]
     pub fn from_config(config: &ConfigV1, discovered: Option<&DiscoveredModel>) -> Self {
+        let requested_provenance =
+            if config.agent.output_limit_tokens.get() == DEFAULT_OUTPUT_LIMIT_TOKENS {
+                Provenance::Default
+            } else {
+                Provenance::User
+            };
+        let safety_provenance =
+            if config.compaction.safety_margin_tokens == DEFAULT_SAFETY_MARGIN_TOKENS {
+                Provenance::Default
+            } else {
+                Provenance::User
+            };
+        Self::from_config_with_provenance(
+            config,
+            discovered,
+            requested_provenance,
+            safety_provenance,
+        )
+    }
+
+    /// Computes the preview with exact configuration provenance for the requested output reserve
+    /// and safety margin (as tracked by the Settings store).
+    #[must_use]
+    pub fn from_config_with_provenance(
+        config: &ConfigV1,
+        discovered: Option<&DiscoveredModel>,
+        requested_output_limit_provenance: Provenance,
+        safety_margin_tokens_provenance: Provenance,
+    ) -> Self {
+        // Budget preview mirrors request-builder capability resolution: model capabilities are
+        // resolved independently of the agent reasoning-level validity check so the preview can
+        // never fall back to defaults while requests would use the real model limits.
         let capabilities = config
-            .resolve_agent_capabilities(discovered)
-            .unwrap_or_else(|_| ModelCapabilities::conservative_fallback());
+            .agent
+            .model
+            .as_ref()
+            .and_then(|model| {
+                config
+                    .resolve_model_capabilities(&config.agent.provider, model, discovered)
+                    .ok()
+            })
+            .unwrap_or_else(ModelCapabilities::conservative_fallback);
         let policy = config.compaction_policy().unwrap_or_default();
+        let requested_output_limit = config.agent.output_limit_tokens.get();
         let output_limit = config.effective_output_limit(&capabilities);
+        let output_limit_clamped =
+            requested_output_limit > capabilities.max_output_tokens.value.get();
+        let output_limit_provenance = if output_limit_clamped {
+            capabilities.max_output_tokens.provenance
+        } else {
+            requested_output_limit_provenance
+        };
         let window = capabilities.context_window.value.get();
         let budget = policy.effective_input_budget(capabilities.context_window.value, output_limit);
         let thresholds = policy.thresholds.tier_thresholds(window, budget);
+        let raw = policy.thresholds.raw_tier_thresholds(window);
+        let capped_tiers = policy.thresholds.capped_tiers(window, budget);
         let max_exceeding = policy
             .thresholds
             .max_threshold_exceeding_live_budget(window, budget);
         let warnings = policy.warnings(capabilities.context_window.value, output_limit);
         Self {
             context_window: window,
+            context_window_provenance: capabilities.context_window.provenance,
             max_output_tokens: capabilities.max_output_tokens.value.get(),
+            max_output_tokens_provenance: capabilities.max_output_tokens.provenance,
+            requested_output_limit,
+            requested_output_limit_provenance,
             output_limit: output_limit.get(),
+            output_limit_provenance,
+            output_limit_clamped,
             safety_margin_tokens: policy.safety_margin_tokens,
+            safety_margin_tokens_provenance,
             effective_input_budget: budget,
             reminder_threshold: thresholds.reminder,
             hard_push_threshold: thresholds.hard_push,
             enforce_threshold: thresholds.enforce,
             complete_threshold: thresholds.complete,
+            raw_reminder_threshold: raw.reminder,
+            raw_hard_push_threshold: raw.hard_push,
+            raw_enforce_threshold: raw.enforce,
+            raw_complete_threshold: raw.complete,
+            capped_tiers,
             retain_ratio: policy.thresholds.retain.get(),
             max_threshold_exceeding_live_budget: max_exceeding,
             warnings,
         }
+    }
+
+    /// Returns the remaining input budget `E` available to projected input after `O` and `B`.
+    #[must_use]
+    pub const fn remaining_input_tokens(&self) -> u64 {
+        self.effective_input_budget
+    }
+
+    /// Returns whether no input budget remains for a model request.
+    #[must_use]
+    pub const fn has_zero_input(&self) -> bool {
+        self.effective_input_budget == 0
+    }
+
+    /// Returns a concrete recovery hint when the resolved budget leaves no input room.
+    #[must_use]
+    pub fn recovery_hint(&self) -> Option<String> {
+        if !self.has_zero_input() {
+            return None;
+        }
+        Some(format!(
+            "No input budget remains: output reserve {} + safety margin {} fills context window {}. Lower agent.output_limit_tokens or raise this model's context_window / max_output_tokens in Settings before sending; requests are not blocked or clamped automatically.",
+            format_count(self.output_limit),
+            format_count(self.safety_margin_tokens),
+            format_count(self.context_window)
+        ))
     }
 }
 
@@ -799,8 +910,9 @@ pub struct SettingsState {
     pub(super) credential_previews: BTreeMap<ProviderId, Result<CredentialPreview, String>>,
     pub(super) credential_save_status: BTreeMap<ProviderId, CredentialSaveStatus>,
     pub(super) discovered: BTreeMap<ProviderId, Vec<DiscoveredModel>>,
-    pub(super) detected_response_states: BTreeMap<ProviderId, String>,
+    pub(super) detected_response_states: BTreeMap<(ProviderId, ModelId), String>,
     pub(super) detected_cache_modified: Option<std::time::SystemTime>,
+    pub(super) detected_cache_checked_at: Option<std::time::Instant>,
     pub(super) refresh: RefreshState,
     pub(super) next_refresh_generation: u64,
     pub(super) pending_refresh_job: Option<ModelRefreshJob>,

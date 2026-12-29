@@ -69,8 +69,9 @@ pub const INSPECTOR_DEFAULT_WIDTH: f32 = 368.0;
 pub const INSPECTOR_MIN_WIDTH: f32 = 300.0;
 /// Maximum right Inspector drawer width in logical pixels (`ui-tokens.toml`).
 pub const INSPECTOR_MAX_WIDTH: f32 = 600.0;
-/// Maximum centered reading column width for the composer and approval gate.
-pub const READING_MAX_WIDTH: f32 = 800.0;
+/// Maximum centered session-stage column width shared by the Context Tape, timeline,
+/// approval gate, and composer.
+pub const READING_MAX_WIDTH: f32 = 1400.0;
 /// Maximum centered column width for hairline-divided Settings rows.
 pub const SETTINGS_MAX_WIDTH: f32 = 820.0;
 /// Slim top header bar height in logical pixels.

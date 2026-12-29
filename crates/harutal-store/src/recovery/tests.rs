@@ -606,6 +606,7 @@ fn recovery_scan_expands_context_checkpoint_live_events() {
         SessionEvent::ContextCheckpoint {
             source_seq: Seq(4),
             events: live,
+            memory: None,
         },
     );
     let plan = RecoveryScanner::scan(&prefix_of(vec![checkpoint]));

@@ -19,6 +19,7 @@ use harutal_core::events::{
     SessionHeader,
 };
 use harutal_core::ids::{Seq, Sha256Digest};
+use harutal_core::memory::MemoryState;
 use jiff::Timestamp;
 
 use crate::fs::{SessionDir, StoreError, io_error};
@@ -375,18 +376,39 @@ impl JsonlLog {
         Ok(prefix)
     }
 
-    /// Reads the longest valid prefix usable to continue the session.
+    /// Reads the active-segment context prefix without decompressing sealed history.
     ///
-    /// Tries the full segmented chain first. If a sealed segment is missing or corrupt, falls back
-    /// to the active segment only, which reconstructs live context from its `context/checkpoint`.
-    /// Other errors, including a repairable truncated active tail, are returned unchanged.
+    /// This is the routine active-context load: for a segmented log it returns only the active
+    /// segment (whose `context/checkpoint` reconstructs live context), and it never touches
+    /// sealed segments. Use [`JsonlLog::read_full_history_context_prefix`] when full history is
+    /// explicitly requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns the active-segment scan errors (header, format, corruption, sequence gap, I/O),
+    /// including [`StoreError::TruncatedLog`] for a repairable trailing record.
+    pub fn read_context_prefix(&self) -> Result<ContextPrefix, StoreError> {
+        let prefix = self.read_active_prefix()?;
+        Ok(ContextPrefix {
+            prefix,
+            sealed_history_error: None,
+        })
+    }
+
+    /// Reads the full-history context prefix, falling back to the active checkpoint on damage.
+    ///
+    /// Explicitly requests the complete segmented chain. If a sealed segment is missing or
+    /// corrupt, falls back to the active segment only, which reconstructs live context from its
+    /// `context/checkpoint`, and records the integrity error in
+    /// [`ContextPrefix::sealed_history_error`]. Other errors, including a repairable truncated
+    /// active tail, are returned unchanged.
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`JsonlLog::read_valid_prefix`] except that a
     /// [`StoreError::CorruptSegment`] becomes a successful active-only read with
     /// [`ContextPrefix::sealed_history_error`] set, unless the active segment itself fails.
-    pub fn read_context_prefix(&self) -> Result<ContextPrefix, StoreError> {
+    pub fn read_full_history_context_prefix(&self) -> Result<ContextPrefix, StoreError> {
         match self.read_valid_prefix() {
             Ok(prefix) => Ok(ContextPrefix {
                 prefix,
@@ -484,20 +506,9 @@ impl JsonlLog {
                     reason: "segment chain contains a cycle".to_owned(),
                 });
             }
-            let prefix = self.read_sealed_segment(&reference)?;
-            let first = prefix.events.first().map(|event| event.seq);
-            let last = prefix.events.last().map(|event| event.seq);
-            if prefix.events.len() as u64 != reference.event_count
-                || first != Some(reference.first_seq)
-                || last != Some(reference.last_seq)
-            {
-                return Err(StoreError::CorruptSegment {
-                    path: self.parent_dir().join(&reference.path),
-                    reason: "sealed segment contents do not match its reference".to_owned(),
-                });
-            }
+            let prefix = self.read_verified_sealed_segment(&reference)?;
             if let Some(segment) = prefix.header.segment() {
-                if segment.first_seq != reference.first_seq || segment.index >= previous_index {
+                if segment.index >= previous_index {
                     return Err(StoreError::CorruptSegment {
                         path: self.parent_dir().join(&reference.path),
                         reason: "sealed segment header metadata does not match its reference"
@@ -505,11 +516,6 @@ impl JsonlLog {
                     });
                 }
                 previous_index = segment.index;
-            } else if reference.first_seq != Seq(0) {
-                return Err(StoreError::CorruptSegment {
-                    path: self.parent_dir().join(&reference.path),
-                    reason: "format 1 sealed segment must start at sequence 0".to_owned(),
-                });
             }
             next_previous = prefix
                 .header
@@ -570,7 +576,110 @@ impl JsonlLog {
         })
     }
 
-    fn read_sealed_segment(&self, reference: &SegmentReference) -> Result<LogPrefix, StoreError> {
+    /// Reads and verifies only the sealed segment containing the closed sequence range
+    /// `first_seq..=last_seq`.
+    ///
+    /// The active header and each newer sealed segment header are followed to locate the segment
+    /// whose reference covers the range; headers are read without decompressing whole segments.
+    /// The selected segment is fully verified against its reference (path, compressed and
+    /// uncompressed SHA-256, event count, sequence range, header metadata) before its events are
+    /// returned. Missing or damaged history is always an explicit [`StoreError::CorruptSegment`],
+    /// never an empty result.
+    ///
+    /// This is a lazy, disposable lookup for `context.recall`: it does not build or persist an
+    /// index, so a split changes the active header (and therefore the next lookup) and tail
+    /// repair cannot invalidate sealed references. Single-file format-1 logs have no sealed
+    /// segments and return [`StoreError::CorruptSegment`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptSegment`] when the active header has no sealed history, a
+    /// segment in the chain is missing or damaged, the chain is cyclic, or no sealed segment
+    /// covers the requested range.
+    pub fn read_sealed_segment_for_range(
+        &self,
+        first_seq: Seq,
+        last_seq: Seq,
+    ) -> Result<LogPrefix, StoreError> {
+        if first_seq > last_seq {
+            return Err(StoreError::CorruptSegment {
+                path: self.path.clone(),
+                reason: format!(
+                    "sealed segment lookup range starts at {} after {}",
+                    first_seq.0, last_seq.0
+                ),
+            });
+        }
+        let header = self.read_header()?;
+        let Some(active_segment) = header.segment() else {
+            return Err(StoreError::CorruptSegment {
+                path: self.path.clone(),
+                reason: "single-file log has no sealed segments".to_owned(),
+            });
+        };
+        let mut previous_index = active_segment.index;
+        let mut next_previous = active_segment.previous.clone();
+        let mut visited = BTreeSet::new();
+        while let Some(reference) = next_previous {
+            if !visited.insert(reference.path.clone()) {
+                return Err(StoreError::CorruptSegment {
+                    path: self.parent_dir().join(&reference.path),
+                    reason: "segment chain contains a cycle".to_owned(),
+                });
+            }
+            if reference.first_seq <= first_seq && last_seq <= reference.last_seq {
+                let prefix = self.read_verified_sealed_segment(&reference)?;
+                if let Some(segment) = prefix.header.segment()
+                    && segment.index >= previous_index
+                {
+                    return Err(StoreError::CorruptSegment {
+                        path: self.parent_dir().join(&reference.path),
+                        reason: "sealed segment header metadata does not match its reference"
+                            .to_owned(),
+                    });
+                }
+                return Ok(prefix);
+            }
+            if reference.first_seq <= first_seq && first_seq <= reference.last_seq {
+                return Err(StoreError::CorruptSegment {
+                    path: self.parent_dir().join(&reference.path),
+                    reason: "requested sequence range spans sealed segments".to_owned(),
+                });
+            }
+            let segment_header = self.read_sealed_segment_header(&reference)?;
+            if let Some(segment) = segment_header.segment() {
+                if segment.first_seq != reference.first_seq || segment.index >= previous_index {
+                    return Err(StoreError::CorruptSegment {
+                        path: self.parent_dir().join(&reference.path),
+                        reason: "sealed segment header metadata does not match its reference"
+                            .to_owned(),
+                    });
+                }
+                previous_index = segment.index;
+                next_previous = segment.previous.clone();
+            } else {
+                if reference.first_seq != Seq(0) {
+                    return Err(StoreError::CorruptSegment {
+                        path: self.parent_dir().join(&reference.path),
+                        reason: "format 1 sealed segment must start at sequence 0".to_owned(),
+                    });
+                }
+                next_previous = None;
+            }
+        }
+        Err(StoreError::CorruptSegment {
+            path: self.path.clone(),
+            reason: format!(
+                "sealed history does not contain sequences {}..={}",
+                first_seq.0, last_seq.0
+            ),
+        })
+    }
+
+    fn safe_sealed_segment_path(
+        &self,
+        reference: &SegmentReference,
+    ) -> Result<PathBuf, StoreError> {
         let relative = Path::new(&reference.path);
         if relative.as_os_str().is_empty()
             || relative.is_absolute()
@@ -583,7 +692,57 @@ impl JsonlLog {
                 reason: "sealed segment path must be a safe relative path".to_owned(),
             });
         }
-        let path = self.parent_dir().join(relative);
+        Ok(self.parent_dir().join(relative))
+    }
+
+    fn read_sealed_segment_header(
+        &self,
+        reference: &SegmentReference,
+    ) -> Result<SessionHeader, StoreError> {
+        let path = self.safe_sealed_segment_path(reference)?;
+        let file = fs::File::open(&path).map_err(|source| StoreError::CorruptSegment {
+            path: path.clone(),
+            reason: format!("cannot read sealed segment: {source}"),
+        })?;
+        let decoder = zstd::stream::Decoder::new(BufReader::new(file)).map_err(|error| {
+            StoreError::CorruptSegment {
+                path: path.clone(),
+                reason: format!("cannot decompress sealed segment header: {error}"),
+            }
+        })?;
+        let mut reader = BufReader::new(decoder);
+        let mut line = Vec::new();
+        let read =
+            reader
+                .read_until(b'\n', &mut line)
+                .map_err(|source| StoreError::CorruptSegment {
+                    path: path.clone(),
+                    reason: format!("cannot read sealed segment header: {source}"),
+                })?;
+        if read == 0 {
+            return Err(StoreError::CorruptSegment {
+                path,
+                reason: "sealed segment is empty".to_owned(),
+            });
+        }
+        if !line.ends_with(b"\n") {
+            return Err(StoreError::CorruptSegment {
+                path,
+                reason: "sealed segment header line is not newline-terminated".to_owned(),
+            });
+        }
+        line.pop();
+        parse_header_line(&line, &path).map_err(|error| StoreError::CorruptSegment {
+            path: path.clone(),
+            reason: error.to_string(),
+        })
+    }
+
+    fn read_verified_sealed_segment(
+        &self,
+        reference: &SegmentReference,
+    ) -> Result<LogPrefix, StoreError> {
+        let path = self.safe_sealed_segment_path(reference)?;
         let compressed = fs::read(&path).map_err(|source| StoreError::CorruptSegment {
             path: path.clone(),
             reason: format!("cannot read sealed segment: {source}"),
@@ -612,6 +771,31 @@ impl JsonlLog {
             return Err(StoreError::CorruptSegment {
                 path,
                 reason: "sealed segment is not an intact log".to_owned(),
+            });
+        }
+        let first = prefix.events.first().map(|event| event.seq);
+        let last = prefix.events.last().map(|event| event.seq);
+        if prefix.events.len() as u64 != reference.event_count
+            || first != Some(reference.first_seq)
+            || last != Some(reference.last_seq)
+        {
+            return Err(StoreError::CorruptSegment {
+                path,
+                reason: "sealed segment contents do not match its reference".to_owned(),
+            });
+        }
+        if let Some(segment) = prefix.header.segment() {
+            if segment.first_seq != reference.first_seq {
+                return Err(StoreError::CorruptSegment {
+                    path,
+                    reason: "sealed segment header metadata does not match its reference"
+                        .to_owned(),
+                });
+            }
+        } else if reference.first_seq != Seq(0) {
+            return Err(StoreError::CorruptSegment {
+                path,
+                reason: "format 1 sealed segment must start at sequence 0".to_owned(),
             });
         }
         Ok(prefix)
@@ -683,6 +867,8 @@ impl JsonlLog {
         let source_seq = full.last_seq().unwrap_or(last_seq);
         let checkpoint_seq = Seq(source_seq.0.saturating_add(1));
         let live_events = live_events_for_checkpoint(&full.events);
+        let memory_state = MemoryState::from_events(&full.events);
+        let memory = (!memory_state.is_empty()).then(|| memory_state.snapshot());
         let old_index = active.header.segment().map_or(0, |segment| segment.index);
         let new_header = {
             let mut header = active.header.clone();
@@ -709,6 +895,7 @@ impl JsonlLog {
             SessionEvent::ContextCheckpoint {
                 source_seq,
                 events: live_events,
+                memory,
             },
         );
         let checkpoint_line = serialize_record(&LogRecord::Event(checkpoint))?;

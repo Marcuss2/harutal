@@ -11,7 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use harutal_agent::protocol::{
-    AgentError, SessionCommand, SessionCommandHandler, UiEvent, UserImageAttachment,
+    AgentError, SessionCommand, SessionCommandHandler, SourceReattachment, UiEvent,
+    UserImageAttachment,
 };
 use harutal_agent::tools::pipeline::EventSink;
 use harutal_agent::{SessionActor, SessionActorConfig, SessionEventSink, SessionResetSink};
@@ -175,6 +176,7 @@ impl HarnessEnvironment {
             // counts; probe-specific tests remove this cache entry before starting the actor.
             ResponseStateCache::new(xdg.cache_dir()).record_stateful_supported(
                 &provider_id,
+                &model_id,
                 &base_url,
                 options.protocol,
             )?;
@@ -183,6 +185,9 @@ impl HarnessEnvironment {
         let mut tools = harutal_agent::tools::fs::descriptors();
         tools.push(harutal_agent::tools::shell::shell_descriptor());
         tools.extend(harutal_agent::tools::context_read::descriptors());
+        if config.agent.subagents_enabled {
+            tools.extend(harutal_agent::tools::agents::descriptors());
+        }
         let cancel = Arc::new(Mutex::new(CancelToken::new()));
         let sink = Arc::new(CrashEventSink::new(JsonlLog::for_session(&session_dir)));
         let reset_sink = Arc::new(SessionResetSink::new(
@@ -298,6 +303,24 @@ impl<A: SessionCommandHandler> ActorHarness<A> {
             .handle(SessionCommand::SendMessage {
                 text: text.into(),
                 images,
+            })
+            .await
+    }
+
+    /// Sends a user message with explicit source reattachments through the command seam.
+    pub async fn send_message_with_sources(
+        &self,
+        text: impl Into<String>,
+        images: Vec<UserImageAttachment>,
+        reattachments: Vec<SourceReattachment>,
+    ) -> Result<Vec<UiEvent>, AgentError> {
+        self.actor
+            .lock()
+            .await
+            .handle(SessionCommand::SendMessageWithSources {
+                text: text.into(),
+                images,
+                reattachments,
             })
             .await
     }

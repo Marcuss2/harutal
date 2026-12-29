@@ -206,6 +206,7 @@ fn reminder_event(tier: ReminderTier) -> SessionEvent {
         images: ImageAggregate::default(),
         compactable: CompactableAggregate::default(),
         summaries: SummaryAggregate::default(),
+        memory: None,
     }
 }
 
@@ -292,6 +293,7 @@ fn list_item(session_id: SessionId, updated_seconds: i64) -> SessionListItem {
         preview_role: None,
         title: None,
         running: false,
+        lineage: None,
     }
 }
 
@@ -411,12 +413,14 @@ fn test_config(stateful: bool) -> ConfigV1 {
             system_prompt: "test".to_owned(),
             output_limit_tokens: NonZeroU64::new(128_000).unwrap(),
             max_steps_per_turn: NonZeroU32::new(100).unwrap(),
+            subagents_enabled: true,
         },
         permissions: PermissionsConfig {
             mode: PermissionMode::DangerFullAccess,
         },
         compaction: CompactionConfig::default(),
         limits: LimitsConfig::default(),
+        session_memory: Default::default(),
         providers,
     }
 }
@@ -1153,6 +1157,7 @@ fn session_list_from_summaries_and_running_markers() {
         }),
         title: Some("Custom title".to_owned()),
         running: true,
+        lineage: None,
     };
     let item = SessionListItem::from(&summary);
     assert_eq!(item.preview.as_deref(), Some("answer"));
@@ -1293,4 +1298,246 @@ fn full_compaction_enabled_only_when_idle() {
     assert!(!meter.full_compaction_enabled);
     view.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::Idle));
     assert!(view.context_meter(&budget).full_compaction_enabled);
+}
+
+#[test]
+fn source_candidates_navigate_from_block_to_shadowed_user_message_and_format_quote() {
+    let events = vec![
+        env(0, turn_start()),
+        env(
+            1,
+            SessionEvent::UserMessage {
+                turn_id: turn_id(),
+                content: vec![UserContentPart::Text {
+                    text: "use CRLF line endings".to_owned(),
+                }],
+            },
+        ),
+        env(2, assistant_message()),
+        env(
+            3,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(0),
+                first_seq: Seq(2),
+                last_seq: Seq(2),
+                chars: 5,
+                tool_results: 0,
+                tools: BTreeMap::new(),
+                preview: "answer".to_owned(),
+            },
+        ),
+        env(
+            4,
+            SessionEvent::CompactionStart {
+                compaction_id: compaction_id(),
+                trigger: CompactionTrigger::ModelBlocks,
+            },
+        ),
+        env(
+            5,
+            SessionEvent::CompactionSummary {
+                compaction_id: compaction_id(),
+                block_range: harutal_core::ids::BlockRange::new(BlockId::new(0), BlockId::new(0))
+                    .unwrap(),
+                anchor_seq: Seq(1),
+                shadowed_seqs: vec![Seq(1), Seq(2), Seq(3)],
+                text: "summary".to_owned(),
+                chars: 7,
+                chars_freed: None,
+                model: None,
+            },
+        ),
+        env(
+            6,
+            SessionEvent::CompactionEnd {
+                compaction_id: compaction_id(),
+                status: CompactionStatus::Ok,
+            },
+        ),
+        env(
+            7,
+            SessionEvent::TurnStart {
+                turn_id: "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c24".parse().unwrap(),
+            },
+        ),
+        env(
+            8,
+            SessionEvent::UserMessage {
+                turn_id: "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c24".parse().unwrap(),
+                content: vec![UserContentPart::Text {
+                    text: "next request".to_owned(),
+                }],
+            },
+        ),
+    ];
+    let view = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let candidates = view.source_candidates_for_block(BlockId::new(0));
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].source.seq(), Seq(1));
+    assert_eq!(candidates[0].text.as_deref(), Some("use CRLF line endings"));
+    assert!(matches!(
+        candidates[0].state,
+        SourceState::Summarized {
+            summary_seq: Seq(5),
+            ..
+        }
+    ));
+    assert!(candidates[0].shadowed);
+    assert_eq!(view.source_state_for(Seq(8)), Some(SourceState::Live));
+    let block = format_reattached_source_block(
+        candidates[0].source,
+        candidates[0].state,
+        "use CRLF line endings",
+        0,
+        false,
+        false,
+    );
+    assert!(block.starts_with("Reattached user source (seq 1, summarized"));
+    assert!(block.contains("> use CRLF line endings"));
+    let truncated = format_reattached_source_block(
+        candidates[0].source,
+        candidates[0].state,
+        "use CRLF",
+        0,
+        true,
+        true,
+    );
+    assert!(truncated.contains("truncated to first page"));
+    assert!(truncated.contains("redacted"));
+    assert!(truncated.contains("context.source(seq=1)"));
+}
+
+#[test]
+fn source_candidates_include_archived_summary_sources_missing_from_active_events() {
+    let events = vec![
+        env(
+            0,
+            SessionEvent::AssistantMessage {
+                turn_id: turn_id(),
+                step_id: step_id(),
+                content: vec![AssistantPart::Text {
+                    text: "answer".to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: None,
+            },
+        ),
+        env(
+            1,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(0),
+                first_seq: Seq(0),
+                last_seq: Seq(0),
+                chars: 6,
+                tool_results: 0,
+                tools: BTreeMap::new(),
+                preview: "answer".to_owned(),
+            },
+        ),
+        env(
+            2,
+            SessionEvent::CompactionStart {
+                compaction_id: compaction_id(),
+                trigger: CompactionTrigger::ModelBlocks,
+            },
+        ),
+        env(
+            3,
+            SessionEvent::CompactionSummary {
+                compaction_id: compaction_id(),
+                block_range: harutal_core::ids::BlockRange::new(BlockId::new(0), BlockId::new(0))
+                    .unwrap(),
+                anchor_seq: Seq(9),
+                shadowed_seqs: vec![Seq(0), Seq(9)],
+                text: "summary".to_owned(),
+                chars: 7,
+                chars_freed: None,
+                model: None,
+            },
+        ),
+        env(
+            4,
+            SessionEvent::CompactionEnd {
+                compaction_id: compaction_id(),
+                status: CompactionStatus::Ok,
+            },
+        ),
+    ];
+    let view = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let candidates = view.source_candidates_for_block(BlockId::new(0));
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].source.seq(), Seq(9));
+    assert_eq!(
+        candidates[0].state,
+        harutal_core::source::SourceState::Archived
+    );
+    assert!(candidates[0].text.is_none());
+    assert!(candidates[0].preview(80).contains("archived source"));
+}
+
+#[test]
+fn batch_source_candidates_match_single_block_lookup_and_keep_missing_blocks_empty() {
+    let events = vec![
+        env(0, turn_start()),
+        env(
+            1,
+            SessionEvent::UserMessage {
+                turn_id: turn_id(),
+                content: vec![UserContentPart::Text {
+                    text: "first prompt".to_owned(),
+                }],
+            },
+        ),
+        env(2, assistant_message()),
+        env(
+            3,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(0),
+                first_seq: Seq(2),
+                last_seq: Seq(2),
+                chars: 5,
+                tool_results: 0,
+                tools: BTreeMap::new(),
+                preview: "answer".to_owned(),
+            },
+        ),
+        env(
+            4,
+            SessionEvent::UserMessage {
+                turn_id: turn_id(),
+                content: vec![UserContentPart::Text {
+                    text: "second prompt".to_owned(),
+                }],
+            },
+        ),
+        env(5, assistant_message()),
+        env(
+            6,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(1),
+                first_seq: Seq(5),
+                last_seq: Seq(5),
+                chars: 5,
+                tool_results: 0,
+                tools: BTreeMap::new(),
+                preview: "answer".to_owned(),
+            },
+        ),
+    ];
+    let view = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let mut ids = std::collections::BTreeSet::new();
+    ids.insert(BlockId::new(0));
+    ids.insert(BlockId::new(1));
+    ids.insert(BlockId::new(9));
+    let batch = view.source_candidates_for_blocks(&ids);
+    assert_eq!(batch.len(), 3);
+    assert!(batch[&BlockId::new(9)].is_empty());
+    for block in [BlockId::new(0), BlockId::new(1)] {
+        assert_eq!(
+            batch[&block],
+            view.source_candidates_for_block(block),
+            "batch lookup must match single-block lookup for {block}"
+        );
+    }
+    assert_eq!(batch[&BlockId::new(0)].len(), 2);
 }

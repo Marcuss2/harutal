@@ -348,6 +348,8 @@ pub(super) fn grep_file(
     capacity: usize,
     cancel: &CancelToken,
 ) -> Result<GrepFileOutcome, ToolError> {
+    #[cfg(test)]
+    let scan_hook = super::test_hooks::enter(display);
     let mut scanner = GrepLineScanner::new(regex, display, capacity);
     let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
     let mut combined = Vec::with_capacity(STREAM_CHUNK_BYTES + 4);
@@ -373,6 +375,8 @@ pub(super) fn grep_file(
             };
             scanner.feed_text(text);
         }
+        #[cfg(test)]
+        scan_hook.after_chunk();
     }
     if !carry.is_empty() {
         return Ok(GrepFileOutcome::Skip);

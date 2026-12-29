@@ -1786,6 +1786,9 @@ return "merged""#,
         vec![SummaryStatsRow {
             block_range: BlockRange::new(BlockId::new(0), BlockId::new(19))?,
             chars: 9,
+            user_sources: vec![u1],
+            user_source_count: 1,
+            user_sources_truncated: false,
         }],
         "range stats expose the single combined summary row"
     );
@@ -1992,6 +1995,9 @@ return "done""#,
         vec![SummaryStatsRow {
             block_range: BlockRange::new(BlockId::new(0), BlockId::new(1))?,
             chars: 5,
+            user_sources: vec![u1],
+            user_source_count: 1,
+            user_sources_truncated: false,
         }],
         "range exposes the intersecting summary row"
     );
@@ -2043,10 +2049,16 @@ return "done""#,
             SummaryStatsRow {
                 block_range: BlockRange::new(BlockId::new(0), BlockId::new(1))?,
                 chars: 5,
+                user_sources: vec![u1],
+                user_source_count: 1,
+                user_sources_truncated: false,
             },
             SummaryStatsRow {
                 block_range: BlockRange::new(BlockId::new(2), BlockId::new(7))?,
                 chars: 5,
+                user_sources: Vec::new(),
+                user_source_count: 0,
+                user_sources_truncated: false,
             },
         ],
         "post-compaction range exposes both summary rows"

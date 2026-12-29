@@ -168,6 +168,10 @@ pub struct TooltipData<'a> {
     pub reasoning: Option<&'a str>,
     /// Whether Responses API stateful/autodetect mode is configured.
     pub stateful_responses: bool,
+    /// Configured Responses state mode (`autodetect`, `stateless`, or `stateful`).
+    pub response_state_mode: &'a str,
+    /// Cached `autodetect` resolution (`stateless` or `stateful`), when known.
+    pub detected_response_state: Option<&'a str>,
     /// Loaded `AGENTS.md` filenames.
     pub agents_md_files: Vec<String>,
     /// Total character length of loaded workspace instructions.
@@ -665,48 +669,34 @@ impl ParadoxTooltipState {
 
                                 if content.settings_jump.is_some() || content.compaction.is_some() {
                                     ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
+                                    let mut render_actions = |ui: &mut Ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        if let Some((tab, label)) = &content.settings_jump {
-                                            let clean = label.trim_end_matches(" ↗");
-                                            if ui
+                                        if let Some((tab, label)) = &content.settings_jump
+                                            && ui
                                                 .add(
                                                     theme
-                                                        .secondary_button(clean)
+                                                        .secondary_button(label)
                                                         .with_trailing_icon(icon::ARROW_UP_RIGHT)
                                                         .with_accessible_label(label.as_str()),
                                                 )
                                                 .clicked()
-                                            {
-                                                action = Some(TooltipAction::OpenSettings(*tab));
-                                            }
+                                        {
+                                            action = Some(TooltipAction::OpenSettings(*tab));
                                         }
-                                        match content.compaction {
-                                            Some(TipCompaction::Run { enabled }) => {
-                                                if ui
-                                                    .add_enabled(
-                                                        enabled,
-                                                        theme.secondary_button(
-                                                            "Run full compaction",
-                                                        ),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    action =
-                                                        Some(TooltipAction::RequestFullCompaction);
-                                                }
-                                            }
-                                            Some(TipCompaction::Stop) => {
-                                                if ui
-                                                    .add(theme.danger_button("Stop compaction"))
-                                                    .clicked()
-                                                {
-                                                    action = Some(TooltipAction::StopCompaction);
-                                                }
-                                            }
-                                            None => {}
+                                        if let Some(compaction) = content.compaction
+                                            && let Some(compaction_action) =
+                                                compaction_control(ui, theme, compaction)
+                                        {
+                                            action = Some(compaction_action);
                                         }
-                                    });
+                                    };
+                                    if content.settings_jump.is_some()
+                                        && content.compaction.is_some()
+                                    {
+                                        ui.horizontal(|ui| render_actions(ui));
+                                    } else {
+                                        ui.horizontal_wrapped(|ui| render_actions(ui));
+                                    }
                                 }
                             });
                     });
@@ -955,6 +945,24 @@ enum TipCompaction {
     Stop,
 }
 
+/// Renders the host full-compaction control, drawing it once and returning only on click.
+fn compaction_control(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    compaction: TipCompaction,
+) -> Option<TooltipAction> {
+    match compaction {
+        TipCompaction::Run { enabled } => ui
+            .add_enabled(enabled, theme.secondary_button("Run full compaction"))
+            .clicked()
+            .then_some(TooltipAction::RequestFullCompaction),
+        TipCompaction::Stop => ui
+            .add(theme.danger_button("Stop compaction"))
+            .clicked()
+            .then_some(TooltipAction::StopCompaction),
+    }
+}
+
 struct TipContent {
     title: String,
     value: Option<String>,
@@ -1027,6 +1035,36 @@ fn compute_tip_width(
             let swatch_w = if row.swatch.is_some() { 16.0 } else { 0.0 };
             let link_pad = if row.child_tip.is_some() { 8.0 } else { 0.0 };
             needed = needed.max(swatch_w + lbl_w + val_w + link_pad + 44.0);
+        }
+
+        // Reserve enough width to keep the dual Context card actions (`Compaction settings` +
+        // `Run full compaction`) on one horizontal row instead of stacking narrow buttons.
+        let action_font = egui::FontId::proportional(theme.body_px());
+        let mut actions_w = 0.0_f32;
+        let mut action_count = 0_usize;
+        if let Some((_, label)) = &content.settings_jump {
+            let text_w = fonts
+                .layout_no_wrap(label.clone(), action_font.clone(), theme.fg)
+                .size()
+                .x;
+            actions_w += text_w + 16.0 + 14.0;
+            action_count += 1;
+        }
+        if let Some(compaction) = content.compaction {
+            let label = match compaction {
+                TipCompaction::Run { .. } => "Run full compaction",
+                TipCompaction::Stop => "Stop compaction",
+            };
+            let text_w = fonts
+                .layout_no_wrap(label.to_owned(), action_font, theme.fg)
+                .size()
+                .x;
+            actions_w += text_w + 16.0;
+            action_count += 1;
+        }
+        if action_count > 0 {
+            let gap = if action_count > 1 { 6.0 } else { 0.0 };
+            needed = needed.max(actions_w + gap + 24.0);
         }
     });
     needed.min(TOOLTIP_MAX_WIDTH).min(max_allowed_w)
@@ -1299,7 +1337,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                         FullCompactionState::Idle => base.to_owned(),
                     }
                 },
-                settings_jump: Some((SettingsTab::Compaction, "Compaction settings ↗".to_owned())),
+                settings_jump: Some((SettingsTab::Compaction, "Compaction settings".to_owned())),
                 compaction: Some(match &data.full_compaction {
                     FullCompactionState::InProgress => TipCompaction::Stop,
                     FullCompactionState::Idle | FullCompactionState::Finished(_) => {
@@ -1332,9 +1370,14 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                     None,
                 ),
             ],
-            note: "Context usage and % thresholds count toward W (1,000,000 baseline); resolved thresholds cap at E."
-                .to_owned(),
-            settings_jump: Some((SettingsTab::Compaction, "Edit limits ↗".to_owned())),
+            note: if e == 0 {
+                "No effective input budget: output reserve plus safety margin fills W. Lower agent.output_limit_tokens or raise the model context_window / max_output_tokens in Settings before sending."
+                    .to_owned()
+            } else {
+                "Context usage and % thresholds count toward W (1,000,000 baseline); resolved thresholds cap at E."
+                    .to_owned()
+            },
+            settings_jump: Some((SettingsTab::Compaction, "Edit limits".to_owned())),
             compaction: None,
         },
         TipId::CacheHit => {
@@ -1385,7 +1428,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                     .to_owned(),
                 settings_jump: Some((
                     SettingsTab::Providers,
-                    "Provider settings ↗".to_owned(),
+                    "Provider settings".to_owned(),
                 )),
                 compaction: None,
             }
@@ -1416,9 +1459,25 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                     None,
                 ),
             ],
-            note: "Accepts % of native context W or exact token counts. Resolved triggers cap at live budget E."
-                .to_owned(),
-            settings_jump: Some((SettingsTab::Compaction, "Adjust thresholds ↗".to_owned())),
+            note: {
+                let capped = t.capped_tiers(w, e);
+                if capped.is_empty() {
+                    "Accepts % of native context W or exact token counts. Resolved triggers cap at live budget E."
+                        .to_owned()
+                } else if capped.len() == 4 {
+                    format!(
+                        "All four tiers collapsed to live budget E = {}. Raise the context window or lower the output reserve in Settings.",
+                        format_count(e)
+                    )
+                } else {
+                    format!(
+                        "{} tier(s) collapsed to live budget E = {}. Raise the context window or lower the output reserve in Settings.",
+                        capped.len(),
+                        format_count(e)
+                    )
+                }
+            },
+            settings_jump: Some((SettingsTab::Compaction, "Adjust thresholds".to_owned())),
             compaction: None,
         },
         TipId::ResponseState => {
@@ -1430,10 +1489,14 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                 plain_row("Reasoning", data.reasoning.unwrap_or("default"), None),
                 plain_row(
                     "Responses state",
-                    if data.stateful_responses {
-                        "stateful / autodetect"
-                    } else {
-                        "stateless"
+                    match data.response_state_mode {
+                        "stateful" => "stateful",
+                        "autodetect" => match data.detected_response_state {
+                            Some("stateful") => "stateful (validated)",
+                            Some("stateless") => "stateless (autodetected)",
+                            _ => "autodetect (starts stateful; probes before the first request)",
+                        },
+                        _ => "stateless",
                     },
                     None,
                 ),
@@ -1452,7 +1515,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                     .to_owned(),
                 settings_jump: Some((
                     SettingsTab::Providers,
-                    "Provider settings ↗".to_owned(),
+                    "Provider settings".to_owned(),
                 )),
                 compaction: None,
             }
@@ -1473,7 +1536,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                 ],
                 note: "Pinned after the system prompt and re-checked automatically if block 0 is compacted."
                     .to_owned(),
-                settings_jump: Some((SettingsTab::Agent, "Agent settings ↗".to_owned())),
+                settings_jump: Some((SettingsTab::Agent, "Agent settings".to_owned())),
                 compaction: None,
             }
         }
@@ -1519,7 +1582,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                 .to_owned(),
             settings_jump: Some((
                 SettingsTab::Permissions,
-                "Permission settings ↗".to_owned(),
+                "Permission settings".to_owned(),
             )),
             compaction: None,
         },
@@ -1549,7 +1612,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             )],
             note: "Click to open another project directory through the system folder picker."
                 .to_owned(),
-            settings_jump: Some((SettingsTab::DataAbout, "Storage & data ↗".to_owned())),
+            settings_jump: Some((SettingsTab::DataAbout, "Storage & data".to_owned())),
             compaction: None,
         },
         TipId::ImageAttach => TipContent {
@@ -1574,7 +1637,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             ],
             note: "Images are validated when attached; oversized or unsupported files are rejected before sending."
                 .to_owned(),
-            settings_jump: Some((SettingsTab::Limits, "Media limits ↗".to_owned())),
+            settings_jump: Some((SettingsTab::Limits, "Media limits".to_owned())),
             compaction: None,
         },
         TipId::TapeHarness => TipContent {
@@ -1602,7 +1665,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             ],
             note: "Optional prompt stored in config; empty until you write one in Agent settings."
                 .to_owned(),
-            settings_jump: Some((SettingsTab::Agent, "Agent settings ↗".to_owned())),
+            settings_jump: Some((SettingsTab::Agent, "Agent settings".to_owned())),
             compaction: None,
         },
         TipId::TapeSummary => TipContent {
@@ -1616,7 +1679,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             ],
             note: "Summaries are new log events that shadow the blocks they replaced; originals stay readable through context.recall."
                 .to_owned(),
-            settings_jump: Some((SettingsTab::Compaction, "Compaction settings ↗".to_owned())),
+            settings_jump: Some((SettingsTab::Compaction, "Compaction settings".to_owned())),
             compaction: None,
         },
         TipId::TapeCached => TipContent {
@@ -1636,7 +1699,7 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             ],
             note: "Cached blocks are re-read cheaply; a compaction or model switch resets the cached prefix."
                 .to_owned(),
-            settings_jump: Some((SettingsTab::Providers, "Provider settings ↗".to_owned())),
+            settings_jump: Some((SettingsTab::Providers, "Provider settings".to_owned())),
             compaction: None,
         },
         TipId::TapeRecent => TipContent {
@@ -1823,6 +1886,8 @@ mod tests {
             model_display: Some("mock-model".to_owned()),
             reasoning: Some("default"),
             stateful_responses: true,
+            response_state_mode: "stateful",
+            detected_response_state: Some("stateful"),
             agents_md_files: Vec::new(),
             agents_md_chars: 0,
             workspace_path: None,
@@ -1831,6 +1896,42 @@ mod tests {
             max_images_per_message: 10,
             max_message_image_bytes: 32 * 1024 * 1024,
         }
+    }
+
+    #[test]
+    fn response_state_card_reports_autodetect_before_send_and_cached_fallback_after() {
+        let theme = HarutalTheme::breeze_dark();
+        let mut data = sample_data(CompactionPolicy::default());
+        data.response_state_mode = "autodetect";
+        data.detected_response_state = None;
+        let before = build_tip_content(TipId::ResponseState, &data, &theme);
+        let row = before
+            .rows
+            .iter()
+            .find(|row| row.label == "Responses state")
+            .expect("Responses state row");
+        assert!(
+            row.value.contains("autodetect")
+                && row.value.contains("probes before the first request"),
+            "before the first send the card names autodetect and its probe: {}",
+            row.value
+        );
+        data.detected_response_state = Some("stateless");
+        let after = build_tip_content(TipId::ResponseState, &data, &theme);
+        let row = after
+            .rows
+            .iter()
+            .find(|row| row.label == "Responses state")
+            .expect("Responses state row");
+        assert_eq!(row.value, "stateless (autodetected)");
+        data.detected_response_state = Some("stateful");
+        let validated = build_tip_content(TipId::ResponseState, &data, &theme);
+        let row = validated
+            .rows
+            .iter()
+            .find(|row| row.label == "Responses state")
+            .expect("Responses state row");
+        assert_eq!(row.value, "stateful (validated)");
     }
 
     #[test]
@@ -2252,5 +2353,117 @@ mod tests {
             rows.iter()
                 .any(|(label, value)| *label == "Latest request" && !value.contains("100%"))
         );
+    }
+
+    #[test]
+    fn compaction_controls_render_once_and_emit_actions_only_on_click() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+
+        let theme = HarutalTheme::breeze_dark();
+        let policy = CompactionPolicy::default();
+        let now = Instant::now();
+        let scenario =
+            std::sync::Arc::new(std::sync::Mutex::new((true, FullCompactionState::Idle)));
+        let scenario_ui = std::sync::Arc::clone(&scenario);
+        let tip_state = std::sync::Arc::new(std::sync::Mutex::new(ParadoxTooltipState::default()));
+        let tip_state_ui = std::sync::Arc::clone(&tip_state);
+        let last_action = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let last_action_ui = std::sync::Arc::clone(&last_action);
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 720.0))
+            .with_context_setup(|ctx| {
+                let theme = HarutalTheme::breeze_dark();
+                crate::os_theme::install_fonts_for_theme(ctx, &theme);
+                theme.apply_to_ctx(ctx);
+            })
+            .build_ui(move |ui| {
+                let (idle, full_compaction) = {
+                    let scenario = scenario_ui.lock().unwrap();
+                    (scenario.0, scenario.1.clone())
+                };
+                let mut data = sample_data(policy);
+                data.idle = idle;
+                data.full_compaction = full_compaction;
+                let action = tip_state_ui
+                    .lock()
+                    .unwrap()
+                    .show_at(ui.ctx(), &theme, &data, now);
+                *last_action_ui.lock().unwrap() = action;
+            });
+
+        let open = |tip: TipId| {
+            let mut state = tip_state.lock().unwrap();
+            state.close_all();
+            state.open_at(tip, anchor(), 0, true, now, None);
+        };
+
+        // In-progress compaction shows Stop exactly once per frame and no Run control.
+        scenario.lock().unwrap().1 = FullCompactionState::InProgress;
+        open(TipId::ContextMeter);
+        harness.step();
+        harness.step();
+        harness.step();
+        assert_eq!(harness.query_all_by_label("Stop compaction").count(), 1);
+        assert!(harness.query_by_label("Run full compaction").is_none());
+        assert_eq!(
+            *last_action.lock().unwrap(),
+            None,
+            "not clicking Stop emits no action"
+        );
+
+        harness.get_by_label("Stop compaction").click();
+        harness.step();
+        assert_eq!(
+            *last_action.lock().unwrap(),
+            Some(TooltipAction::StopCompaction)
+        );
+
+        // An idle session offers Run and emits the request action only on click.
+        {
+            let mut scenario = scenario.lock().unwrap();
+            scenario.0 = true;
+            scenario.1 = FullCompactionState::Idle;
+        }
+        open(TipId::ContextMeter);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.query_all_by_label("Run full compaction").count(), 1);
+        assert!(harness.query_by_label("Stop compaction").is_none());
+        assert_eq!(*last_action.lock().unwrap(), None);
+
+        harness.get_by_label("Run full compaction").click();
+        harness.step();
+        assert_eq!(
+            *last_action.lock().unwrap(),
+            Some(TooltipAction::RequestFullCompaction)
+        );
+
+        // A busy session renders a disabled Run control that cannot emit an action.
+        {
+            let mut scenario = scenario.lock().unwrap();
+            scenario.0 = false;
+            scenario.1 = FullCompactionState::Idle;
+        }
+        open(TipId::ContextMeter);
+        harness.step();
+        harness.step();
+        assert_eq!(harness.query_all_by_label("Run full compaction").count(), 1);
+        assert!(harness.query_by_label("Stop compaction").is_none());
+        assert_eq!(*last_action.lock().unwrap(), None);
+
+        harness.get_by_label("Run full compaction").click();
+        harness.step();
+        assert_eq!(*last_action.lock().unwrap(), None);
+
+        // A card without a compaction control renders neither button and emits no action.
+        scenario.lock().unwrap().0 = true;
+        open(TipId::EffectiveBudget);
+        harness.step();
+        harness.step();
+        assert!(harness.query_by_label("Run full compaction").is_none());
+        assert!(harness.query_by_label("Stop compaction").is_none());
+        assert_eq!(*last_action.lock().unwrap(), None);
     }
 }

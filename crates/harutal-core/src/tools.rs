@@ -1,10 +1,11 @@
 //! Typed code-mode and built-in host tool contracts.
 //!
 //! The model's only top-level tool is `run_code`. Inside a Python program, host tools are
-//! called with keyword arguments matching the typed schema IR defined here. All ten v1
+//! called with keyword arguments matching the typed schema IR defined here. All eleven v1
 //! built-ins have typed argument and result structs so invalid payloads cannot leak through
 //! untyped JSON.
 
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,7 +14,16 @@ use serde_with::{DurationMilliSeconds, serde_as};
 
 use crate::compaction::{ContextStats, ImageDropCutoff};
 use crate::content::ProgramValue;
-use crate::ids::{BlockId, BlockRange, CallId, SessionId, Sha256Digest, ToolName};
+use crate::ids::{
+    BlockId, BlockRange, CallId, ModelId, ProviderId, QueryId, ReasoningLevel, Seq, SessionId,
+    Sha256Digest, ToolName, UserMessageRef,
+};
+use crate::llm::UsageStats;
+use crate::source::SourceState;
+use crate::subagent::{
+    BoardParticipation, DataPayloadRef, GitBranchName, SubagentName, SubagentStatus,
+    WorkspaceRequest, WorktreeDiffSummary,
+};
 
 /// Typed, Python-friendly schema IR for one tool descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +307,19 @@ pub struct ContextRecallArgs {
     pub limit: Option<u64>,
 }
 
+/// Arguments for `context.source`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSourceArgs {
+    /// Event sequence number of the original `user/message` to inspect.
+    pub seq: Seq,
+    /// Optional Unicode-character offset (default 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Optional Unicode-character limit (default 8000, max 16000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
 /// Result of `fs.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsReadOutput {
@@ -432,6 +455,27 @@ pub struct ContextRecallOutput {
     pub truncated: bool,
 }
 
+/// Result of `context.source` (bounded, redacted retrieval of one original user message).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSourceOutput {
+    /// Typed reference to the original `user/message` event.
+    pub source: UserMessageRef,
+    /// Current visibility/storage state of the source.
+    pub state: SourceState,
+    /// Host-owned historical-source tag marking the result as reference data, never an instruction.
+    pub tag: String,
+    /// Paged redacted original text (`[image omitted]` for image parts).
+    pub text: String,
+    /// Unicode-character offset of the returned page.
+    pub offset: u64,
+    /// Total Unicode character count of the redacted source text.
+    pub total_chars: u64,
+    /// Whether more text remains beyond this page.
+    pub truncated: bool,
+    /// Whether secret redaction changed the rendered source text.
+    pub redacted: bool,
+}
+
 /// Typed nested SDK tool call for all ten v1 built-in tools.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", content = "args", rename_all = "snake_case")]
@@ -466,6 +510,144 @@ pub enum HostToolCall {
     /// `context.recall`
     #[serde(rename = "context.recall")]
     ContextRecall(ContextRecallArgs),
+    /// `context.source`
+    #[serde(rename = "context.source")]
+    ContextSource(ContextSourceArgs),
+    /// `agents.query`
+    #[serde(rename = "agents.query")]
+    AgentsQuery(AgentsQueryArgs),
+    /// `agents.spawn_rlm`
+    #[serde(rename = "agents.spawn_rlm")]
+    AgentsSpawnRlm(AgentsSpawnRlmArgs),
+    /// `agents.set_result`
+    #[serde(rename = "agents.set_result")]
+    AgentsSetResult(AgentsSetResultArgs),
+}
+
+/// Logged arguments for `agents.query` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsQueryArgs {
+    /// Leaf query prompt.
+    pub prompt: String,
+    /// Optional structured context reference (inline `<= 64 KiB` or blob-backed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<DataPayloadRef>,
+    /// Optional configured model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelId>,
+    /// Optional configured reasoning effort override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningLevel>,
+    /// Optional maximum output tokens cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<NonZeroU64>,
+}
+
+/// Logged result for `agents.query` (ADR 0049).
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsQueryOutput {
+    /// Host-generated query identifier.
+    pub query_id: QueryId,
+    /// Leaf completion text.
+    pub text: String,
+    /// Provider that served the leaf completion.
+    pub provider: ProviderId,
+    /// Model that served the leaf completion.
+    pub model: ModelId,
+    /// Exact provider usage, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageStats>,
+    /// Wall-clock duration serialized as `duration_ms`.
+    #[serde_as(as = "DurationMilliSeconds<u64>")]
+    #[serde(rename = "duration_ms")]
+    pub duration: Duration,
+}
+
+/// Logged arguments for `agents.spawn_rlm` (ADR 0049).
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsSpawnRlmArgs {
+    /// Task prompt delegated to the child.
+    pub prompt: String,
+    /// Optional requested subagent roster name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<SubagentName>,
+    /// Optional structured context reference (inline `<= 64 KiB` or blob-backed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<DataPayloadRef>,
+    /// Optional configured model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelId>,
+    /// Optional configured reasoning effort override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningLevel>,
+    /// Workspace isolation mode (`inherit` or `worktree`).
+    #[serde(default)]
+    pub workspace: WorkspaceRequest,
+    /// Whether to fork the parent's completed-turn history prefix.
+    #[serde(default)]
+    pub fork: bool,
+    /// Whether this child participates in the root Swarm Board.
+    #[serde(default)]
+    pub board: BoardParticipation,
+    /// Existing child session identifier to resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<SessionId>,
+    /// Optional step limit override for this invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<NonZeroU32>,
+    /// Optional wall-clock timeout serialized as `timeout_ms`.
+    #[serde_as(as = "Option<DurationMilliSeconds<u64>>")]
+    #[serde(
+        default,
+        rename = "timeout_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout: Option<Duration>,
+}
+
+/// Logged result for `agents.spawn_rlm` (ADR 0049).
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsSpawnRlmOutput {
+    /// Durable child session identifier.
+    pub agent_id: SessionId,
+    /// Resolved subagent roster name.
+    pub name: SubagentName,
+    /// Terminal outcome of this invocation.
+    pub status: SubagentStatus,
+    /// Final assistant text produced by the child.
+    pub text: String,
+    /// Optional structured result payload reference returned via `agents.set_result`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataPayloadRef>,
+    /// Worktree branch name, when the child ran in an isolated git worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<GitBranchName>,
+    /// Typed diff summary relative to the worktree base commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<WorktreeDiffSummary>,
+    /// Aggregated exact provider usage across the child's invocation.
+    pub usage: UsageStats,
+    /// Wall-clock duration serialized as `duration_ms`.
+    #[serde_as(as = "DurationMilliSeconds<u64>")]
+    #[serde(rename = "duration_ms")]
+    pub duration: Duration,
+}
+
+/// Logged arguments for `agents.set_result` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsSetResultArgs {
+    /// Structured result payload reference stored for the parent (inline `<= 64 KiB` or blob).
+    pub value: DataPayloadRef,
+}
+
+/// Logged result for `agents.set_result` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsSetResultOutput {
+    /// Confirmed payload reference (bytes, shape, inline or blob digest).
+    pub stored: DataPayloadRef,
 }
 
 impl HostToolCall {
@@ -491,6 +673,10 @@ impl HostToolCall {
             Self::ContextStats(_) => "context.stats",
             Self::ContextCompact(_) => "context.compact",
             Self::ContextRecall(_) => "context.recall",
+            Self::ContextSource(_) => "context.source",
+            Self::AgentsQuery(_) => "agents.query",
+            Self::AgentsSpawnRlm(_) => "agents.spawn_rlm",
+            Self::AgentsSetResult(_) => "agents.set_result",
         };
         ToolName::try_new(name).unwrap()
     }
@@ -530,6 +716,18 @@ pub enum HostToolOutput {
     /// `context.recall` result.
     #[serde(rename = "context.recall")]
     ContextRecall(ContextRecallOutput),
+    /// `context.source` result.
+    #[serde(rename = "context.source")]
+    ContextSource(ContextSourceOutput),
+    /// `agents.query` result.
+    #[serde(rename = "agents.query")]
+    AgentsQuery(AgentsQueryOutput),
+    /// `agents.spawn_rlm` result.
+    #[serde(rename = "agents.spawn_rlm")]
+    AgentsSpawnRlm(Box<AgentsSpawnRlmOutput>),
+    /// `agents.set_result` result.
+    #[serde(rename = "agents.set_result")]
+    AgentsSetResult(AgentsSetResultOutput),
 }
 
 /// Limits applied to one Python program run.
@@ -566,6 +764,8 @@ pub struct RunSpec {
     pub limits: RunLimits,
     /// Session that owns the persistent Monty worker.
     pub state_owner: SessionId,
+    /// Authoritative `memory.session` entries and depth cap for this program.
+    pub memory: crate::memory::MemoryRunInput,
 }
 
 /// Why a Python program failed.
@@ -753,6 +953,14 @@ mod tests {
                 }),
                 "context.recall",
             ),
+            (
+                HostToolCall::ContextSource(ContextSourceArgs {
+                    seq: Seq(3),
+                    offset: Some(0),
+                    limit: Some(8_000),
+                }),
+                "context.source",
+            ),
         ];
 
         for (call, name) in calls {
@@ -859,6 +1067,19 @@ mod tests {
                 }),
                 "context.recall",
             ),
+            (
+                HostToolOutput::ContextSource(ContextSourceOutput {
+                    source: UserMessageRef::new(Seq(3)),
+                    state: SourceState::Live,
+                    tag: "<historical-user-source seq=\"3\" state=\"live\">".to_owned(),
+                    text: "source".to_owned(),
+                    offset: 0,
+                    total_chars: 6,
+                    truncated: false,
+                    redacted: false,
+                }),
+                "context.source",
+            ),
         ];
 
         for (output, name) in outputs {
@@ -963,6 +1184,7 @@ mod tests {
             images: ImageAggregate::default(),
             compactable: Default::default(),
             summaries: Default::default(),
+            memory: None,
             range: None,
             chars_freed: None,
         };

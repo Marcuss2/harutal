@@ -2,6 +2,12 @@
 
 use std::io::{BufRead as _, BufReader};
 
+use harutal_core::ids::{ModelId, ProviderId, QueryId, ReasoningLevel, SessionId};
+use harutal_core::llm::UsageStats;
+use harutal_core::subagent::{
+    DataPayloadRef, SubagentLineage, SubagentSeed, SubagentStatus, WorktreeDiffSummary,
+};
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -37,6 +43,23 @@ pub struct UiApprovalDecision {
     pub decision: ApprovalDecision,
     /// Who made the decision.
     pub decided_by: ApprovalActor,
+}
+
+/// Provenance record for one explicit user reattachment (`source/reattach`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiSourceReattach {
+    /// Typed reference to the original `user/message` event.
+    pub source: UserMessageRef,
+    /// Source visibility/storage state at attach time.
+    pub state: SourceState,
+    /// SHA-256 digest of the exact attached quote text.
+    pub sha256: Sha256Digest,
+    /// Exact Unicode character count of the attached quote text.
+    pub chars: u64,
+    /// Whether the attached quote was truncated to a bounded page.
+    pub truncated: bool,
+    /// Whether secret redaction changed the attached quote text.
+    pub redacted: bool,
 }
 
 /// A pending approval card shown in the UI.
@@ -142,6 +165,8 @@ pub enum UiTimelineItem {
         shadowed: bool,
         /// Whether this is the protected current user message.
         protected: bool,
+        /// Explicit user source reattachments attached to this message, in order.
+        reattached_sources: Vec<UiSourceReattach>,
     },
     /// A completed assistant message.
     AssistantMessage {
@@ -267,6 +292,54 @@ pub enum UiTimelineItem {
         /// Aggregate live summaries recorded at reminder time.
         summaries: SummaryAggregate,
     },
+    /// A leaf single-shot `agents.query` completion (ADR 0049).
+    AgentQuery {
+        /// Event sequence number.
+        seq: Seq,
+        /// Host-generated query identifier.
+        query_id: QueryId,
+        /// Provider that served the leaf completion.
+        provider: ProviderId,
+        /// Model that served the leaf completion.
+        model: ModelId,
+        /// Optional reasoning level.
+        reasoning: Option<ReasoningLevel>,
+        /// Exact provider usage, when reported.
+        usage: Option<UsageStats>,
+        /// Wall-clock duration of the leaf query.
+        duration: Duration,
+        /// Optional structured context reference.
+        context_ref: Option<DataPayloadRef>,
+    },
+    /// A child RLM subagent invocation (`subagent/spawned` paired with `subagent/settled`).
+    Subagent {
+        /// Event sequence number of the spawn event.
+        seq: Seq,
+        /// Durable child session identifier.
+        child_session_id: SessionId,
+        /// Full child lineage metadata (name, depth, workspace, board).
+        lineage: SubagentLineage,
+        /// Provider serving the child.
+        provider: ProviderId,
+        /// Model serving the child.
+        model: ModelId,
+        /// Optional reasoning level.
+        reasoning: Option<ReasoningLevel>,
+        /// How the child was seeded (`Fresh`, `Fork`, or `Resume`).
+        seed: SubagentSeed,
+        /// Optional structured context reference passed into the child.
+        context_ref: Option<DataPayloadRef>,
+        /// Terminal outcome once settled (`None` while running).
+        status: Option<SubagentStatus>,
+        /// Aggregated provider usage once settled.
+        usage: Option<UsageStats>,
+        /// Wall-clock duration once settled.
+        duration: Option<Duration>,
+        /// Typed worktree diff summary once settled.
+        diff_summary: Option<WorktreeDiffSummary>,
+        /// Optional structured result payload reference returned by the child.
+        data_ref: Option<DataPayloadRef>,
+    },
     /// A typed diagnostic entry.
     Diagnostic {
         /// Event sequence number.
@@ -293,6 +366,8 @@ pub struct UiContextMeter {
     pub compactable: CompactableAggregate,
     /// Aggregate live summaries.
     pub summaries: SummaryAggregate,
+    /// Authoritative reduced `memory.session` state.
+    pub memory: harutal_core::memory::MemoryState,
     /// Projected user-message images.
     pub images: ImageAggregate,
     /// The active tail reminder tier, if any.
@@ -404,7 +479,34 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
                     content: content.clone(),
                     shadowed: compaction.shadowed_seqs.contains(&seq),
                     protected: protected == Some(seq),
+                    reattached_sources: Vec::new(),
                 });
+            }
+            SessionEvent::SourceReattach {
+                source,
+                state,
+                sha256,
+                chars,
+                truncated,
+                redacted,
+            } => {
+                let record = UiSourceReattach {
+                    source: *source,
+                    state: *state,
+                    sha256: *sha256,
+                    chars: *chars,
+                    truncated: *truncated,
+                    redacted: *redacted,
+                };
+                if let Some(UiTimelineItem::UserMessage {
+                    reattached_sources, ..
+                }) = timeline
+                    .iter_mut()
+                    .rev()
+                    .find(|item| matches!(item, UiTimelineItem::UserMessage { .. }))
+                {
+                    reattached_sources.push(record);
+                }
             }
             SessionEvent::AssistantMessage {
                 turn_id,
@@ -720,6 +822,85 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
                     });
                 }
             }
+            SessionEvent::AgentQuery {
+                query_id,
+                provider,
+                model,
+                reasoning,
+                usage,
+                duration,
+                context_ref,
+                ..
+            } => {
+                timeline.push(UiTimelineItem::AgentQuery {
+                    seq,
+                    query_id: *query_id,
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    reasoning: reasoning.clone(),
+                    usage: *usage,
+                    duration: *duration,
+                    context_ref: context_ref.clone(),
+                });
+            }
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                lineage,
+                provider,
+                model,
+                reasoning,
+                seed,
+                context_ref,
+            } => {
+                timeline.push(UiTimelineItem::Subagent {
+                    seq,
+                    child_session_id: *child_session_id,
+                    lineage: lineage.clone(),
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    reasoning: reasoning.clone(),
+                    seed: *seed,
+                    context_ref: context_ref.clone(),
+                    status: None,
+                    usage: None,
+                    duration: None,
+                    diff_summary: None,
+                    data_ref: None,
+                });
+            }
+            SessionEvent::SubagentSettled {
+                child_session_id,
+                status,
+                usage,
+                duration,
+                diff_summary,
+                data_ref,
+                ..
+            } => {
+                if let Some(UiTimelineItem::Subagent {
+                    status: slot_status,
+                    usage: slot_usage,
+                    duration: slot_duration,
+                    diff_summary: slot_diff,
+                    data_ref: slot_data,
+                    ..
+                }) = timeline.iter_mut().rev().find(|item| {
+                    matches!(
+                        item,
+                        UiTimelineItem::Subagent {
+                            child_session_id: id,
+                            status: None,
+                            ..
+                        } if id == child_session_id
+                    )
+                }) {
+                    *slot_status = Some(*status);
+                    *slot_usage = Some(*usage);
+                    *slot_duration = Some(*duration);
+                    *slot_diff = diff_summary.clone();
+                    *slot_data = data_ref.clone();
+                }
+            }
             SessionEvent::Diagnostic(diagnostic) => {
                 timeline.push(UiTimelineItem::Diagnostic {
                     seq,
@@ -762,6 +943,7 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
         protected_user_seq: history.protected_user_seq,
         compactable: history.compactable_aggregate(),
         summaries: history.summary_aggregate(),
+        memory: history.memory.clone(),
         images: history.images,
         active_reminder_tier: history.active_reminder_tier,
         chain_tip: history.chain_tip.clone(),
@@ -830,6 +1012,8 @@ pub struct SessionSummary {
     pub title: Option<String>,
     /// Whether the log has an open turn without `turn/end`.
     pub running: bool,
+    /// Subagent lineage metadata when this session is a child of a root tree (ADR 0049).
+    pub lineage: Option<harutal_core::subagent::SubagentLineage>,
 }
 
 /// Reads sidebar metadata for a session from line 1 and a bounded tail scan of the log.
@@ -906,6 +1090,7 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
         }
     }
     let last_message = first_user_message.or(first_assistant_message);
+    let lineage = header.lineage().cloned();
     Ok(SessionSummary {
         session_id: header.session_id,
         workspace: header.workspace,
@@ -916,6 +1101,7 @@ pub fn read_session_summary(log: &JsonlLog) -> Result<SessionSummary, StoreError
         last_message,
         title,
         running: turn_state.unwrap_or(false),
+        lineage,
     })
 }
 

@@ -31,12 +31,14 @@ use harutal_core::events::{
 };
 use harutal_core::ids::{
     ApiProtocol, ApprovalId, BlockId, BlockRange, CallId, ChainId, CompactionId, ModelId,
-    ProviderId, RequestId, ResponseId, Seq, Sha256Digest, StepId, ToolName, TurnId,
+    ProviderId, RequestId, ResponseId, Seq, Sha256Digest, StepId, ToolName, TurnId, UserMessageRef,
 };
 use harutal_core::llm::{
     FinishReason, HistoryItem, ProviderErrorSummary, RequestProtocol, ResponsesRequestState,
 };
+use harutal_core::memory::{MemoryState, format_reset_key_list};
 use harutal_core::policy::{ApprovalDecision, SessionGrantKey};
+use harutal_core::source::SourceState;
 use harutal_core::tools::{HostToolCall, OuterRunCodeCall};
 
 use crate::fs::{SessionDir, StoreError};
@@ -99,6 +101,12 @@ pub fn truncate_tool_result(text: &str) -> String {
     }
 }
 
+/// Renders the runtime reset notice using the memory state at `seq`.
+#[must_use]
+pub fn runtime_notice_text_at(events: &[EventEnvelope], seq: Seq, reason: ResetReason) -> String {
+    runtime_notice_text_with_memory(reason, &MemoryState::at_seq(events, seq))
+}
+
 /// Returns the immutable bare block-id footer for a completed block, such as `[block 14]`.
 #[must_use]
 pub fn block_footer(block_id: BlockId) -> String {
@@ -155,10 +163,39 @@ pub fn tool_error_content(error: &ToolError) -> String {
 
 /// Renders the deterministic host runtime notice for a `runtime/reset` reason (without the
 /// `<harutal-runtime>` wire tag).
+///
+/// This compatibility helper omits the restored memory state; projections call
+/// [`runtime_notice_text_with_memory`] with the state at the reset sequence.
 #[must_use]
 pub fn runtime_notice_text(reason: ResetReason) -> String {
+    runtime_notice_text_with_memory(reason, &MemoryState::default())
+}
+
+/// Renders the deterministic host runtime notice including the restored `memory.session`
+/// key count, exact byte size, and up to 12 redacted key names (ADR 0042).
+#[must_use]
+pub fn runtime_notice_text_with_memory(reason: ResetReason, memory: &MemoryState) -> String {
+    let keys: Vec<_> = memory
+        .entries()
+        .iter()
+        .map(|entry| entry.key.clone())
+        .collect();
+    let list = format_reset_key_list(&keys);
+    let memory_clause = if list.is_empty() {
+        format!(
+            "`memory.session` was restored from the session log ({} keys, {} bytes)",
+            memory.key_count(),
+            memory.bytes()
+        )
+    } else {
+        format!(
+            "`memory.session` was restored from the session log ({} keys, {} bytes): {list}",
+            memory.key_count(),
+            memory.bytes()
+        )
+    };
     format!(
-        "Python program state was lost (reason: {}): variables, functions, and imports from earlier programs are gone; files and the session log remain. Re-read files or recreate state before continuing.",
+        "Python program state was lost (reason: {}): variables, functions, and imports from earlier programs are gone; files and the session log remain, and {memory_clause}. Re-read files or recreate state before continuing.",
         reset_reason_label(reason)
     )
 }
@@ -560,6 +597,8 @@ pub struct ProjectedHistory {
     /// Full and delta projections expose the same records so a consumer can log each sequence
     /// number once.
     pub provider_item_drops: Vec<ProviderItemDrop>,
+    /// Authoritative reduced `memory.session` state from the same events.
+    pub memory: MemoryState,
 }
 
 /// One record of opaque provider items omitted from a projected model history.
@@ -617,6 +656,12 @@ impl ProjectedHistory {
             chars,
             tool_results,
         }
+    }
+
+    /// Capped, value-free `memory.session` manifest, or `None` when empty.
+    #[must_use]
+    pub fn memory_manifest(&self) -> Option<harutal_core::memory::MemoryManifest> {
+        self.memory.manifest()
     }
 
     /// Aggregate of live summaries for `context.stats` and reminders.
@@ -688,7 +733,9 @@ pub fn expand_context_checkpoints(events: &[EventEnvelope]) -> Vec<EventEnvelope
     let mut expanded = Vec::new();
     for event in events {
         if let SessionEvent::ContextCheckpoint {
-            events: embedded, ..
+            events: embedded,
+            memory,
+            ..
         } = &event.event
         {
             if embedded
@@ -703,6 +750,16 @@ pub fn expand_context_checkpoints(events: &[EventEnvelope]) -> Vec<EventEnvelope
                     .cloned()
                     .map(|inner| inner.with_checksum(None)),
             );
+            if let Some(snapshot) = memory {
+                expanded.push(
+                    EventEnvelope::new(
+                        event.seq,
+                        event.ts,
+                        SessionEvent::MemorySessionSnapshot(snapshot.clone()),
+                    )
+                    .with_checksum(None),
+                );
+            }
         } else {
             expanded.push(event.clone());
         }
@@ -735,9 +792,17 @@ pub fn live_events_for_checkpoint(events: &[EventEnvelope]) -> Vec<EventEnvelope
     events
         .into_iter()
         .filter(|event| {
+            let memory_event = matches!(
+                event.event,
+                SessionEvent::MemorySessionCommit(_)
+                    | SessionEvent::MemorySessionSnapshot(_)
+                    | SessionEvent::MemorySessionRejected(_)
+                    | SessionEvent::MemoryReminder(_)
+            );
             !matches!(event.event, SessionEvent::ContextCheckpoint { .. })
-                && !compaction.shadowed_seqs.contains(&event.seq)
-                && !shadowed_block_seqs.contains(&event.seq)
+                && (memory_event
+                    || (!compaction.shadowed_seqs.contains(&event.seq)
+                        && !shadowed_block_seqs.contains(&event.seq)))
         })
         .map(|event| event.with_checksum(None))
         .collect()

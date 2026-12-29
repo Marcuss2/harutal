@@ -81,6 +81,16 @@ pub(super) mod payload {
     }
 
     #[derive(Deserialize)]
+    pub(crate) struct SourceReattach {
+        pub(crate) source: UserMessageRef,
+        pub(crate) state: SourceState,
+        pub(crate) sha256: Sha256Digest,
+        pub(crate) chars: u64,
+        pub(crate) truncated: bool,
+        pub(crate) redacted: bool,
+    }
+
+    #[derive(Deserialize)]
     pub(crate) struct AssistantMessage {
         pub(crate) turn_id: TurnId,
         pub(crate) step_id: StepId,
@@ -255,6 +265,8 @@ pub(super) mod payload {
         pub(crate) images: ImageAggregate,
         pub(crate) compactable: CompactableAggregate,
         pub(crate) summaries: SummaryAggregate,
+        #[serde(default)]
+        pub(crate) memory: Option<MemoryManifest>,
     }
 
     #[derive(Deserialize)]
@@ -285,6 +297,16 @@ pub(super) mod payload {
     }
 
     #[derive(Deserialize)]
+    pub(crate) struct CompactionSummarizer {
+        pub(crate) compaction_id: CompactionId,
+        pub(crate) block_range: BlockRange,
+        #[serde(default)]
+        pub(crate) usage: Option<UsageStats>,
+        #[serde(rename = "duration_ms", with = "crate::ids::duration_millis")]
+        pub(crate) duration: Duration,
+    }
+
+    #[derive(Deserialize)]
     pub(crate) struct CompactionViolation {
         pub(crate) step_id: StepId,
         pub(crate) reason: ViolationReason,
@@ -294,5 +316,51 @@ pub(super) mod payload {
     pub(crate) struct ContextCheckpoint {
         pub(crate) source_seq: Seq,
         pub(crate) events: Vec<EventEnvelope>,
+        #[serde(default)]
+        pub(crate) memory: Option<MemorySessionSnapshot>,
+    }
+
+    #[derive(Deserialize)]
+    pub(crate) struct AgentQuery {
+        pub(crate) query_id: QueryId,
+        pub(crate) provider: ProviderId,
+        pub(crate) model: ModelId,
+        #[serde(default)]
+        pub(crate) reasoning: Option<ReasoningLevel>,
+        #[serde(default)]
+        pub(crate) usage: Option<UsageStats>,
+        #[serde(rename = "duration_ms", with = "crate::ids::duration_millis")]
+        pub(crate) duration: Duration,
+        #[serde(default)]
+        pub(crate) finish_reason: Option<FinishReason>,
+        #[serde(default)]
+        pub(crate) context_ref: Option<DataPayloadRef>,
+    }
+
+    #[derive(Deserialize)]
+    pub(crate) struct SubagentSpawned {
+        pub(crate) child_session_id: SessionId,
+        pub(crate) lineage: SubagentLineage,
+        pub(crate) provider: ProviderId,
+        pub(crate) model: ModelId,
+        #[serde(default)]
+        pub(crate) reasoning: Option<ReasoningLevel>,
+        pub(crate) seed: SubagentSeed,
+        #[serde(default)]
+        pub(crate) context_ref: Option<DataPayloadRef>,
+    }
+
+    #[derive(Deserialize)]
+    pub(crate) struct SubagentSettled {
+        pub(crate) child_session_id: SessionId,
+        pub(crate) name: SubagentName,
+        pub(crate) status: SubagentStatus,
+        pub(crate) usage: UsageStats,
+        #[serde(rename = "duration_ms", with = "crate::ids::duration_millis")]
+        pub(crate) duration: Duration,
+        #[serde(default)]
+        pub(crate) diff_summary: Option<WorktreeDiffSummary>,
+        #[serde(default)]
+        pub(crate) data_ref: Option<DataPayloadRef>,
     }
 }

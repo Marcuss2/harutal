@@ -189,7 +189,12 @@ fn descriptors_expose_v1_context_tool_shapes() {
         .collect();
     assert_eq!(
         names,
-        vec!["context.stats", "context.compact", "context.recall"]
+        vec![
+            "context.stats",
+            "context.compact",
+            "context.recall",
+            "context.source",
+        ]
     );
     let stats = &descriptors[0];
     let stats_params: Vec<&str> = stats
@@ -1070,4 +1075,797 @@ fn turn_end_events_do_not_change_stats_compactable() {
         .map(|range| range.blocks[0].tools.clone())
         .unwrap_or_default();
     assert!(tools_map.is_empty(), "no nested tool calls recorded");
+}
+
+fn write_segmented_session(
+    root: &Path,
+    session_id: SessionId,
+    segments: usize,
+    old_text: &str,
+    recent_text: &str,
+) -> (Vec<EventEnvelope>, Vec<String>) {
+    let dir = SessionDir::for_session(root, &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    let header = SessionHeader::new(
+        session_id,
+        "2026-01-02T03:04:05.006Z".parse().unwrap(),
+        PathBuf::from("/workspace"),
+        "0.0.0",
+    );
+    log.create(&header).unwrap();
+    let mut seq = 0u64;
+    let mut initial = Vec::new();
+    let system_text = "harness prompt";
+    initial.push(EventEnvelope::new(
+        Seq(seq),
+        "2026-01-02T03:04:05.006Z".parse().unwrap(),
+        SessionEvent::SystemMessage {
+            text: system_text.to_owned(),
+            sha256: Sha256Digest::from_bytes(system_text.as_bytes()),
+        },
+    ));
+    seq += 1;
+    log.append_batch(&initial).unwrap();
+    let mut shadowed: Vec<u64> = Vec::new();
+    let mut prev_summary: Option<(u64, u64)> = None;
+    let mut segment_paths = Vec::new();
+    for i in 0..segments {
+        let text = if i == 0 {
+            old_text.to_owned()
+        } else {
+            format!("old-block-{i}")
+        };
+        let assistant_seq = seq;
+        let compaction_id: CompactionId = format!("0190f3a0-7c1e-7b2a-9d55-{:012x}", 0x2000 + i)
+            .parse()
+            .unwrap();
+        let anchor = prev_summary.map_or(assistant_seq, |(_, anchor)| anchor);
+        if let Some((prev_event, prev_anchor)) = prev_summary {
+            shadowed.push(prev_event);
+            shadowed.push(prev_anchor);
+        }
+        shadowed.push(assistant_seq);
+        let cycle = vec![
+            EventEnvelope::new(
+                Seq(seq),
+                "2026-01-02T03:04:05.006Z".parse().unwrap(),
+                assistant(&text),
+            ),
+            EventEnvelope::new(
+                Seq(seq + 1),
+                "2026-01-02T03:04:05.006Z".parse().unwrap(),
+                block_completed(i as u64, assistant_seq, assistant_seq, 0, &text),
+            ),
+            EventEnvelope::new(
+                Seq(seq + 2),
+                "2026-01-02T03:04:05.006Z".parse().unwrap(),
+                SessionEvent::Usage {
+                    request_id: request_id(),
+                    attempt: NonZeroU32::MIN,
+                    input_tokens: 1_000 + i as u64,
+                    output_tokens: 10,
+                    reasoning_tokens: None,
+                    cached_input_tokens: Some(500 + i as u64),
+                },
+            ),
+            EventEnvelope::new(
+                Seq(seq + 3),
+                "2026-01-02T03:04:05.006Z".parse().unwrap(),
+                SessionEvent::CompactionStart {
+                    compaction_id,
+                    trigger: CompactionTrigger::ModelBlocks,
+                },
+            ),
+            EventEnvelope::new(
+                Seq(seq + 4),
+                "2026-01-02T03:04:05.006Z".parse().unwrap(),
+                SessionEvent::CompactionSummary {
+                    compaction_id,
+                    block_range: BlockRange::new(BlockId::new(0), BlockId::new(i as u64)).unwrap(),
+                    anchor_seq: Seq(anchor),
+                    shadowed_seqs: shadowed.iter().map(|seq| Seq(*seq)).collect(),
+                    text: "live summary".to_owned(),
+                    chars: 12,
+                    chars_freed: None,
+                    model: None,
+                },
+            ),
+            EventEnvelope::new(
+                Seq(seq + 5),
+                "2026-01-02T03:04:05.006Z".parse().unwrap(),
+                SessionEvent::CompactionEnd {
+                    compaction_id,
+                    status: CompactionStatus::Ok,
+                },
+            ),
+        ];
+        let summary_seq = seq + 4;
+        log.append_batch(&cycle).unwrap();
+        let report = log
+            .split_after_compaction(6, "2026-01-02T03:04:05.006Z".parse().unwrap())
+            .unwrap()
+            .expect("each cycle should split");
+        segment_paths.push(report.segment_path);
+        prev_summary = Some((summary_seq, anchor));
+        seq = report.checkpoint_seq.0 + 1;
+    }
+    let recent_assistant_seq = seq;
+    let tail = vec![
+        EventEnvelope::new(
+            Seq(seq),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            assistant(recent_text),
+        ),
+        EventEnvelope::new(
+            Seq(seq + 1),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            block_completed(
+                segments as u64,
+                recent_assistant_seq,
+                recent_assistant_seq,
+                0,
+                recent_text,
+            ),
+        ),
+    ];
+    log.append_batch(&tail).unwrap();
+    (log.read_valid_prefix().unwrap().events, segment_paths)
+}
+
+#[test]
+fn stats_uses_active_checkpoint_and_matches_full_reconstruction() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(20);
+    let old_text = format!("old-block-0-{}", "x".repeat(120));
+    let recent_text = "recent live answer";
+    let (full_events, _segments) =
+        write_segmented_session(root.path(), session_id, 3, &old_text, recent_text);
+    let context = tools(&root, SecretRedactor::empty());
+    let ctx = tool_context(session_id);
+    let stats = context.stats(&ctx, &ContextStatsArgs::default()).unwrap();
+    let origin = placeholder_origin();
+    let full = ProjectionEngine::derive_model_history(&full_events, &origin, None);
+    assert_eq!(stats.last_input_tokens, full.last_input_tokens);
+    assert_eq!(
+        stats.last_cached_input_tokens,
+        full.last_cached_input_tokens
+    );
+    assert_eq!(stats.session_cache, full.session_cache);
+    assert_eq!(stats.session_cache.requests, 3);
+    assert_eq!(stats.since_compaction_cache, full.since_compaction_cache);
+    assert_eq!(stats.protected_user_seq, full.protected_user_seq);
+    assert_eq!(stats.images, full.images);
+    assert_eq!(stats.compactable, full.compactable_aggregate());
+    assert_eq!(stats.summaries, full.summary_aggregate());
+    assert_eq!(stats.compactable.count, 1);
+    assert_eq!(stats.summaries.count, 1);
+    assert_eq!(stats.compactable.from(), Some(BlockId::new(3)));
+
+    let range = context
+        .stats(
+            &ctx,
+            &ContextStatsArgs {
+                range: Some(BlockRange::new(BlockId::new(0), BlockId::new(3)).unwrap()),
+                limit: None,
+                offset: None,
+            },
+        )
+        .unwrap()
+        .range
+        .expect("range stats present");
+    assert_eq!(range.blocks_total, 1);
+    assert_eq!(range.blocks.len(), 1);
+    assert_eq!(range.blocks[0].id, BlockId::new(3));
+    assert_eq!(range.summaries.len(), 1);
+}
+
+#[test]
+fn recall_reads_shadowed_blocks_from_sealed_history_with_exact_paging() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(21);
+    let old_text = format!("old-block-0-{}", "é中😀".repeat(3_000));
+    let recent_text = "recent live answer";
+    let (_full_events, _segments) =
+        write_segmented_session(root.path(), session_id, 3, &old_text, recent_text);
+    let context = tools(&root, SecretRedactor::empty());
+    let ctx = tool_context(session_id);
+    let whole = context
+        .recall(
+            &ctx,
+            &ContextRecallArgs {
+                block_id: BlockId::new(0),
+                offset: None,
+                limit: Some(16_000),
+            },
+        )
+        .unwrap();
+    assert_eq!(whole.text, old_text);
+    assert_eq!(
+        whole.total_chars,
+        u64::try_from(old_text.chars().count()).unwrap()
+    );
+    assert!(!whole.truncated);
+
+    let first = context
+        .recall(
+            &ctx,
+            &ContextRecallArgs {
+                block_id: BlockId::new(0),
+                offset: None,
+                limit: Some(8_000),
+            },
+        )
+        .unwrap();
+    let second = context
+        .recall(
+            &ctx,
+            &ContextRecallArgs {
+                block_id: BlockId::new(0),
+                offset: Some(8_000),
+                limit: Some(8_000),
+            },
+        )
+        .unwrap();
+    assert_eq!(first.text.chars().count(), 8_000);
+    assert!(first.truncated);
+    assert_eq!(
+        first.text,
+        context
+            .recall(
+                &ctx,
+                &ContextRecallArgs {
+                    block_id: BlockId::new(0),
+                    offset: None,
+                    limit: Some(8_000),
+                },
+            )
+            .unwrap()
+            .text
+    );
+    assert_eq!(second.offset, 8_000);
+    let joined: String = first.text.chars().chain(second.text.chars()).collect();
+    assert_eq!(joined, old_text);
+
+    let recent = context
+        .recall(
+            &ctx,
+            &ContextRecallArgs {
+                block_id: BlockId::new(3),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(recent.text, recent_text);
+}
+
+#[test]
+fn recall_reports_integrity_errors_when_sealed_history_is_damaged() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(22);
+    let old_text = "old shadowed block";
+    let recent_text = "recent live answer";
+    let (_full_events, segments) =
+        write_segmented_session(root.path(), session_id, 2, old_text, recent_text);
+    let dir = SessionDir::for_session(root.path(), &session_id);
+    let oldest = dir.events_path().parent().unwrap().join(&segments[0]);
+    std::fs::remove_file(&oldest).unwrap();
+    let context = tools(&root, SecretRedactor::empty());
+    let ctx = tool_context(session_id);
+    let error = context
+        .recall(
+            &ctx,
+            &ContextRecallArgs {
+                block_id: BlockId::new(0),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, ToolError::Io { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("corrupt") || error.to_string().contains("sealed"),
+        "{error}"
+    );
+    let recent = context
+        .recall(
+            &ctx,
+            &ContextRecallArgs {
+                block_id: BlockId::new(2),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(recent.text, recent_text);
+    let stats = context.stats(&ctx, &ContextStatsArgs::default()).unwrap();
+    assert_eq!(stats.compactable.from(), Some(BlockId::new(2)));
+    assert_eq!(stats.summaries.count, 1);
+}
+
+#[test]
+fn recall_reads_block_compacted_inside_the_active_segment_from_active_events() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(27);
+    let old_text = "old sealed block";
+    let recent_text = "recent live answer";
+    write_segmented_session(root.path(), session_id, 2, old_text, recent_text);
+    let dir = SessionDir::for_session(root.path(), &session_id);
+    let log = JsonlLog::for_session(&dir);
+    let active = log.read_active_prefix().unwrap();
+    let segment = active
+        .header
+        .segment()
+        .expect("active segment metadata after a split");
+    let next = active.next_seq();
+    let active_first = segment.first_seq;
+    let active_text = "block compacted inside the active segment";
+    let completed_seq = next.0 + 1;
+    let compaction_id: CompactionId = "0190f3a0-7c1e-7b2a-9d55-00000000a027".parse().unwrap();
+    let ts: jiff::Timestamp = "2026-01-02T03:04:05.006Z".parse().unwrap();
+    let cycle = vec![
+        EventEnvelope::new(Seq(next.0), ts, assistant(active_text)),
+        EventEnvelope::new(
+            Seq(completed_seq),
+            ts,
+            block_completed(3, next.0, next.0, 0, active_text),
+        ),
+        EventEnvelope::new(
+            Seq(completed_seq + 1),
+            ts,
+            SessionEvent::CompactionStart {
+                compaction_id,
+                trigger: CompactionTrigger::ModelBlocks,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(completed_seq + 2),
+            ts,
+            SessionEvent::CompactionSummary {
+                compaction_id,
+                block_range: BlockRange::new(BlockId::new(3), BlockId::new(3)).unwrap(),
+                anchor_seq: Seq(next.0),
+                shadowed_seqs: vec![Seq(next.0)],
+                text: "active summary".to_owned(),
+                chars: 14,
+                chars_freed: None,
+                model: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(completed_seq + 3),
+            ts,
+            SessionEvent::CompactionEnd {
+                compaction_id,
+                status: CompactionStatus::Ok,
+            },
+        ),
+    ];
+    log.append_batch(&cycle).unwrap();
+    assert!(
+        next >= active_first,
+        "new block is created inside the active segment's sequence range"
+    );
+    assert!(
+        log.read_active_prefix().unwrap().header.segment().is_some(),
+        "session stays segmented without another split"
+    );
+    let context = tools(&root, SecretRedactor::empty());
+    let recalled = context
+        .recall(
+            &tool_context(session_id),
+            &ContextRecallArgs {
+                block_id: BlockId::new(3),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(recalled.text, active_text);
+}
+
+#[test]
+fn stats_range_includes_archived_user_message_provenance_for_sealed_summaries() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(28);
+    let old_text = "old correction CRLF";
+    let _paths = write_segmented_user_source_session(root.path(), session_id, old_text);
+    let context = tools(&root, SecretRedactor::empty());
+    let stats = context
+        .stats(
+            &tool_context(session_id),
+            &ContextStatsArgs {
+                range: Some(BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap()),
+                limit: None,
+                offset: None,
+            },
+        )
+        .unwrap()
+        .range
+        .expect("range stats present");
+    assert_eq!(stats.summaries.len(), 1);
+    assert_eq!(stats.summaries[0].user_sources, vec![Seq(2)]);
+    assert_eq!(stats.summaries[0].user_source_count, 1);
+    assert!(!stats.summaries[0].user_sources_truncated);
+}
+
+#[test]
+fn recall_redacts_shadowed_segments_the_same_as_full_reconstruction() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(23);
+    let old_text = "old secret-canary text";
+    let recent_text = "recent live answer";
+    write_segmented_session(root.path(), session_id, 2, old_text, recent_text);
+    let redactor = SecretRedactor::new(["secret-canary"]).unwrap();
+    let context = tools(&root, redactor);
+    let recalled = context
+        .recall(
+            &tool_context(session_id),
+            &ContextRecallArgs {
+                block_id: BlockId::new(0),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(recalled.text, "old [REDACTED] text");
+    assert!(!recalled.text.contains("secret-canary"));
+}
+
+#[test]
+fn source_returns_live_and_summarized_states_with_redaction_and_paging() {
+    let root = tempfile::tempdir().unwrap();
+    let summarized_session = session(24);
+    write_session(
+        root.path(),
+        summarized_session,
+        vec![
+            SessionEvent::TurnStart { turn_id: turn_id() },
+            SessionEvent::UserMessage {
+                turn_id: turn_id(),
+                content: vec![
+                    UserContentPart::Text {
+                        text: "look ".to_owned(),
+                    },
+                    UserContentPart::Image(image()),
+                    UserContentPart::Text {
+                        text: "secret-canary é中😀abc".to_owned(),
+                    },
+                ],
+            },
+            compaction_start(),
+            summary(0, 0, 1, vec![1], "s"),
+            compaction_end(),
+        ],
+    );
+    let live_session = session(25);
+    write_session(
+        root.path(),
+        live_session,
+        vec![
+            SessionEvent::TurnStart { turn_id: turn_id() },
+            SessionEvent::UserMessage {
+                turn_id: turn_id(),
+                content: vec![UserContentPart::Text {
+                    text: "live message".to_owned(),
+                }],
+            },
+        ],
+    );
+    let redactor = SecretRedactor::new(["secret-canary"]).unwrap();
+    let context = tools(&root, redactor);
+    let ctx = tool_context(summarized_session);
+    let whole = context
+        .source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: Seq(1),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    let expected = "look [image omitted][REDACTED] é中😀abc";
+    assert_eq!(whole.text, expected);
+    assert_eq!(whole.source.seq(), Seq(1));
+    assert_eq!(
+        whole.state,
+        SourceState::Summarized {
+            summary_seq: Seq(3),
+            block_range: BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+        }
+    );
+    assert!(whole.redacted, "redaction flag reflects changed text");
+    assert_eq!(
+        whole.total_chars,
+        u64::try_from(expected.chars().count()).unwrap()
+    );
+    assert!(!whole.truncated);
+    assert!(!whole.text.contains("secret-canary"));
+    assert!(!whole.text.contains("pic.png"));
+    assert!(!whole.text.contains("image-bytes"));
+
+    let first = context
+        .source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: Seq(1),
+                offset: Some(0),
+                limit: Some(6),
+            },
+        )
+        .unwrap();
+    assert_eq!(first.text, "look [");
+    assert!(first.truncated);
+    let second = context
+        .source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: Seq(1),
+                offset: Some(6),
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    assert_eq!(second.offset, 6);
+    assert!(second.text.starts_with("image omit"));
+    let joined: String = [first.text.clone(), second.text.clone()].concat();
+    assert!(expected.starts_with(&joined));
+    assert!(matches!(
+        context.source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: Seq(1),
+                offset: None,
+                limit: Some(0),
+            },
+        ),
+        Err(ToolError::Validation { .. })
+    ));
+    assert!(matches!(
+        context.source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: Seq(1),
+                offset: None,
+                limit: Some(16_001),
+            },
+        ),
+        Err(ToolError::Validation { .. })
+    ));
+
+    let live = context
+        .source(
+            &tool_context(live_session),
+            &ContextSourceArgs {
+                seq: Seq(1),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(live.state, SourceState::Live);
+    assert_eq!(live.text, "live message");
+    assert!(!live.redacted);
+
+    let kind = context
+        .source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: Seq(0),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        kind,
+        ToolError::SourceKindMismatch { seq: Seq(0) }
+    ));
+    assert_eq!(
+        kind.to_wire_record().code,
+        ToolErrorCode::SourceKindMismatch
+    );
+    let unknown = context
+        .source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: Seq(99),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(unknown, ToolError::UnknownSource { seq: Seq(99) }));
+    assert_eq!(unknown.to_wire_record().code, ToolErrorCode::UnknownSource);
+}
+
+fn write_segmented_user_source_session(
+    root: &Path,
+    session_id: SessionId,
+    old_text: &str,
+) -> Vec<String> {
+    let dir = SessionDir::for_session(root, &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    let header = SessionHeader::new(
+        session_id,
+        "2026-01-02T03:04:05.006Z".parse().unwrap(),
+        PathBuf::from("/workspace"),
+        "0.0.0",
+    );
+    log.create(&header).unwrap();
+    let system_text = "harness prompt";
+    let compaction_id = compaction_id();
+    let cycle = vec![
+        EventEnvelope::new(
+            Seq(0),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            SessionEvent::SystemMessage {
+                text: system_text.to_owned(),
+                sha256: Sha256Digest::from_bytes(system_text.as_bytes()),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(1),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            SessionEvent::TurnStart { turn_id: turn_id() },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            SessionEvent::UserMessage {
+                turn_id: turn_id(),
+                content: vec![UserContentPart::Text {
+                    text: old_text.to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            assistant("old answer"),
+        ),
+        EventEnvelope::new(
+            Seq(4),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            block_completed(0, 3, 3, 0, "old answer"),
+        ),
+        EventEnvelope::new(
+            Seq(5),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            SessionEvent::CompactionStart {
+                compaction_id,
+                trigger: CompactionTrigger::ModelBlocks,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(6),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            SessionEvent::CompactionSummary {
+                compaction_id,
+                block_range: BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+                anchor_seq: Seq(2),
+                shadowed_seqs: vec![Seq(2), Seq(3)],
+                text: "old summary".to_owned(),
+                chars: 11,
+                chars_freed: None,
+                model: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(7),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            SessionEvent::CompactionEnd {
+                compaction_id,
+                status: CompactionStatus::Ok,
+            },
+        ),
+    ];
+    log.append_batch(&cycle).unwrap();
+    let report = log
+        .split_after_compaction(6, "2026-01-02T03:04:05.006Z".parse().unwrap())
+        .unwrap()
+        .expect("segmented source session should split");
+    let mut paths = vec![report.segment_path];
+    // Append one live user message in the active segment after the checkpoint.
+    let live_seq = report.checkpoint_seq.0 + 1;
+    log.append_batch(&[
+        EventEnvelope::new(
+            Seq(live_seq),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            SessionEvent::TurnStart { turn_id: turn_id() },
+        ),
+        EventEnvelope::new(
+            Seq(live_seq + 1),
+            "2026-01-02T03:04:05.006Z".parse().unwrap(),
+            SessionEvent::UserMessage {
+                turn_id: turn_id(),
+                content: vec![UserContentPart::Text {
+                    text: "live correction".to_owned(),
+                }],
+            },
+        ),
+    ])
+    .unwrap();
+    paths.push(format!("{}", live_seq + 1));
+    paths
+}
+
+#[test]
+fn source_reads_archived_user_message_and_reports_unavailable_sealed_history() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(26);
+    let old_text = "old correction CRLF";
+    let _paths = write_segmented_user_source_session(root.path(), session_id, old_text);
+    let context = tools(&root, SecretRedactor::empty());
+    let ctx = tool_context(session_id);
+    let archived = context
+        .source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: Seq(2),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(archived.state, SourceState::Archived);
+    assert_eq!(archived.text, old_text);
+    let live_seq = {
+        let dir = SessionDir::for_session(root.path(), &session_id);
+        let prefix = JsonlLog::for_session(&dir).read_active_prefix().unwrap();
+        prefix
+            .events
+            .iter()
+            .find_map(|envelope| match &envelope.event {
+                SessionEvent::UserMessage { content, .. }
+                    if matches!(&content[0], UserContentPart::Text { text } if text == "live correction") =>
+                {
+                    Some(envelope.seq)
+                }
+                _ => None,
+            })
+            .expect("live user message in active segment")
+    };
+    let live = context
+        .source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: live_seq,
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(live.state, SourceState::Live);
+    assert_eq!(live.text, "live correction");
+
+    // Remove the oldest sealed segment; archived lookup must be a typed unavailable error.
+    let dir = SessionDir::for_session(root.path(), &session_id);
+    let segment_file = dir.events_path().parent().unwrap().join(&_paths[0]);
+    std::fs::remove_file(segment_file).unwrap();
+    let unavailable = context
+        .source(
+            &ctx,
+            &ContextSourceArgs {
+                seq: Seq(2),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(unavailable, ToolError::SourceUnavailable { .. }),
+        "{unavailable:?}"
+    );
+    assert_eq!(
+        unavailable.to_wire_record().code,
+        ToolErrorCode::SourceUnavailable
+    );
+    assert!(
+        unavailable.to_string().contains("corrupt") || unavailable.to_string().contains("sealed"),
+        "{unavailable}"
+    );
 }

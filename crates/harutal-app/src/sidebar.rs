@@ -71,6 +71,8 @@ pub enum TopBarAction {
     BackToSession,
     /// Open Settings (for example from an unconfigured-provider alert).
     OpenSettings,
+    /// Open the Compaction settings budget preview to recover from an unusable input budget.
+    OpenBudgetSettings,
 }
 
 /// Configuration for the contextual session top bar.
@@ -250,20 +252,21 @@ pub fn show_sidebar_with_options(
                     paint_brand_wordmark(ui, 14.0, theme.fg);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if show_close_button {
-                            if ui
+                        if show_close_button
+                            && ui
                                 .add(
                                     theme
                                         .quiet_button("×", false)
                                         .icon_only(icon::X)
+                                        .with_accessible_label("Close sidebar")
                                         .min_size(egui::vec2(26.0, 24.0)),
                                 )
                                 .on_hover_text("Close sidebar")
                                 .clicked()
-                            {
-                                actions.push(SidebarAction::CloseDrawer);
-                            }
-                        } else if ui
+                        {
+                            actions.push(SidebarAction::CloseDrawer);
+                        }
+                        if ui
                             .add(
                                 theme
                                     .quiet_button("Grid", false)
@@ -487,7 +490,7 @@ pub fn show_sidebar_with_options(
                 .inner_margin(Margin::symmetric(8, 2))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    if app.sessions.is_empty() {
+                    if app.sessions.is_empty() || app.workspace.is_none() {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("No sessions yet")
@@ -496,14 +499,26 @@ pub fn show_sidebar_with_options(
                         );
                     } else {
                         let now = jiff::Timestamp::now();
-                        let matches_filter = |item: &SessionListItem| -> bool {
+                        let matches_item = |item: &SessionListItem| -> bool {
                             if filter_q.is_empty() {
                                 return true;
                             }
                             let hay_title = item.title.as_deref().unwrap_or("");
                             let hay_prev = item.preview.as_deref().unwrap_or("");
+                            let hay_name = item
+                                .lineage
+                                .as_ref()
+                                .map_or("", |lineage| lineage.name.as_ref());
                             hay_title.to_ascii_lowercase().contains(&filter_q)
                                 || hay_prev.to_ascii_lowercase().contains(&filter_q)
+                                || hay_name.to_ascii_lowercase().contains(&filter_q)
+                        };
+                        let matches_filter = |item: &SessionListItem| -> bool {
+                            matches_item(item)
+                                || app
+                                    .child_sessions(item.session_id)
+                                    .into_iter()
+                                    .any(&matches_item)
                         };
                         let (attention, active_items, recent) = triage_sessions(app);
                         let attention: Vec<_> = attention
@@ -518,9 +533,11 @@ pub fn show_sidebar_with_options(
                             .into_iter()
                             .filter(|item| matches_filter(item))
                             .collect();
-                        if !attention.is_empty() {
-                            render_triage_group_header(ui, "Needs attention", theme.warn);
-                            for (item, row_status) in attention {
+                        let show_workspace_for = |item: &SessionListItem| {
+                            app.workspace.as_deref() != Some(item.workspace.as_path())
+                        };
+                        let mut render_with_children =
+                            |ui: &mut Ui, item: &SessionListItem, row_status: RowStatus| {
                                 render_session_row(
                                     ui,
                                     &theme,
@@ -528,38 +545,41 @@ pub fn show_sidebar_with_options(
                                     app.active_session_id == Some(item.session_id),
                                     row_status,
                                     now,
+                                    show_workspace_for(item),
                                     &mut actions,
                                 );
+                                for child in app.child_sessions(item.session_id) {
+                                    if !filter_q.is_empty() && !matches_item(child) {
+                                        continue;
+                                    }
+                                    render_subagent_sidebar_row(
+                                        ui,
+                                        &theme,
+                                        app,
+                                        child,
+                                        app.active_session_id == Some(child.session_id),
+                                        &mut actions,
+                                    );
+                                }
+                            };
+                        if !attention.is_empty() {
+                            render_triage_group_header(ui, "Needs attention", theme.warn);
+                            for (item, row_status) in attention {
+                                render_with_children(ui, item, row_status);
                             }
                             ui.add_space(6.0);
                         }
                         if !active_items.is_empty() {
                             render_triage_group_header(ui, "Active", theme.accent);
                             for item in active_items {
-                                render_session_row(
-                                    ui,
-                                    &theme,
-                                    item,
-                                    app.active_session_id == Some(item.session_id),
-                                    RowStatus::Active,
-                                    now,
-                                    &mut actions,
-                                );
+                                render_with_children(ui, item, RowStatus::Active);
                             }
                             ui.add_space(6.0);
                         }
                         if !recent.is_empty() {
                             render_triage_group_header(ui, "Recent", theme.fg_muted);
                             for item in recent {
-                                render_session_row(
-                                    ui,
-                                    &theme,
-                                    item,
-                                    app.active_session_id == Some(item.session_id),
-                                    RowStatus::Idle,
-                                    now,
-                                    &mut actions,
-                                );
+                                render_with_children(ui, item, RowStatus::Idle);
                             }
                         }
                     }
@@ -588,12 +608,31 @@ fn triage_sessions(
     let mut active = Vec::new();
     let mut recent = Vec::new();
     let error_session = app.session_load_error.as_ref().and_then(|e| e.session_id);
+    let listed_ids: std::collections::BTreeSet<SessionId> =
+        app.sessions.iter().map(|item| item.session_id).collect();
 
     for item in &app.sessions {
+        // Child subagents render indented underneath their root session when the root is listed.
+        if item
+            .lineage
+            .as_ref()
+            .is_some_and(|lineage| listed_ids.contains(&lineage.root_session_id))
+        {
+            continue;
+        }
+        let children = app.child_sessions(item.session_id);
         let is_selected = app.active_session_id == Some(item.session_id);
         let is_log_error = error_session == Some(item.session_id);
-        let is_approval = is_selected && app.top_bar.status == SessionUiStatus::AwaitingApproval;
-        let is_active = item.running || (is_selected && app.top_bar.status.is_active());
+        let child_approval = children.iter().any(|child| {
+            app.session(child.session_id)
+                .and_then(|session| session.pending_approval())
+                .is_some()
+        });
+        let child_running = children.iter().any(|child| child.running);
+        let is_approval = (is_selected && app.top_bar.status == SessionUiStatus::AwaitingApproval)
+            || child_approval;
+        let is_active =
+            item.running || child_running || (is_selected && app.top_bar.status.is_active());
         if is_log_error {
             attention.push((item, RowStatus::LogError));
         } else if is_approval {
@@ -607,6 +646,110 @@ fn triage_sessions(
     (attention, active, recent)
 }
 
+fn render_subagent_sidebar_row(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    app: &AppViewModel,
+    child: &SessionListItem,
+    selected: bool,
+    actions: &mut Vec<SidebarAction>,
+) {
+    let depth = child
+        .lineage
+        .as_ref()
+        .map_or(1, |lineage| lineage.depth.get())
+        .min(3);
+    let indent = 12.0 * depth as f32;
+    let has_approval = app
+        .session(child.session_id)
+        .and_then(|session| session.pending_approval())
+        .is_some();
+    let dot_color = if has_approval {
+        theme.warn
+    } else if child.running {
+        theme.accent
+    } else {
+        theme.fg_muted
+    };
+    let (fill, stroke) = if selected {
+        (theme.view_bg, Stroke::new(1.0, theme.border))
+    } else if has_approval {
+        (theme.warn_soft, Stroke::new(1.0, theme.warn_border))
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE)
+    };
+    let label_text = child
+        .lineage
+        .as_ref()
+        .map(|lineage| lineage.name.to_string())
+        .or_else(|| child.title.clone())
+        .unwrap_or_else(|| "subagent".to_owned());
+    let branch = child
+        .lineage
+        .as_ref()
+        .and_then(|lineage| lineage.workspace.branch())
+        .map(|branch| branch.as_ref().to_owned());
+
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        let row_id = ui
+            .scope_id()
+            .with(("sidebar_subagent_row", child.session_id));
+        let mut prepared = egui::Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::symmetric(7, 4))
+            .begin(ui);
+        {
+            let content_ui = &mut prepared.content_ui;
+            content_ui.set_min_width(content_ui.available_width());
+            content_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                paint_status_square(ui, 5.0, dot_color);
+                ui.add(
+                    egui::Label::new(RichText::new(&label_text).small().color(if selected {
+                        theme.fg
+                    } else {
+                        theme.fg_sec
+                    }))
+                    .truncate(),
+                );
+                if let Some(branch_name) = &branch {
+                    let badge = match branch_name.rsplit('/').next() {
+                        Some(tail) if tail == label_text => "worktree",
+                        Some(tail) => tail,
+                        None => "worktree",
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(badge)
+                                .monospace()
+                                .size(10.0)
+                                .color(theme.fg_muted),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+        }
+        let rect = prepared.allocate_space(ui).rect;
+        let guide_x = rect.left() - 6.0;
+        ui.painter()
+            .vline(guide_x, rect.y_range(), Stroke::new(1.0, theme.hairline));
+        let resp = ui
+            .interact(rect, row_id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() && !selected {
+            prepared.frame.fill = theme.hover_surface;
+        }
+        prepared.paint(ui);
+        if resp.clicked() {
+            actions.push(SidebarAction::SelectSession(child.session_id));
+        }
+    });
+}
+
 fn render_triage_group_header(ui: &mut Ui, label: &str, color: Color32) {
     ui.horizontal(|ui| {
         ui.add_space(4.0);
@@ -614,6 +757,10 @@ fn render_triage_group_header(ui: &mut Ui, label: &str, color: Color32) {
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row rendering needs selection, status, time, and workspace context"
+)]
 fn render_session_row(
     ui: &mut Ui,
     theme: &HarutalTheme,
@@ -621,6 +768,7 @@ fn render_session_row(
     selected: bool,
     status: RowStatus,
     now: jiff::Timestamp,
+    show_workspace: bool,
     actions: &mut Vec<SidebarAction>,
 ) {
     let (fill, stroke) = if selected {
@@ -730,10 +878,14 @@ fn render_session_row(
                     ui,
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add(
-                            egui::Label::new(RichText::new(&ws_name).small().color(theme.fg_muted))
+                        if show_workspace {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&ws_name).small().color(theme.fg_muted),
+                                )
                                 .truncate(),
-                        );
+                            );
+                        }
                         let status_pill = match status {
                             RowStatus::Approval => Some(("Approval", theme.warn, theme.warn_soft)),
                             RowStatus::LogError => {
@@ -1092,11 +1244,11 @@ pub fn show_session_top_bar(
                                             (WorkspaceMode::Session, "Session".to_owned(), "Focus canvas & context tape"),
                                         ] {
                                             let active = options.mode == mode;
+                                            let font = egui::FontId::proportional(theme.meta_px());
                                             let desired = {
-                                                let font = egui::FontId::proportional(theme.meta_px());
                                                 let g = ui.painter().layout_no_wrap(
                                                     label.clone(),
-                                                    font,
+                                                    font.clone(),
                                                     theme.fg,
                                                 );
                                                 egui::vec2((g.size().x + 18.0).max(40.0), 22.0)
@@ -1136,10 +1288,65 @@ pub fn show_session_top_bar(
                                                     egui::StrokeKind::Inside,
                                                 );
                                             }
-                                            let font = egui::FontId::proportional(theme.meta_px());
-                                            let galley = ui
-                                                .painter()
-                                                .layout_no_wrap(label, font, fg);
+                                            let mut job = egui::text::LayoutJob::default();
+                                            if mode == WorkspaceMode::Review {
+                                                job.append(
+                                                    "Review",
+                                                    0.0,
+                                                    egui::TextFormat {
+                                                        font_id: font.clone(),
+                                                        color: fg,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                if options.diff_added > 0
+                                                    || options.diff_removed > 0
+                                                {
+                                                    if options.diff_added > 0 {
+                                                        job.append(
+                                                            &format!(" +{}", options.diff_added),
+                                                            0.0,
+                                                            egui::TextFormat {
+                                                                font_id: font.clone(),
+                                                                color: theme.pos,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    }
+                                                    if options.diff_removed > 0 {
+                                                        job.append(
+                                                            &format!(" -{}", options.diff_removed),
+                                                            0.0,
+                                                            egui::TextFormat {
+                                                                font_id: font.clone(),
+                                                                color: theme.danger,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    }
+                                                } else if options.file_changes_count > 0 {
+                                                    job.append(
+                                                        &format!(" {}", options.file_changes_count),
+                                                        0.0,
+                                                        egui::TextFormat {
+                                                            font_id: font.clone(),
+                                                            color: fg,
+                                                            ..Default::default()
+                                                        },
+                                                    );
+                                                }
+                                            } else {
+                                                job.append(
+                                                    &label,
+                                                    0.0,
+                                                    egui::TextFormat {
+                                                        font_id: font.clone(),
+                                                        color: fg,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            }
+                                            let galley = ui.painter().layout_job(job);
                                             ui.painter().galley(
                                                 Pos2::new(
                                                     rect.center().x - galley.size().x * 0.5,
@@ -1185,22 +1392,37 @@ pub fn show_session_top_bar(
                                 }
 
                                 if top_bar.context_window < CONTEXT_WINDOW_BASELINE {
-                                    theme.paint_pill(
-                                        ui,
-                                        "<1M window",
-                                        theme.warn,
-                                        theme.warn_soft,
-                                        theme.warn_border,
-                                    );
+                                    theme
+                                        .paint_pill(
+                                            ui,
+                                            "<1M window",
+                                            theme.warn,
+                                            theme.warn_soft,
+                                            theme.warn_border,
+                                        )
+                                        .on_hover_text(
+                                            "This model's context window is below the 1,000,000-token baseline; compaction thresholds are recomputed from the effective window.",
+                                        );
                                 }
 
                                 if top_bar.effective_input_tokens == 0 {
-                                    theme.paint_pill(
+                                    let pill = theme.paint_pill(
                                         ui,
                                         "0 budget",
                                         theme.danger,
                                         theme.danger_soft,
                                         theme.danger_border,
+                                    );
+                                    let response = ui.interact(
+                                        pill.rect,
+                                        ui.make_persistent_id("harutal-zero-budget-pill"),
+                                        Sense::click(),
+                                    );
+                                    if response.clicked() {
+                                        right_acts.push(TopBarAction::OpenBudgetSettings);
+                                    }
+                                    response.on_hover_text(
+                                        "No effective input budget: output reserve plus safety margin fills the context window. Click to review the budget preview and lower agent.output_limit_tokens or raise the model's context_window / max_output_tokens in Settings before sending.",
                                     );
                                 }
                                 right_acts
@@ -1244,16 +1466,20 @@ pub fn show_utility_top_bar(
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
                     ui.spacing_mut().interact_size.y = 24.0;
-                    if narrow_sidebar
-                        && ui
-                            .add(
-                                theme
-                                    .quiet_button("☰", false)
-                                    .icon_only(icon::LIST)
-                                    .min_size(egui::vec2(26.0, 24.0)),
-                            )
-                            .on_hover_text("Open sessions sidebar")
-                            .clicked()
+                    if ui
+                        .add(
+                            theme
+                                .quiet_button("☰", false)
+                                .icon_only(if narrow_sidebar {
+                                    icon::LIST
+                                } else {
+                                    icon::SIDEBAR_SIMPLE
+                                })
+                                .with_accessible_label("Toggle sidebar")
+                                .min_size(egui::vec2(26.0, 24.0)),
+                        )
+                        .on_hover_text("Toggle sessions sidebar (Ctrl+B)")
+                        .clicked()
                     {
                         actions.push(TopBarAction::ToggleSidebarDrawer);
                     }
@@ -1312,7 +1538,7 @@ pub fn show_top_bar(ui: &mut Ui, top_bar: &TopBarView) {
                     .color(theme.accent),
             )
             .on_hover_text(
-                "Provider-side response state is enabled; the provider retains response state per its retention policy. With response_state = autodetect this falls back to stateless after the provider rejects chain continuation.",
+                "Provider-side response state is enabled; the provider retains response state per its retention policy. With response_state = autodetect this falls back to stateless after the provider rejects or ignores chain continuation.",
             );
         }
         ui.separator();
@@ -1382,7 +1608,7 @@ fn context_pressure_text(top_bar: &TopBarView) -> String {
 }
 
 fn context_pressure_hover(top_bar: &TopBarView) -> String {
-    match top_bar.last_input_tokens {
+    let text = match top_bar.last_input_tokens {
         Some(tokens) => {
             let cache = match top_bar.last_cached_input_tokens {
                 Some(cached) => format!(", {cached} of them cached"),
@@ -1397,6 +1623,13 @@ fn context_pressure_hover(top_bar: &TopBarView) -> String {
             "no provider usage recorded yet (or cleared by compaction); effective input budget {}, context window {}",
             top_bar.effective_input_tokens, top_bar.context_window
         ),
+    };
+    if top_bar.effective_input_tokens == 0 {
+        format!(
+            "{text}; no input budget remains: lower agent.output_limit_tokens or raise the model's context_window / max_output_tokens in Settings before sending"
+        )
+    } else {
+        text
     }
 }
 

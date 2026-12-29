@@ -19,8 +19,8 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
 ┌───────────────────┬──────────────────────────────────────────────┬───────────────────────────┐
 │ LEFT SIDEBAR      │ TOP HEADER BAR (38 px, deduplicated)         │ RIGHT INSPECTOR DRAWER    │
 │ (full height,     ├──────────────────────────────────────────────┤ (full height, collapsible │
-│  244 px default)  │ ╷  CENTER TIMELINE (full central width with  │  380 px default, auto-    │
-│                   │ │  a small horizontal margin)                 │  hidden below 1320 px)    │
+│  244 px default)  │ ╷  CENTER TIMELINE (centered <=1400 px column│  380 px default, auto-    │
+│                   │ │  shared with Tape & Composer)              │  hidden below 1320 px)    │
 │ [H] HARUTAL       │ ●                                            │                           │
 │ [+ New session]   │ ▾  Turn minimap (18 px, left edge)           │ [Changes] [Context] [Raw] │
 │                   ├──────────────────────────────────────────────┤                           │
@@ -91,7 +91,7 @@ In `crates/harutal-app/src/app.rs`, panels MUST be mounted in this exact outer-t
 ## 3. Composer & Host-Rendered Approval Gate (`UI-02`)
 
 ### Composer (Anchored at Bottom of `CentralPanel`)
-- Full width of the centered composer column (`READING_MAX_WIDTH = 800 px`) inside `CentralPanel` — **never** squeezed into the left sidebar.
+- Full width of the centered session-stage column (`READING_MAX_WIDTH = 1400 px`) inside `CentralPanel` — **never** squeezed into the left sidebar.
 - **Draft-while-running:** Textarea stays editable while the agent works (with subtle placeholder *"Draft next message (press Stop or wait for idle to send)..."*); `Enter` sends only when idle (`Shift+Enter` inserts newline).
 - **Action Button:**
   - Idle → `Send` button (`Selection.BackgroundNormal` fill, `Selection.ForegroundNormal` text).

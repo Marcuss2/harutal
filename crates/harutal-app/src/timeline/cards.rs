@@ -3,6 +3,7 @@
 use super::media::*;
 use super::raw::*;
 use super::*;
+use crate::os_theme::centered_column;
 
 pub(super) fn render_compaction_card(ui: &mut Ui, card: &UiCompactionCard) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
@@ -265,7 +266,8 @@ pub(super) fn render_retry(
         format_retry_delay(delay)
     );
     ui.group(|ui| {
-        ui.label(RichText::new(&headline).strong().color(WARN_COLOR));
+        let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+        ui.label(RichText::new(&headline).strong().color(theme.warn));
         ui.add(
             egui::Label::new(RichText::new(error_summary_line(error)).small())
                 .selectable(true)
@@ -301,13 +303,14 @@ pub(super) fn render_request_failure(
     error: &ProviderErrorSummary,
 ) {
     ui.group(|ui| {
+        let theme = HarutalTheme::from_ctx_arc(ui.ctx());
         ui.label(
             RichText::new(format!(
                 "Request failed after {} attempt(s)",
                 attempts.get()
             ))
             .strong()
-            .color(ERROR_COLOR),
+            .color(theme.danger),
         );
         ui.add(
             egui::Label::new(RichText::new(error_summary_line(error)))
@@ -360,7 +363,8 @@ pub(super) fn error_details(error: &ProviderErrorSummary) -> String {
 
 pub(super) fn render_interrupted(ui: &mut Ui) {
     ui.group(|ui| {
-        ui.label(RichText::new("Stream interrupted").strong().color(WARN_COLOR));
+        let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+        ui.label(RichText::new("Stream interrupted").strong().color(theme.warn));
         ui.label(
             RichText::new(
                 "The last turn ended without a terminal event and was closed as interrupted. It is not retried automatically.",
@@ -372,7 +376,8 @@ pub(super) fn render_interrupted(ui: &mut Ui) {
 
 pub(super) fn render_runtime_reset(ui: &mut Ui, reason: ResetReason, shadowed: bool) {
     ui.group(|ui| {
-        ui.label(RichText::new("Runtime reset").strong().color(WARN_COLOR));
+        let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+        ui.label(RichText::new("Runtime reset").strong().color(theme.warn));
         ui.add(
             egui::Label::new(RichText::new(runtime_notice_text(reason)))
                 .selectable(true)
@@ -393,10 +398,11 @@ pub(super) fn render_reminder_audit(
     compactable: &harutal_core::compaction::CompactableAggregate,
     summaries: &harutal_core::compaction::SummaryAggregate,
 ) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let (tier_text, color) = match tier {
-        ReminderTier::Soft => ("soft", INFO_COLOR),
-        ReminderTier::Hard => ("hard", WARN_COLOR),
-        ReminderTier::Enforced => ("enforced", ERROR_COLOR),
+        ReminderTier::Soft => ("soft", theme.accent),
+        ReminderTier::Hard => ("hard", theme.warn),
+        ReminderTier::Enforced => ("enforced", theme.danger),
     };
     let percent = input_tokens
         .saturating_mul(100)
@@ -494,10 +500,11 @@ pub(super) fn render_approval_entry(
 }
 
 pub(super) fn render_diagnostic(ui: &mut Ui, diagnostic: &SessionDiagnostic) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     match diagnostic {
         SessionDiagnostic::Error(error) => {
             ui.group(|ui| {
-                ui.label(RichText::new("Error").strong().color(ERROR_COLOR));
+                ui.label(RichText::new("Error").strong().color(theme.danger));
                 ui.add(
                     egui::Label::new(RichText::new(diagnostic_error_text(error)))
                         .selectable(true)
@@ -507,7 +514,7 @@ pub(super) fn render_diagnostic(ui: &mut Ui, diagnostic: &SessionDiagnostic) {
         }
         SessionDiagnostic::Warning(warning) => {
             ui.group(|ui| {
-                ui.label(RichText::new("Warning").strong().color(WARN_COLOR));
+                ui.label(RichText::new("Warning").strong().color(theme.warn));
                 ui.add(
                     egui::Label::new(RichText::new(diagnostic_warning_text(warning)))
                         .selectable(true)
@@ -541,7 +548,7 @@ pub(super) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
             context_window,
             safety_margin_tokens,
         } => format!(
-            "Output limit {output_limit_tokens} is at least the context window {context_window} minus the {safety_margin_tokens}-token safety margin; no effective input budget remains."
+            "Output limit {output_limit_tokens} is at least the context window {context_window} minus the {safety_margin_tokens}-token safety margin; no effective input budget remains. Lower agent.output_limit_tokens or raise the model's context_window / max_output_tokens in Settings before sending."
         ),
         DiagnosticWarning::AgentsMdTruncated {
             file,
@@ -609,7 +616,7 @@ pub(super) fn render_provider_drop_summary(
         0.0,
         egui::TextFormat {
             font_id: egui::FontId::proportional(12.5),
-            color: WARN_COLOR,
+            color: theme.warn,
             ..Default::default()
         },
     );
@@ -655,7 +662,7 @@ pub(super) fn render_provider_drop_summary(
                     for (reason, detail) in details {
                         let block = detail.block_id.map_or_else(
                             || format!("seq {}", detail.seq.0),
-                            |id| format!("{id} · seq {}", detail.seq.0),
+                            |id| format!("{id} (seq {})", detail.seq.0),
                         );
                         let kinds = if detail.kinds.is_empty() {
                             format!("{} item(s)", detail.count)
@@ -669,7 +676,7 @@ pub(super) fn render_provider_drop_summary(
                         };
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("{block} · {kinds} · {reason}"))
+                                RichText::new(format!("{block}, {kinds}, {reason}"))
                                     .monospace()
                                     .small(),
                             )

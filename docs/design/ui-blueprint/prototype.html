@@ -429,7 +429,7 @@
   .mm-drop:hover { opacity: 1; }
 
   .timeline-scroll { flex: 1 1 auto; min-width: 0; overflow-y: auto; padding: var(--sp-4) var(--sp-6) var(--sp-5) var(--sp-3); }
-  .timeline-col { max-width: 800px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .timeline-col { max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
 
   .tl-item { position: relative; }
   .block-badge {
@@ -608,7 +608,7 @@
     padding: var(--sp-2) var(--sp-6) var(--sp-3) 32px;
     background: var(--qt-win-bg);
   }
-  .dock-col { max-width: 800px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+  .dock-col { max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
 
   .approval-gate {
     border: 2px solid var(--qt-warn);
@@ -2053,7 +2053,7 @@ function renderSettings() {
       <div class="s-row">
         <div>
           <label class="s-label" for="inp-key">API key</label>
-          <div class="s-help">Stored in OS keychain, never written to config.</div>
+          <div class="s-help">Stored in the OS keychain, or an unencrypted user-only 0600 fallback file when the keychain is unavailable; never written to config.</div>
         </div>
         <div style="display:flex;flex-direction:column;gap:6px">
           <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px"><input type="checkbox"/> Use environment variable <code class="inline-code">FIREWORKS_NEXUS_API_KEY</code></label>
@@ -2567,7 +2567,7 @@ function render() {
     const selPerm = document.getElementById("sel-perm-settings");
     if (selPerm) selPerm.addEventListener("change", (e) => { state.permissionMode = e.target.value; render(); });
     const saveKey = document.getElementById("save-key-btn");
-    if (saveKey) saveKey.addEventListener("click", () => setFeedback("key", "Saved to OS keychain."));
+    if (saveKey) saveKey.addEventListener("click", () => setFeedback("key", "Saved to the OS keychain or 0600 fallback file."));
     const resetRatios = document.getElementById("reset-ratios-btn");
     if (resetRatios) resetRatios.addEventListener("click", () => setFeedback("ratios", "Defaults restored."));
     const reloadTheme = document.getElementById("reload-theme-btn");

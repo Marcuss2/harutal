@@ -1,6 +1,7 @@
 //! Unit tests for `fs`.
 
 use std::os::unix::fs::symlink;
+use std::time::{Duration, Instant};
 
 use harutal_core::ids::SessionId;
 use harutal_core::policy::PermissionMode;
@@ -1388,6 +1389,58 @@ fn cancelled_token_returns_cancelled_without_side_effects() {
         assert!(matches!(error, ToolError::Cancelled), "got {error:?}");
     }
     assert_eq!(read_text(dir.path(), "a.txt"), "hello\n");
+}
+
+#[test]
+fn cancellation_during_grep_stops_between_chunks() {
+    let (dir, executor) = workspace();
+    let total_chunks = 8;
+    let fixture = "direct-stop-fixture.txt";
+    write_bytes(
+        dir.path(),
+        fixture,
+        &vec![b'a'; STREAM_CHUNK_BYTES * total_chunks],
+    );
+    let probe = super::test_hooks::install(fixture, 1);
+    let cancel = CancelToken::new();
+    let thread_cancel = cancel.clone();
+    let thread_executor = executor.clone();
+    let ctx = context(&executor);
+    let handle = std::thread::spawn(move || {
+        thread_executor.execute(
+            &ctx,
+            grep_call("needle", Some(fixture), None, None, None),
+            &thread_cancel,
+        )
+    });
+    assert!(
+        probe.wait_reached_for(Duration::from_secs(5)),
+        "grep never reached the first chunk checkpoint"
+    );
+    assert_eq!(probe.chunks(), 1);
+    assert_eq!(probe.files(), 1);
+    assert_eq!(probe.active(), 1);
+    let cancelled_at = Instant::now();
+    cancel.cancel();
+    probe.release();
+    let result = handle.join().unwrap();
+    let cancel_latency = cancelled_at.elapsed();
+    assert!(
+        matches!(result, Err(ToolError::Cancelled)),
+        "expected cancellation, got {result:?}"
+    );
+    assert_eq!(
+        probe.chunks(),
+        1,
+        "scan must stop after the checkpoint chunk, not read the remaining {}",
+        total_chunks - 1
+    );
+    assert_eq!(probe.files(), 1, "no other file is entered after cancel");
+    assert_eq!(probe.active(), 0, "scan task exited");
+    assert!(
+        cancel_latency < Duration::from_secs(1),
+        "cancellation took {cancel_latency:?}"
+    );
 }
 
 #[test]

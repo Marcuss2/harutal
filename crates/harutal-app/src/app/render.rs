@@ -14,6 +14,7 @@ impl eframe::App for HarutalApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background(&ctx);
+        self.settings.refresh_detected_response_states_throttled();
         let viewport_rect = ctx.content_rect();
         let viewport_width = viewport_rect.width().max(1.0);
         self.handle_shortcuts(&ctx, viewport_width);
@@ -30,9 +31,18 @@ impl eframe::App for HarutalApp {
         let (diff_added, diff_removed) = file_changes.iter().fold((0_u32, 0_u32), |(a, r), c| {
             (a.saturating_add(c.added), r.saturating_add(c.removed))
         });
+        let review_sources = if self.workspace_mode == WorkspaceMode::Review {
+            self.cached_review_sources(&file_changes)
+        } else {
+            std::sync::Arc::new(std::collections::BTreeMap::new())
+        };
 
-        // Approval keyboard intercept runs first when the approval card holds focus.
-        if let Some(data) = self.active_approval_data()
+        // Approval keyboard intercept runs first only while the pinned approval card is visible.
+        let approval_card_visible = self.workspace_mode == WorkspaceMode::Session
+            && !self.settings_open
+            && self.view.session_load_error.is_none();
+        if approval_card_visible
+            && let Some(data) = self.active_approval_data()
             && self.approval_state.has_focus(&ctx)
         {
             let enter = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
@@ -151,10 +161,10 @@ impl eframe::App for HarutalApp {
                         &mut open_settings_clicked,
                     );
                 } else if self.settings_open {
-                    self.settings.refresh_detected_response_states();
                     self.settings.ui_with_tooltip_mode(ui, self.tooltips.mode);
                 } else if self.workspace_mode == WorkspaceMode::Mission {
-                    mission_actions = show_mission_control(ui, &self.view, &self.theme);
+                    mission_actions =
+                        show_mission_control(ui, &self.view, &self.theme, &mut self.mission_review);
                 } else if self.view.session_load_error.is_some() {
                     let session_dir = active_session_dir(&self.xdg, self.view.active_session_id);
                     timeline_actions = show_timeline_with_options(
@@ -166,7 +176,11 @@ impl eframe::App for HarutalApp {
                     );
                 } else {
                     let central_w = ui.available_width();
-                    let min_pad = if central_w < 560.0 { 8.0 } else { 16.0 };
+                    let min_pad = crate::timeline::session_stage_min_pad(
+                        central_w,
+                        viewport_rect.height(),
+                        self.theme.body_px(),
+                    );
 
                     // Show composer dock on Session and Review views so staged diff comments appear live.
                     let show_composer_dock = matches!(
@@ -312,6 +326,7 @@ impl eframe::App for HarutalApp {
                                 &self.theme,
                                 &file_changes,
                                 active_turn_id,
+                                review_sources.as_ref(),
                             );
                         }
                         WorkspaceMode::Mission => {}
@@ -337,6 +352,10 @@ impl eframe::App for HarutalApp {
                     self.workspace_mode = WorkspaceMode::Session;
                 }
                 TopBarAction::OpenSettings => self.settings_open = true,
+                TopBarAction::OpenBudgetSettings => {
+                    self.settings.select_tab(SettingsTab::Compaction);
+                    self.settings_open = true;
+                }
             }
         }
 
@@ -393,16 +412,10 @@ impl eframe::App for HarutalApp {
                 }
                 MissionAction::DecideApproval {
                     session_id,
+                    approval_id,
                     decision,
                 } => {
-                    if let Some(approval_id) = self
-                        .view
-                        .session(session_id)
-                        .and_then(SessionViewModel::pending_approval)
-                        .and_then(|p| p.approval_id)
-                    {
-                        self.decide_approval_for_session(session_id, approval_id, decision, &ctx);
-                    }
+                    self.decide_approval_for_session(session_id, approval_id, decision, &ctx);
                 }
             }
         }
@@ -446,6 +459,11 @@ impl eframe::App for HarutalApp {
                         composer.push_staged_ref(label, prompt_text);
                     }
                 }
+                ReviewAction::OpenSource(seq) => {
+                    if let Some(session_id) = self.view.active_session_id {
+                        self.open_source_viewer(session_id, seq, &ctx);
+                    }
+                }
             }
         }
         if let Some(mode) = composer_output.permission_change {
@@ -469,6 +487,9 @@ impl eframe::App for HarutalApp {
         }
         if composer_output.open_models_settings {
             self.settings.select_tab(SettingsTab::Models);
+            self.settings_open = true;
+        } else if composer_output.open_budget_settings {
+            self.settings.select_tab(SettingsTab::Compaction);
             self.settings_open = true;
         } else if composer_output.open_settings || open_settings_clicked {
             self.settings_open = true;
@@ -497,6 +518,14 @@ impl eframe::App for HarutalApp {
                 TimelineAction::OpenImageLightbox(image) => {
                     self.lightbox_image = Some(LightboxPreview::from_session(image));
                 }
+                TimelineAction::OpenSource(seq) => {
+                    if let Some(session_id) = self.view.active_session_id {
+                        self.open_source_viewer(session_id, seq, &ctx);
+                    }
+                }
+                TimelineAction::OpenSession(session_id) => {
+                    self.select_session(session_id);
+                }
             }
         }
 
@@ -513,9 +542,41 @@ impl eframe::App for HarutalApp {
             }
         }
 
+        // Bounded verbatim user-source viewer modal.
+        if let Some(viewer) = self.source_viewer.clone() {
+            match render_source_viewer(&ctx, &self.theme, &viewer) {
+                SourceViewerAction::None => {}
+                SourceViewerAction::Close => self.source_viewer = None,
+                SourceViewerAction::PreviousPage => self.page_source_viewer(false, &ctx),
+                SourceViewerAction::NextPage => self.page_source_viewer(true, &ctx),
+                SourceViewerAction::Stage => self.stage_source_viewer(&ctx),
+            }
+        }
+
         // Paradox nested lockable tooltips.
         let tooltip_action = {
-            let data = build_tooltip_data(&self.view, self.settings.config(), meter_model.as_ref());
+            let active_provider = self
+                .view
+                .top_bar
+                .provider
+                .as_deref()
+                .and_then(|id| ProviderId::try_new(id.to_owned()).ok());
+            let active_model = self
+                .view
+                .top_bar
+                .model
+                .as_deref()
+                .and_then(|id| ModelId::try_new(id.to_owned()).ok());
+            let detected = active_provider
+                .as_ref()
+                .zip(active_model.as_ref())
+                .and_then(|(id, model)| self.settings.detected_response_state(id, model));
+            let data = build_tooltip_data(
+                &self.view,
+                self.settings.config(),
+                meter_model.as_ref(),
+                detected,
+            );
             self.tooltips.show(&ctx, &self.theme, &data)
         };
         if let Some(action) = tooltip_action {
@@ -532,7 +593,9 @@ impl eframe::App for HarutalApp {
 
         // Global Escape hierarchy.
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            if self.lightbox_image.is_some() {
+            if self.source_viewer.is_some() {
+                self.source_viewer = None;
+            } else if self.lightbox_image.is_some() {
                 self.lightbox_image = None;
             } else if self.settings.pending_confirmation().is_some() {
                 self.settings.cancel_pending();
@@ -570,7 +633,13 @@ impl eframe::App for HarutalApp {
             self.settings.close_model_picker();
         }
         self.process_settings_effects(&ctx);
-        if self.approval_state.is_active() && self.active_approval_data().is_none() {
+        if self.workspace_mode != WorkspaceMode::Mission {
+            self.mission_review.close(&ctx);
+        }
+        if self.approval_state.is_active()
+            && (self.workspace_mode != WorkspaceMode::Session
+                || self.active_approval_data().is_none())
+        {
             self.approval_state.release(&ctx);
         }
     }
@@ -637,6 +706,7 @@ pub(super) fn build_tooltip_data<'a>(
     view: &'a AppViewModel,
     config: &ConfigV1,
     meter_model: Option<&ContextMeterModel>,
+    detected_response_state: Option<&'a str>,
 ) -> TooltipData<'a> {
     let top = &view.top_bar;
     let policy = meter_model.map_or_else(Default::default, |m| m.policy);
@@ -663,6 +733,18 @@ pub(super) fn build_tooltip_data<'a>(
             },
         );
     let limits = &config.limits;
+    let response_state_mode = top
+        .provider
+        .as_deref()
+        .and_then(|id| ProviderId::try_new(id.to_owned()).ok())
+        .and_then(|id| config.providers.get(&id))
+        .map_or("stateless", |provider| {
+            if provider.api == harutal_core::ids::ApiProtocol::ChatCompletions {
+                "stateless"
+            } else {
+                provider.response_state.as_str()
+            }
+        });
     let model_display = top.model.as_deref().map(|wire_id| {
         ModelId::try_new(wire_id.to_owned()).map_or_else(
             |_| harutal_config::schema::short_model_id(wire_id).to_owned(),
@@ -701,6 +783,8 @@ pub(super) fn build_tooltip_data<'a>(
         model_display,
         reasoning: top.reasoning.as_deref(),
         stateful_responses: top.stateful_responses,
+        response_state_mode,
+        detected_response_state,
         agents_md_files,
         agents_md_chars,
         workspace_path: top.workspace.as_deref(),
@@ -806,6 +890,171 @@ pub(super) fn render_image_lightbox(
         });
     });
     close
+}
+
+/// Outcome of one frame of the bounded verbatim user-source viewer modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceViewerAction {
+    /// No interaction.
+    None,
+    /// Close the viewer without staging.
+    Close,
+    /// Load the previous Unicode-character page.
+    PreviousPage,
+    /// Load the next Unicode-character page.
+    NextPage,
+    /// Explicitly stage the displayed redacted page on the composer.
+    Stage,
+}
+
+fn source_state_detail(state: harutal_core::source::SourceState) -> String {
+    match state {
+        harutal_core::source::SourceState::Live => "live".to_owned(),
+        harutal_core::source::SourceState::Summarized {
+            summary_seq,
+            block_range,
+        } => format!(
+            "summarized in summary seq {} (block {}–{})",
+            summary_seq.0,
+            block_range.from.as_u64(),
+            block_range.to.as_u64()
+        ),
+        harutal_core::source::SourceState::Archived => "archived".to_owned(),
+    }
+}
+
+pub(super) fn render_source_viewer(
+    ctx: &egui::Context,
+    theme: &HarutalTheme,
+    viewer: &SourceViewer,
+) -> SourceViewerAction {
+    let mut action = SourceViewerAction::None;
+    let viewport = ctx.content_rect();
+    let max_w = (viewport.width() - 48.0).clamp(320.0, 720.0);
+    egui::Modal::new(egui::Id::unique("harutal_source_viewer")).show(ctx, |ui| {
+        ui.set_max_width(max_w);
+        ui.set_min_width(max_w.min(ui.available_width()));
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("User source seq {}", viewer.seq.0))
+                    .strong()
+                    .color(theme.fg),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(theme.quiet_button("Close source viewer", false))
+                    .clicked()
+                {
+                    action = SourceViewerAction::Close;
+                }
+            });
+        });
+
+        if let Some(reason) = &viewer.unavailable {
+            ui.label(
+                RichText::new("Archived source unavailable")
+                    .strong()
+                    .color(theme.danger),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Reattach disabled: {reason}"))
+                        .small()
+                        .color(theme.fg_muted),
+                )
+                .wrap(),
+            );
+        } else if let Some(error) = &viewer.error {
+            ui.label(
+                RichText::new(format!("Cannot read user source: {error}"))
+                    .small()
+                    .color(theme.danger),
+            );
+        } else if let Some(output) = &viewer.output {
+            ui.label(
+                RichText::new(format!("State: {}", source_state_detail(output.state)))
+                    .small()
+                    .color(theme.fg_sec),
+            );
+            let returned = u64::try_from(output.text.chars().count()).unwrap_or(u64::MAX);
+            let end = output.offset.saturating_add(returned);
+            let mut meta = format!("Chars {}–{} of {}", output.offset, end, output.total_chars);
+            if output.redacted {
+                meta.push_str(" (redacted)");
+            }
+            if output.truncated {
+                meta.push_str(" (more pages)");
+            }
+            ui.label(RichText::new(meta).small().color(theme.fg_muted));
+            egui::Frame::new()
+                .fill(theme.code_bg)
+                .stroke(Stroke::new(1.0, theme.hairline))
+                .corner_radius(egui::CornerRadius::same(crate::os_theme::CORNER_RADIUS_PX))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt(("harutal_source_viewer_text", viewer.seq))
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&output.text)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        });
+                });
+            ui.label(
+                RichText::new("This exact redacted page is what Stage reattach will insert.")
+                    .small()
+                    .color(theme.fg_muted),
+            );
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let can_page =
+                viewer.output.is_some() && viewer.unavailable.is_none() && viewer.error.is_none();
+            let has_previous = can_page && viewer.offset > 0;
+            let has_next = can_page
+                && viewer
+                    .output
+                    .as_ref()
+                    .is_some_and(|output| output.truncated);
+            if ui
+                .add_enabled(has_previous, theme.secondary_button("Previous page"))
+                .clicked()
+            {
+                action = SourceViewerAction::PreviousPage;
+            }
+            if ui
+                .add_enabled(has_next, theme.secondary_button("Next page"))
+                .clicked()
+            {
+                action = SourceViewerAction::NextPage;
+            }
+            let can_stage = can_page;
+            let stage = ui.add_enabled(can_stage, theme.primary_button("Stage reattach"));
+            let stage = if can_stage {
+                stage
+            } else {
+                stage.on_disabled_hover_text(
+                    "Reattach is disabled until a readable source page is available",
+                )
+            };
+            if stage.clicked() {
+                action = SourceViewerAction::Stage;
+            }
+        });
+    });
+    action
 }
 
 pub(super) fn active_session_dir(xdg: &XdgRoots, session_id: Option<SessionId>) -> Option<PathBuf> {

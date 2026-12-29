@@ -31,6 +31,7 @@ const AGENT_KEYS: &[&str] = &[
     "system_prompt",
     "output_limit_tokens",
     "max_steps_per_turn",
+    "subagents_enabled",
 ];
 const PERMISSIONS_KEYS: &[&str] = &["mode"];
 const COMPACTION_KEYS: &[&str] = &[
@@ -55,6 +56,12 @@ const LIMITS_KEYS: &[&str] = &[
     "max_image_bytes",
     "max_images_per_message",
     "max_message_image_bytes",
+    "subagent_max_depth",
+    "subagent_max_active",
+    "subagent_max_parallel_queries",
+    "subagent_max_data_bytes",
+    "subagent_default_max_steps",
+    "worktree_cargo_target",
 ];
 const PROVIDER_KEYS: &[&str] = &[
     "display_name",

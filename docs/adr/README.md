@@ -53,6 +53,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0046](0046-traceable-user-corrections.md) | Traceable user corrections, explicit reattachment, and bounded source retrieval | Accepted | Post-v1 (finding 16) |
 | [0047](0047-tagged-releases-and-changelog.md) | Tagged releases and harness-only changelog | Accepted | Release process |
 | [0048](0048-shell-process-priority.md) | Low-priority `shell.exec` execution (`limits.shell_priority`) | Accepted | Core (`shell.exec` scheduling) |
+| [0049](0049-rlm-subagents-and-swarm.md) | RLM subagents, worktrees, structured data passing, and hybrid swarm board | Accepted (amends ADR 0007) | Post-v1 Phase 1 (`tools.agents.*`, worktrees, data blobs) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

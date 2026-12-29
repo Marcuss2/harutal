@@ -1044,7 +1044,9 @@ fn split_after_compaction_seals_segment_and_checkpoint_reconstructs_context() {
     assert_eq!(active.events.len(), 1);
     assert_eq!(active.events[0].seq, Seq(7));
     let checkpoint = match &active.events[0].event {
-        SessionEvent::ContextCheckpoint { source_seq, events } => {
+        SessionEvent::ContextCheckpoint {
+            source_seq, events, ..
+        } => {
             assert_eq!(*source_seq, Seq(6));
             events
         }
@@ -1147,6 +1149,12 @@ fn split_after_compaction_seals_segment_and_checkpoint_reconstructs_context() {
     );
     assert_eq!(active_two_projection.items, full_two_projection.items);
 
+    // Routine active-context reads stay active-only even when sealed history is intact.
+    let active_context = log.read_context_prefix().unwrap();
+    assert!(active_context.sealed_history_error.is_none());
+    assert_eq!(active_context.prefix.events.len(), 1);
+    assert_eq!(active_context.prefix.events[0].seq, Seq(12));
+
     let segment_path = log.path().parent().unwrap().join(&second.segment_path);
     let mut damaged = fs::read(&segment_path).unwrap();
     damaged.push(b'x');
@@ -1155,8 +1163,10 @@ fn split_after_compaction_seals_segment_and_checkpoint_reconstructs_context() {
         log.read_valid_prefix().unwrap_err(),
         StoreError::CorruptSegment { .. }
     ));
+    // Routine active-context loads never decompress sealed history, so a damaged segment
+    // neither fails them nor reports a sealed-history error.
     let context = log.read_context_prefix().unwrap();
-    assert!(context.sealed_history_error.is_some());
+    assert!(context.sealed_history_error.is_none());
     assert_eq!(context.prefix.events.len(), 1);
     let context_projection =
         ProjectionEngine::derive_model_history(&context.prefix.events, &origin, None);
@@ -1165,6 +1175,10 @@ fn split_after_compaction_seals_segment_and_checkpoint_reconstructs_context() {
         full_two_projection.system_prompt
     );
     assert_eq!(context_projection.items, full_two_projection.items);
+    // Explicit full-history context reads report the integrity failure in the fallback.
+    let full_context = log.read_full_history_context_prefix().unwrap();
+    assert!(full_context.sealed_history_error.is_some());
+    assert_eq!(full_context.prefix.events.len(), 1);
     let active_corrupt = log.read_active_prefix().unwrap();
     assert_eq!(active_corrupt.events.len(), 1);
     let corrupt_projection =
@@ -1179,4 +1193,95 @@ fn split_after_compaction_seals_segment_and_checkpoint_reconstructs_context() {
     let active_after_corrupt = log.read_active_prefix().unwrap();
     assert_eq!(active_after_corrupt.events.len(), 2);
     assert_eq!(active_after_corrupt.events[1].seq, Seq(13));
+}
+
+#[test]
+fn read_sealed_segment_for_range_locates_history_and_reports_damage() {
+    let (_temp, _dir, log) = new_log();
+    let mut next = 0u64;
+    let mut splits = Vec::new();
+    for index in 0..3u8 {
+        let compaction_id: CompactionId =
+            format!("0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c{:02x}", 0x30 + index)
+                .parse()
+                .unwrap();
+        log.append_batch(&[
+            turn_start(next),
+            turn_end(next + 1),
+            envelope(
+                next + 2,
+                SessionEvent::CompactionStart {
+                    compaction_id,
+                    trigger: CompactionTrigger::ManualComplete,
+                },
+            ),
+            envelope(
+                next + 3,
+                SessionEvent::CompactionEnd {
+                    compaction_id,
+                    status: CompactionStatus::Ok,
+                },
+            ),
+        ])
+        .unwrap();
+        let report = log
+            .split_after_compaction(4, timestamp())
+            .unwrap()
+            .expect("cycle should split");
+        next = report.checkpoint_seq.0 + 1;
+        splits.push(report);
+    }
+    assert_eq!((splits[0].first_seq, splits[0].last_seq), (Seq(0), Seq(3)));
+    assert_eq!((splits[1].first_seq, splits[1].last_seq), (Seq(4), Seq(8)));
+    assert_eq!((splits[2].first_seq, splits[2].last_seq), (Seq(9), Seq(13)));
+
+    let oldest = log.read_sealed_segment_for_range(Seq(0), Seq(1)).unwrap();
+    assert_eq!(oldest.events.first().map(|event| event.seq), Some(Seq(0)));
+    assert_eq!(oldest.events.last().map(|event| event.seq), Some(Seq(3)));
+    assert!(
+        oldest.header.segment().is_none(),
+        "oldest segment is format 1"
+    );
+
+    let middle = log.read_sealed_segment_for_range(Seq(5), Seq(6)).unwrap();
+    assert_eq!(middle.events.first().map(|event| event.seq), Some(Seq(4)));
+    assert_eq!(middle.events.last().map(|event| event.seq), Some(Seq(8)));
+    assert_eq!(
+        middle.header.segment().map(|segment| segment.index),
+        Some(1)
+    );
+
+    let newest = log.read_sealed_segment_for_range(Seq(10), Seq(11)).unwrap();
+    assert_eq!(newest.events.first().map(|event| event.seq), Some(Seq(9)));
+    assert_eq!(newest.events.last().map(|event| event.seq), Some(Seq(13)));
+    assert_eq!(
+        newest.header.segment().map(|segment| segment.index),
+        Some(2)
+    );
+
+    assert!(matches!(
+        log.read_sealed_segment_for_range(Seq(100), Seq(100)),
+        Err(StoreError::CorruptSegment { .. })
+    ));
+
+    let newest_path = log.path().parent().unwrap().join(&splits[2].segment_path);
+    fs::remove_file(&newest_path).unwrap();
+    assert!(matches!(
+        log.read_sealed_segment_for_range(Seq(0), Seq(1)),
+        Err(StoreError::CorruptSegment { .. })
+    ));
+    assert!(matches!(
+        log.read_sealed_segment_for_range(Seq(10), Seq(11)),
+        Err(StoreError::CorruptSegment { .. })
+    ));
+}
+
+#[test]
+fn read_sealed_segment_for_range_rejects_single_file_logs() {
+    let (_temp, _dir, log) = new_log();
+    log.append_batch(&[turn_start(0)]).unwrap();
+    assert!(matches!(
+        log.read_sealed_segment_for_range(Seq(0), Seq(0)),
+        Err(StoreError::CorruptSegment { .. })
+    ));
 }

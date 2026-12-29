@@ -9,16 +9,17 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use harutal_core::error::ToolError;
-use harutal_core::events::ResetReason;
+use harutal_core::events::{OutputStream, ResetReason};
 use harutal_core::ids::{CallId, SessionId};
+use harutal_core::memory::MemoryCapture;
 use harutal_core::tools::{HostToolOutput, RunFailureKind, RunOutcome, RunSpec, ToolDescriptor};
-use harutal_core::traits::{BindingHost, CancelToken, CodeRuntime};
+use harutal_core::traits::{BindingHost, CancelToken, CodeRuntime, ProgramOutputSink};
 use monty_pool::{
     Checkout, Pool, PoolConfig, PoolError, PrintFuture, ReplConfig, ResumeValue, TurnEvent,
     on_print_sync,
 };
 use monty_proto::pb;
-use monty_types::{ExcType, MontyException, MontyObject, MontyUuid, ResourceLimits};
+use monty_types::{ExcType, MontyException, MontyObject, MontyUuid, PrintStream, ResourceLimits};
 use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -26,7 +27,8 @@ use tokio::task::JoinHandle;
 use crate::limits::{MAX_CONTROL_MESSAGE_BYTES, ValidatedLimits, max_program_timeout};
 use crate::protocol::{
     self, CallArguments, ConversionBounds, ConversionError, encoded_program_value_len,
-    host_output_to_monty, monty_to_program_value, tool_error_to_monty_exception,
+    host_output_to_monty_with_blobs, json_to_monty, memory_sync_inputs, monty_to_memory_capture,
+    monty_to_program_value, tool_error_to_monty_exception,
 };
 
 /// Default maximum number of live Monty workers across sessions.
@@ -322,13 +324,17 @@ impl OutputState {
         }
     }
 
-    fn push(&self, text: &str) {
+    /// Appends `text` within the output cap and returns the accepted prefix.
+    ///
+    /// Returns `None` once the cap is exceeded or no bytes remain, so live output mirrors the
+    /// captured logs exactly and never writes beyond the configured program output limit.
+    fn push(&self, text: &str) -> Option<String> {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if inner.exceeded {
-            return;
+            return None;
         }
         let text_len = u64::try_from(text.len()).unwrap_or(u64::MAX);
         let remaining = self.limit.saturating_sub(inner.used);
@@ -338,14 +344,17 @@ impl OutputState {
             while end > 0 && !text.is_char_boundary(end) {
                 end -= 1;
             }
-            inner.logs.push_str(&text[..end]);
+            let accepted = text[..end].to_owned();
+            inner.logs.push_str(&accepted);
             inner.used = self.limit;
             inner.exceeded = true;
             drop(inner);
             self.exceeded.fire();
+            (!accepted.is_empty()).then_some(accepted)
         } else {
             inner.logs.push_str(text);
             inner.used = inner.used.saturating_add(text_len);
+            Some(text.to_owned())
         }
     }
 
@@ -682,7 +691,9 @@ impl MontyRuntime {
                 max_suspensions: usize::MAX,
                 ..ResourceLimits::default()
             }),
-            print_flush_interval: Some(Duration::ZERO),
+            // Coalesce bursts into bounded live chunks; the worker still flushes before every
+            // suspension and turn end, so live output is never delayed past a wait.
+            print_flush_interval: None,
             stream_async_calls: false,
             ..ReplConfig::default()
         };
@@ -693,16 +704,20 @@ impl MontyRuntime {
         &'a self,
         spec: RunSpec,
         bindings: &'a dyn BindingHost,
+        output_sink: Option<&'a dyn ProgramOutputSink>,
         cancel: CancelToken,
-    ) -> RunOutcome {
+    ) -> (RunOutcome, Option<MemoryCapture>) {
         let limits = match ValidatedLimits::from_run_spec(&spec) {
             Ok(limits) => limits,
             Err(error) => {
-                return RunOutcome::Failure {
-                    kind: RunFailureKind::Protocol,
-                    message: format!("invalid program limits: {error}"),
-                    logs: String::new(),
-                };
+                return (
+                    RunOutcome::Failure {
+                        kind: RunFailureKind::Protocol,
+                        message: format!("invalid program limits: {error}"),
+                        logs: String::new(),
+                    },
+                    None,
+                );
             }
         };
         let session_id = spec.state_owner;
@@ -732,20 +747,26 @@ impl MontyRuntime {
                     worker.memory_mb = limits.max_memory_mb;
                 }
                 Err(error) => {
-                    return RunOutcome::Failure {
-                        kind: RunFailureKind::Protocol,
-                        message: format!("failed to start Monty worker: {error}"),
-                        logs: String::new(),
-                    };
+                    return (
+                        RunOutcome::Failure {
+                            kind: RunFailureKind::Protocol,
+                            message: format!("failed to start Monty worker: {error}"),
+                            logs: String::new(),
+                        },
+                        None,
+                    );
                 }
             }
         }
         let Some(mut checkout) = worker.checkout.take() else {
-            return RunOutcome::Failure {
-                kind: RunFailureKind::Protocol,
-                message: "Monty worker checkout was unavailable".to_owned(),
-                logs: String::new(),
-            };
+            return (
+                RunOutcome::Failure {
+                    kind: RunFailureKind::Protocol,
+                    message: "Monty worker checkout was unavailable".to_owned(),
+                    logs: String::new(),
+                },
+                None,
+            );
         };
         let output = Arc::new(OutputState::new(limits.max_output_bytes));
         let memory_signal = Signal::new();
@@ -763,6 +784,7 @@ impl MontyRuntime {
                 cancel: &cancel,
                 clock: &clock,
                 output: &output,
+                output_sink,
                 memory: &memory_signal,
                 has_prior_state: &slot.has_prior_state,
             },
@@ -771,7 +793,7 @@ impl MontyRuntime {
         if let Some(monitor) = monitor {
             monitor.abort();
         }
-        if end.discard {
+        let capture = if end.discard {
             if let Some(message) = &end.abort_message {
                 cooperative_abort(&mut checkout, message, self.config.stop_grace).await;
             }
@@ -780,10 +802,34 @@ impl MontyRuntime {
             if let Some(reason) = end.reset_reason {
                 self.claim_reset(&slot, session_id, reason);
             }
+            None
         } else {
+            let should_capture = matches!(
+                end.outcome,
+                RunOutcome::Success { .. }
+                    | RunOutcome::Failure {
+                        kind: RunFailureKind::Exception,
+                        ..
+                    }
+            );
+            let capture = if should_capture {
+                Box::pin(capture_memory_session(
+                    &mut checkout,
+                    spec.memory.max_depth,
+                    limits,
+                    &cancel,
+                    &clock,
+                    &output,
+                    &memory_signal,
+                ))
+                .await
+            } else {
+                None
+            };
             worker.checkout = Some(checkout);
-        }
-        end.outcome
+            capture
+        };
+        (end.outcome, capture)
     }
 }
 
@@ -794,7 +840,44 @@ impl CodeRuntime for MontyRuntime {
         bindings: &'a dyn BindingHost,
         cancel: CancelToken,
     ) -> Pin<Box<dyn Future<Output = RunOutcome> + Send + 'a>> {
-        Box::pin(self.run_inner(spec, bindings, cancel))
+        Box::pin(async move {
+            Box::pin(self.run_inner(spec, bindings, None, cancel))
+                .await
+                .0
+        })
+    }
+
+    fn run_with_output<'a>(
+        &'a self,
+        spec: RunSpec,
+        bindings: &'a dyn BindingHost,
+        output: Option<&'a dyn ProgramOutputSink>,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = RunOutcome> + Send + 'a>> {
+        Box::pin(async move {
+            Box::pin(self.run_inner(spec, bindings, output, cancel))
+                .await
+                .0
+        })
+    }
+
+    fn run_with_memory<'a>(
+        &'a self,
+        spec: RunSpec,
+        bindings: &'a dyn BindingHost,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = (RunOutcome, Option<MemoryCapture>)> + Send + 'a>> {
+        Box::pin(self.run_inner(spec, bindings, None, cancel))
+    }
+
+    fn run_with_output_and_memory<'a>(
+        &'a self,
+        spec: RunSpec,
+        bindings: &'a dyn BindingHost,
+        output: Option<&'a dyn ProgramOutputSink>,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = (RunOutcome, Option<MemoryCapture>)> + Send + 'a>> {
+        Box::pin(self.run_inner(spec, bindings, output, cancel))
     }
 
     fn reset(&self, session_id: SessionId, reason: ResetReason) {
@@ -1069,6 +1152,131 @@ fn pool_error_end(error: &PoolError, logs: String) -> DriveEnd {
 struct PendingCall<'a> {
     future: Option<BindingFuture<'a>>,
     ready_error: Option<ToolError>,
+    concurrent: bool,
+}
+
+async fn drive_concurrent_batch<'a>(
+    batch_calls: Vec<(u32, PendingCall<'a>)>,
+    cancel: &CancelToken,
+    clock: &ProgramClock,
+    output: &OutputState,
+    memory: &Signal,
+    child_cancel: &CancelToken,
+    limits: ValidatedLimits,
+) -> Result<Vec<(u32, Result<HostToolOutput, ToolError>)>, DriveEnd> {
+    let mut ids = Vec::with_capacity(batch_calls.len());
+    let mut futures: Vec<Option<BindingFuture<'a>>> = Vec::with_capacity(batch_calls.len());
+    let mut slots: Vec<Option<Result<HostToolOutput, ToolError>>> =
+        Vec::with_capacity(batch_calls.len());
+    for (id, mut call) in batch_calls {
+        ids.push(id);
+        if let Some(error) = call.ready_error.take() {
+            futures.push(None);
+            slots.push(Some(Err(error)));
+        } else if let Some(future) = call.future.take() {
+            futures.push(Some(future));
+            slots.push(None);
+        } else {
+            futures.push(None);
+            slots.push(Some(Err(ToolError::Io {
+                message: "pending tool call had no execution future".to_owned(),
+            })));
+        }
+    }
+    let join_all = std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (slot, fut_opt) in slots.iter_mut().zip(futures.iter_mut()) {
+            if slot.is_some() {
+                continue;
+            }
+            if let Some(fut) = fut_opt.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    std::task::Poll::Ready(result) => {
+                        *slot = Some(result);
+                        *fut_opt = None;
+                    }
+                    std::task::Poll::Pending => {
+                        all_done = false;
+                    }
+                }
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    match race_turn(join_all, cancel, clock, output, memory).await {
+        Ok(()) => {}
+        Err(cause) => {
+            child_cancel.cancel();
+            let settle_all = std::future::poll_fn(|cx| {
+                let mut all_done = true;
+                for fut_opt in &mut futures {
+                    if let Some(fut) = fut_opt.as_mut() {
+                        match fut.as_mut().poll(cx) {
+                            std::task::Poll::Ready(_) => *fut_opt = None,
+                            std::task::Poll::Pending => all_done = false,
+                        }
+                    }
+                }
+                if all_done {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            let _settled = tokio::time::timeout(BINDING_SETTLEMENT_GRACE, settle_all).await;
+            return Err(terminal_end(cause, limits, output.logs(), true));
+        }
+    }
+    if cancel.is_cancelled() {
+        child_cancel.cancel();
+        return Err(terminal_end(
+            TerminalCause::Abort,
+            limits,
+            output.logs(),
+            true,
+        ));
+    }
+    if clock.expired() {
+        child_cancel.cancel();
+        return Err(terminal_end(
+            TerminalCause::Timeout,
+            limits,
+            output.logs(),
+            true,
+        ));
+    }
+    if output.is_exceeded() {
+        child_cancel.cancel();
+        return Err(terminal_end(
+            TerminalCause::OutputLimit,
+            limits,
+            output.logs(),
+            true,
+        ));
+    }
+    if memory.is_fired() {
+        child_cancel.cancel();
+        return Err(terminal_end(
+            TerminalCause::Memory,
+            limits,
+            output.logs(),
+            true,
+        ));
+    }
+    let mut outcomes = Vec::with_capacity(ids.len());
+    for (id, slot) in ids.into_iter().zip(slots) {
+        let outcome = slot.unwrap_or_else(|| {
+            Err(ToolError::Io {
+                message: "concurrent tool call finished without an outcome".to_owned(),
+            })
+        });
+        outcomes.push((id, outcome));
+    }
+    Ok(outcomes)
 }
 
 struct CancelOnDrop {
@@ -1099,6 +1307,7 @@ fn build_pending_call<'a>(
             ready_error: Some(ToolError::Validation {
                 message: format!("unknown tool '{function_name}'"),
             }),
+            concurrent: false,
         };
     };
     let arguments: CallArguments =
@@ -1110,6 +1319,7 @@ fn build_pending_call<'a>(
                     ready_error: Some(ToolError::Validation {
                         message: error.to_string(),
                     }),
+                    concurrent: false,
                 };
             }
         };
@@ -1119,6 +1329,7 @@ fn build_pending_call<'a>(
             return PendingCall {
                 future: None,
                 ready_error: Some(error),
+                concurrent: false,
             };
         }
     };
@@ -1130,13 +1341,20 @@ fn build_pending_call<'a>(
                 ready_error: Some(ToolError::Validation {
                     message: format!("invalid tool call id: {error}"),
                 }),
+                concurrent: false,
             };
         }
     };
+    let concurrent = matches!(
+        call,
+        harutal_core::tools::HostToolCall::AgentsQuery(_)
+            | harutal_core::tools::HostToolCall::AgentsSpawnRlm(_)
+    );
     let cancel = child_cancel.clone();
     PendingCall {
         future: Some(Box::pin(bindings.invoke(provider_call_id, call, cancel))),
         ready_error: None,
+        concurrent,
     }
 }
 
@@ -1153,6 +1371,176 @@ fn invalid_output_end(message: String, logs: String) -> DriveEnd {
     }
 }
 
+const MEMORY_SYNC_CODE: &str = r#"if "memory" in locals():
+    _harutal_session = getattr(memory, "session", None)
+else:
+    _harutal_session = None
+if isinstance(_harutal_session, dict):
+    _harutal_session.clear()
+    _harutal_session.update(__harutal_memory_state__)
+else:
+    memory = __harutal_memory_module__
+if __harutal_has_context__:
+    context = __harutal_context__
+__harutal_memory_state__ = None
+__harutal_memory_module__ = None
+__harutal_has_context__ = False
+__harutal_context__ = None
+_harutal_session = None"#;
+
+const MEMORY_CAPTURE_CODE: &str = r#"{"__harutal_dict__": memory.session} if isinstance(getattr(memory, "session", None), dict) else {"__harutal_not_a_dict__": True}"#;
+
+struct HiddenFeedParams<'a> {
+    code: &'a str,
+    inputs: Vec<(String, MontyObject)>,
+    limits: ValidatedLimits,
+    cancel: &'a CancelToken,
+    clock: &'a ProgramClock,
+    output: &'a OutputState,
+    memory: &'a Signal,
+}
+
+async fn hidden_feed(
+    checkout: &mut Checkout,
+    params: HiddenFeedParams<'_>,
+) -> Result<MontyObject, DriveEnd> {
+    let HiddenFeedParams {
+        code,
+        inputs,
+        limits,
+        cancel,
+        clock,
+        output,
+        memory,
+    } = params;
+    let mut on_print = on_print_sync(|_stream, _text| {});
+    let feed = checkout.feed(code.to_owned(), inputs, Vec::new(), false, &mut on_print);
+    let mut event = match race_turn(feed, cancel, clock, output, memory).await {
+        Ok(Ok(event)) => event,
+        Ok(Err(error)) => return Err(pool_error_end(&error, output.logs())),
+        Err(cause) => return Err(terminal_end(cause, limits, output.logs(), false)),
+    };
+    loop {
+        match event {
+            TurnEvent::Complete(value) => return Ok(value),
+            TurnEvent::NameLookup { .. } => {
+                let resume = checkout.resume_name_lookup(None::<MontyObject>, &mut on_print);
+                event = match race_turn(resume, cancel, clock, output, memory).await {
+                    Ok(Ok(event)) => event,
+                    Ok(Err(error)) => return Err(pool_error_end(&error, output.logs())),
+                    Err(cause) => return Err(terminal_end(cause, limits, output.logs(), false)),
+                };
+            }
+            other => {
+                let message = format!("unexpected event while syncing memory.session: {other:?}");
+                return Err(DriveEnd {
+                    outcome: RunOutcome::Failure {
+                        kind: RunFailureKind::Protocol,
+                        message,
+                        logs: output.logs(),
+                    },
+                    discard: true,
+                    reset_reason: Some(ResetReason::WorkerExit),
+                    abort_message: None,
+                });
+            }
+        }
+    }
+}
+
+async fn sync_memory_session(
+    checkout: &mut Checkout,
+    spec: &RunSpec,
+    limits: ValidatedLimits,
+    cancel: &CancelToken,
+    clock: &ProgramClock,
+    output: &OutputState,
+    memory: &Signal,
+) -> Result<(), DriveEnd> {
+    let (state, module) = match memory_sync_inputs(&spec.memory) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            return Err(DriveEnd {
+                outcome: RunOutcome::Failure {
+                    kind: RunFailureKind::Protocol,
+                    message: format!("failed to prepare memory.session input: {error}"),
+                    logs: output.logs(),
+                },
+                discard: false,
+                reset_reason: None,
+                abort_message: None,
+            });
+        }
+    };
+    let (has_context, context_obj) = match &spec.memory.subagent_context {
+        Some(value) => match json_to_monty(value, crate::protocol::CONTROL_MAX_DEPTH) {
+            Ok(obj) => (true, obj),
+            Err(error) => {
+                return Err(DriveEnd {
+                    outcome: RunOutcome::Failure {
+                        kind: RunFailureKind::Protocol,
+                        message: format!("failed to prepare subagent context input: {error}"),
+                        logs: output.logs(),
+                    },
+                    discard: false,
+                    reset_reason: None,
+                    abort_message: None,
+                });
+            }
+        },
+        None => (false, MontyObject::none()),
+    };
+    let inputs = vec![
+        ("__harutal_memory_state__".to_owned(), state),
+        ("__harutal_memory_module__".to_owned(), module),
+        (
+            "__harutal_has_context__".to_owned(),
+            MontyObject::bool(has_context),
+        ),
+        ("__harutal_context__".to_owned(), context_obj),
+    ];
+    Box::pin(hidden_feed(
+        checkout,
+        HiddenFeedParams {
+            code: MEMORY_SYNC_CODE,
+            inputs,
+            limits,
+            cancel,
+            clock,
+            output,
+            memory,
+        },
+    ))
+    .await
+    .map(|_| ())
+}
+
+async fn capture_memory_session(
+    checkout: &mut Checkout,
+    max_depth: u32,
+    limits: ValidatedLimits,
+    cancel: &CancelToken,
+    clock: &ProgramClock,
+    output: &OutputState,
+    memory: &Signal,
+) -> Option<MemoryCapture> {
+    let value = Box::pin(hidden_feed(
+        checkout,
+        HiddenFeedParams {
+            code: MEMORY_CAPTURE_CODE,
+            inputs: Vec::new(),
+            limits,
+            cancel,
+            clock,
+            output,
+            memory,
+        },
+    ))
+    .await
+    .ok()?;
+    Some(monty_to_memory_capture(&value, max_depth))
+}
+
 struct DriveParams<'a> {
     tools: &'a [ToolDescriptor],
     spec: &'a RunSpec,
@@ -1161,6 +1549,7 @@ struct DriveParams<'a> {
     cancel: &'a CancelToken,
     clock: &'a ProgramClock,
     output: &'a Arc<OutputState>,
+    output_sink: Option<&'a dyn ProgramOutputSink>,
     memory: &'a Signal,
     has_prior_state: &'a AtomicBool,
 }
@@ -1174,10 +1563,14 @@ async fn drive<'a>(checkout: &mut Checkout, params: DriveParams<'a>) -> DriveEnd
         cancel,
         clock,
         output,
+        output_sink,
         memory,
         has_prior_state,
     } = params;
-    let child_cancel = CancelToken::new();
+    // A child token so Stop reaches an in-flight host call immediately even while the task
+    // driving this program is blocked inside a synchronous handler; `CancelOnDrop` still
+    // cancels it independently when the drive ends for timeout, output, or memory causes.
+    let child_cancel = cancel.child();
     let _cancel_guard = CancelOnDrop {
         token: child_cancel.clone(),
     };
@@ -1185,10 +1578,27 @@ async fn drive<'a>(checkout: &mut Checkout, params: DriveParams<'a>) -> DriveEnd
     let mut order: Vec<u32> = Vec::new();
     let mut call_count: u32 = 0;
 
+    if let Err(end) = Box::pin(sync_memory_session(
+        checkout, spec, limits, cancel, clock, output, memory,
+    ))
+    .await
+    {
+        return end;
+    }
     let tools_module = build_tools_input(tools);
     let inputs = vec![("tools".to_owned(), tools_module)];
     let print_output = Arc::clone(output);
-    let mut on_print = on_print_sync(move |_stream, text| print_output.push(text));
+    let mut on_print = on_print_sync(move |stream, text| {
+        if let Some(accepted) = print_output.push(text)
+            && let Some(sink) = output_sink
+        {
+            let stream = match stream {
+                PrintStream::Stderr => OutputStream::Stderr,
+                PrintStream::Stdout => OutputStream::Stdout,
+            };
+            sink.program_output(stream, &accepted);
+        }
+    });
 
     let previous_state = has_prior_state.swap(true, Ordering::AcqRel);
     let feed_future = checkout.feed(
@@ -1339,58 +1749,99 @@ async fn drive<'a>(checkout: &mut Checkout, params: DriveParams<'a>) -> DriveEnd
                     }
                 }
                 let mut results: Vec<(u32, ResumeValue)> = Vec::new();
-                let current_order: Vec<u32> = order.clone();
+                let current_order: Vec<u32> = order
+                    .iter()
+                    .copied()
+                    .filter(|id| pending_call_ids.contains(id))
+                    .collect();
+                let mut batch_calls: Vec<(u32, PendingCall<'_>)> = Vec::new();
                 for id in current_order {
-                    if !pending_call_ids.contains(&id) {
-                        continue;
+                    if let Some(call) = pending.remove(&id) {
+                        batch_calls.push((id, call));
                     }
-                    let Some(mut call) = pending.remove(&id) else {
-                        continue;
-                    };
-                    let outcome = if let Some(error) = call.ready_error.take() {
-                        Err(error)
-                    } else if let Some(future) = call.future.as_mut() {
-                        match race_turn(&mut *future, cancel, clock, output, memory).await {
-                            Ok(result) => result,
-                            Err(cause) => {
-                                child_cancel.cancel();
-                                let _settled =
-                                    tokio::time::timeout(BINDING_SETTLEMENT_GRACE, &mut *future)
-                                        .await;
-                                return terminal_end(cause, limits, output.logs(), true);
+                }
+                let all_concurrent =
+                    batch_calls.len() > 1 && batch_calls.iter().all(|(_, call)| call.concurrent);
+                let outcomes: Vec<(u32, Result<HostToolOutput, ToolError>)> = if all_concurrent {
+                    match drive_concurrent_batch(
+                        batch_calls,
+                        cancel,
+                        clock,
+                        output,
+                        memory,
+                        &child_cancel,
+                        limits,
+                    )
+                    .await
+                    {
+                        Ok(outcomes) => outcomes,
+                        Err(end) => return end,
+                    }
+                } else {
+                    let mut sequential = Vec::with_capacity(batch_calls.len());
+                    for (id, mut call) in batch_calls {
+                        let outcome = if let Some(error) = call.ready_error.take() {
+                            Err(error)
+                        } else if let Some(future) = call.future.as_mut() {
+                            match race_turn(&mut *future, cancel, clock, output, memory).await {
+                                Ok(result) => result,
+                                Err(cause) => {
+                                    child_cancel.cancel();
+                                    let _settled = tokio::time::timeout(
+                                        BINDING_SETTLEMENT_GRACE,
+                                        &mut *future,
+                                    )
+                                    .await;
+                                    return terminal_end(cause, limits, output.logs(), true);
+                                }
                             }
+                        } else {
+                            Err(ToolError::Io {
+                                message: "pending tool call had no execution future".to_owned(),
+                            })
+                        };
+                        if cancel.is_cancelled() {
+                            child_cancel.cancel();
+                            return terminal_end(TerminalCause::Abort, limits, output.logs(), true);
                         }
-                    } else {
-                        Err(ToolError::Io {
-                            message: "pending tool call had no execution future".to_owned(),
-                        })
-                    };
-                    if cancel.is_cancelled() {
-                        child_cancel.cancel();
-                        return terminal_end(TerminalCause::Abort, limits, output.logs(), true);
+                        if clock.expired() {
+                            child_cancel.cancel();
+                            return terminal_end(
+                                TerminalCause::Timeout,
+                                limits,
+                                output.logs(),
+                                true,
+                            );
+                        }
+                        if output.is_exceeded() {
+                            child_cancel.cancel();
+                            return terminal_end(
+                                TerminalCause::OutputLimit,
+                                limits,
+                                output.logs(),
+                                true,
+                            );
+                        }
+                        if memory.is_fired() {
+                            child_cancel.cancel();
+                            return terminal_end(
+                                TerminalCause::Memory,
+                                limits,
+                                output.logs(),
+                                true,
+                            );
+                        }
+                        sequential.push((id, outcome));
                     }
-                    if clock.expired() {
-                        child_cancel.cancel();
-                        return terminal_end(TerminalCause::Timeout, limits, output.logs(), true);
-                    }
-                    if output.is_exceeded() {
-                        child_cancel.cancel();
-                        return terminal_end(
-                            TerminalCause::OutputLimit,
-                            limits,
-                            output.logs(),
-                            true,
-                        );
-                    }
-                    if memory.is_fired() {
-                        child_cancel.cancel();
-                        return terminal_end(TerminalCause::Memory, limits, output.logs(), true);
-                    }
+                    sequential
+                };
+                for (id, outcome) in outcomes {
                     match outcome {
                         Ok(output_value) => {
-                            let converted = host_output_to_monty(
+                            let converted = host_output_to_monty_with_blobs(
                                 &output_value,
                                 limits.max_control_message_bytes,
+                                |digest| bindings.resolve_data_blob(digest),
                             )
                             .map_err(|error| ToolError::Io {
                                 message: format!(

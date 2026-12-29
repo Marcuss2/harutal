@@ -48,6 +48,22 @@ pub enum SessionEvent {
         /// The user content parts, including image metadata references.
         content: Vec<UserContentPart>,
     },
+    /// A user explicitly reattached a historical user source to the current message
+    /// (`source/reattach`). Audit/UI provenance only; the quoted text is in `user/message`.
+    SourceReattach {
+        /// Typed reference to the original `user/message` event.
+        source: UserMessageRef,
+        /// Visibility/storage state of the source when it was reattached.
+        state: SourceState,
+        /// SHA-256 digest of the exact attached quote text.
+        sha256: Sha256Digest,
+        /// Exact Unicode character count of the attached quote text.
+        chars: u64,
+        /// Whether the attached quote was truncated to a bounded page.
+        truncated: bool,
+        /// Whether secret redaction changed the attached quote text.
+        redacted: bool,
+    },
     /// A completed assistant message was appended (`assistant/message`).
     AssistantMessage {
         /// The turn that owns this message.
@@ -250,6 +266,14 @@ pub enum SessionEvent {
         /// A bounded one-line preview of the block.
         preview: String,
     },
+    /// A program committed a net change to `memory.session` (`memory/session.commit`).
+    MemorySessionCommit(MemorySessionCommit),
+    /// A periodic full snapshot of `memory.session` (`memory/session.snapshot`).
+    MemorySessionSnapshot(MemorySessionSnapshot),
+    /// A program's memory change was discarded (`memory/session.rejected`).
+    MemorySessionRejected(MemorySessionRejected),
+    /// A memory size reminder was delivered (`memory/reminder`).
+    MemoryReminder(MemoryReminder),
     /// A host tool approval was requested (`approval/requested`).
     ApprovalRequested {
         /// The host-generated approval identifier.
@@ -288,6 +312,8 @@ pub enum SessionEvent {
         compactable: CompactableAggregate,
         /// Aggregate live-summary count and characters.
         summaries: SummaryAggregate,
+        /// Capped, value-free `memory.session` key manifest, omitted when empty.
+        memory: Option<MemoryManifest>,
     },
     /// A compaction transaction started (`compaction/start`).
     CompactionStart {
@@ -324,6 +350,23 @@ pub enum SessionEvent {
         /// The model that wrote the summary, when model-written.
         model: Option<ModelId>,
     },
+    /// One complete-compaction summarizer request's provider usage and duration
+    /// (`compaction/summarizer`).
+    ///
+    /// Audit-only: projection ignores it, and it is not a `usage` event, so it does not affect
+    /// reminder tiers, `last_input_tokens`, or the `session_cache`/`since_compaction_cache`
+    /// totals. `usage` is `None` when the provider reported no usage (for example a failed or
+    /// cancelled stream before its terminal usage chunk).
+    CompactionSummarizer {
+        /// The host-generated compaction identifier.
+        compaction_id: CompactionId,
+        /// The inclusive original block range the summarizer was asked to compact.
+        block_range: BlockRange,
+        /// Exact provider-reported usage of the summarizer request, when reported.
+        usage: Option<UsageStats>,
+        /// Wall-clock duration of the summarizer request.
+        duration: Duration,
+    },
     /// An enforcement-tier step ended without a valid compaction (`compaction/violation`).
     CompactionViolation {
         /// The step that ended without a valid compaction.
@@ -345,6 +388,61 @@ pub enum SessionEvent {
         source_seq: Seq,
         /// Live events sufficient to reconstruct the current projected context.
         events: Vec<EventEnvelope>,
+        /// Live `memory.session` snapshot so the dict restores without older segments.
+        memory: Option<MemorySessionSnapshot>,
+    },
+    /// A leaf single-shot `tools.agents.query` completion (`agent/query`, ADR 0049).
+    AgentQuery {
+        /// Host-generated query identifier.
+        query_id: QueryId,
+        /// Provider that served the leaf completion.
+        provider: ProviderId,
+        /// Model that served the leaf completion.
+        model: ModelId,
+        /// Optional reasoning level applied to the leaf call.
+        reasoning: Option<ReasoningLevel>,
+        /// Exact provider-reported usage, when reported.
+        usage: Option<UsageStats>,
+        /// Wall-clock duration of the leaf query.
+        duration: Duration,
+        /// Provider finish reason, when reported.
+        finish_reason: Option<FinishReason>,
+        /// Optional structured context payload reference (inline `<= 64 KiB` or blob-backed).
+        context_ref: Option<DataPayloadRef>,
+    },
+    /// A child RLM subagent was spawned or resumed (`subagent/spawned`, ADR 0049).
+    SubagentSpawned {
+        /// Durable child session identifier.
+        child_session_id: SessionId,
+        /// Full child lineage metadata (root, parent, depth, name, workspace, board).
+        lineage: SubagentLineage,
+        /// Provider serving the child.
+        provider: ProviderId,
+        /// Model serving the child.
+        model: ModelId,
+        /// Optional reasoning level applied to the child.
+        reasoning: Option<ReasoningLevel>,
+        /// How the child's history was initialized (`Fresh`, `Fork`, or `Resume`).
+        seed: SubagentSeed,
+        /// Optional structured context payload reference passed from parent to child.
+        context_ref: Option<DataPayloadRef>,
+    },
+    /// A child RLM subagent invocation settled (`subagent/settled`, ADR 0049).
+    SubagentSettled {
+        /// Durable child session identifier.
+        child_session_id: SessionId,
+        /// Roster name of the child.
+        name: SubagentName,
+        /// Terminal outcome of this invocation.
+        status: SubagentStatus,
+        /// Aggregated exact provider usage across the child's invocation.
+        usage: UsageStats,
+        /// Wall-clock duration of this invocation.
+        duration: Duration,
+        /// Typed worktree diff summary when the child ran in a git worktree.
+        diff_summary: Option<WorktreeDiffSummary>,
+        /// Optional structured Python result returned by the child (`<= 64 KiB` inline or blob).
+        data_ref: Option<DataPayloadRef>,
     },
     /// A typed diagnostic record (`diagnostic/error` or `diagnostic/warning`).
     Diagnostic(SessionDiagnostic),
@@ -368,6 +466,7 @@ impl SessionEvent {
             Self::TurnEnd { .. } => "turn/end",
             Self::SessionRenamed { .. } => "session/renamed",
             Self::UserMessage { .. } => "user/message",
+            Self::SourceReattach { .. } => "source/reattach",
             Self::AssistantMessage { .. } => "assistant/message",
             Self::RequestHeader { .. } => "request/header",
             Self::ModelSwitch { .. } => "model/switch",
@@ -384,15 +483,23 @@ impl SessionEvent {
             Self::ProgramEnd { .. } => "program/end",
             Self::RuntimeReset { .. } => "runtime/reset",
             Self::BlockCompleted { .. } => "block/completed",
+            Self::MemorySessionCommit(_) => "memory/session.commit",
+            Self::MemorySessionSnapshot(_) => "memory/session.snapshot",
+            Self::MemorySessionRejected(_) => "memory/session.rejected",
+            Self::MemoryReminder(_) => "memory/reminder",
             Self::ApprovalRequested { .. } => "approval/requested",
             Self::ApprovalDecided { .. } => "approval/decided",
             Self::CompactionReminder { .. } => "compaction/reminder",
             Self::CompactionStart { .. } => "compaction/start",
             Self::CompactionPrune { .. } => "compaction/prune",
             Self::CompactionSummary { .. } => "compaction/summary",
+            Self::CompactionSummarizer { .. } => "compaction/summarizer",
             Self::CompactionViolation { .. } => "compaction/violation",
             Self::CompactionEnd { .. } => "compaction/end",
             Self::ContextCheckpoint { .. } => "context/checkpoint",
+            Self::AgentQuery { .. } => "agent/query",
+            Self::SubagentSpawned { .. } => "subagent/spawned",
+            Self::SubagentSettled { .. } => "subagent/settled",
             Self::Diagnostic(diagnostic) => diagnostic.event_type(),
             Self::Unknown { event_type, .. } => event_type.as_str(),
         }
@@ -418,6 +525,21 @@ impl SessionEvent {
             Self::UserMessage { turn_id, content } => {
                 payload_map!("turn_id" => turn_id, "content" => content)
             }
+            Self::SourceReattach {
+                source,
+                state,
+                sha256,
+                chars,
+                truncated,
+                redacted,
+            } => payload_map!(
+                "source" => source,
+                "state" => state,
+                "sha256" => sha256,
+                "chars" => chars,
+                "truncated" => truncated,
+                "redacted" => redacted,
+            ),
             Self::AssistantMessage {
                 turn_id,
                 step_id,
@@ -656,15 +778,20 @@ impl SessionEvent {
                 images,
                 compactable,
                 summaries,
-            } => payload_map!(
-                "tier" => tier,
-                "message" => message,
-                "input_tokens" => input_tokens,
-                "effective_input_tokens" => effective_input_tokens,
-                "images" => images,
-                "compactable" => compactable,
-                "summaries" => summaries,
-            ),
+                memory,
+            } => {
+                let mut data = payload_map!(
+                    "tier" => tier,
+                    "message" => message,
+                    "input_tokens" => input_tokens,
+                    "effective_input_tokens" => effective_input_tokens,
+                    "images" => images,
+                    "compactable" => compactable,
+                    "summaries" => summaries,
+                );
+                insert_opt(&mut data, "memory", memory)?;
+                data
+            }
             Self::CompactionStart {
                 compaction_id,
                 trigger,
@@ -703,6 +830,20 @@ impl SessionEvent {
                 insert_opt(&mut data, "model", model)?;
                 data
             }
+            Self::CompactionSummarizer {
+                compaction_id,
+                block_range,
+                usage,
+                duration,
+            } => {
+                let mut data = payload_map!(
+                    "compaction_id" => compaction_id,
+                    "block_range" => block_range,
+                    "duration_ms" => DurationMillis(duration),
+                );
+                insert_opt(&mut data, "usage", usage)?;
+                data
+            }
             Self::CompactionViolation { step_id, reason } => payload_map!(
                 "step_id" => step_id,
                 "reason" => reason,
@@ -719,8 +860,80 @@ impl SessionEvent {
                 }
                 data
             }
-            Self::ContextCheckpoint { source_seq, events } => {
-                payload_map!("source_seq" => source_seq, "events" => events)
+            Self::MemorySessionCommit(payload) => serde_json::to_value(payload)?,
+            Self::MemorySessionSnapshot(payload) => serde_json::to_value(payload)?,
+            Self::MemorySessionRejected(payload) => serde_json::to_value(payload)?,
+            Self::MemoryReminder(payload) => serde_json::to_value(payload)?,
+            Self::AgentQuery {
+                query_id,
+                provider,
+                model,
+                reasoning,
+                usage,
+                duration,
+                finish_reason,
+                context_ref,
+            } => {
+                let mut data = payload_map!(
+                    "query_id" => query_id,
+                    "provider" => provider,
+                    "model" => model,
+                    "duration_ms" => DurationMillis(duration),
+                );
+                insert_opt(&mut data, "reasoning", reasoning)?;
+                insert_opt(&mut data, "usage", usage)?;
+                insert_opt(&mut data, "finish_reason", finish_reason)?;
+                insert_opt(&mut data, "context_ref", context_ref)?;
+                data
+            }
+            Self::SubagentSpawned {
+                child_session_id,
+                lineage,
+                provider,
+                model,
+                reasoning,
+                seed,
+                context_ref,
+            } => {
+                let mut data = payload_map!(
+                    "child_session_id" => child_session_id,
+                    "lineage" => lineage,
+                    "provider" => provider,
+                    "model" => model,
+                    "seed" => seed,
+                );
+                insert_opt(&mut data, "reasoning", reasoning)?;
+                insert_opt(&mut data, "context_ref", context_ref)?;
+                data
+            }
+            Self::SubagentSettled {
+                child_session_id,
+                name,
+                status,
+                usage,
+                duration,
+                diff_summary,
+                data_ref,
+            } => {
+                let mut data = payload_map!(
+                    "child_session_id" => child_session_id,
+                    "name" => name,
+                    "status" => status,
+                    "usage" => usage,
+                    "duration_ms" => DurationMillis(duration),
+                );
+                insert_opt(&mut data, "diff_summary", diff_summary)?;
+                insert_opt(&mut data, "data_ref", data_ref)?;
+                data
+            }
+            Self::ContextCheckpoint {
+                source_seq,
+                events,
+                memory,
+            } => {
+                let mut data = payload_map!("source_seq" => source_seq, "events" => events);
+                insert_opt(&mut data, "memory", memory)?;
+                data
             }
             Self::Diagnostic(diagnostic) => match diagnostic {
                 SessionDiagnostic::Error(error) => serde_json::to_value(error)?,
@@ -775,6 +988,17 @@ impl SessionEvent {
                 Self::UserMessage {
                     turn_id: payload.turn_id,
                     content: payload.content,
+                }
+            }
+            "source/reattach" => {
+                let payload: payload::SourceReattach = decode_payload(&data)?;
+                Self::SourceReattach {
+                    source: payload.source,
+                    state: payload.state,
+                    sha256: payload.sha256,
+                    chars: payload.chars,
+                    truncated: payload.truncated,
+                    redacted: payload.redacted,
                 }
             }
             "assistant/message" => {
@@ -931,6 +1155,22 @@ impl SessionEvent {
                     preview: payload.preview,
                 }
             }
+            "memory/session.commit" => {
+                let payload: MemorySessionCommit = decode_payload(&data)?;
+                Self::MemorySessionCommit(payload)
+            }
+            "memory/session.snapshot" => {
+                let payload: MemorySessionSnapshot = decode_payload(&data)?;
+                Self::MemorySessionSnapshot(payload)
+            }
+            "memory/session.rejected" => {
+                let payload: MemorySessionRejected = decode_payload(&data)?;
+                Self::MemorySessionRejected(payload)
+            }
+            "memory/reminder" => {
+                let payload: MemoryReminder = decode_payload(&data)?;
+                Self::MemoryReminder(payload)
+            }
             "approval/requested" => {
                 let payload: payload::ApprovalRequested = decode_payload(&data)?;
                 Self::ApprovalRequested {
@@ -959,6 +1199,7 @@ impl SessionEvent {
                     images: payload.images,
                     compactable: payload.compactable,
                     summaries: payload.summaries,
+                    memory: payload.memory,
                 }
             }
             "compaction/start" => {
@@ -987,6 +1228,15 @@ impl SessionEvent {
                     chars: payload.chars,
                     chars_freed: payload.chars_freed,
                     model: payload.model,
+                }
+            }
+            "compaction/summarizer" => {
+                let payload: payload::CompactionSummarizer = decode_payload(&data)?;
+                Self::CompactionSummarizer {
+                    compaction_id: payload.compaction_id,
+                    block_range: payload.block_range,
+                    usage: payload.usage,
+                    duration: payload.duration,
                 }
             }
             "compaction/violation" => {
@@ -1029,6 +1279,44 @@ impl SessionEvent {
                 Self::ContextCheckpoint {
                     source_seq: payload.source_seq,
                     events: payload.events,
+                    memory: payload.memory,
+                }
+            }
+            "agent/query" => {
+                let payload: payload::AgentQuery = decode_payload(&data)?;
+                Self::AgentQuery {
+                    query_id: payload.query_id,
+                    provider: payload.provider,
+                    model: payload.model,
+                    reasoning: payload.reasoning,
+                    usage: payload.usage,
+                    duration: payload.duration,
+                    finish_reason: payload.finish_reason,
+                    context_ref: payload.context_ref,
+                }
+            }
+            "subagent/spawned" => {
+                let payload: payload::SubagentSpawned = decode_payload(&data)?;
+                Self::SubagentSpawned {
+                    child_session_id: payload.child_session_id,
+                    lineage: payload.lineage,
+                    provider: payload.provider,
+                    model: payload.model,
+                    reasoning: payload.reasoning,
+                    seed: payload.seed,
+                    context_ref: payload.context_ref,
+                }
+            }
+            "subagent/settled" => {
+                let payload: payload::SubagentSettled = decode_payload(&data)?;
+                Self::SubagentSettled {
+                    child_session_id: payload.child_session_id,
+                    name: payload.name,
+                    status: payload.status,
+                    usage: payload.usage,
+                    duration: payload.duration,
+                    diff_summary: payload.diff_summary,
+                    data_ref: payload.data_ref,
                 }
             }
             "diagnostic/error" => {

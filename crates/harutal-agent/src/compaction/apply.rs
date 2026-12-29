@@ -109,6 +109,7 @@ fn validate_plan(plan: &CompactionPlan) -> Result<(), ToolError> {
         match event {
             SessionEvent::CompactionPrune { compaction_id, .. }
             | SessionEvent::CompactionSummary { compaction_id, .. }
+            | SessionEvent::CompactionSummarizer { compaction_id, .. }
                 if *compaction_id == plan.compaction_id => {}
             _ => {
                 return Err(ToolError::Validation {

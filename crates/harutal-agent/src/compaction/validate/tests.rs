@@ -1596,7 +1596,12 @@ fn summary_span_counts_interior_user_reset_and_block_chars() {
         + live_block_chars(&events, BlockId::new(2))
         + live_block_chars(&events, BlockId::new(3));
     expected += u64::try_from("turn two prompt".chars().count()).unwrap();
-    expected += u64::try_from(runtime_notice_text(ResetReason::Timeout).chars().count()).unwrap();
+    expected += u64::try_from(
+        runtime_notice_text_at(&events, reset_seq, ResetReason::Timeout)
+            .chars()
+            .count(),
+    )
+    .unwrap();
     assert_eq!(span.removed_chars, expected);
     assert!(span.shadowed_seqs.contains(&u2));
     assert!(span.shadowed_seqs.contains(&reset_seq));

@@ -46,7 +46,7 @@ item_gap_px = 10
 exception_chips_only = true
 
 [layout.timeline]
-reading_max_width_px = 800
+reading_max_width_px = 1400
 horizontal_padding_px = 24
 row_gap_px = 14
 turn_gap_px = 18

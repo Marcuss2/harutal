@@ -731,6 +731,16 @@ async fn non_shrinking_summary_appends_failed_end_and_changes_nothing() {
         Some(CompactionStatus::Failed { .. })
     ));
     assert!(summaries(&events).is_empty());
+    assert!(
+        events.iter().any(|env| matches!(
+            &env.event,
+            SessionEvent::CompactionSummarizer {
+                usage: Some(usage),
+                ..
+            } if usage.input_tokens == 1000 && usage.output_tokens == 50
+        )),
+        "a rejected summary still records its summarizer usage"
+    );
     let after = fixture.projection(Some(turn));
     assert_eq!(after.live_blocks.len(), 2);
     assert!(after.live_summaries.is_empty());
@@ -879,9 +889,71 @@ async fn stop_during_summarizer_stream_appends_cancelled_end() {
         Some(CompactionStatus::Cancelled)
     ));
     assert!(summaries(&events).is_empty());
+    assert!(
+        events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::CompactionSummarizer { .. })),
+        "a cancelled summarizer call still records its audit event"
+    );
     let after = fixture.projection(Some(turn));
     assert_eq!(after.live_blocks.len(), 2);
     assert!(after.live_summaries.is_empty());
+}
+
+#[tokio::test]
+async fn complete_compaction_records_summarizer_usage_and_duration() {
+    let fixture = TestFixture::new(None, CompactionPolicy::default()).await;
+    let turn = start_turn(&fixture, "work");
+    for _ in 0..5 {
+        tool_block(&fixture, turn);
+    }
+    let mut response = MockResponse::sse(&responses_sse("resp_usage", "S1"));
+    response.chunk_delay = Duration::from_millis(5);
+    fixture.server.push("/v1/responses", response);
+
+    let plan = fixture
+        .driver()
+        .run(CompactionTrigger::Threshold, Some(turn))
+        .await
+        .unwrap();
+    assert_eq!(plan.trigger, CompactionTrigger::Threshold);
+    let events = fixture.events();
+    let summarizer = events
+        .iter()
+        .find_map(|env| match &env.event {
+            SessionEvent::CompactionSummarizer {
+                block_range,
+                usage,
+                duration,
+                ..
+            } => Some((*block_range, *usage, *duration)),
+            _ => None,
+        })
+        .expect("summarizer audit event");
+    assert_eq!(summarizer.0, range(0, 3));
+    assert_eq!(
+        summarizer.1,
+        Some(UsageStats {
+            input_tokens: 1000,
+            output_tokens: 50,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+        })
+    );
+    assert!(summarizer.2 >= Duration::from_millis(5));
+    let summary_index = events
+        .iter()
+        .position(|env| matches!(env.event, SessionEvent::CompactionSummary { .. }))
+        .unwrap();
+    let summarizer_index = events
+        .iter()
+        .position(|env| matches!(env.event, SessionEvent::CompactionSummarizer { .. }))
+        .unwrap();
+    let end_index = events
+        .iter()
+        .position(|env| matches!(env.event, SessionEvent::CompactionEnd { .. }))
+        .unwrap();
+    assert!(summary_index < summarizer_index && summarizer_index < end_index);
 }
 
 #[tokio::test]

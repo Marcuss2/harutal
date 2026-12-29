@@ -59,8 +59,9 @@ const DEFAULT_TMPDIR: &str = "/tmp";
 ///
 /// Only the named variables required by the v1 security specification are ever exported:
 /// `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, `SHELL`, `TERM=dumb`, `NO_COLOR=1`, `PAGER=cat`,
-/// `GIT_PAGER=cat`, `GIT_EDITOR=true`, and `GIT_TERMINAL_PROMPT=0`. No other host environment
-/// variable (in particular credentials) is inherited.
+/// `GIT_PAGER=cat`, `GIT_EDITOR=true`, and `GIT_TERMINAL_PROMPT=0`, plus an optional
+/// `CARGO_TARGET_DIR` injected by Harutal for isolated git worktree subagents (ADR 0049).
+/// No other host environment variable (in particular credentials) is inherited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellEnvironment {
     path: OsString,
@@ -68,6 +69,7 @@ pub struct ShellEnvironment {
     user: OsString,
     lang: OsString,
     tmpdir: OsString,
+    cargo_target_dir: Option<PathBuf>,
 }
 
 impl ShellEnvironment {
@@ -91,13 +93,27 @@ impl ShellEnvironment {
             user: get("USER", DEFAULT_USER),
             lang: get("LANG", DEFAULT_LANG),
             tmpdir: get("TMPDIR", DEFAULT_TMPDIR),
+            cargo_target_dir: None,
         }
+    }
+
+    /// Sets an optional `CARGO_TARGET_DIR` override exported to child shells (ADR 0049).
+    #[must_use]
+    pub fn with_cargo_target_dir(mut self, cargo_target_dir: Option<PathBuf>) -> Self {
+        self.cargo_target_dir = cargo_target_dir;
+        self
+    }
+
+    /// Returns the configured `CARGO_TARGET_DIR` override, if any.
+    #[must_use]
+    pub fn cargo_target_dir(&self) -> Option<&Path> {
+        self.cargo_target_dir.as_deref()
     }
 
     /// Returns the exact ordered `(name, value)` pairs exported to the child process.
     #[must_use]
     pub fn variables(&self) -> Vec<(&'static str, OsString)> {
-        vec![
+        let mut vars = vec![
             ("PATH", self.path.clone()),
             ("HOME", self.home.clone()),
             ("USER", self.user.clone()),
@@ -110,7 +126,11 @@ impl ShellEnvironment {
             ("GIT_PAGER", OsString::from("cat")),
             ("GIT_EDITOR", OsString::from("true")),
             ("GIT_TERMINAL_PROMPT", OsString::from("0")),
-        ]
+        ];
+        if let Some(target_dir) = &self.cargo_target_dir {
+            vars.push(("CARGO_TARGET_DIR", target_dir.clone().into_os_string()));
+        }
+        vars
     }
 }
 
@@ -257,6 +277,13 @@ impl ShellExecutor {
     #[must_use]
     pub fn with_priority(mut self, priority: ShellPriority) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// Sets an optional `CARGO_TARGET_DIR` exported to child shells (ADR 0049).
+    #[must_use]
+    pub fn with_cargo_target_dir(mut self, cargo_target_dir: Option<PathBuf>) -> Self {
+        self.environment = self.environment.with_cargo_target_dir(cargo_target_dir);
         self
     }
 

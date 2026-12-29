@@ -22,8 +22,8 @@ Long dogfood sessions produced multi-megabyte `events.jsonl` files (one session 
 ## Consequences
 
 - Format 2 active headers are rejected by older builds; format 1 single-file logs remain readable and new sessions still start as format 1.
-- Full-history reads (UI replay, `context.recall`, compaction planning) decompress old segments; active-only reads avoid that cost and remain usable when a sealed segment is corrupt.
-- `JsonlLog::read_context_prefix()` tries full history and falls back to the active checkpoint on `CorruptSegment`; the GUI, session actor, turn-loop event cache, recovery, and compaction use it so a damaged sealed segment does not prevent resuming or appending. Compaction and recovery expand the checkpoint before planning.
+- Explicit full-history reads (`read_valid_prefix`, `read_full_history_context_prefix`, `context.recall` for shadowed blocks) decompress old segments; routine active-only reads avoid that cost and remain usable when a sealed segment is corrupt.
+- `JsonlLog::read_context_prefix()` reads only the active segment, so routine active-context loads (including GUI open/reload) never decompress sealed segments. `JsonlLog::read_full_history_context_prefix()` explicitly tries the full chain and falls back to the active checkpoint on `CorruptSegment`, returning `sealed_history_error`; explicit full-history callers preserve that integrity error. The session actor, turn-loop event cache, recovery, and compaction use active-only reads so a damaged sealed segment does not prevent resuming or appending. Compaction and recovery expand the checkpoint before planning.
 - Old data is loaded only when full history or an explicit segment load is requested; the active file remains self-contained for live model context.
 - Adds the zstd crate (BSD-3-Clause, allowed by `deny.toml`) and deterministic tests for split, checkpoint reconstruction, multi-segment chains, corruption, and the sink trigger.
 - Compaction semantics, append-only history, and shadowing are unchanged; a checkpoint is a storage/read aid, never a replacement for the event log.

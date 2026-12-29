@@ -16,6 +16,7 @@ Harutal is a local-first Rust native desktop coding-agent harness. Models work i
 | Event log, checksums, segments, recovery | [sessions.md](docs/design/sessions.md), [ADR 0036](docs/adr/0036-segmented-session-log.md) |
 | Canonical terms | [glossary.md](docs/glossary.md) |
 | An unresolved decision | [open-questions.md](docs/open-questions.md); ask the user before guessing |
+| Cutting a tagged release | [release.md](docs/release.md), [CHANGELOG.md](CHANGELOG.md), [ADR 0047](docs/adr/0047-tagged-releases-and-changelog.md) |
 
 Deep rules for the event log, config writes, security, compaction, and tests live in [docs/agent-handbook.md](docs/agent-handbook.md).
 
@@ -58,3 +59,5 @@ Validate at construction (`nutype` `validate(...)`, `FromStr`, a constructor) so
 3. **Verify.** Run `mise run check` (the full gate: mise-fmt, fmt, typos, clippy, tests, rustdoc, deny, machete). New behavior gets a deterministic test using a fake provider or recorded fixture; live-provider tests stay `#[ignore]`. GUI changes must follow [ui-guidelines.md](docs/design/ui-guidelines.md) and include state-to-view tests, inspected `wgpu` visual snapshots, and a run via `mise run app`.
 4. **Record.** Update the owning spec or README; add or supersede an ADR when a decision changes.
 5. **Commit.** Commit to `main` and push to `origin`. Keep hooks active; bypass them only on explicit user instruction.
+
+To cut a tagged release, follow [docs/release.md](docs/release.md). The AI agent writes the `CHANGELOG.md` summary of added features and fixes for every release, limited to changes that made it into the Harutal harness; documentation, design specs, research notes, plans, and decisions/ADRs are exempt.

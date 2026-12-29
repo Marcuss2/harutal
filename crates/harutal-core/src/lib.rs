@@ -6,8 +6,11 @@ pub mod error;
 pub mod events;
 pub mod ids;
 pub mod llm;
+pub mod memory;
 pub mod policy;
 pub mod redactor;
+pub mod source;
+pub mod subagent;
 pub mod tools;
 pub mod traits;
 

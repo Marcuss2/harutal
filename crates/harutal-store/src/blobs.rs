@@ -12,7 +12,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 use harutal_core::content::{ImageMediaType, ImageRef};
 use harutal_core::error::ImageError;
 use harutal_core::ids::Sha256Digest;
+use harutal_core::subagent::{DataPayloadRef, DataShape, INLINE_DATA_LIMIT_BYTES};
 use harutal_core::traits::BlobReader;
+use serde_json::Value;
 
 use crate::fs::{SessionDir, StoreError};
 
@@ -222,6 +224,126 @@ impl BlobStore {
             });
         }
         Ok(bytes)
+    }
+
+    /// Atomically writes an arbitrary UTF-8 JSON data blob, deduplicating identical content.
+    ///
+    /// Used by ADR 0049 subagent data passing when a serialized JSON payload exceeds
+    /// [`INLINE_DATA_LIMIT_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] when the blob directory or file cannot be written or synced.
+    pub fn put_data_bytes(&self, bytes: &[u8]) -> Result<(Sha256Digest, NonZeroU64), StoreError> {
+        let len =
+            NonZeroU64::new(u64::try_from(bytes.len()).unwrap_or(u64::MAX)).ok_or_else(|| {
+                StoreError::Io {
+                    path: self.dir.blobs_dir(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "data blob must not be empty",
+                    ),
+                }
+            })?;
+        let digest = Sha256Digest::from_bytes(bytes);
+        let blobs_dir = self.dir.blobs_dir();
+        crate::fs::create_dir_all(&blobs_dir)?;
+        let path = self.dir.blob_path(&digest);
+        if let Ok(existing) = fs::read(&path)
+            && Sha256Digest::from_bytes(&existing) == digest
+        {
+            return Ok((digest, len));
+        }
+        crate::fs::write_atomic(&blobs_dir, &path, bytes)?;
+        Ok((digest, len))
+    }
+
+    /// Reads and verifies a structured JSON data blob by its SHA-256 digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] when the blob is missing, unreadable, corrupt, or invalid JSON.
+    pub fn read_data_value(&self, digest: &Sha256Digest) -> Result<Value, StoreError> {
+        let path = self.dir.blob_path(digest);
+        let bytes = fs::read(&path).map_err(|source| StoreError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let actual = Sha256Digest::from_bytes(&bytes);
+        if actual != *digest {
+            return Err(StoreError::Io {
+                path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("data blob {digest} is corrupt: content hashes to {actual}"),
+                ),
+            });
+        }
+        serde_json::from_slice::<Value>(&bytes).map_err(|error| StoreError::Io {
+            path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("data blob {digest} is not valid JSON: {error}"),
+            ),
+        })
+    }
+
+    /// Stores a JSON-compatible payload inline (`<= 64 KiB`) or in `BlobStore` (`> 64 KiB`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] when serialization fails, `max_bytes` is exceeded, or the blob
+    /// cannot be persisted.
+    pub fn store_data_payload(
+        &self,
+        value: Value,
+        max_bytes: u64,
+    ) -> Result<DataPayloadRef, StoreError> {
+        let encoded = serde_json::to_vec(&value).map_err(|error| StoreError::Io {
+            path: self.dir.blobs_dir(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("failed to serialize data payload: {error}"),
+            ),
+        })?;
+        let byte_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+        if byte_len > max_bytes {
+            return Err(StoreError::Io {
+                path: self.dir.blobs_dir(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("data payload ({byte_len} bytes) exceeds limit of {max_bytes} bytes"),
+                ),
+            });
+        }
+        let shape = DataShape::from_value(&value);
+        if byte_len <= INLINE_DATA_LIMIT_BYTES {
+            Ok(DataPayloadRef::Inline {
+                value,
+                bytes: byte_len,
+                shape,
+            })
+        } else {
+            let (digest, bytes) = self.put_data_bytes(&encoded)?;
+            Ok(DataPayloadRef::Blob {
+                digest,
+                bytes,
+                shape,
+            })
+        }
+    }
+
+    /// Resolves a [`DataPayloadRef`] back into its full JSON value (reading from `BlobStore` when
+    /// blob-backed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] when a blob-backed payload cannot be read or fails verification.
+    pub fn load_data_payload(&self, payload: &DataPayloadRef) -> Result<Value, StoreError> {
+        match payload {
+            DataPayloadRef::Inline { value, .. } => Ok(value.clone()),
+            DataPayloadRef::Blob { digest, .. } => self.read_data_value(digest),
+        }
     }
 }
 

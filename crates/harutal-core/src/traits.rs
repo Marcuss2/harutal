@@ -16,7 +16,7 @@ use std::time::Duration;
 use secrecy::SecretString;
 
 use crate::error::{ImageError, ToolError};
-use crate::events::{ResetReason, SessionEvent};
+use crate::events::{OutputStream, ResetReason, SessionEvent};
 use crate::ids::{CallId, Seq, SessionId, Sha256Digest};
 use crate::llm::{
     DiscoveredModel, EventStream, GenerateRequest, ModelDiscoveryRequest, ProviderError,
@@ -29,6 +29,32 @@ use crate::tools::{HostToolCall, HostToolOutput, RunOutcome, RunSpec, ToolDescri
 struct CancelState {
     cancelled: AtomicBool,
     wakers: Mutex<Vec<Waker>>,
+    parent: Option<Arc<Self>>,
+}
+
+impl CancelState {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_cancelled())
+    }
+
+    fn register_waker(&self, waker: &Waker) {
+        let mut current = Some(self);
+        while let Some(state) = current {
+            let mut guard = state
+                .wakers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.cancelled.load(Ordering::SeqCst) {
+                guard.push(waker.clone());
+            }
+            drop(guard);
+            current = state.parent.as_deref();
+        }
+    }
 }
 
 /// A cloneable cancellation token used by all cross-crate operations.
@@ -42,6 +68,22 @@ impl CancelToken {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a child token that is cancelled when this token is cancelled.
+    ///
+    /// Cancelling the child does not cancel this token. The child observes parent cancellation
+    /// immediately through the shared state, even if the task driving the parent is blocked in a
+    /// synchronous call and cannot poll an async `select!` branch.
+    #[must_use]
+    pub fn child(&self) -> Self {
+        Self {
+            inner: Arc::new(CancelState {
+                cancelled: AtomicBool::new(false),
+                wakers: Mutex::new(Vec::new()),
+                parent: Some(Arc::clone(&self.inner)),
+            }),
+        }
     }
 
     /// Requests cancellation and wakes all registered waiters.
@@ -64,7 +106,7 @@ impl CancelToken {
     /// Returns whether cancellation has been requested.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancelled.load(Ordering::SeqCst)
+        self.inner.is_cancelled()
     }
 
     /// Returns a future that resolves when this token is cancelled.
@@ -90,16 +132,10 @@ impl Future for CancelledFuture {
         if this.token.is_cancelled() {
             return Poll::Ready(());
         }
-        let mut guard = this
-            .token
-            .inner
-            .wakers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        this.token.inner.register_waker(cx.waker());
         if this.token.is_cancelled() {
             return Poll::Ready(());
         }
-        guard.push(cx.waker().clone());
         Poll::Pending
     }
 }
@@ -272,6 +308,16 @@ pub trait AttemptObserver: Send + Sync {
     fn current_attempt(&self) -> NonZeroU32;
 }
 
+/// Host-side receiver for live program print output from the Python worker.
+///
+/// The runtime calls this synchronously for each bounded print fragment before resuming the
+/// worker, so implementations must not block indefinitely. It is a human-facing progress
+/// channel; the bounded `RunOutcome` remains the model-facing result.
+pub trait ProgramOutputSink: Send + Sync {
+    /// Receives one print fragment and the stream that produced it.
+    fn program_output(&self, stream: OutputStream, text: &str);
+}
+
 /// Persistent Python code-runtime seam implemented by `harutal-runtime`.
 pub trait CodeRuntime: Send + Sync {
     /// Runs one Python program, invoking host tools through `bindings`.
@@ -283,6 +329,53 @@ pub trait CodeRuntime: Send + Sync {
         bindings: &'a dyn BindingHost,
         cancel: CancelToken,
     ) -> Pin<Box<dyn Future<Output = RunOutcome> + Send + 'a>>;
+
+    /// Runs one Python program while streaming print fragments to `output`.
+    ///
+    /// Runtimes that do not support live output fall back to [`CodeRuntime::run`] and ignore
+    /// the sink.
+    fn run_with_output<'a>(
+        &'a self,
+        spec: RunSpec,
+        bindings: &'a dyn BindingHost,
+        output: Option<&'a dyn ProgramOutputSink>,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = RunOutcome> + Send + 'a>> {
+        let _ = output;
+        self.run(spec, bindings, cancel)
+    }
+
+    /// Runs one Python program and captures its final `memory.session` state.
+    ///
+    /// The default implementation delegates to [`Self::run`] and reports no capture.
+    fn run_with_memory<'a>(
+        &'a self,
+        spec: RunSpec,
+        bindings: &'a dyn BindingHost,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = (RunOutcome, Option<crate::memory::MemoryCapture>)> + Send + 'a>>
+    {
+        Box::pin(async move { (self.run(spec, bindings, cancel).await, None) })
+    }
+
+    /// Runs one Python program with live output streaming and final memory capture.
+    ///
+    /// The default implementation delegates to [`Self::run_with_output`] and reports no capture.
+    fn run_with_output_and_memory<'a>(
+        &'a self,
+        spec: RunSpec,
+        bindings: &'a dyn BindingHost,
+        output: Option<&'a dyn ProgramOutputSink>,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = (RunOutcome, Option<crate::memory::MemoryCapture>)> + Send + 'a>>
+    {
+        Box::pin(async move {
+            (
+                self.run_with_output(spec, bindings, output, cancel).await,
+                None,
+            )
+        })
+    }
 
     /// Resets the persistent worker for a session, discarding prior program state.
     fn reset(&self, session_id: SessionId, reason: ResetReason);
@@ -302,6 +395,18 @@ pub trait BindingHost: Send + Sync {
         call: HostToolCall,
         cancel: CancelToken,
     ) -> Pin<Box<dyn Future<Output = Result<HostToolOutput, ToolError>> + Send + '_>>;
+
+    /// Resolves a `BlobStore`-backed JSON data payload (ADR 0049) when hydrating a tool result
+    /// back into a native Python value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Io`] when no blob store is attached or the blob cannot be read.
+    fn resolve_data_blob(&self, digest: &Sha256Digest) -> Result<serde_json::Value, ToolError> {
+        Err(ToolError::Io {
+            message: format!("data blob {digest} cannot be resolved by this binding host"),
+        })
+    }
 }
 
 /// Built-in host tool executor seam implemented by `harutal-agent`.
@@ -369,6 +474,44 @@ mod tests {
         // A future created after cancellation is immediately ready.
         let mut ready = std::pin::pin!(token.cancelled());
         assert!(matches!(ready.as_mut().poll(&mut cx), Poll::Ready(())));
+    }
+
+    #[test]
+    fn child_token_observes_parent_cancel_and_wakes_without_cancelling_parent() {
+        struct FlagWaker(AtomicBool);
+        impl std::task::Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let parent = CancelToken::new();
+        let child = parent.child();
+        assert!(!parent.is_cancelled());
+        assert!(!child.is_cancelled());
+
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(child.cancelled());
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
+
+        parent.cancel();
+        assert!(
+            flag.0.load(Ordering::SeqCst),
+            "parent cancel wakes child waiter"
+        );
+        assert!(child.is_cancelled());
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Ready(())));
+
+        let other_parent = CancelToken::new();
+        let other_child = other_parent.child();
+        other_child.cancel();
+        assert!(other_child.is_cancelled());
+        assert!(
+            !other_parent.is_cancelled(),
+            "child cancel must not propagate upward"
+        );
     }
 
     #[test]

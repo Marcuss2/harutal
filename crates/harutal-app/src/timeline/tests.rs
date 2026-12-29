@@ -1081,6 +1081,7 @@ fn retry_failure_diagnostics_reminder_and_interrupted_render_sanitized_entries()
                 images: ImageAggregate::default(),
                 compactable: CompactableAggregate::default(),
                 summaries: SummaryAggregate::default(),
+                memory: None,
             },
         ),
         env(
@@ -2167,7 +2168,7 @@ fn clicking_the_hover_block_badge_copies_the_block_id() {
 }
 
 #[test]
-fn timeline_uses_full_width_with_message_and_response_surfaces() {
+fn timeline_uses_the_reading_column_width_with_message_and_response_surfaces() {
     let events = vec![
         user_message(
             0,
@@ -2216,9 +2217,12 @@ fn timeline_uses_full_width_with_message_and_response_surfaces() {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .unwrap_or_else(|| panic!("assistant response surface missing: {rects:?}"));
+    let theme_for_width = HarutalTheme::breeze_dark();
+    let min_pad = session_stage_min_pad(1400.0, 600.0, theme_for_width.body_px());
+    let expected_width = (1400.0_f32 - min_pad * 2.0).min(READING_MAX_WIDTH) - 16.0;
     assert!(
-        response.0.width() > 1300.0,
-        "timeline content should use the full central width minus margins, got {}",
+        (response.0.width() - expected_width).abs() <= 1.0,
+        "timeline content should fill the widened session stage column ({expected_width} px), got {}",
         response.0.width()
     );
     assert!(
@@ -2463,6 +2467,11 @@ fn diff_stats_counts_added_and_removed_lines() {
 
 #[test]
 fn retry_delay_and_duration_formatting_is_deterministic() {
+    assert_eq!(format_retry_delay(Duration::from_millis(0)), "0ms");
+    assert_eq!(format_retry_delay(Duration::from_millis(999)), "999ms");
+    assert_eq!(format_retry_delay(Duration::from_millis(1_000)), "1s");
+    assert_eq!(format_retry_delay(Duration::from_millis(1_500)), "1.5s");
+    assert_eq!(format_retry_delay(Duration::from_millis(2_000)), "2s");
     assert_eq!(format_retry_delay(Duration::from_secs(4)), "4s");
     assert_eq!(format_retry_delay(Duration::from_millis(2_500)), "2.5s");
     assert_eq!(format_retry_delay(Duration::from_millis(250)), "250ms");
@@ -2543,22 +2552,22 @@ fn provider_drop_warning_expands_to_show_dropped_records() {
         ),
         "warning explains the drop in plain language: {collapsed}"
     );
-    assert!(!collapsed.contains("block 12 · seq 7"), "{collapsed}");
+    assert!(!collapsed.contains("block 12 (seq 7)"), "{collapsed}");
     harness.get_by_label_contains("Warning").click();
     harness.run();
     let expanded = collect_shape_text(&harness.output().shapes);
     assert!(
-        expanded.contains("block 12 · seq 7 · 2 reasoning · shadowed"),
+        expanded.contains("block 12 (seq 7), 2 reasoning, shadowed"),
         "expanded warning lists each dropped record: {expanded}"
     );
     assert!(
-        expanded.contains("block 14 · seq 9 · 1 message · shadowed"),
+        expanded.contains("block 14 (seq 9), 1 message, shadowed"),
         "expanded warning lists every dropped kind: {expanded}"
     );
     harness.get_by_label_contains("Warning").click();
     harness.run();
     let recollapsed = collect_shape_text(&harness.output().shapes);
-    assert!(!recollapsed.contains("block 12 · seq 7"), "{recollapsed}");
+    assert!(!recollapsed.contains("block 12 (seq 7)"), "{recollapsed}");
 }
 
 #[test]
@@ -3436,7 +3445,7 @@ fn turn_header_warning_count_pluralizes_and_includes_provider_drops() {
     harness.run();
     let details = collect_shape_text(&harness.output().shapes);
     assert!(
-        details.contains("block 12 · seq 2 · 2 reasoning · shadowed"),
+        details.contains("block 12 (seq 2), 2 reasoning, shadowed"),
         "expanding the grouped drop warning lists its records: {details}"
     );
 }
@@ -3534,5 +3543,183 @@ fn summary_jump_opens_the_compaction_card_holding_the_chosen_summary() {
     assert!(
         !expanded.contains("first summary body"),
         "only the chosen summary's card opens: {expanded}"
+    );
+}
+#[test]
+fn long_session_with_runtime_resets_caches_heights_and_renders_only_the_viewport_slice() {
+    const MESSAGES: u64 = 1020;
+    let mut events = Vec::new();
+    let mut seq = 0_u64;
+    for index in 0..MESSAGES {
+        events.push(user_message(
+            seq,
+            vec![UserContentPart::Text {
+                text: format!("message {index}"),
+            }],
+        ));
+        seq += 1;
+        if index > 0 && index % 97 == 0 {
+            events.push(env(
+                seq,
+                SessionEvent::RuntimeReset {
+                    reason: ResetReason::AppRestart,
+                },
+            ));
+            seq += 1;
+        }
+    }
+    // Keep a reset card at the newest edge so the initial bottom-anchored viewport measures one.
+    events.push(env(
+        seq,
+        SessionEvent::RuntimeReset {
+            reason: ResetReason::IdleEviction,
+        },
+    ));
+    let session = SessionViewModel::from_events(session_id(), workspace(), &events);
+    let app = app_with(session);
+    let session = app.active_session().expect("session");
+    let ctx = egui::Context::default();
+    crate::app::install_system_fonts(&ctx);
+    let cached = cached_timeline_rows(&ctx, &app, session, TimelineOptions::standalone());
+    assert!(
+        cached.rows.len() >= 1_000,
+        "fixture must exceed 1,000 rows: {}",
+        cached.rows.len()
+    );
+    assert_eq!(cached.estimated_heights.len(), cached.rows.len());
+    let reset_indices: Vec<usize> = cached
+        .rows
+        .iter()
+        .enumerate()
+        .filter_map(|(row_index, row)| {
+            let RowKind::Item(item) = row else {
+                return None;
+            };
+            matches!(
+                session.timeline().get(*item),
+                Some(UiTimelineItem::RuntimeReset { .. })
+            )
+            .then_some(row_index)
+        })
+        .collect();
+    assert!(
+        reset_indices.len() >= 2,
+        "fixture needs multiple RuntimeReset cards"
+    );
+    for &index in &reset_indices {
+        assert!(
+            cached.estimated_heights[index] >= 80.0,
+            "RuntimeReset estimate must cover the bordered card, got {}",
+            cached.estimated_heights[index]
+        );
+    }
+    assert!(
+        estimated_display_row_height(&cached.rows[0], session) > 0.0
+            && estimated_row_height(&cached.rows[0], session) > 0.0,
+        "default-width row estimate stays positive"
+    );
+    let cached_again = cached_timeline_rows(&ctx, &app, session, TimelineOptions::standalone());
+    assert!(
+        std::sync::Arc::ptr_eq(&cached, &cached_again),
+        "estimated heights are cached once per revision"
+    );
+
+    let size = vec2(1000.0, 500.0);
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+        ..Default::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_timeline(ui, &app, None, &events);
+        });
+    });
+    let text = collect_shape_text(&output.shapes);
+    output.drop_without_applying_deltas();
+    let rendered_messages: Vec<usize> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("message "))
+        .filter_map(|index| index.parse().ok())
+        .collect();
+    assert!(!rendered_messages.is_empty(), "visible rows render: {text}");
+    assert!(
+        rendered_messages.len() <= 40,
+        "only the viewport slice renders, got {} rows",
+        rendered_messages.len()
+    );
+    assert!(
+        rendered_messages.contains(&(MESSAGES as usize - 1)),
+        "newest message is visible at the bottom: {rendered_messages:?}"
+    );
+    assert!(
+        !rendered_messages.contains(&0),
+        "oldest message stays off-screen"
+    );
+
+    let heights_id = egui::Id::unique(("harutal_timeline_row_heights_arc", session.session_id));
+    let heights_arc = ctx
+        .data(|data| {
+            data.get_temp::<std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, f32>>>>(
+                heights_id,
+            )
+        })
+        .expect("measured row heights stored");
+    let measured = heights_arc.lock().unwrap().clone();
+    let (reset_index, rendered_height) = reset_indices
+        .iter()
+        .find_map(|index| measured.get(index).map(|height| (*index, *height)))
+        .expect("newest RuntimeReset card is visible and measured");
+    let estimated_height = cached.estimated_heights[reset_index];
+    assert!(
+        (estimated_height - rendered_height).abs() <= 20.0,
+        "RuntimeReset estimate {estimated_height} px must stay within 20 px of rendered {rendered_height} px"
+    );
+
+    let scroll_input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+        events: vec![
+            egui::Event::PointerMoved(pos2(size.x * 0.5, size.y * 0.5)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 800.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    let mut scrolled_text = String::new();
+    let mut scrolled_messages: Vec<usize> = Vec::new();
+    for _ in 0..5 {
+        let scrolled = ctx.run_ui(scroll_input.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_timeline(ui, &app, None, &events);
+            });
+        });
+        scrolled_text = collect_shape_text(&scrolled.shapes);
+        scrolled.drop_without_applying_deltas();
+        scrolled_messages = scrolled_text
+            .lines()
+            .filter_map(|line| line.strip_prefix("message "))
+            .filter_map(|index| index.parse().ok())
+            .collect();
+    }
+    assert!(
+        !scrolled_messages.is_empty(),
+        "scrolling reveals earlier rows: {scrolled_text}"
+    );
+    assert!(
+        scrolled_messages.len() <= 40,
+        "scrolling still renders only the viewport slice, got {} rows",
+        scrolled_messages.len()
+    );
+    assert!(
+        scrolled_messages != rendered_messages,
+        "a 2400 px scroll moves the viewport"
+    );
+    assert!(
+        !scrolled_messages.contains(&0),
+        "a 2400 px scroll does not reach the first message"
     );
 }

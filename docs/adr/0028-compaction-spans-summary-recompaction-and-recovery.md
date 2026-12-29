@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0004](0004-openai-wire-protocol.md), [ADR 0017](0017-v1-bootstrap-scope.md), [ADR 0018](0018-v1-image-input.md), [ADR 0020](0020-code-mode-runtime-refinements.md), [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0026](0026-stateful-responses.md), [ADR 0027](0027-compaction-stateful-shell-credentials-corrections.md)
-- **Amended by:** [ADR 0035](0035-block-id-spelling.md) — block ids are written `block N` (`bN` accepted as an alias)
+- **Amended by:** [ADR 0035](0035-block-id-spelling.md) — block ids are written `block N` (`bN` accepted as an alias); **amended 2026-12-29** — complete compaction records audit-only `compaction/summarizer` usage and latency per summarizer request (see below)
 - **Related:** [design/agent-runtime.md](../design/agent-runtime.md), [design/sessions.md](../design/sessions.md), [design/llm.md](../design/llm.md), [design/tools.md](../design/tools.md), [design/gui.md](../design/gui.md), [design/compaction-behavioral-tests.md](../design/compaction-behavioral-tests.md)
 
 ## Context
@@ -68,7 +68,13 @@ OpenAI Chat Completions and Responses have no `runtime` or `summary` roles. Host
 - **`runtime/reset` and tail reminders/enforced notices** use `<harutal-runtime>...</harutal-runtime>` text. When a runtime notice is immediately adjacent after a model-visible tool result, or when a due tail reminder/notice is appended to a request whose final item is a tool result, it is appended as a suffix to that tool result's text content (Chat `tool` message content or Responses `function_call_output.output`) after truncation and any frozen block footer. Otherwise it is emitted as a user-tagged text message at its position (coalesced with adjacent user-role content when safe). No standalone user role is inserted between an assistant `tool_calls` message and its tool results.
 - **Ordering of host suffixes:** tool-content truncation → frozen block footer → runtime/reset or reminder suffix. Runtime/reminder text never becomes part of the block footer or token freeze. `compaction/violation` is audit-only and is never sent as wire content.
 
-### 7. Text-tool dogfooding edge cases
+### 7. Summarizer usage and latency accounting (amended 2026-12-29)
+
+- Complete compaction appends one audit-only `compaction/summarizer { compaction_id, block_range, usage?, duration_ms }` record per summarizer request, recording the exact provider-reported `usage` (`input_tokens`, `output_tokens`, optional `reasoning_tokens`/`cached_input_tokens`; omitted when the provider reported none) and the wall-clock duration of the summarizer call. It is emitted in the committed transaction after its span's `compaction/summary`, and in a failed or cancelled transaction for every summarizer call that ran, so cost and latency remain visible even when the summary is rejected or Stop interrupts it.
+- `compaction/summarizer` is audit-only: projection ignores it, and it is never a `usage` event, so it does not affect `last_input_tokens`, reminder tiers, or the `session_cache`/`since_compaction_cache` totals. Cost reports sum it separately from main-loop `usage` events.
+- The advisory rubric C3 (ADR 0024) compares freed content with the retained suffix it invalidates and the remaining work, prefers `drop_tool_results` for tool-heavy spans, and never lets cache cost block enforcement, complete-threshold, overflow, or manual Full compaction.
+
+### 8. Text-tool dogfooding edge cases
 
 - **`fs.glob` and `fs.grep`** gain `include_ignored?: bool = false`. By default both prune `.git/`, include non-ignored dotfiles/hidden files (matching `fs.list`, e.g. `.github/`, `.cargo/`, `.gitignore`), and honor workspace `.gitignore` files (root and nested, standard gitignore semantics including negation, no user/global ignore files) before applying result caps, so ignored build trees do not consume the 200-match/1000-path caps. `include_ignored: true` disables `.gitignore` filtering but still prunes `.git/`. `fs.read` validates text and rejects files containing NUL/binary bytes or invalid UTF-8 with a typed catchable `ToolError` (`NOT_TEXT`, details `reason: "binary" | "invalid_utf8"`) and never lossy-decodes. `fs.grep` skips binary/non-UTF-8 files rather than failing the whole search.
 

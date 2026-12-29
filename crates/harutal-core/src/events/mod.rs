@@ -40,11 +40,20 @@ use crate::content::{AssistantPart, OriginIdentity, ProgramValue, ProviderItem, 
 use crate::error::{SessionDiagnostic, ToolError};
 use crate::ids::{
     ApiProtocol, ApprovalId, BlockId, BlockRange, CallId, ChainId, CompactionId, MillisTimestamp,
-    ModelId, PromptCacheKey, ProviderId, ReasoningLevel, RequestId, ResponseId, Seq, SessionId,
-    Sha256Digest, StepId, ToolName, TurnId,
+    ModelId, PromptCacheKey, ProviderId, QueryId, ReasoningLevel, RequestId, ResponseId, Seq,
+    SessionId, Sha256Digest, StepId, ToolName, TurnId, UserMessageRef,
 };
-use crate::llm::{FinishReason, ProviderErrorSummary, RequestProtocol};
+use crate::llm::{FinishReason, ProviderErrorSummary, RequestProtocol, UsageStats};
+use crate::memory::{
+    MemoryManifest, MemoryReminder, MemorySessionCommit, MemorySessionRejected,
+    MemorySessionSnapshot,
+};
 use crate::policy::{ApprovalDecision, SessionGrantKey};
+use crate::source::SourceState;
+use crate::subagent::{
+    DataPayloadRef, SubagentLineage, SubagentName, SubagentSeed, SubagentStatus,
+    WorktreeDiffSummary,
+};
 use crate::tools::{HostToolCall, HostToolOutput, RunCodeArgs};
 
 macro_rules! payload_map {
@@ -125,6 +134,8 @@ pub struct SessionHeader {
     checksum: Option<Sha256Digest>,
     /// Segment-chain metadata for a segmented active log.
     segment: Option<SegmentInfo>,
+    /// Subagent lineage metadata when this session is a child of a root tree (ADR 0049).
+    lineage: Option<SubagentLineage>,
 }
 
 impl SessionHeader {
@@ -168,6 +179,7 @@ impl SessionHeader {
             extra: BTreeMap::new(),
             checksum: None,
             segment: None,
+            lineage: None,
         }
     }
 
@@ -202,6 +214,19 @@ impl SessionHeader {
         self.segment = segment;
         self
     }
+
+    /// Returns the subagent lineage metadata when this session is a child session (ADR 0049).
+    #[must_use]
+    pub const fn lineage(&self) -> Option<&SubagentLineage> {
+        self.lineage.as_ref()
+    }
+
+    /// Sets or clears subagent lineage metadata.
+    #[must_use]
+    pub fn with_lineage(mut self, lineage: Option<SubagentLineage>) -> Self {
+        self.lineage = lineage;
+        self
+    }
 }
 
 impl PartialEq for SessionHeader {
@@ -213,6 +238,7 @@ impl PartialEq for SessionHeader {
             && self.app_version == other.app_version
             && self.extra == other.extra
             && self.segment == other.segment
+            && self.lineage == other.lineage
     }
 }
 
@@ -231,6 +257,9 @@ impl Serialize for SessionHeader {
         out.serialize_entry("app_version", &self.app_version)?;
         if let Some(segment) = &self.segment {
             out.serialize_entry("segment", segment)?;
+        }
+        if let Some(lineage) = &self.lineage {
+            out.serialize_entry("lineage", lineage)?;
         }
         for (key, value) in &self.extra {
             out.serialize_entry(key, value)?;
@@ -268,6 +297,7 @@ impl<'de> Deserialize<'de> for SessionHeader {
                 let mut extra = BTreeMap::new();
                 let mut checksum = None;
                 let mut segment = None;
+                let mut lineage = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "format" => {
@@ -316,6 +346,12 @@ impl<'de> Deserialize<'de> for SessionHeader {
                             }
                             segment = Some(map.next_value::<SegmentInfo>()?);
                         }
+                        "lineage" => {
+                            if lineage.is_some() {
+                                return Err(de::Error::duplicate_field("lineage"));
+                            }
+                            lineage = Some(map.next_value::<SubagentLineage>()?);
+                        }
                         _ => {
                             extra.insert(key, map.next_value::<Value>()?);
                         }
@@ -338,6 +374,7 @@ impl<'de> Deserialize<'de> for SessionHeader {
                     extra,
                     checksum,
                     segment,
+                    lineage,
                 })
             }
         }

@@ -127,7 +127,7 @@ pub(super) fn render_program_card(
         return;
     };
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
-    let (status, color) = program_status(outcome.as_ref());
+    let (status, color) = program_status(&theme, outcome.as_ref());
     let weak = ui.visuals().weak_text_color();
     let mut details: Vec<(String, Color32)> = vec![(status.to_owned(), color)];
     if let Some(duration) = duration {
@@ -238,7 +238,7 @@ pub(super) fn render_running_program_row(
                         for chunk in output {
                             let (label, color) = match chunk.stream {
                                 OutputStream::Stdout => ("stdout", theme.fg_sec),
-                                OutputStream::Stderr => ("stderr", WARN_COLOR),
+                                OutputStream::Stderr => ("stderr", theme.warn),
                             };
                             ui.label(RichText::new(format!("[{label}]")).small().color(color));
                             ui.add(
@@ -260,15 +260,18 @@ pub(super) fn render_running_program_row(
     });
 }
 
-pub(super) fn program_status(outcome: Option<&ProgramOutcome>) -> (&'static str, Color32) {
+pub(super) fn program_status(
+    theme: &HarutalTheme,
+    outcome: Option<&ProgramOutcome>,
+) -> (&'static str, Color32) {
     match outcome {
-        None => ("running", INFO_COLOR),
-        Some(ProgramOutcome::Ok { .. }) => ("ok", OK_COLOR),
-        Some(ProgramOutcome::Error { .. }) => ("error", ERROR_COLOR),
-        Some(ProgramOutcome::Timeout) => ("timeout", ERROR_COLOR),
-        Some(ProgramOutcome::Abort) => ("aborted", WARN_COLOR),
-        Some(ProgramOutcome::OutputLimit) => ("output limit", ERROR_COLOR),
-        Some(ProgramOutcome::WorkerExit { .. }) => ("worker exit", ERROR_COLOR),
+        None => ("running", theme.accent),
+        Some(ProgramOutcome::Ok { .. }) => ("ok", theme.pos),
+        Some(ProgramOutcome::Error { .. }) => ("error", theme.danger),
+        Some(ProgramOutcome::Timeout) => ("timeout", theme.danger),
+        Some(ProgramOutcome::Abort) => ("aborted", theme.warn),
+        Some(ProgramOutcome::OutputLimit) => ("output limit", theme.danger),
+        Some(ProgramOutcome::WorkerExit { .. }) => ("worker exit", theme.danger),
     }
 }
 
@@ -327,6 +330,7 @@ pub(super) fn render_program_output(ui: &mut Ui, output: &[UiProgramOutput]) {
     if output.is_empty() {
         return;
     }
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     ui.label(RichText::new("Output").small().weak());
     let mut groups: Vec<(OutputStream, String)> = Vec::new();
     for chunk in output {
@@ -346,7 +350,7 @@ pub(super) fn render_program_output(ui: &mut Ui, output: &[UiProgramOutput]) {
             for (stream, text) in &groups {
                 let (label, color) = match stream {
                     OutputStream::Stdout => ("stdout", ui.visuals().text_color()),
-                    OutputStream::Stderr => ("stderr", WARN_COLOR),
+                    OutputStream::Stderr => ("stderr", theme.warn),
                 };
                 ui.label(RichText::new(format!("[{label}]")).small().color(color));
                 ui.add(
@@ -412,10 +416,11 @@ pub(super) fn render_program_failure(
     message: &str,
     output: &[UiProgramOutput],
 ) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     ui.label(
         RichText::new(format!("Error kind: {kind}"))
             .strong()
-            .color(ERROR_COLOR),
+            .color(theme.danger),
     );
     ui.add(
         egui::Label::new(RichText::new(message))
@@ -560,10 +565,10 @@ pub(super) fn render_host_tool(
         return;
     }
     let (status, color) = match result {
-        None => ("pending", WARN_COLOR),
+        None => ("pending", theme.warn),
         Some(result) => match result.outcome {
-            ToolOutcome::Ok(_) => ("ok", OK_COLOR),
-            ToolOutcome::Err(_) => ("error", ERROR_COLOR),
+            ToolOutcome::Ok(_) => ("ok", theme.pos),
+            ToolOutcome::Err(_) => ("error", theme.danger),
         },
     };
     let weak = ui.visuals().weak_text_color();
@@ -610,6 +615,10 @@ pub(super) fn host_tool_label(call: &HostToolCall) -> &'static str {
         HostToolCall::ContextStats(_) => "Context stats",
         HostToolCall::ContextCompact(_) => "Context compact",
         HostToolCall::ContextRecall(_) => "Context recall",
+        HostToolCall::ContextSource(_) => "Context source",
+        HostToolCall::AgentsQuery(_) => "Agent query",
+        HostToolCall::AgentsSpawnRlm(_) => "Spawn subagent",
+        HostToolCall::AgentsSetResult(_) => "Set subagent result",
     }
 }
 
@@ -636,6 +645,14 @@ pub(super) fn host_tool_preview(call: &HostToolCall) -> String {
             }
         }
         HostToolCall::ContextRecall(args) => args.block_id.to_string(),
+        HostToolCall::ContextSource(args) => format!("user seq {}", args.seq.0),
+        HostToolCall::AgentsQuery(args) => sanitize_untrusted_text(&args.prompt, 72),
+        HostToolCall::AgentsSpawnRlm(args) => args
+            .name
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| sanitize_untrusted_text(&args.prompt, 72)),
+        HostToolCall::AgentsSetResult(args) => args.value.prompt_metadata_summary(),
     }
 }
 
@@ -664,10 +681,11 @@ pub(super) fn render_tool_outcome(ui: &mut Ui, call: &HostToolCall, outcome: &To
 pub(super) fn render_tool_error(ui: &mut Ui, error: &ToolError) {
     let record = error.to_wire_record();
     let code = tool_error_code_text(record.code);
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     ui.label(
         RichText::new(format!("Error [{code}]"))
             .strong()
-            .color(ERROR_COLOR),
+            .color(theme.danger),
     );
     ui.add(
         egui::Label::new(RichText::new(record.message))
@@ -811,6 +829,76 @@ pub(super) fn render_host_tool_output(ui: &mut Ui, call: &HostToolCall, output: 
                 "context-recall-text",
                 &output.text,
                 CODE_BLOCK_MAX_HEIGHT,
+            );
+        }
+        HostToolOutput::ContextSource(output) => {
+            let end = output.offset + output.text.chars().count() as u64;
+            ui.label(
+                RichText::new(format!(
+                    "{} User source {} ({}) chars {}–{end} of {}; truncated: {}; redacted: {}",
+                    output.tag,
+                    output.source,
+                    output.state.label(),
+                    output.offset,
+                    output.total_chars,
+                    if output.truncated { "yes" } else { "no" },
+                    if output.redacted { "yes" } else { "no" }
+                ))
+                .small(),
+            );
+            scroll_code(
+                ui,
+                "context-source-text",
+                &output.text,
+                CODE_BLOCK_MAX_HEIGHT,
+            );
+        }
+        HostToolOutput::AgentsQuery(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "Leaf query on {} ({} ms)",
+                    output.model,
+                    output.duration.as_millis()
+                ))
+                .small(),
+            );
+            scroll_code(ui, "agents-query-text", &output.text, CODE_BLOCK_MAX_HEIGHT);
+        }
+        HostToolOutput::AgentsSpawnRlm(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "Subagent {} ({}, {} ms)",
+                    output.name,
+                    output.status,
+                    output.duration.as_millis()
+                ))
+                .small(),
+            );
+            if !output.text.is_empty() {
+                scroll_code(
+                    ui,
+                    "agents-spawn-rlm-text",
+                    &output.text,
+                    CODE_BLOCK_MAX_HEIGHT,
+                );
+            }
+            if let Some(data) = &output.data {
+                ui.label(
+                    RichText::new(format!(
+                        "Structured data: {}",
+                        data.prompt_metadata_summary()
+                    ))
+                    .small(),
+                );
+            }
+        }
+        HostToolOutput::AgentsSetResult(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "Stored subagent result: {}",
+                    output.stored.prompt_metadata_summary()
+                ))
+                .small(),
             );
         }
     }

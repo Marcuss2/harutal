@@ -9,9 +9,11 @@ use std::time::Duration;
 use harutal_config::schema::{ConfigError, ConfigV1};
 use harutal_core::error::{ImageError, ToolError};
 use harutal_core::events::{CompactionStatus, SessionEvent};
-use harutal_core::ids::{ApprovalId, RequestId, StepId, TurnId};
+use harutal_core::ids::{ApprovalId, RequestId, StepId, TurnId, UserMessageRef};
 use harutal_core::llm::{ProviderError, ProviderErrorSummary};
 use harutal_core::policy::{ApprovalDecision, ApprovalPrompt};
+use harutal_core::source::SourceState;
+use harutal_core::traits::CancelToken;
 use harutal_runtime::RuntimeInitError;
 use harutal_store::fs::StoreError;
 use thiserror::Error;
@@ -26,6 +28,24 @@ pub struct UserImageAttachment {
     pub bytes: Vec<u8>,
 }
 
+/// One explicit user source reattachment prepared by the composer.
+///
+/// The quote text is already included in the outgoing `user/message` text; this record supplies
+/// the provenance fields for the additive `source/reattach` audit event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceReattachment {
+    /// Typed reference to the original `user/message` event.
+    pub source: UserMessageRef,
+    /// Visibility/storage state of the source at attach time.
+    pub state: SourceState,
+    /// Exact quote text attached to the outgoing user message.
+    pub quote: String,
+    /// Whether the quote was truncated to a bounded page.
+    pub truncated: bool,
+    /// Whether secret redaction changed the quote text.
+    pub redacted: bool,
+}
+
 /// Commands accepted by one serialized session actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
@@ -35,6 +55,15 @@ pub enum SessionCommand {
         text: String,
         /// Raw user-attached images.
         images: Vec<UserImageAttachment>,
+    },
+    /// Start a new turn with explicit user source reattachments recorded as audit events.
+    SendMessageWithSources {
+        /// User text content (including the exact reattached quotes).
+        text: String,
+        /// Raw user-attached images.
+        images: Vec<UserImageAttachment>,
+        /// Explicit reattachment provenance records, in order.
+        reattachments: Vec<SourceReattachment>,
     },
     /// Cancel every active wait and settle the current turn.
     Stop,
@@ -218,6 +247,23 @@ pub trait SessionCommandHandler: Send {
             }
             Ok(())
         })
+    }
+
+    /// Handles one command with an optional cancellation token bound to its operation.
+    ///
+    /// The bridge binds a fresh token before a cancellable command is queued, so a Stop issued
+    /// after the command is enqueued cancels that command rather than a later one. The default
+    /// implementation delegates to [`Self::handle_with_events`] and ignores the binding for test
+    /// doubles that do not own a cancellation lifecycle.
+    fn handle_with_cancel<'a>(
+        &'a mut self,
+        command: SessionCommand,
+        cancel: Option<CancelToken>,
+        events: mpsc::UnboundedSender<UiEvent>,
+        settings: Option<Arc<Mutex<mpsc::UnboundedReceiver<ConfigV1>>>>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let _ = cancel;
+        self.handle_with_events(command, events, settings)
     }
 
     /// Closes the actor and releases session resources.

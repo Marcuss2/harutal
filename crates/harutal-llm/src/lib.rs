@@ -20,7 +20,7 @@ pub use client::{HttpLlmClient, ProviderResolver};
 pub use discovery::ModelDiscovery;
 pub use response_state::{
     RESPONSE_STATE_CACHE_FILE, RESPONSE_STATE_CACHE_VERSION, ResponseStateCache,
-    cached_resolved_response_state,
+    cached_resolved_response_state, cached_resolved_response_states,
 };
 pub use retry::{
     DeterministicJitter, Jitter, NoJitter, RetryPolicy, RetrySleeper, TokioRetrySleeper,

@@ -4,6 +4,7 @@
 
 pub mod actor;
 pub mod compaction;
+pub(crate) mod memory;
 pub mod policy;
 pub mod prompt;
 pub mod protocol;
@@ -17,8 +18,10 @@ pub use harutal_core::redactor::{REDACTED, RedactorError, SecretRedactor};
 pub use harutal_runtime::{MontyRuntime, MontyRuntimeConfig};
 pub use policy::{PolicyEngine, PolicyError, ResolvedPath, SessionGrantStore};
 pub use protocol::{
-    SessionCommand, SessionCommandHandler, SessionStatus, UiEvent, UserImageAttachment,
+    SessionCommand, SessionCommandHandler, SessionStatus, SourceReattachment, UiEvent,
+    UserImageAttachment,
 };
+pub use tools::agents::{AgentToolsHandler, descriptors as agent_tool_descriptors};
 pub use tools::context_read::{ContextBudget, ContextTools};
 pub use tools::fs::FsExecutor;
 pub use tools::pipeline::{

@@ -9,11 +9,11 @@ Harutal is a local-first desktop AI-agent harness written in Rust. Models work i
 V1 is a **single-agent, Linux desktop, code-mode coding harness with text and user-attached image input**. It is done when a user can use it to read, modify, build, and test the Harutal repository itself.
 
 - **Native desktop GUI (egui/eframe):** workspace/session list, streaming transcript with image previews, composer with Send/Stop and image attachments (picker, drag/drop, paste), approvals, errors, and Settings for every v1 field.
-- **OpenAI-compatible LLM layer:** Chat Completions and Responses through Harutal's own wire crate (`reqwest` + `serde_json`; no catalog, no third-party provider wire code, no Anthropic code); explicit protocol choice; per-provider `response_state` (`stateless` default full-history, opt-in `stateful` Responses with `store: true` + `previous_response_id` and a retention caveat, encouraged for media-heavy sessions; chain tip advances only on completed accepted responses and reminders are transition-only); block-scoped reasoning replay; streaming, model capability overrides with a 1,000,000 context baseline, and no provider-hosted tools.
+- **OpenAI-compatible LLM layer:** Chat Completions and Responses through Harutal's own wire crate (`reqwest` + `serde_json`; no catalog, no third-party provider wire code, no Anthropic code); explicit protocol choice; per-provider `response_state` (`autodetect` default: starts stateful with a one-token preflight probe, falls back to stateless when the provider rejects or ignores stateful continuation, and caches the resolved mode per provider; explicit `stateless` sends `store: false` and full history with no probe or `previous_response_id`; explicit `stateful` Responses sends `store: true` + `previous_response_id` with a retention caveat, encouraged for media-heavy sessions; chain tip advances only on completed accepted responses and reminders are transition-only); block-scoped reasoning replay; streaming, model capability overrides with a 1,000,000 context baseline, and no provider-hosted tools.
 - **Image input (ADR 0018):** user-attached PNG/JPEG/WebP screenshots/images in user messages, stored as per-session content-addressed blobs, gated by the model's `image_input` capability, and sent as inline base64 image parts in both protocols. No image tools, output/generation, remote URLs, audio, or video.
 - **Code mode:** Python/Monty persistent worker per session, generated SDK, and built-in tools `fs.read/list/glob/grep/write/edit`, `shell.exec`, and `context.stats/compact/recall`.
 - **Agent loop and compaction:** one default agent, append-only sessions, block-aware SelfCompact (frozen block footers, summary tags and re-compaction, coding rubric, three tiers: soft/hard reminder, enforcement without withholding completed output, complete fallback; stateless tail reminders / stateful transition-only reminders; 1M-baseline ratios; `context.recall`; `drop_images_before` `"bN"` or `"active"`), Stop at any time.
-- **Configuration and instructions:** XDG roots, TOML config edited through the GUI with provenance, OS-keychain credentials with a user-only 0600 fallback file, or explicit `env:` credentials, and an `AGENTS.md` chain.
+- **Configuration and instructions:** XDG roots, TOML config edited through the GUI with provenance, OS-keychain credentials with an unencrypted user-only 0600 fallback file (`$XDG_DATA_HOME/harutal/credentials.toml`), or explicit `env:` credentials, and an `AGENTS.md` chain.
 - **Permissions:** `read-only`, `workspace-write` (default), and `danger-full-access`; workspace-confined file tools and approval-gated shell execution.
 
 ## Post-v1 backlog
@@ -81,6 +81,7 @@ V1 is a **single-agent, Linux desktop, code-mode coding harness with text and us
 - [ADRs](docs/adr/README.md)
 - [Research index](docs/research/README.md)
 - [Open questions](docs/open-questions.md)
+- [Release process](docs/release.md) and [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md)
 
 ## Development

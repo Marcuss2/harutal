@@ -11,7 +11,7 @@ use super::*;
 use crate::content::{ImageMediaType, ImageRef, OpaqueProviderPayload};
 use crate::error::{DiagnosticError, DiagnosticWarning};
 use crate::ids::BaseUrl;
-use crate::llm::{ProviderErrorKind, ResponsesRequestState};
+use crate::llm::{ProviderErrorKind, ResponsesRequestState, UsageStats};
 use crate::test_support::fixed_timestamp;
 use crate::tools::{FsReadArgs, FsReadOutput};
 
@@ -1318,6 +1318,7 @@ fn compaction_events_golden_json() {
                         tool_results: 4,
                     },
                     summaries: SummaryAggregate { count: 0, chars: 0 },
+                    memory: None,
                 },
             ),
             event_json(
@@ -1533,6 +1534,59 @@ fn compaction_events_golden_json() {
                 52,
                 "compaction/end",
                 json!({"compaction_id": COMPACTION_ID, "status": "cancelled"}),
+            ),
+        ),
+        (
+            "compaction/summarizer",
+            event_record(
+                53,
+                SessionEvent::CompactionSummarizer {
+                    compaction_id: compaction_id(),
+                    block_range: block_range(0, 3),
+                    usage: Some(UsageStats {
+                        input_tokens: 1000,
+                        output_tokens: 50,
+                        reasoning_tokens: Some(5),
+                        cached_input_tokens: Some(200),
+                    }),
+                    duration: Duration::from_millis(1234),
+                },
+            ),
+            event_json(
+                53,
+                "compaction/summarizer",
+                json!({
+                    "compaction_id": COMPACTION_ID,
+                    "block_range": {"from": "block 0", "to": "block 3"},
+                    "usage": {
+                        "input_tokens": 1000,
+                        "output_tokens": 50,
+                        "reasoning_tokens": 5,
+                        "cached_input_tokens": 200,
+                    },
+                    "duration_ms": 1234,
+                }),
+            ),
+        ),
+        (
+            "compaction/summarizer without usage",
+            event_record(
+                54,
+                SessionEvent::CompactionSummarizer {
+                    compaction_id: compaction_id(),
+                    block_range: block_range(2, 2),
+                    usage: None,
+                    duration: Duration::ZERO,
+                },
+            ),
+            event_json(
+                54,
+                "compaction/summarizer",
+                json!({
+                    "compaction_id": COMPACTION_ID,
+                    "block_range": {"from": "block 2", "to": "block 2"},
+                    "duration_ms": 0,
+                }),
             ),
         ),
     ];

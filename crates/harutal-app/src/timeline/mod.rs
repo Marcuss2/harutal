@@ -31,11 +31,12 @@ use harutal_store::blobs::{self, BlobLimits};
 use harutal_store::fs::SessionDir;
 use harutal_store::projection::{
     InstructionsData, UiCompactionCard, UiCompactionStatus, UiCompactionSummary, UiProgramOutput,
-    UiProjection, UiTimelineItem, UiToolResult, block_footer, runtime_notice_text,
+    UiProjection, UiSourceReattach, UiTimelineItem, UiToolResult, block_footer,
+    runtime_notice_text,
 };
 
 use crate::inspector::render_non_wrapping_diff;
-use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, centered_column, highlight_code_job};
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, READING_MAX_WIDTH, highlight_code_job};
 use crate::sidebar::sanitize_untrusted_text;
 use crate::view_model::{
     AppViewModel, BlockSummary, Notice, NoticeLevel, SessionLoadError, SessionViewModel,
@@ -66,11 +67,6 @@ const VIEWPORT_OVERSCAN: f32 = 240.0;
 const MINIMAP_BASE_WIDTH: f32 = 22.0;
 /// Base radius of the minimap's "latest message" teardrop at 1× scale.
 const MINIMAP_BASE_TEARDROP_RADIUS: f32 = 4.8;
-const WARN_COLOR: Color32 = Color32::from_rgb(220, 170, 60);
-const ERROR_COLOR: Color32 = Color32::from_rgb(220, 80, 70);
-const OK_COLOR: Color32 = Color32::from_rgb(90, 180, 110);
-const INFO_COLOR: Color32 = Color32::from_rgb(86, 148, 230);
-
 /// Per-session timeline view state kept in egui temporary memory.
 #[derive(Debug, Clone)]
 struct TimelineState {
@@ -133,6 +129,10 @@ pub enum TimelineAction {
     OpenFileInInspector(String),
     /// Open the full-resolution in-app image lightbox for this attachment.
     OpenImageLightbox(ImageRef),
+    /// Open the bounded verbatim viewer for an original user-message source.
+    OpenSource(Seq),
+    /// Open a linked child or parent session by id (ADR 0049).
+    OpenSession(SessionId),
 }
 
 /// Queues a one-shot timeline scroll jump to the row containing `block_id`.
@@ -285,7 +285,12 @@ fn render_session_timeline(
     options: TimelineOptions,
     actions: &mut Vec<TimelineAction>,
 ) {
-    let cached_rows = cached_timeline_rows(ui.ctx(), app, session, options);
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let pane_w = ui.available_width();
+    let min_pad = session_stage_min_pad(pane_w, ui.ctx().content_rect().height(), theme.body_px());
+    let stage_content_w = (pane_w - min_pad * 2.0).clamp(120.0, READING_MAX_WIDTH);
+    let cached_rows =
+        cached_timeline_rows_for_width(ui.ctx(), app, session, options, stage_content_w);
     let rows = &cached_rows.rows;
     if rows.is_empty() {
         ui.vertical_centered(|ui| {
@@ -293,7 +298,6 @@ fn render_session_timeline(
         });
         return;
     }
-    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let state_id = egui::Id::unique(("harutal_timeline_state", session.session_id));
     let mut state: TimelineState = ui
         .ctx()
@@ -312,11 +316,34 @@ fn render_session_timeline(
     let heights = &*heights_guard;
     let spacing = ui.spacing().item_spacing.y;
     let total_rows = rows.len();
+    // The pinned approval gate above the composer already owns the pending approval; suppress
+    // the identical pending timeline record while it is mounted. Settled records stay visible.
+    let pinned_approval_id = session
+        .pending_approval()
+        .filter(|pending| pending.grant_key.is_some())
+        .and_then(|pending| pending.approval_id);
+    let mut turn_activity_cache: HashMap<u64, bool> = HashMap::new();
     let row_hidden: Vec<bool> = rows
         .iter()
         .map(|row| {
-            row.hidden_turn_key()
-                .is_some_and(|turn_key| !turn_activity_open(ui.ctx(), session, turn_key))
+            row.hidden_turn_key().is_some_and(|turn_key| {
+                !*turn_activity_cache
+                    .entry(turn_key)
+                    .or_insert_with(|| turn_activity_open(ui.ctx(), session, turn_key))
+            }) || pinned_approval_id.is_some_and(|approval_id| {
+                matches!(
+                    row,
+                    RowKind::Item(index)
+                        if matches!(
+                            session.timeline().get(*index),
+                            Some(UiTimelineItem::Approval {
+                                approval_id: item_id,
+                                decision: None,
+                                ..
+                            }) if *item_id == approval_id
+                        )
+                )
+            })
         })
         .collect();
     let row_height = |index: usize| -> f32 {
@@ -326,7 +353,7 @@ fn render_session_timeline(
         heights
             .get(&index)
             .copied()
-            .unwrap_or_else(|| estimated_display_row_height(&rows[index], session))
+            .unwrap_or(cached_rows.estimated_heights[index])
     };
     let row_spacing = |index: usize| -> f32 { if row_hidden[index] { 0.0 } else { spacing } };
 
@@ -447,10 +474,15 @@ fn render_session_timeline(
     let mut viewport_min_y = 0.0_f32;
     let mut collapse_toggled = false;
     let had_previous_layout = state.last_content_height > 0.0;
-    let show_minimap = ui.available_width() >= 560.0;
+    let show_minimap = pane_w >= 560.0;
+    let minimap_metrics =
+        MinimapMetrics::for_viewport(ui.available_height().max(1.0), theme.body_px());
+    let minimap_w = if show_minimap {
+        minimap_metrics.panel_width
+    } else {
+        0.0
+    };
     if show_minimap {
-        let minimap_metrics =
-            MinimapMetrics::for_viewport(ui.available_height().max(1.0), theme.body_px());
         egui::Panel::left(egui::Id::unique((
             "harutal_turn_minimap",
             session.session_id,
@@ -474,12 +506,8 @@ fn render_session_timeline(
             }
         });
     }
-    let avail_w = ui.available_width();
-    let min_pad = if avail_w < 560.0 { 8.0 } else { 16.0 };
     let (scroll_output_id, scroll_output_state) = {
-        let total = ((0..total_rows)
-            .map(|index| row_height(index) + row_spacing(index))
-            .sum::<f32>()
+        let total = (total_all
             - if total_rows > 0 && !row_hidden[total_rows - 1] {
                 spacing
             } else {
@@ -500,36 +528,49 @@ fn render_session_timeline(
             viewport_min_y = viewport.min.y;
             ui.set_min_height(total);
             let content_top = ui.cursor().top();
-            // Track estimated positions separately from rendered Y so we know exactly which
-            // rows sat above the top edge of the viewport before this pass's measurements.
-            let mut est_cursor = 0.0_f32;
-            let mut pending_skip = 0.0_f32;
-            for (index, row) in rows.iter().enumerate() {
+            // `row_tops` is the precomputed prefix sum over every row, so binary-search the
+            // first row overlapping the viewport (plus overscan) instead of walking the entire
+            // session history on every scroll frame.
+            let visible_start_y = viewport.min.y - VIEWPORT_OVERSCAN;
+            let visible_end_y = viewport.max.y + VIEWPORT_OVERSCAN;
+            let mut first_visible = row_tops.partition_point(|&top| top < visible_start_y);
+            if first_visible > 0 && first_visible <= total_rows {
+                let previous = first_visible - 1;
+                if !row_hidden[previous]
+                    && row_tops[previous] + row_height(previous) + spacing >= visible_start_y
+                {
+                    first_visible = previous;
+                }
+            }
+            let mut pending_skip = if first_visible < total_rows {
+                row_tops[first_visible]
+            } else {
+                total_all
+            };
+            for index in first_visible..total_rows {
                 if row_hidden[index] {
                     continue;
                 }
                 let estimated = row_height(index) + spacing;
-                let est_top = est_cursor;
-                let est_bottom = est_top + estimated;
-                if est_bottom < viewport.min.y - VIEWPORT_OVERSCAN
-                    || est_top > viewport.max.y + VIEWPORT_OVERSCAN
-                {
-                    pending_skip += estimated;
-                    est_cursor = est_bottom;
-                    continue;
+                let est_top = row_tops[index];
+                if est_top > visible_end_y {
+                    // Remaining rows sit below the viewport; one trailing spacer covers them.
+                    pending_skip = (total_all - est_top).max(0.0);
+                    break;
                 }
                 if pending_skip > 0.0 {
                     // Coalesce consecutive off-screen rows into a single spacer allocation.
                     ui.add_space((pending_skip - spacing).max(0.0));
                     pending_skip = 0.0;
                 }
+                let row = &rows[index];
                 let before = ui.cursor().top();
                 // Every row gets its own id scope: widgets that derive a persistent id from a
                 // constant salt (scroll areas, labels) would otherwise collide across rows,
                 // because `ui.scope` reuses one scope id for all siblings.
                 ui.push_id(("timeline-row", index as u64), |ui| {
                     ui.style_mut().interaction.selectable_labels = true;
-                    centered_column(ui, f32::INFINITY, min_pad, |ui| {
+                    centered_timeline_column(ui, pane_w, minimap_w, min_pad, |ui| {
                         render_row(ui, row, session, session_dir, &mut state, actions);
                     });
                 });
@@ -540,7 +581,6 @@ fn render_session_timeline(
                     above_anchor_delta += delta;
                 }
                 rendered_heights.push((index, (consumed - spacing).max(1.0)));
-                est_cursor = est_bottom;
             }
             if pending_skip > 0.0 {
                 ui.add_space((pending_skip - spacing).max(0.0));
@@ -627,9 +667,76 @@ fn render_session_timeline(
     ui.ctx().data_mut(|data| data.insert_temp(state_id, state));
 }
 
+/// Horizontal padding for the shared session stage column.
+///
+/// Wide panes reserve enough gutter for the turn minimap so timeline rows, the Context Tape,
+/// approval gate, and composer share identical edges. Narrow portrait panes keep the `8 px`
+/// floor and hide the minimap.
+pub(crate) fn session_stage_min_pad(central_width: f32, viewport_height: f32, body_px: f32) -> f32 {
+    if central_width < 560.0 {
+        8.0
+    } else {
+        let minimap = MinimapMetrics::for_viewport(viewport_height, body_px).panel_width;
+        (minimap + 8.0).max(16.0)
+    }
+}
+
+/// Centers a timeline row inside the same bounded reading column as the Context Tape and
+/// Composer, compensating for the left turn-minimap strip so their edges line up on wide displays.
+fn centered_timeline_column<R>(
+    ui: &mut Ui,
+    total_width: f32,
+    minimap_width: f32,
+    min_pad: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let avail = ui.available_width().max(1.0);
+    let content_w = (total_width - min_pad * 2.0)
+        .clamp(120.0, READING_MAX_WIDTH)
+        .min(avail);
+    let left_pad = (((total_width - content_w) * 0.5).floor() - minimap_width).max(0.0);
+    let orig_spacing_x = ui.spacing().item_spacing.x;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if left_pad > 0.0 {
+            ui.add_space(left_pad);
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(content_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(content_w);
+                ui.set_max_width(content_w);
+                add_contents(ui)
+            },
+        )
+        .inner
+    })
+    .inner
+}
+
+/// Default characters per wrapped line at the widest session stage column.
+#[cfg(test)]
+const APPROX_CHARS_PER_LINE: usize = 144;
+
+/// Derives the approximate wrapped-line width from the rendered stage column width.
+fn chars_per_line_for_width(content_width: f32) -> usize {
+    ((content_width.max(120.0) / 8.0).round() as usize).max(24)
+}
+
 /// Estimates a message row's height from its content so the full virtual list starts close to
 /// its measured layout instead of cascading large estimate corrections from the bottom.
+#[cfg(test)]
 fn estimated_display_row_height(row: &RowKind, session: &SessionViewModel) -> f32 {
+    estimated_display_row_height_for_width(row, session, APPROX_CHARS_PER_LINE)
+}
+
+fn estimated_display_row_height_for_width(
+    row: &RowKind,
+    session: &SessionViewModel,
+    chars_per_line: usize,
+) -> f32 {
     match row {
         RowKind::Item(index) => match session.timeline().get(*index) {
             Some(UiTimelineItem::UserMessage { content, .. }) => {
@@ -637,7 +744,9 @@ fn estimated_display_row_height(row: &RowKind, session: &SessionViewModel) -> f3
                 let mut images = 0_u32;
                 for part in content {
                     match part {
-                        UserContentPart::Text { text } => lines += estimated_markdown_lines(text),
+                        UserContentPart::Text { text } => {
+                            lines += estimated_markdown_lines(text, chars_per_line);
+                        }
                         UserContentPart::Image(_) => images += 1,
                     }
                 }
@@ -649,24 +758,24 @@ fn estimated_display_row_height(row: &RowKind, session: &SessionViewModel) -> f3
                     match part {
                         AssistantPart::Reasoning { .. } => height += 28.0,
                         AssistantPart::Text { text } => {
-                            height += 10.0 + estimated_markdown_lines(text) * 18.0;
+                            height += 10.0 + estimated_markdown_lines(text, chars_per_line) * 18.0;
                         }
                     }
                 }
                 (height + MESSAGE_BLOCK_TOP_MARGIN).max(28.0)
             }
-            _ => estimated_row_height(row, session),
+            _ => estimated_row_height_for_width(row, session, chars_per_line),
         },
-        _ => estimated_row_height(row, session),
+        _ => estimated_row_height_for_width(row, session, chars_per_line),
     }
 }
 
-fn estimated_markdown_lines(text: &str) -> f32 {
-    const APPROX_CHARS_PER_LINE: usize = 84;
+fn estimated_markdown_lines(text: &str, chars_per_line: usize) -> f32 {
+    let chars_per_line = chars_per_line.max(1);
     let mut lines = 0.0_f32;
     for line in text.lines() {
         let chars = line.chars().count();
-        let wrapped = chars.div_ceil(APPROX_CHARS_PER_LINE).max(1);
+        let wrapped = chars.div_ceil(chars_per_line).max(1);
         lines += wrapped as f32;
     }
     lines.max(1.0)
@@ -1413,6 +1522,7 @@ fn render_timeline_item(
             content,
             shadowed,
             protected,
+            reattached_sources,
             ..
         } => render_user_message(
             ui,
@@ -1420,6 +1530,7 @@ fn render_timeline_item(
             content,
             *shadowed,
             *protected,
+            reattached_sources,
             session,
             session_dir,
             actions,
@@ -1501,7 +1612,244 @@ fn render_timeline_item(
             summaries,
         ),
         UiTimelineItem::Diagnostic { diagnostic, .. } => render_diagnostic(ui, diagnostic),
+        UiTimelineItem::AgentQuery {
+            model,
+            usage,
+            duration,
+            context_ref,
+            ..
+        } => render_agent_query_card(ui, model.as_ref(), *usage, *duration, context_ref.as_ref()),
+        UiTimelineItem::Subagent {
+            child_session_id,
+            lineage,
+            model,
+            status,
+            usage,
+            duration,
+            diff_summary,
+            data_ref,
+            ..
+        } => render_subagent_card(
+            ui,
+            *child_session_id,
+            lineage,
+            model.as_ref(),
+            *status,
+            *usage,
+            *duration,
+            diff_summary.as_ref(),
+            data_ref.as_ref(),
+            actions,
+        ),
     }
+}
+
+fn format_short_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis < 1_000 {
+        format!("{millis}ms")
+    } else if millis < 60_000 {
+        format!("{:.1}s", duration.as_secs_f64())
+    } else {
+        let secs = duration.as_secs();
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+fn render_agent_query_card(
+    ui: &mut Ui,
+    model: &str,
+    usage: Option<harutal_core::llm::UsageStats>,
+    duration: Duration,
+    context_ref: Option<&harutal_core::subagent::DataPayloadRef>,
+) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    egui::Frame::new()
+        .fill(theme.win_alt)
+        .stroke(Stroke::new(1.0, theme.hairline))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("Leaf query")
+                        .small()
+                        .strong()
+                        .color(theme.fg_sec),
+                );
+                ui.label(
+                    RichText::new(sanitize_untrusted_text(model, 48))
+                        .monospace()
+                        .small()
+                        .color(theme.fg_muted),
+                );
+                ui.label(
+                    RichText::new(format_short_duration(duration))
+                        .monospace()
+                        .small()
+                        .color(theme.fg_muted),
+                );
+                if let Some(stats) = usage {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} in / {} out",
+                            stats.input_tokens, stats.output_tokens
+                        ))
+                        .monospace()
+                        .small()
+                        .color(theme.fg_muted),
+                    );
+                }
+                if let Some(payload) = context_ref {
+                    ui.label(
+                        RichText::new(format!("context {}", payload.shape().describe()))
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                }
+            });
+        });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "subagent timeline card renders lineage, status, usage, diff, data ref, and open action"
+)]
+fn render_subagent_card(
+    ui: &mut Ui,
+    child_session_id: SessionId,
+    lineage: &harutal_core::subagent::SubagentLineage,
+    model: &str,
+    status: Option<harutal_core::subagent::SubagentStatus>,
+    usage: Option<harutal_core::llm::UsageStats>,
+    duration: Option<Duration>,
+    diff_summary: Option<&harutal_core::subagent::WorktreeDiffSummary>,
+    data_ref: Option<&harutal_core::subagent::DataPayloadRef>,
+    actions: &mut Vec<TimelineAction>,
+) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let (status_label, status_fg, status_bg) = match status {
+        None => ("Running", theme.accent, theme.accent_soft),
+        Some(harutal_core::subagent::SubagentStatus::Completed) => {
+            ("Completed", theme.pos, theme.pos_soft)
+        }
+        Some(harutal_core::subagent::SubagentStatus::MaxStepsReached) => {
+            ("Max steps", theme.warn, theme.warn_soft)
+        }
+        Some(harutal_core::subagent::SubagentStatus::TimedOut) => {
+            ("Timed out", theme.warn, theme.warn_soft)
+        }
+        Some(harutal_core::subagent::SubagentStatus::Cancelled) => {
+            ("Cancelled", theme.fg_muted, theme.win_alt)
+        }
+        Some(harutal_core::subagent::SubagentStatus::Failed) => {
+            ("Failed", theme.danger, theme.danger_soft)
+        }
+        Some(harutal_core::subagent::SubagentStatus::BudgetExhausted) => {
+            ("Budget cap", theme.warn, theme.warn_soft)
+        }
+    };
+
+    egui::Frame::new()
+        .fill(theme.view_bg)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            egui::Sides::new().spacing(8.0).shrink_left().show(
+                ui,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new(format!("Subagent {}", lineage.name))
+                                .strong()
+                                .color(theme.fg),
+                        );
+                        egui::Frame::new()
+                            .fill(status_bg)
+                            .stroke(Stroke::new(1.0, theme.hairline))
+                            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(status_label).small().color(status_fg));
+                            });
+                        if let Some(branch) = lineage.workspace.branch() {
+                            ui.label(
+                                RichText::new(branch.as_ref())
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_muted),
+                            );
+                        }
+                    });
+                },
+                |ui| {
+                    if ui
+                        .add(
+                            theme
+                                .quiet_button("Open session", false)
+                                .min_size(egui::vec2(0.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(TimelineAction::OpenSession(child_session_id));
+                    }
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(
+                    RichText::new(sanitize_untrusted_text(model, 48))
+                        .monospace()
+                        .small()
+                        .color(theme.fg_muted),
+                );
+                if let Some(dur) = duration {
+                    ui.label(
+                        RichText::new(format_short_duration(dur))
+                            .monospace()
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                }
+                if let Some(stats) = usage {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} in / {} out",
+                            stats.input_tokens, stats.output_tokens
+                        ))
+                        .monospace()
+                        .small()
+                        .color(theme.fg_muted),
+                    );
+                }
+                if let Some(diff) = diff_summary
+                    && diff.files_changed > 0
+                {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} file(s) +{} -{}",
+                            diff.files_changed, diff.insertions, diff.deletions
+                        ))
+                        .monospace()
+                        .small()
+                        .color(theme.fg_sec),
+                    );
+                }
+                if let Some(payload) = data_ref {
+                    ui.label(
+                        RichText::new(format!("data {}", payload.shape().describe()))
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                }
+            });
+        });
 }
 
 fn item_index_block(session: &SessionViewModel, item: &UiTimelineItem) -> Option<RowBlock> {
@@ -1516,10 +1864,11 @@ fn item_index_block(session: &SessionViewModel, item: &UiTimelineItem) -> Option
 }
 
 fn render_notice(ui: &mut Ui, notice: &Notice) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let (label, color) = match notice.level {
-        NoticeLevel::Error => ("Error", ERROR_COLOR),
-        NoticeLevel::Warning => ("Warning", WARN_COLOR),
-        NoticeLevel::Success => ("Success", OK_COLOR),
+        NoticeLevel::Error => ("Error", theme.danger),
+        NoticeLevel::Warning => ("Warning", theme.warn),
+        NoticeLevel::Success => ("Success", theme.pos),
     };
     ui.group(|ui| {
         ui.label(RichText::new(label).strong().color(color));
@@ -1583,6 +1932,7 @@ fn render_user_message(
     content: &[UserContentPart],
     shadowed: bool,
     protected: bool,
+    reattached_sources: &[UiSourceReattach],
     session: &SessionViewModel,
     session_dir: Option<&Path>,
     actions: &mut Vec<TimelineAction>,
@@ -1637,6 +1987,27 @@ fn render_user_message(
                                     }
                                 }
                             }
+                            for reattached in reattached_sources {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "reattached {} ({}) {} chars{}",
+                                        reattached.source,
+                                        reattached.state.label(),
+                                        reattached.chars,
+                                        if reattached.truncated {
+                                            " (truncated)"
+                                        } else {
+                                            ""
+                                        }
+                                    ))
+                                    .small()
+                                    .color(theme.fg_muted),
+                                )
+                                .on_hover_text(format!(
+                                    "Explicitly reattached source (sha256 {})",
+                                    reattached.sha256
+                                ));
+                            }
                         });
                 },
             );
@@ -1662,12 +2033,39 @@ fn render_user_message(
                         .color(theme.fg_muted),
                 );
             }
+            if let Some(state) = session.source_state_for(seq)
+                && ui
+                    .add(
+                        theme
+                            .quiet_button(format!("source {}", state.label()), false)
+                            .min_size(egui::vec2(0.0, 20.0)),
+                    )
+                    .on_hover_text(format!(
+                        "Inspect original user source seq {} before reattaching",
+                        seq.0
+                    ))
+                    .clicked()
+            {
+                actions.push(TimelineAction::OpenSource(seq));
+            }
             if shadowed {
                 ui.label(
                     RichText::new("shadowed by compaction")
                         .small()
                         .color(theme.fg_muted),
                 );
+            }
+            if !protected
+                && ui
+                    .add(
+                        theme
+                            .quiet_button("Reattach", false)
+                            .min_size(egui::vec2(0.0, 20.0)),
+                    )
+                    .on_hover_text("Inspect and explicitly reattach this original user message")
+                    .clicked()
+            {
+                actions.push(TimelineAction::OpenSource(seq));
             }
             if hovered_prev && let Some(block) = block {
                 let response = ui
@@ -1734,6 +2132,9 @@ fn render_markdown(ui: &mut Ui, text: &str) {
             // main-wrap layout while allowing `egui::Grid` Markdown tables inside horizontal
             // scroll areas to size columns to natural text width instead of squishing column 0.
             ui.style_mut().wrap_mode = None;
+            // Keep a thin, always-visible horizontal scroll bar on overflowing Markdown tables
+            // so wide cells show a clear scroll affordance instead of clipping at the border.
+            ui.style_mut().spacing.scroll = egui::style::ScrollStyle::thin();
             CommonMarkViewer::new()
                 .table_column_spacing(16.0)
                 .show(ui, &mut guard, text);

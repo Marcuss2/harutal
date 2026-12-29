@@ -17,8 +17,8 @@ use harutal_core::error::{
     ToolError, provider_items_dropped_text,
 };
 use harutal_core::events::{
-    ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope, ProgramOutcome,
-    SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload, TurnEndReason,
+    ChainResetReason, CompactionStatus, CompactionTrigger, EventEnvelope, OutputStream,
+    ProgramOutcome, SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload, TurnEndReason,
 };
 use harutal_core::ids::{
     ApiProtocol, BaseUrl, BlockId, CallId, ChainId, ModelId, PromptCacheKey, ProviderId, RequestId,
@@ -28,8 +28,13 @@ use harutal_core::llm::{
     FinishReason, GenerateRequest, HistoryItem, ProviderError, ProviderErrorKind, RequestProtocol,
     ResponsesRequestState, StreamEvent, UsageStats, WireToolMode,
 };
+use harutal_core::memory::{
+    MemoryCapture, MemoryRunInput, MemorySessionCommit, MemorySessionRejected, MemoryState,
+};
 use harutal_core::tools::{HostToolCall, RunCodeArgs, RunFailureKind, RunOutcome, RunSpec};
-use harutal_core::traits::{AttemptObserver, BlobReader, CancelToken, CodeRuntime, LlmClient};
+use harutal_core::traits::{
+    AttemptObserver, BlobReader, CancelToken, CodeRuntime, LlmClient, ProgramOutputSink,
+};
 use harutal_llm::{ProviderResolver, ResponseStateCache};
 use harutal_store::blobs::BlobStore;
 use harutal_store::fs::StoreError;
@@ -40,9 +45,14 @@ use harutal_store::projection::{
 };
 
 use crate::compaction::complete::{CompleteCompactionConfig, CompleteCompactionDriver};
+use crate::compaction::pending::rebase_taken;
 use crate::compaction::reminders::{
     AfterStepContext, ReminderDecision, ReminderState, StepCompactionOutcome, evaluate_after_step,
     evaluate_request_reminder,
+};
+use crate::memory::{
+    MemoryCommitDecision, MemoryReminderState, append_notice, decide_commit, failed_program_notice,
+    failed_program_notice_for_code, redaction_notice, rejection_notice,
 };
 use crate::prompt::PromptManager;
 use crate::protocol::{AgentError, StreamChannel, UiEvent};
@@ -51,6 +61,8 @@ use crate::tools::pipeline::{EventSink, StepContext, ToolPipeline};
 
 /// Maximum bytes retained in a logged outer `run_code` tool result.
 const MAX_LOGGED_TOOL_RESULT_BYTES: usize = 1024 * 1024;
+/// Maximum bytes of one live `program/output` chunk event.
+const MAX_PROGRAM_OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum Unicode characters kept in a block one-line preview.
 const PREVIEW_CHARS: usize = 120;
 /// Syntactically valid, nonexistent `previous_response_id` sent by the stateful preflight probe.
@@ -117,7 +129,7 @@ impl EventCache {
             }
             return Ok(Arc::clone(&state.events));
         }
-        let prefix = log.read_context_prefix()?.prefix;
+        let prefix = log.read_active_prefix()?;
         state.cursor = Some(LogCursor::after_prefix(&prefix));
         state.events = Arc::new(prefix.events);
         Ok(Arc::clone(&state.events))
@@ -139,10 +151,12 @@ pub(crate) struct TurnContext {
     pub(crate) llm: Arc<dyn LlmClient>,
     pub(crate) resolver: Arc<dyn ProviderResolver>,
     pub(crate) reminders: Arc<Mutex<ReminderState>>,
+    pub(crate) memory_reminders: Arc<Mutex<MemoryReminderState>>,
     pub(crate) diagnosed_provider_drops: Arc<Mutex<BTreeSet<Seq>>>,
     pub(crate) warning_watchdog: Arc<Mutex<WarningWatchdog>>,
     pub(crate) _writer_lock: Arc<SessionLock>,
     pub(crate) cancel: CancelToken,
+    pub(crate) subagent_context: Option<serde_json::Value>,
 }
 
 impl TurnContext {
@@ -200,13 +214,13 @@ impl UiEmitter {
 }
 
 /// Buffers streamed deltas so a secret split across chunks is redacted before display.
-struct StreamRedactor<'a> {
-    shared: &'a SharedRedactor,
+struct StreamRedactor {
+    shared: SharedRedactor,
     pending: String,
 }
 
-impl<'a> StreamRedactor<'a> {
-    fn new(shared: &'a SharedRedactor) -> Self {
+impl StreamRedactor {
+    fn new(shared: SharedRedactor) -> Self {
         Self {
             shared,
             pending: String::new(),
@@ -240,6 +254,128 @@ impl<'a> StreamRedactor<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.redact(&pending)
     }
+}
+
+/// Streams redacted, bounded `program/output` events to the durable log and live UI.
+///
+/// Each stream keeps a streaming redactor so a secret split across print fragments is never
+/// emitted even transiently. Output chunks are bounded per event and the runtime already limits
+/// total program output; `finish` flushes held-back suffixes before `program/end` is appended and
+/// ignores any late callback after settlement.
+struct ProgramOutputRecorder {
+    emitter: UiEmitter,
+    call_id: CallId,
+    state: Mutex<ProgramOutputState>,
+}
+
+struct ProgramOutputState {
+    stdout: StreamRedactor,
+    stderr: StreamRedactor,
+    error: Option<AgentError>,
+    finished: bool,
+}
+
+impl ProgramOutputRecorder {
+    fn new(emitter: UiEmitter, call_id: CallId) -> Self {
+        let shared = Arc::clone(emitter.redactor());
+        Self {
+            emitter,
+            call_id,
+            state: Mutex::new(ProgramOutputState {
+                stdout: StreamRedactor::new(Arc::clone(&shared)),
+                stderr: StreamRedactor::new(shared),
+                error: None,
+                finished: false,
+            }),
+        }
+    }
+
+    fn append_chunk(&self, state: &mut ProgramOutputState, stream: OutputStream, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        for chunk in program_output_chunks(text) {
+            let event = SessionEvent::ProgramOutput {
+                call_id: self.call_id.clone(),
+                stream,
+                text: chunk.to_owned(),
+            };
+            if let Err(error) = self.emitter.append(&[event]) {
+                state.error = Some(error);
+                return;
+            }
+        }
+    }
+
+    fn finish(&self) -> Result<(), AgentError> {
+        let mut state = lock(&self.state);
+        if state.finished || state.error.is_some() {
+            state.finished = true;
+            return take_output_error(&mut state);
+        }
+        state.finished = true;
+        let stdout = state.stdout.flush();
+        self.append_chunk(&mut state, OutputStream::Stdout, &stdout);
+        if state.error.is_some() {
+            return take_output_error(&mut state);
+        }
+        let stderr = state.stderr.flush();
+        self.append_chunk(&mut state, OutputStream::Stderr, &stderr);
+        if state.error.is_some() {
+            return take_output_error(&mut state);
+        }
+        Ok(())
+    }
+}
+
+fn take_output_error(state: &mut ProgramOutputState) -> Result<(), AgentError> {
+    match state.error.take() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+impl ProgramOutputSink for ProgramOutputRecorder {
+    fn program_output(&self, stream: OutputStream, text: &str) {
+        let mut state = lock(&self.state);
+        if state.finished || state.error.is_some() {
+            return;
+        }
+        let ready = match stream {
+            OutputStream::Stdout => state.stdout.push(text),
+            OutputStream::Stderr => state.stderr.push(text),
+        };
+        if !ready.is_empty() {
+            self.append_chunk(&mut state, stream, &ready);
+        }
+    }
+}
+
+fn program_output_chunks(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        if text.len() <= MAX_PROGRAM_OUTPUT_CHUNK_BYTES {
+            let chunk = text;
+            text = "";
+            return Some(chunk);
+        }
+        let mut end = MAX_PROGRAM_OUTPUT_CHUNK_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            end = text
+                .chars()
+                .next()
+                .map_or(text.len(), char::len_utf8)
+                .min(text.len());
+        }
+        let (chunk, rest) = text.split_at(end);
+        text = rest;
+        Some(chunk)
+    })
 }
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -466,12 +602,16 @@ fn record_response_state_detection(
     emitter: &UiEmitter,
     state_cache: &ResponseStateCache,
     provider_id: &ProviderId,
+    model_id: &ModelId,
     provider: &ProviderConfig,
     cause: DetectionCause,
 ) -> Result<(), AgentError> {
-    if let Err(error) =
-        state_cache.record_stateful_unsupported(provider_id, &provider.base_url, provider.api)
-    {
+    if let Err(error) = state_cache.record_stateful_unsupported(
+        provider_id,
+        model_id,
+        &provider.base_url,
+        provider.api,
+    ) {
         let message = format!(
             "could not cache the detected Responses state for provider `{}`: {error}",
             provider_id.as_ref()
@@ -673,7 +813,7 @@ pub(crate) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
             context_window,
             safety_margin_tokens,
         } => format!(
-            "output limit {output_limit_tokens} leaves no effective input budget in context window {context_window} (safety margin {safety_margin_tokens})"
+            "output limit {output_limit_tokens} leaves no effective input budget in context window {context_window} (safety margin {safety_margin_tokens}); lower agent.output_limit_tokens or raise the model context_window / max_output_tokens in Settings before sending"
         ),
         DiagnosticWarning::AgentsMdTruncated {
             file,
@@ -966,6 +1106,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
         let detected_stateless = autodetect
             && state_cache.stateful_unsupported(
                 &settings.agent.provider,
+                model_id,
                 &provider.base_url,
                 provider.api,
             );
@@ -984,6 +1125,33 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             blobs: Arc::clone(&blobs),
             prompt_cache_key: prompt_cache_key.clone(),
         };
+        if effective_input_tokens == 0 {
+            let warning = DiagnosticWarning::OutputLimitExceedsBudget {
+                output_limit_tokens: output_limit.get(),
+                context_window: step_config.context_window,
+                safety_margin_tokens: policy.safety_margin_tokens,
+            };
+            let already_logged = ctx.events()?.iter().rev().any(|envelope| {
+                matches!(
+                    &envelope.event,
+                    SessionEvent::Diagnostic(SessionDiagnostic::Warning(existing))
+                        if *existing == warning
+                )
+            });
+            if !already_logged {
+                emitter.append(&[SessionEvent::Diagnostic(SessionDiagnostic::Warning(
+                    warning.clone(),
+                ))])?;
+                if warning_watchdog_tripped(&ctx) {
+                    emitter.append(&[SessionEvent::TurnEnd {
+                        turn_id: ctx.turn_id,
+                        reason: TurnEndReason::Error,
+                    }])?;
+                    return Ok(());
+                }
+                emitter.emit(UiEvent::Warning(diagnostic_warning_text(&warning)));
+            }
+        }
         let mut step_start_seq: Option<Seq> = None;
         let mut overflow_retried = false;
         let mut expiry_retried = false;
@@ -1002,6 +1170,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             && is_stateful(&base_protocol)
             && !state_cache.stateful_supported(
                 &settings.agent.provider,
+                model_id,
                 &provider.base_url,
                 provider.api,
             )
@@ -1011,6 +1180,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 StatefulProbeOutcome::Validated => {
                     if let Err(error) = state_cache.record_stateful_supported(
                         &settings.agent.provider,
+                        model_id,
                         &provider.base_url,
                         provider.api,
                     ) {
@@ -1193,8 +1363,31 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 pending_tail = decision.tail;
                 first_request_of_turn = false;
             }
+            let memory_limits = settings.session_memory.limits()?;
+            let current_usage_seq = events.iter().rev().find_map(|envelope| {
+                if matches!(envelope.event, SessionEvent::Usage { .. }) {
+                    Some(envelope.seq)
+                } else {
+                    None
+                }
+            });
+            let memory_reminder = {
+                let mut state = lock(&ctx.memory_reminders);
+                state.evaluate(
+                    &projected,
+                    &memory_limits,
+                    stateful,
+                    step_config.policy.reminder_interval_tokens,
+                    current_usage_seq,
+                )
+            };
             if let Some(tail) = pending_tail.take() {
                 history.push(tail);
+            }
+            if let Some(reminder) = memory_reminder {
+                let message = reminder.message.clone();
+                emitter.append(&[SessionEvent::MemoryReminder(reminder)])?;
+                history.push(HistoryItem::RuntimeNotice { text: message });
             }
             let request_id = next_request_id();
             let previous_request_origin = events.iter().rev().find_map(|envelope| {
@@ -1418,6 +1611,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                             &emitter,
                             &state_cache,
                             &settings.agent.provider,
+                            model_id,
                             provider,
                             cause,
                         )?;
@@ -1572,32 +1766,177 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 step_id,
                 parent_call_id: call_id.clone(),
             });
+            pipeline.clear_pending_compaction();
+            let events_before = ctx.events()?;
+            let memory_state = MemoryState::from_events(&events_before);
+            let memory_limits = settings.session_memory.limits()?;
             let spec = RunSpec {
                 program: args.code.clone(),
                 cwd: ctx.workspace.clone(),
                 timeout,
                 limits: settings.run_limits(),
                 state_owner: ctx.session_id,
+                memory: MemoryRunInput {
+                    entries: memory_state.entries().to_vec(),
+                    max_depth: memory_limits.max_depth.get(),
+                    subagent_context: ctx.subagent_context.clone(),
+                },
             };
-            let outcome = ctx
+            let output_recorder = ProgramOutputRecorder::new(emitter.clone(), call_id.clone());
+            let (outcome, memory_capture) = ctx
                 .code_runtime
-                .run(spec, pipeline.as_ref(), ctx.cancel.clone())
+                .run_with_output_and_memory(
+                    spec,
+                    pipeline.as_ref(),
+                    Some(&output_recorder),
+                    ctx.cancel.clone(),
+                )
                 .await;
+            output_recorder.finish()?;
             pipeline.clear_step_context();
             let duration = started.elapsed();
-            let (program_outcome, tool_outcome) = map_run_outcome(outcome);
-            let end_seqs = emitter.append(&[
-                SessionEvent::ProgramEnd {
-                    call_id: call_id.clone(),
-                    outcome: program_outcome,
-                    duration,
-                },
-                SessionEvent::ToolResult {
-                    call_id: call_id.clone(),
-                    outcome: tool_outcome,
-                    duration,
-                },
-            ])?;
+            let (program_outcome, mut tool_outcome) = map_run_outcome(outcome);
+            let redactor = lock(&ctx.redactor).clone();
+            let events_after = ctx.events()?;
+            let next_seq = events_after
+                .last()
+                .map_or(0, |envelope| envelope.seq.0.saturating_add(1));
+            let commit_block = next_block_id(&events_after);
+            let mut memory_events: Vec<SessionEvent> = Vec::new();
+            let mut memory_notices: Vec<String> = Vec::new();
+            if let ProgramOutcome::Ok { .. } = &program_outcome {
+                match decide_commit(&memory_state, memory_capture, &memory_limits, &redactor) {
+                    MemoryCommitDecision::NoCapture => {}
+                    MemoryCommitDecision::Rejected { reason } => {
+                        memory_events.push(SessionEvent::MemorySessionRejected(
+                            MemorySessionRejected {
+                                call_id: call_id.clone(),
+                                reason: reason.clone(),
+                            },
+                        ));
+                        memory_notices.push(rejection_notice(&reason));
+                    }
+                    MemoryCommitDecision::Unchanged { affected } => {
+                        if let Some(notice) = redaction_notice(&affected) {
+                            memory_notices.push(notice);
+                        }
+                    }
+                    MemoryCommitDecision::Committed {
+                        ops,
+                        keys,
+                        bytes,
+                        affected,
+                    } => {
+                        let commit = MemorySessionCommit {
+                            call_id: call_id.clone(),
+                            step_id,
+                            ops,
+                            keys,
+                            bytes,
+                        };
+                        let commit_seq = Seq(next_seq.saturating_add(1));
+                        let mut new_state = memory_state.clone();
+                        new_state.apply_commit(commit_seq, Some(commit_block), &commit.ops);
+                        memory_events.push(SessionEvent::MemorySessionCommit(commit));
+                        if new_state.snapshot_due() {
+                            memory_events
+                                .push(SessionEvent::MemorySessionSnapshot(new_state.snapshot()));
+                        }
+                        if let Some(notice) = redaction_notice(&affected) {
+                            memory_notices.push(notice);
+                        }
+                    }
+                }
+            } else {
+                let changed = match memory_capture {
+                    Some(MemoryCapture::Entries(entries)) => {
+                        entries.as_slice() != memory_state.entries()
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
+                if changed {
+                    memory_notices.push(failed_program_notice());
+                } else if let Some(notice) = failed_program_notice_for_code(&args.code) {
+                    memory_notices.push(notice);
+                }
+            }
+            for notice in &memory_notices {
+                append_memory_notice(&mut tool_outcome, notice);
+            }
+            let pending_compaction = if matches!(program_outcome, ProgramOutcome::Ok { .. }) {
+                pipeline.take_pending_compaction()
+            } else {
+                pipeline.clear_pending_compaction();
+                Vec::new()
+            };
+
+            let replaced_head = pending_compaction.iter().any(|envelope| {
+                matches!(
+                    &envelope.event,
+                    SessionEvent::CompactionSummary { block_range, .. }
+                        if block_range.from == BlockId::new(0)
+                )
+            });
+            let compaction_base = Seq(next_seq
+                .saturating_add(1)
+                .saturating_add(u64::try_from(memory_events.len()).unwrap_or(u64::MAX)));
+            let compaction_events = rebase_taken(pending_compaction, compaction_base);
+            let mut program_batch = Vec::with_capacity(2 + memory_events.len());
+            program_batch.push(SessionEvent::ProgramEnd {
+                call_id: call_id.clone(),
+                outcome: program_outcome,
+                duration,
+            });
+            program_batch.extend(memory_events);
+            let program_seqs = emitter.append(&program_batch)?;
+            if let Some(seq) = program_seqs.last() {
+                last_seq = *seq;
+            }
+            let mut group: Vec<SessionEvent> = Vec::new();
+            for event in compaction_events {
+                let is_end = matches!(event, SessionEvent::CompactionEnd { .. });
+                group.push(event);
+                if is_end {
+                    let last = group.len().saturating_sub(1);
+                    if last > 1 {
+                        emitter.append(&group[..1])?;
+                        emitter.append(&group[1..last])?;
+                        emitter.append(&group[last..])?;
+                    } else {
+                        emitter.append(&group)?;
+                    }
+                    group.clear();
+                }
+            }
+            if !group.is_empty() {
+                emitter.append(&group)?;
+            }
+            if replaced_head {
+                let (snapshot, warnings) = {
+                    let mut prompt = lock(&prompt);
+                    let snapshot = prompt.refresh_instructions_if_changed()?;
+                    let warnings = prompt.take_pending_warnings();
+                    (snapshot, warnings)
+                };
+                let mut extra = Vec::with_capacity(1 + warnings.len());
+                if let Some(snapshot) = snapshot {
+                    extra.push(snapshot);
+                }
+                extra.extend(
+                    warnings.into_iter().map(|warning| {
+                        SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning))
+                    }),
+                );
+                if !extra.is_empty() {
+                    emitter.append(&extra)?;
+                }
+            }
+            let end_seqs = emitter.append(&[SessionEvent::ToolResult {
+                call_id: call_id.clone(),
+                outcome: tool_outcome,
+                duration,
+            }])?;
             if let Some(seq) = end_seqs.last() {
                 last_seq = *seq;
             }
@@ -1718,9 +2057,9 @@ async fn stream_attempt(
             .stream_with_observer(request, blobs.as_ref(), ctx.cancel.clone(), Some(observer));
     let mut text = String::new();
     let mut reasoning_text = String::new();
-    let mut text_stream = StreamRedactor::new(emitter.redactor());
-    let mut reasoning_stream = StreamRedactor::new(emitter.redactor());
-    let flush = |stream: &mut StreamRedactor<'_>, channel: StreamChannel| {
+    let mut text_stream = StreamRedactor::new(Arc::clone(emitter.redactor()));
+    let mut reasoning_stream = StreamRedactor::new(Arc::clone(emitter.redactor()));
+    let flush = |stream: &mut StreamRedactor, channel: StreamChannel| {
         let ready = stream.flush();
         if !ready.is_empty() {
             emitter.emit(UiEvent::StreamDelta {
@@ -2125,6 +2464,14 @@ fn host_tool_summary(call: &HostToolCall) -> String {
             format!("{} range(s)", args.ranges.as_ref().map_or(0, Vec::len))
         }
         HostToolCall::ContextRecall(args) => args.block_id.to_string(),
+        HostToolCall::ContextSource(args) => format!("seq {}", args.seq.0),
+        HostToolCall::AgentsQuery(args) => args.prompt.clone(),
+        HostToolCall::AgentsSpawnRlm(args) => args
+            .name
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| args.prompt.clone()),
+        HostToolCall::AgentsSetResult(args) => args.value.prompt_metadata_summary(),
     };
     let detail = detail.trim();
     if detail.is_empty() {
@@ -2212,6 +2559,14 @@ fn resolve_program_timeout(requested: Option<Duration>, settings: &ConfigV1) -> 
     timeout.min(max_timeout)
 }
 
+fn append_memory_notice(outcome: &mut ToolOutcome, notice: &str) {
+    match outcome {
+        ToolOutcome::Ok(ToolResultPayload::RunCode { text }) => append_notice(text, notice),
+        ToolOutcome::Err(ToolError::Io { message }) => append_notice(message, notice),
+        _ => {}
+    }
+}
+
 fn map_run_outcome(outcome: RunOutcome) -> (ProgramOutcome, ToolOutcome) {
     match outcome {
         RunOutcome::Success { value, logs } => {
@@ -2221,7 +2576,11 @@ fn map_run_outcome(outcome: RunOutcome) -> (ProgramOutcome, ToolOutcome) {
                 ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
             )
         }
-        RunOutcome::Failure { kind, message, .. } => {
+        RunOutcome::Failure {
+            kind,
+            message,
+            logs,
+        } => {
             let program_outcome = match kind {
                 RunFailureKind::Exception => ProgramOutcome::Error {
                     message: message.clone(),
@@ -2240,12 +2599,21 @@ fn map_run_outcome(outcome: RunOutcome) -> (ProgramOutcome, ToolOutcome) {
             let tool_outcome = match kind {
                 RunFailureKind::Abort => ToolOutcome::Err(ToolError::Cancelled),
                 _ => ToolOutcome::Err(ToolError::Io {
-                    message: format!("program failed ({}): {message}", failure_label(kind)),
+                    message: failure_result_text(kind, &message, &logs),
                 }),
             };
             (program_outcome, tool_outcome)
         }
     }
+}
+
+fn failure_result_text(kind: RunFailureKind, message: &str, logs: &str) -> String {
+    let header = format!("program failed ({}): {message}", failure_label(kind));
+    if logs.is_empty() {
+        return header;
+    }
+    let combined = format!("{header}\nprogram output:\n{logs}");
+    bound_result_text(combined)
 }
 
 fn failure_label(kind: RunFailureKind) -> &'static str {

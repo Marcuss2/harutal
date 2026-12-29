@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use harutal_core::compaction::{CompactableUnit, CompactionPolicy, LiveBlockInfo, LiveSummaryInfo};
 use harutal_core::content::{AssistantPart, ImageRef, OriginIdentity, UserContentPart};
@@ -23,13 +24,13 @@ use harutal_core::ids::{
 };
 use harutal_core::llm::{
     GenerateRequest, HistoryItem, ProviderError, ProviderErrorKind, RequestProtocol,
-    ResponsesRequestState, StreamEvent, WireToolMode,
+    ResponsesRequestState, StreamEvent, UsageStats, WireToolMode,
 };
 use harutal_core::traits::{BlobReader, CancelToken, LlmClient};
 use harutal_store::jsonl::JsonlLog;
 use harutal_store::projection::{
     ActiveCompactionMap, ProjectedHistory, ProjectionEngine, append_block_footer,
-    expand_context_checkpoints, runtime_notice_text, summary_tag, tool_error_content,
+    expand_context_checkpoints, runtime_notice_text_at, summary_tag, tool_error_content,
     truncate_tool_result,
 };
 
@@ -115,8 +116,7 @@ impl CompleteCompactionDriver {
                 "complete compaction does not accept the model_blocks trigger".to_owned(),
             ));
         }
-        let events =
-            expand_context_checkpoints(&self.config.log.read_context_prefix()?.prefix.events);
+        let events = expand_context_checkpoints(&self.config.log.read_active_prefix()?.events);
         let history =
             ProjectionEngine::derive_model_history(&events, &self.config.origin, active_turn);
         let compaction = derive_active_compaction_map(&events);
@@ -140,6 +140,7 @@ impl CompleteCompactionDriver {
                     trigger,
                     CompactionStatus::Failed { error: message },
                     error,
+                    Vec::new(),
                 );
             }
             Err(PlanError::Failed(error)) => {
@@ -149,10 +150,12 @@ impl CompleteCompactionDriver {
                     trigger,
                     CompactionStatus::Failed { error: message },
                     error,
+                    Vec::new(),
                 );
             }
         };
-        let mut summary_events = Vec::with_capacity(planned.len());
+        let mut middle_events = Vec::with_capacity(planned.len() * 2);
+        let mut summarizer_events = Vec::with_capacity(planned.len());
         for span in &planned {
             if self.config.cancel.is_cancelled() {
                 return self.fail(
@@ -160,28 +163,50 @@ impl CompleteCompactionDriver {
                     trigger,
                     CompactionStatus::Cancelled,
                     AgentError::Tool(ToolError::Cancelled),
+                    summarizer_events,
                 );
             }
-            let summary_text = match self.summarize(&span.content).await {
-                Ok(text) => text,
-                Err(SummarizeError::Cancelled) => {
+            let (summary_text, usage, duration) = match self.summarize(&span.content).await {
+                Ok(outcome) => (outcome.text, outcome.usage, outcome.duration),
+                Err(SummarizeError::Cancelled { usage, duration }) => {
+                    summarizer_events.push(summarizer_event(
+                        compaction_id,
+                        span.span.block_range,
+                        usage,
+                        duration,
+                    ));
                     return self.fail(
                         compaction_id,
                         trigger,
                         CompactionStatus::Cancelled,
                         AgentError::Tool(ToolError::Cancelled),
+                        summarizer_events,
                     );
                 }
-                Err(SummarizeError::Failed(error)) => {
+                Err(SummarizeError::Failed {
+                    error,
+                    usage,
+                    duration,
+                }) => {
+                    summarizer_events.push(summarizer_event(
+                        compaction_id,
+                        span.span.block_range,
+                        usage,
+                        duration,
+                    ));
                     let message = error.to_string();
                     return self.fail(
                         compaction_id,
                         trigger,
                         CompactionStatus::Failed { error: message },
-                        AgentError::Provider(error),
+                        AgentError::Provider(*error),
+                        summarizer_events,
                     );
                 }
             };
+            let audit_event =
+                summarizer_event(compaction_id, span.span.block_range, usage, duration);
+            summarizer_events.push(audit_event.clone());
             if let Err(error) = validate_summary_text(
                 &summary_text,
                 &span.span,
@@ -193,10 +218,11 @@ impl CompleteCompactionDriver {
                     trigger,
                     CompactionStatus::Failed { error: message },
                     AgentError::Tool(error),
+                    summarizer_events,
                 );
             }
             let chars = char_count(&summary_text);
-            summary_events.push(SessionEvent::CompactionSummary {
+            middle_events.push(SessionEvent::CompactionSummary {
                 compaction_id,
                 block_range: span.span.block_range,
                 anchor_seq: span.span.anchor_seq,
@@ -206,13 +232,14 @@ impl CompleteCompactionDriver {
                 chars_freed: Some(span.span.removed_chars.saturating_sub(chars)),
                 model: Some(self.config.origin.model.clone()),
             });
+            middle_events.push(audit_event);
         }
-        let mut transaction = Vec::with_capacity(summary_events.len() + 2);
+        let mut transaction = Vec::with_capacity(middle_events.len() + 2);
         transaction.push(SessionEvent::CompactionStart {
             compaction_id,
             trigger,
         });
-        transaction.extend(summary_events);
+        transaction.extend(middle_events);
         transaction.push(SessionEvent::CompactionEnd {
             compaction_id,
             status: CompactionStatus::Ok,
@@ -253,31 +280,37 @@ impl CompleteCompactionDriver {
     }
 
     /// Appends a terminal failed or cancelled transaction and returns the original error.
+    ///
+    /// `extra_events` carries completed `compaction/summarizer` audit records so summarizer usage
+    /// and latency remain durable even when the transaction fails or is cancelled.
     fn fail(
         &self,
         compaction_id: CompactionId,
         trigger: CompactionTrigger,
         status: CompactionStatus,
         error: AgentError,
+        extra_events: Vec<SessionEvent>,
     ) -> Result<CompactionPlan, AgentError> {
-        let events = [
-            SessionEvent::CompactionStart {
-                compaction_id,
-                trigger,
-            },
-            SessionEvent::CompactionEnd {
-                compaction_id,
-                status,
-            },
-        ];
+        let mut events = Vec::with_capacity(extra_events.len() + 2);
+        events.push(SessionEvent::CompactionStart {
+            compaction_id,
+            trigger,
+        });
+        events.extend(extra_events);
+        events.push(SessionEvent::CompactionEnd {
+            compaction_id,
+            status,
+        });
         if let Err(sink_error) = self.config.sink.append_batch(&events) {
             return Err(AgentError::Tool(sink_error));
         }
         Err(error)
     }
 
-    /// Sends one bounded summarization request and accumulates its visible text.
-    async fn summarize(&self, content: &str) -> Result<String, SummarizeError> {
+    /// Sends one bounded summarization request and accumulates its visible text, usage, and
+    /// wall-clock duration.
+    async fn summarize(&self, content: &str) -> Result<SummarizeOutcome, SummarizeError> {
+        let started = Instant::now();
         let request = GenerateRequest {
             origin: self.config.origin.clone(),
             protocol: summarizer_protocol(&self.config.protocol),
@@ -301,6 +334,7 @@ impl CompleteCompactionDriver {
             self.config.cancel.clone(),
         );
         let mut text = String::new();
+        let mut usage: Option<UsageStats> = None;
         let mut failure: Option<ProviderError> = None;
         let mut completed = false;
         loop {
@@ -318,7 +352,10 @@ impl CompleteCompactionDriver {
                 }
             };
             if cancelled || self.config.cancel.is_cancelled() {
-                return Err(SummarizeError::Cancelled);
+                return Err(SummarizeError::Cancelled {
+                    usage,
+                    duration: started.elapsed(),
+                });
             }
             let Some(event) = next else {
                 failure = Some(ProviderError::new(
@@ -329,9 +366,8 @@ impl CompleteCompactionDriver {
             };
             match event {
                 StreamEvent::TextDelta(delta) => text.push_str(&delta),
-                StreamEvent::ReasoningDelta(_)
-                | StreamEvent::ItemDone(_)
-                | StreamEvent::Usage(_) => {}
+                StreamEvent::ReasoningDelta(_) | StreamEvent::ItemDone(_) => {}
+                StreamEvent::Usage(stats) => usage = Some(stats),
                 StreamEvent::ToolCallStart { .. }
                 | StreamEvent::ToolCallArgsDelta { .. }
                 | StreamEvent::ToolCallDone { .. } => {
@@ -354,23 +390,60 @@ impl CompleteCompactionDriver {
                 }
                 StreamEvent::Failed(error) => {
                     if error.kind == ProviderErrorKind::Cancelled {
-                        return Err(SummarizeError::Cancelled);
+                        return Err(SummarizeError::Cancelled {
+                            usage,
+                            duration: started.elapsed(),
+                        });
                     }
                     failure = Some(error);
                     break;
                 }
             }
         }
+        let duration = started.elapsed();
         if let Some(error) = failure {
-            return Err(SummarizeError::Failed(error));
+            return Err(SummarizeError::Failed {
+                error: Box::new(error),
+                usage,
+                duration,
+            });
         }
         if !completed {
-            return Err(SummarizeError::Failed(ProviderError::new(
-                ProviderErrorKind::StreamInterrupted,
-                "summarizer stream ended without a terminal event",
-            )));
+            return Err(SummarizeError::Failed {
+                error: Box::new(ProviderError::new(
+                    ProviderErrorKind::StreamInterrupted,
+                    "summarizer stream ended without a terminal event",
+                )),
+                usage,
+                duration,
+            });
         }
-        Ok(text)
+        Ok(SummarizeOutcome {
+            text,
+            usage,
+            duration,
+        })
+    }
+}
+
+/// One completed summarizer call's text, provider usage, and wall-clock duration.
+struct SummarizeOutcome {
+    text: String,
+    usage: Option<UsageStats>,
+    duration: Duration,
+}
+
+fn summarizer_event(
+    compaction_id: CompactionId,
+    block_range: BlockRange,
+    usage: Option<UsageStats>,
+    duration: Duration,
+) -> SessionEvent {
+    SessionEvent::CompactionSummarizer {
+        compaction_id,
+        block_range,
+        usage,
+        duration,
     }
 }
 
@@ -385,8 +458,15 @@ fn summarizer_protocol(protocol: &RequestProtocol) -> RequestProtocol {
 }
 
 enum SummarizeError {
-    Cancelled,
-    Failed(ProviderError),
+    Cancelled {
+        usage: Option<UsageStats>,
+        duration: Duration,
+    },
+    Failed {
+        error: Box<ProviderError>,
+        usage: Option<UsageStats>,
+        duration: Duration,
+    },
 }
 
 enum PlanError {
@@ -604,8 +684,9 @@ fn build_complete_span(
             }
             SessionEvent::RuntimeReset { reason } => {
                 shadowed.insert(env.seq);
-                removed_chars =
-                    removed_chars.saturating_add(char_count(&runtime_notice_text(*reason)));
+                removed_chars = removed_chars.saturating_add(char_count(&runtime_notice_text_at(
+                    events, env.seq, *reason,
+                )));
             }
             _ => {}
         }
@@ -697,7 +778,7 @@ fn render_span_content(
                     .iter()
                     .any(|(first, last)| *first <= env.seq.0 && env.seq.0 <= *last);
                 if !inside_block {
-                    entries.push((env.seq, runtime_notice_text(*reason)));
+                    entries.push((env.seq, runtime_notice_text_at(events, env.seq, *reason)));
                 }
             }
             _ => {}
@@ -776,7 +857,7 @@ fn render_block_content(
                 sections.push(format!("[tool result {call_id}]\n{content}"));
             }
             SessionEvent::RuntimeReset { reason } => {
-                sections.push(runtime_notice_text(*reason));
+                sections.push(runtime_notice_text_at(events, env.seq, *reason));
             }
             _ => {}
         }
