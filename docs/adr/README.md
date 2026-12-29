@@ -47,6 +47,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0040](0040-always-on-reasoning-replay-and-tool-call-extras.md) | Always-on reasoning replay, explicit replay requirement, and tool-call extras | Accepted | Core reasoning replay |
 | [0041](0041-turn-header-warning-summary.md) | Warnings summarize on the turn header instead of pinning bottom notices | Accepted | Core GUI timeline |
 | [0042](0042-session-memory-dict.md) | Session memory dict (`memory.session`) backed by the session log | Accepted (reopens ADR 0011, ADR 0012, ADR 0022) | Core |
+| [0044](0044-independent-ci-jobs.md) | Independent CI jobs for lint, tests, and docs | Accepted | CI scheduling |
 | [0045](0045-workspace-delta.md) | Current workspace delta is separate from recorded edit history | Accepted | Post-v1 design |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
