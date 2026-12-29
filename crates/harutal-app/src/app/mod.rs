@@ -46,7 +46,7 @@ use crate::composer::{
 };
 use crate::context_meter::{ContextMeterModel, FullCompactionOutcome, FullCompactionState};
 use crate::context_tape::{ContextTapeAction, ContextTapeState, show_context_tape};
-use crate::inspector::collect_session_file_changes_for_workspace;
+use crate::inspector::{collect_session_file_changes_for_workspace, latest_turn_id};
 use crate::mission::{MissionAction, show_mission_control};
 use crate::os_theme::{
     BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, PortalAppearance, READING_MAX_WIDTH,

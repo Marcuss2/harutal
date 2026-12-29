@@ -11,11 +11,16 @@ use harutal_config::credentials::{
 };
 use harutal_config::schema::{ModelConfig, ProviderConfig, ResponseState};
 use harutal_core::content::{AssistantPart, UserContentPart};
+use harutal_core::error::ToolError;
 use harutal_core::events::{
-    CompactionStatus, EventEnvelope, SessionEvent, SessionHeader, TurnEndReason,
+    CompactionStatus, EventEnvelope, SessionEvent, SessionHeader, ToolCallPayload, ToolOutcome,
+    ToolResultPayload, TurnEndReason,
 };
 use harutal_core::ids::{ApiProtocol, BaseUrl};
-use harutal_core::ids::{Seq, TurnId};
+use harutal_core::ids::{BlockId, CallId, Seq, Sha256Digest, StepId, ToolName, TurnId};
+use harutal_core::tools::{
+    FsEditArgs, FsEditOutput, FsWriteArgs, FsWriteOutput, HostToolCall, HostToolOutput,
+};
 use harutal_llm::test_support::{MockOpenAiServer, MockResponse};
 use harutal_store::projection::UiTimelineItem;
 use serde_json::{Value, json};
@@ -1945,6 +1950,331 @@ fn clicking_the_attached_composer_image_opens_the_lightbox_preview() {
         "Escape closes the lightbox preview"
     );
     harness.state_mut().shutdown();
+}
+
+fn write_review_outcome_fixture(env: &TestEnv) -> (SessionId, JsonlLog) {
+    let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    let ts = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+    log.create(&SessionHeader::new(
+        session_id,
+        ts,
+        env.workspace.clone(),
+        "0.0.0",
+    ))
+    .unwrap();
+    let turn1 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 21, 0));
+    let turn2 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 22, 0));
+    let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 23, 0));
+    let parent = CallId::try_new("call_prog".to_owned()).unwrap();
+    let edit_tool = ToolName::try_new("fs.edit".to_owned()).unwrap();
+    let call = |seq: u64, turn_id: TurnId, call_id: &str, call: HostToolCall| {
+        EventEnvelope::new(
+            Seq(seq),
+            ts,
+            SessionEvent::ToolCall {
+                turn_id,
+                step_id,
+                call_id: CallId::try_new(call_id.to_owned()).unwrap(),
+                payload: ToolCallPayload::HostTool {
+                    parent_call_id: parent.clone(),
+                    call,
+                },
+            },
+        )
+    };
+    let result = |seq: u64, call_id: &str, outcome: ToolOutcome| {
+        EventEnvelope::new(
+            Seq(seq),
+            ts,
+            SessionEvent::ToolResult {
+                call_id: CallId::try_new(call_id.to_owned()).unwrap(),
+                duration: Duration::from_millis(4),
+                outcome,
+            },
+        )
+    };
+    let edit_args = |path: &str| FsEditArgs {
+        path: path.to_owned(),
+        old_string: Some("old".to_owned()),
+        new_string: Some("new".to_owned()),
+        replace_all: Some(false),
+        edits: None,
+        expected_sha256: None,
+    };
+    let write_args = |path: &str| FsWriteArgs {
+        path: path.to_owned(),
+        content: "content".to_owned(),
+        expected_sha256: None,
+    };
+    let edit_ok = |diff: &str| {
+        ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(
+            FsEditOutput {
+                replacements: 1,
+                diff: diff.to_owned(),
+                first_changed_line: Some(1),
+                sha256: Sha256Digest::from_bytes(diff.as_bytes()),
+            },
+        )))
+    };
+    let block = |seq: u64, block: u64, first: u64, last: u64| {
+        EventEnvelope::new(
+            Seq(seq),
+            ts,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId(block),
+                first_seq: Seq(first),
+                last_seq: Seq(last),
+                chars: 10,
+                tool_results: 1,
+                tools: BTreeMap::new(),
+                preview: "file tool".to_owned(),
+            },
+        )
+    };
+    let events = vec![
+        EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id: turn1 }),
+        call(
+            1,
+            turn1,
+            "call_denied",
+            HostToolCall::FsEdit(edit_args("src/denied.rs")),
+        ),
+        result(
+            2,
+            "call_denied",
+            ToolOutcome::Err(ToolError::ApprovalDenied { tool: edit_tool }),
+        ),
+        call(
+            3,
+            turn1,
+            "call_failed",
+            HostToolCall::FsEdit(edit_args("src/failed.rs")),
+        ),
+        result(
+            4,
+            "call_failed",
+            ToolOutcome::Err(ToolError::Io {
+                message: "disk full".to_owned(),
+            }),
+        ),
+        call(
+            5,
+            turn1,
+            "call_write_ok",
+            HostToolCall::FsWrite(write_args("docs/notes.md")),
+        ),
+        result(
+            6,
+            "call_write_ok",
+            ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsWrite(
+                FsWriteOutput {
+                    bytes: 7,
+                    lines: 1,
+                    created: false,
+                    diff: None,
+                    sha256: Sha256Digest::from_bytes(b"content"),
+                },
+            ))),
+        ),
+        call(
+            7,
+            turn1,
+            "call_alpha",
+            HostToolCall::FsEdit(edit_args("crates/a/src/shared.rs")),
+        ),
+        result(8, "call_alpha", edit_ok("@@ -1 +1 @@\n-old\n+alpha\n")),
+        block(9, 0, 1, 8),
+        EventEnvelope::new(
+            Seq(10),
+            ts,
+            SessionEvent::TurnEnd {
+                turn_id: turn1,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+        EventEnvelope::new(Seq(11), ts, SessionEvent::TurnStart { turn_id: turn2 }),
+        call(
+            12,
+            turn2,
+            "call_beta",
+            HostToolCall::FsEdit(edit_args("crates/b/src/shared.rs")),
+        ),
+        result(
+            13,
+            "call_beta",
+            edit_ok("@@ -1 +1 @@\n-old\n+beta1\n+beta2\n"),
+        ),
+        call(
+            14,
+            turn2,
+            "call_alpha_retry",
+            HostToolCall::FsEdit(edit_args("crates/a/src/shared.rs")),
+        ),
+        result(
+            15,
+            "call_alpha_retry",
+            ToolOutcome::Err(ToolError::Io {
+                message: "retry failed".to_owned(),
+            }),
+        ),
+        block(16, 1, 12, 15),
+        call(
+            17,
+            turn2,
+            "call_pending",
+            HostToolCall::FsWrite(write_args("docs/pending.md")),
+        ),
+    ];
+    log.append_batch(&events).unwrap();
+    (session_id, log)
+}
+
+#[test]
+fn review_outcomes_scopes_and_pending_settlement_match_recorded_successes() {
+    let env = TestEnv::new();
+    let (session_id, log) = write_review_outcome_fixture(&env);
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.state_mut().workspace_mode = WorkspaceMode::Review;
+    harness.step();
+    harness.step();
+
+    // Latest turn (turn 2) has one successful edit; failed retry and turn-1 changes stay out.
+    assert_eq!(
+        harness.state().review.selected_file.as_deref(),
+        Some("crates/b/src/shared.rs")
+    );
+    assert!(
+        harness.query_by_label("Changed files (1)").is_some(),
+        "turn view counts only turn-2 successful files"
+    );
+    assert!(harness.query_by_label("b/src/shared.rs").is_some());
+    assert!(harness.query_by_label("a/src/shared.rs").is_none());
+    assert!(harness.query_by_label("notes.md").is_none());
+    assert!(harness.query_by_label_contains("+beta2").is_some());
+    assert!(
+        harness.query_by_label_contains("denied.rs").is_none()
+            && harness.query_by_label_contains("failed.rs").is_none()
+            && harness.query_by_label_contains("pending.md").is_none(),
+        "denied, failed, and pending attempts are not changed files"
+    );
+
+    // Whole session includes every successful file, including a successful write without a diff.
+    click_button(&mut harness, "Whole session");
+    harness.step();
+    harness.step();
+    assert!(
+        harness.query_by_label("Changed files (3)").is_some(),
+        "session view counts all successful files"
+    );
+    assert!(harness.query_by_label("a/src/shared.rs").is_some());
+    assert!(harness.query_by_label("b/src/shared.rs").is_some());
+    assert!(harness.query_by_label("notes.md").is_some());
+    assert_eq!(
+        harness.state().review.selected_file.as_deref(),
+        Some("crates/b/src/shared.rs")
+    );
+
+    // A successful write without diff keeps a file entry and explains the missing preview.
+    harness.state_mut().review.selected_file = Some("docs/notes.md".to_owned());
+    harness.step();
+    harness.step();
+    assert!(
+        harness
+            .query_by_label_contains("This change succeeded, but no diff preview was recorded.")
+            .is_some(),
+        "successful changes without a diff preview explain that condition"
+    );
+
+    // Switching back to the turn view drops a selection absent from that scope.
+    click_button(&mut harness, "This turn");
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness.state().review.selected_file.as_deref(),
+        Some("crates/b/src/shared.rs")
+    );
+    assert!(harness.query_by_label("Changed files (1)").is_some());
+
+    // The pending write settles: the cached view refreshes to include it with its diff.
+    log.append_batch(&[
+        EventEnvelope::new(
+            Seq(18),
+            jiff::Timestamp::from_second(1_800_000_001).unwrap(),
+            SessionEvent::ToolResult {
+                call_id: CallId::try_new("call_pending".to_owned()).unwrap(),
+                duration: Duration::from_millis(4),
+                outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsWrite(
+                    FsWriteOutput {
+                        bytes: 6,
+                        lines: 1,
+                        created: true,
+                        diff: Some("@@ -0,0 +1 @@\n+hello\n".to_owned()),
+                        sha256: Sha256Digest::from_bytes(b"hello\n"),
+                    },
+                ))),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(19),
+            jiff::Timestamp::from_second(1_800_000_001).unwrap(),
+            SessionEvent::BlockCompleted {
+                block_id: BlockId(2),
+                first_seq: Seq(17),
+                last_seq: Seq(18),
+                chars: 10,
+                tool_results: 1,
+                tools: BTreeMap::new(),
+                preview: "wrote pending.md".to_owned(),
+            },
+        ),
+    ])
+    .unwrap();
+    harness.state_mut().reload_session(session_id);
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness.state_mut().cached_active_file_changes().len(),
+        4,
+        "cached changes refresh after a pending result settles"
+    );
+    assert!(
+        harness.query_by_label("Changed files (2)").is_some(),
+        "turn view now includes the settled turn-2 write"
+    );
+    click_button(&mut harness, "Whole session");
+    harness.step();
+    harness.step();
+    assert!(harness.query_by_label("Changed files (4)").is_some());
+    assert!(harness.query_by_label("pending.md").is_some());
+    harness.state_mut().shutdown();
+    drop(harness);
+
+    // Reopening the session from disk derives the same successful change set.
+    let mut reopened = env.harness(true);
+    reopened.set_size(egui::Vec2::new(1440.0, 900.0));
+    reopened.step();
+    reopened.step();
+    reopened.state_mut().refresh_session_list();
+    reopened.state_mut().select_session(session_id);
+    reopened.step();
+    reopened.state_mut().workspace_mode = WorkspaceMode::Review;
+    reopened.step();
+    click_button(&mut reopened, "Whole session");
+    reopened.step();
+    reopened.step();
+    assert!(reopened.query_by_label("Changed files (4)").is_some());
+    assert!(reopened.query_by_label("pending.md").is_some());
+    assert!(reopened.query_by_label("notes.md").is_some());
+    reopened.state_mut().shutdown();
 }
 
 mod visual_parity {

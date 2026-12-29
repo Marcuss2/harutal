@@ -304,8 +304,15 @@ impl eframe::App for HarutalApp {
                             );
                         }
                         WorkspaceMode::Review => {
-                            review_actions =
-                                show_review(ui, &mut self.review, &self.theme, &file_changes);
+                            let active_turn_id =
+                                self.view.active_session().and_then(latest_turn_id);
+                            review_actions = show_review(
+                                ui,
+                                &mut self.review,
+                                &self.theme,
+                                &file_changes,
+                                active_turn_id,
+                            );
                         }
                         WorkspaceMode::Mission => {}
                     }

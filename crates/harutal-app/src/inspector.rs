@@ -19,48 +19,115 @@ use harutal_store::projection::UiTimelineItem;
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme};
 use crate::view_model::SessionViewModel;
 
-/// Scope of the `Changes` inspector tab.
+/// Scope of the Review file-change list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChangeScope {
-    /// Changes made during the latest/active turn.
+    /// Successful changes made during the latest/active turn.
     #[default]
     Turn,
-    /// Every change made during the session.
+    /// Every successful change made during the session.
     Session,
 }
 
-/// One block's recorded edit diff for a file.
+/// Preview evidence recorded for a successful file change.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileChangeBlock {
-    /// Block identifier of the edit, when known.
-    pub block_id: Option<BlockId>,
-    /// Turn containing the edit, when known.
-    pub turn_id: Option<TurnId>,
-    /// Added lines in this block's edit(s).
-    pub added: u32,
-    /// Removed lines in this block's edit(s).
-    pub removed: u32,
-    /// Unified diff recorded for this block's edit(s).
-    pub diff: String,
+pub enum FileChangePreview {
+    /// Unified diff recorded by the successful tool result.
+    Diff(String),
+    /// The tool succeeded, but no diff preview was recorded.
+    Unavailable,
 }
 
-/// Aggregated diff summary for one file modified during the active session.
+impl FileChangePreview {
+    /// Returns the recorded unified diff, when one is available.
+    #[must_use]
+    pub fn diff(&self) -> Option<&str> {
+        match self {
+            Self::Diff(diff) => Some(diff),
+            Self::Unavailable => None,
+        }
+    }
+
+    /// Returns whether this successful change has no recorded preview.
+    #[must_use]
+    pub const fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable)
+    }
+
+    fn from_diff(diff: Option<&str>) -> Self {
+        match diff {
+            Some(diff) if !diff.is_empty() => Self::Diff(diff.to_owned()),
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// One block's recorded successful edit for a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChangeBlock {
+    /// Block identifier of the successful edit, when known.
+    pub block_id: Option<BlockId>,
+    /// Turn containing the successful edit, when known.
+    pub turn_id: Option<TurnId>,
+    /// Added lines in this block's successful edit(s).
+    pub added: u32,
+    /// Removed lines in this block's successful edit(s).
+    pub removed: u32,
+    /// Preview evidence recorded for this block's successful edit(s).
+    pub preview: FileChangePreview,
+}
+
+/// Aggregated diff summary for one file successfully modified during the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionFileChange {
     /// Path relative to workspace (or verbatim tool argument).
     pub path: String,
     /// Short display basename.
     pub basename: String,
-    /// Total added lines across edits in this session.
+    /// Total added lines across successful edits in this session.
     pub added: u32,
-    /// Total removed lines across edits in this session.
+    /// Total removed lines across successful edits in this session.
     pub removed: u32,
-    /// Latest recorded unified diff for this file.
-    pub diff: String,
-    /// Block identifier of the most recent edit, when known.
+    /// Latest available unified diff for this file, or unavailable when none was recorded.
+    pub preview: FileChangePreview,
+    /// Block identifier of the most recent successful edit, when known.
     pub block_id: Option<BlockId>,
-    /// Recorded edits grouped by block, in timeline order.
+    /// Recorded successful edits grouped by block, in timeline order.
     pub blocks: Vec<FileChangeBlock>,
+}
+
+/// One file change narrowed to the active Review scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedFileChange<'a> {
+    /// Underlying session change.
+    pub change: &'a SessionFileChange,
+    /// Added lines inside the scope.
+    pub added: u32,
+    /// Removed lines inside the scope.
+    pub removed: u32,
+    /// Latest available unified diff preview inside the scope.
+    pub preview: Option<&'a str>,
+    /// Whether the most recent scoped successful change recorded no preview.
+    pub latest_preview_unavailable: bool,
+    /// Most recent known block id inside the scope.
+    pub block_id: Option<BlockId>,
+}
+
+fn merge_block_preview(existing: &mut FileChangePreview, incoming: &FileChangePreview) {
+    let FileChangePreview::Diff(incoming_diff) = incoming else {
+        return;
+    };
+    match existing {
+        FileChangePreview::Diff(current) => {
+            if !current.ends_with('\n') {
+                current.push('\n');
+            }
+            current.push_str(incoming_diff);
+        }
+        FileChangePreview::Unavailable => {
+            *existing = FileChangePreview::Diff(incoming_diff.clone());
+        }
+    }
 }
 
 fn push_block_change(blocks: &mut Vec<FileChangeBlock>, block: FileChangeBlock) {
@@ -70,12 +137,7 @@ fn push_block_change(blocks: &mut Vec<FileChangeBlock>, block: FileChangeBlock) 
     {
         last.added = last.added.saturating_add(block.added);
         last.removed = last.removed.saturating_add(block.removed);
-        if !block.diff.is_empty() {
-            if !last.diff.is_empty() && !last.diff.ends_with('\n') {
-                last.diff.push('\n');
-            }
-            last.diff.push_str(&block.diff);
-        }
+        merge_block_preview(&mut last.preview, &block.preview);
     } else {
         blocks.push(block);
     }
@@ -99,14 +161,82 @@ fn edit_turn_map(session: &SessionViewModel) -> BTreeMap<harutal_core::ids::Seq,
     map
 }
 
-/// Collects every file created or edited in `session`'s committed timeline projection.
+/// Returns the latest (active or most recent) turn recorded in `session`.
+#[must_use]
+pub fn latest_turn_id(session: &SessionViewModel) -> Option<TurnId> {
+    session
+        .raw_events()
+        .iter()
+        .rev()
+        .find_map(|envelope| match &envelope.event {
+            SessionEvent::TurnStart { turn_id } | SessionEvent::UserMessage { turn_id, .. } => {
+                Some(*turn_id)
+            }
+            _ => None,
+        })
+}
+
+/// Narrows recorded successful file changes to one Review scope.
+#[must_use]
+pub fn scoped_file_changes(
+    changes: &[SessionFileChange],
+    scope: ChangeScope,
+    turn_id: Option<TurnId>,
+) -> Vec<ScopedFileChange<'_>> {
+    changes
+        .iter()
+        .filter_map(|change| {
+            let mut matched = false;
+            let mut added = 0_u32;
+            let mut removed = 0_u32;
+            let mut preview = None;
+            let mut latest_preview_unavailable = false;
+            let mut block_id = None;
+            for block in &change.blocks {
+                let in_scope = match scope {
+                    ChangeScope::Session => true,
+                    ChangeScope::Turn => {
+                        turn_id.is_some_and(|turn_id| block.turn_id == Some(turn_id))
+                    }
+                };
+                if !in_scope {
+                    continue;
+                }
+                matched = true;
+                added = added.saturating_add(block.added);
+                removed = removed.saturating_add(block.removed);
+                if let Some(diff) = block.preview.diff() {
+                    preview = Some(diff);
+                }
+                latest_preview_unavailable = block.preview.is_unavailable();
+                if block.block_id.is_some() {
+                    block_id = block.block_id;
+                }
+            }
+            matched.then_some(ScopedFileChange {
+                change,
+                added,
+                removed,
+                preview,
+                latest_preview_unavailable,
+                block_id,
+            })
+        })
+        .collect()
+}
+
+/// Collects every file successfully created or edited in `session`'s committed timeline
+/// projection.
+///
+/// Pending, denied, and failed tool attempts stay visible in the timeline action history but
+/// never become file changes; successful changes are derived from the typed `ToolOutcome`.
 #[must_use]
 pub fn collect_session_file_changes(session: &SessionViewModel) -> Vec<SessionFileChange> {
     collect_session_file_changes_for_workspace(session, None)
 }
 
-/// Collects every file created or edited in `session`, normalizing workspace-relative paths
-/// and disambiguating duplicate basenames cleanly.
+/// Collects every file successfully created or edited in `session`, normalizing
+/// workspace-relative paths and disambiguating duplicate basenames cleanly.
 #[must_use]
 pub fn collect_session_file_changes_for_workspace(
     session: &SessionViewModel,
@@ -125,30 +255,28 @@ pub fn collect_session_file_changes_for_workspace(
         else {
             continue;
         };
-        let (raw_path, diff) = match call {
-            HostToolCall::FsEdit(args) => {
-                let diff = result.as_ref().and_then(|res| match &res.outcome {
-                    ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(out))) => {
-                        Some(out.diff.clone())
-                    }
-                    _ => None,
-                });
-                (args.path.clone(), diff)
-            }
-            HostToolCall::FsWrite(args) => {
-                let diff = result.as_ref().and_then(|res| match &res.outcome {
-                    ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsWrite(out))) => {
-                        out.diff.clone()
-                    }
-                    _ => None,
-                });
-                (args.path.clone(), diff)
-            }
+        let Some(result) = result.as_ref() else {
+            continue;
+        };
+        let (raw_path, preview) = match (call, &result.outcome) {
+            (
+                HostToolCall::FsEdit(args),
+                ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(out))),
+            ) => (
+                args.path.clone(),
+                FileChangePreview::from_diff(Some(out.diff.as_str())),
+            ),
+            (
+                HostToolCall::FsWrite(args),
+                ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsWrite(out))),
+            ) => (
+                args.path.clone(),
+                FileChangePreview::from_diff(out.diff.as_deref()),
+            ),
             _ => continue,
         };
         let path = normalize_change_path(&raw_path, workspace);
-        let diff_text = diff.unwrap_or_default();
-        let (added, removed) = count_diff_lines(&diff_text);
+        let (added, removed) = preview.diff().map_or((0, 0), count_diff_lines);
         let basename = std::path::Path::new(&path)
             .file_name()
             .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
@@ -158,15 +286,15 @@ pub fn collect_session_file_changes_for_workspace(
             turn_id,
             added,
             removed,
-            diff: diff_text.clone(),
+            preview: preview.clone(),
         };
         by_path
             .entry(path.clone())
             .and_modify(|existing| {
                 existing.added = existing.added.saturating_add(added);
                 existing.removed = existing.removed.saturating_add(removed);
-                if !diff_text.is_empty() {
-                    existing.diff = diff_text.clone();
+                if let FileChangePreview::Diff(diff) = &block_change.preview {
+                    existing.preview = FileChangePreview::Diff(diff.clone());
                 }
                 if block_id.is_some() {
                     existing.block_id = *block_id;
@@ -178,7 +306,7 @@ pub fn collect_session_file_changes_for_workspace(
                 basename,
                 added,
                 removed,
-                diff: diff_text,
+                preview,
                 block_id: *block_id,
                 blocks: vec![block_change],
             });
@@ -549,9 +677,10 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use harutal_core::error::ToolError;
     use harutal_core::events::{EventEnvelope, SessionEvent, ToolCallPayload};
-    use harutal_core::ids::{CallId, Seq, SessionId, Sha256Digest, StepId, TurnId};
-    use harutal_core::tools::{FsEditArgs, FsEditOutput};
+    use harutal_core::ids::{CallId, Seq, SessionId, Sha256Digest, StepId, ToolName, TurnId};
+    use harutal_core::tools::{FsEditArgs, FsEditOutput, FsWriteArgs, FsWriteOutput};
 
     use super::*;
 
@@ -682,5 +811,336 @@ mod tests {
         assert_eq!(changes[0].blocks[1].turn_id, Some(turn2));
         assert_eq!(changes[0].added, 3);
         assert_eq!(changes[0].removed, 2);
+    }
+
+    fn call_event(
+        seq: u64,
+        turn_id: TurnId,
+        step_id: StepId,
+        call_id: CallId,
+        parent: CallId,
+        call: HostToolCall,
+    ) -> EventEnvelope {
+        EventEnvelope::new(
+            Seq(seq),
+            jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            SessionEvent::ToolCall {
+                turn_id,
+                step_id,
+                call_id,
+                payload: ToolCallPayload::HostTool {
+                    parent_call_id: parent,
+                    call,
+                },
+            },
+        )
+    }
+
+    fn result_event(seq: u64, call_id: CallId, outcome: ToolOutcome) -> EventEnvelope {
+        EventEnvelope::new(
+            Seq(seq),
+            jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            SessionEvent::ToolResult {
+                call_id,
+                duration: Duration::from_millis(4),
+                outcome,
+            },
+        )
+    }
+
+    fn completed_event(seq: u64, block: u64, first: u64, last: u64) -> EventEnvelope {
+        EventEnvelope::new(
+            Seq(seq),
+            jiff::Timestamp::from_second(1_800_000_000).unwrap(),
+            SessionEvent::BlockCompleted {
+                block_id: BlockId(block),
+                first_seq: Seq(first),
+                last_seq: Seq(last),
+                chars: 10,
+                tool_results: 1,
+                tools: std::collections::BTreeMap::new(),
+                preview: "file tool".to_owned(),
+            },
+        )
+    }
+
+    fn edit_args(path: &str) -> FsEditArgs {
+        FsEditArgs {
+            path: path.to_owned(),
+            old_string: Some("old".to_owned()),
+            new_string: Some("new".to_owned()),
+            replace_all: Some(false),
+            edits: None,
+            expected_sha256: None,
+        }
+    }
+
+    fn write_args(path: &str) -> FsWriteArgs {
+        FsWriteArgs {
+            path: path.to_owned(),
+            content: "content".to_owned(),
+            expected_sha256: None,
+        }
+    }
+
+    fn edit_ok(diff: &str) -> ToolOutcome {
+        ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsEdit(
+            FsEditOutput {
+                replacements: 1,
+                diff: diff.to_owned(),
+                first_changed_line: Some(1),
+                sha256: Sha256Digest::from_bytes(diff.as_bytes()),
+            },
+        )))
+    }
+
+    #[test]
+    fn review_outcomes_keep_only_successful_changes_and_preserve_provenance() {
+        let session_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+        let turn1 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 2, 0));
+        let turn2 = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 2, 1));
+        let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 3, 0));
+        let ts = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+        let parent = CallId::try_new("call_prog".to_owned()).unwrap();
+        let denied = CallId::try_new("call_denied".to_owned()).unwrap();
+        let failed = CallId::try_new("call_failed".to_owned()).unwrap();
+        let write_ok = CallId::try_new("call_write_ok".to_owned()).unwrap();
+        let alpha = CallId::try_new("call_alpha".to_owned()).unwrap();
+        let beta = CallId::try_new("call_beta".to_owned()).unwrap();
+        let alpha_retry = CallId::try_new("call_alpha_retry".to_owned()).unwrap();
+        let pending = CallId::try_new("call_pending".to_owned()).unwrap();
+        let edit_tool = ToolName::try_new("fs.edit".to_owned()).unwrap();
+
+        let events = vec![
+            EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id: turn1 }),
+            call_event(
+                1,
+                turn1,
+                step_id,
+                denied.clone(),
+                parent.clone(),
+                HostToolCall::FsEdit(edit_args("src/denied.rs")),
+            ),
+            result_event(
+                2,
+                denied,
+                ToolOutcome::Err(ToolError::ApprovalDenied {
+                    tool: edit_tool.clone(),
+                }),
+            ),
+            call_event(
+                3,
+                turn1,
+                step_id,
+                failed.clone(),
+                parent.clone(),
+                HostToolCall::FsEdit(edit_args("src/failed.rs")),
+            ),
+            result_event(
+                4,
+                failed,
+                ToolOutcome::Err(ToolError::Io {
+                    message: "disk full".to_owned(),
+                }),
+            ),
+            call_event(
+                5,
+                turn1,
+                step_id,
+                write_ok.clone(),
+                parent.clone(),
+                HostToolCall::FsWrite(write_args("docs/notes.md")),
+            ),
+            result_event(
+                6,
+                write_ok,
+                ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsWrite(
+                    FsWriteOutput {
+                        bytes: 7,
+                        lines: 1,
+                        created: false,
+                        diff: None,
+                        sha256: Sha256Digest::from_bytes(b"content"),
+                    },
+                ))),
+            ),
+            call_event(
+                7,
+                turn1,
+                step_id,
+                alpha.clone(),
+                parent.clone(),
+                HostToolCall::FsEdit(edit_args("crates/a/src/shared.rs")),
+            ),
+            result_event(8, alpha, edit_ok("@@ -1 +1 @@\n-old\n+alpha\n")),
+            completed_event(9, 0, 1, 8),
+            EventEnvelope::new(
+                Seq(10),
+                ts,
+                SessionEvent::TurnEnd {
+                    turn_id: turn1,
+                    reason: harutal_core::events::TurnEndReason::Complete,
+                },
+            ),
+            EventEnvelope::new(Seq(11), ts, SessionEvent::TurnStart { turn_id: turn2 }),
+            call_event(
+                12,
+                turn2,
+                step_id,
+                beta.clone(),
+                parent.clone(),
+                HostToolCall::FsEdit(edit_args("crates/b/src/shared.rs")),
+            ),
+            result_event(13, beta, edit_ok("@@ -1 +1 @@\n-old\n+beta1\n+beta2\n")),
+            call_event(
+                14,
+                turn2,
+                step_id,
+                alpha_retry.clone(),
+                parent.clone(),
+                HostToolCall::FsEdit(edit_args("crates/a/src/shared.rs")),
+            ),
+            result_event(
+                15,
+                alpha_retry,
+                ToolOutcome::Err(ToolError::Io {
+                    message: "retry failed".to_owned(),
+                }),
+            ),
+            completed_event(16, 1, 12, 15),
+            call_event(
+                17,
+                turn2,
+                step_id,
+                pending,
+                parent,
+                HostToolCall::FsWrite(write_args("docs/pending.md")),
+            ),
+        ];
+        let view = SessionViewModel::from_events(session_id, PathBuf::from("/work"), &events);
+        let changes = collect_session_file_changes(&view);
+        let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "crates/a/src/shared.rs",
+                "crates/b/src/shared.rs",
+                "docs/notes.md"
+            ],
+            "pending, denied, and failed attempts must not enter the changed-file list"
+        );
+        let alpha = changes
+            .iter()
+            .find(|c| c.path == "crates/a/src/shared.rs")
+            .unwrap();
+        assert_eq!(alpha.basename, "a/src/shared.rs");
+        assert_eq!(alpha.added, 1);
+        assert_eq!(alpha.removed, 1);
+        assert_eq!(alpha.block_id, Some(BlockId(0)));
+        assert_eq!(alpha.blocks.len(), 1, "failed retry must not add a block");
+        assert_eq!(alpha.blocks[0].turn_id, Some(turn1));
+        assert_eq!(alpha.preview.diff(), Some("@@ -1 +1 @@\n-old\n+alpha\n"));
+
+        let beta = changes
+            .iter()
+            .find(|c| c.path == "crates/b/src/shared.rs")
+            .unwrap();
+        assert_eq!(beta.basename, "b/src/shared.rs");
+        assert_eq!(beta.added, 2);
+        assert_eq!(beta.removed, 1);
+        assert_eq!(beta.block_id, Some(BlockId(1)));
+        assert_eq!(beta.blocks[0].turn_id, Some(turn2));
+
+        let notes = changes.iter().find(|c| c.path == "docs/notes.md").unwrap();
+        assert_eq!(notes.added, 0);
+        assert_eq!(notes.removed, 0);
+        assert_eq!(notes.block_id, Some(BlockId(0)));
+        assert_eq!(notes.preview, FileChangePreview::Unavailable);
+        assert_eq!(notes.blocks.len(), 1);
+
+        let session = scoped_file_changes(&changes, ChangeScope::Session, Some(turn2));
+        assert_eq!(session.len(), 3);
+        assert_eq!(
+            session.iter().map(|c| c.added).sum::<u32>(),
+            3,
+            "session counts sum successful edits only"
+        );
+        assert_eq!(
+            session.iter().map(|c| c.removed).sum::<u32>(),
+            2,
+            "failed retry must not inflate removed counts"
+        );
+
+        let turn = scoped_file_changes(&changes, ChangeScope::Turn, Some(turn2));
+        assert_eq!(turn.len(), 1);
+        assert_eq!(turn[0].change.path, "crates/b/src/shared.rs");
+        assert_eq!(turn[0].added, 2);
+        assert_eq!(turn[0].removed, 1);
+        assert_eq!(turn[0].block_id, Some(BlockId(1)));
+        assert_eq!(turn[0].preview, Some("@@ -1 +1 @@\n-old\n+beta1\n+beta2\n"));
+    }
+
+    #[test]
+    fn pending_result_settlement_and_reopen_keep_successful_change_preview() {
+        let session_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1, 0));
+        let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 2, 0));
+        let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 3, 0));
+        let ts = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+        let parent = CallId::try_new("call_prog".to_owned()).unwrap();
+        let pending = CallId::try_new("call_pending".to_owned()).unwrap();
+        let initial = vec![
+            EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id }),
+            call_event(
+                1,
+                turn_id,
+                step_id,
+                pending.clone(),
+                parent,
+                HostToolCall::FsWrite(write_args("docs/pending.md")),
+            ),
+        ];
+        let mut view = SessionViewModel::from_events(session_id, PathBuf::from("/work"), &initial);
+        assert!(
+            collect_session_file_changes(&view).is_empty(),
+            "a pending write is not a recorded change yet"
+        );
+
+        let settled = vec![
+            result_event(
+                2,
+                pending,
+                ToolOutcome::Ok(ToolResultPayload::HostTool(HostToolOutput::FsWrite(
+                    FsWriteOutput {
+                        bytes: 6,
+                        lines: 1,
+                        created: true,
+                        diff: Some("@@ -0,0 +1 @@\n+hello\n".to_owned()),
+                        sha256: Sha256Digest::from_bytes(b"hello\n"),
+                    },
+                ))),
+            ),
+            completed_event(3, 0, 1, 2),
+        ];
+        view.apply_appended_events(&settled);
+        let settled_changes = collect_session_file_changes(&view);
+        assert_eq!(settled_changes.len(), 1);
+        assert_eq!(settled_changes[0].path, "docs/pending.md");
+        assert_eq!(settled_changes[0].added, 1);
+        assert_eq!(settled_changes[0].removed, 0);
+        assert_eq!(settled_changes[0].block_id, Some(BlockId(0)));
+        assert_eq!(
+            settled_changes[0].preview.diff(),
+            Some("@@ -0,0 +1 @@\n+hello\n")
+        );
+
+        let mut reopened_events = initial;
+        reopened_events.extend(settled);
+        let reopened =
+            SessionViewModel::from_events(session_id, PathBuf::from("/work"), &reopened_events);
+        assert_eq!(
+            collect_session_file_changes(&reopened),
+            settled_changes,
+            "reopening the session must derive the same successful changes"
+        );
     }
 }

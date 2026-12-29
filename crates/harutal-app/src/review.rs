@@ -6,9 +6,9 @@
 
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_phosphor::regular as icon;
-use harutal_core::ids::BlockId;
+use harutal_core::ids::{BlockId, TurnId};
 
-use crate::inspector::{ChangeScope, SessionFileChange};
+use crate::inspector::{ChangeScope, ScopedFileChange, SessionFileChange, scoped_file_changes};
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, mix_color};
 
 /// Persistent UI state for the full-width Diff Review view.
@@ -55,30 +55,22 @@ pub fn show_review(
     state: &mut ReviewState,
     theme: &HarutalTheme,
     changes: &[SessionFileChange],
+    active_turn_id: Option<TurnId>,
 ) -> Vec<ReviewAction> {
     let mut actions = Vec::new();
     let narrow = ui.available_width() < 720.0;
-
-    if changes.is_empty() {
-        ui.vertical_centered(|ui| {
-            ui.add_space(48.0);
-            ui.label(
-                RichText::new("No file edits recorded in this session yet.").color(theme.fg_muted),
-            );
-        });
-        return actions;
-    }
+    let scoped = scoped_file_changes(changes, state.scope, active_turn_id);
 
     if state
         .selected_file
         .as_deref()
-        .is_none_or(|sel| !changes.iter().any(|c| c.path == sel))
+        .is_none_or(|sel| !scoped.iter().any(|c| c.change.path == sel))
     {
-        state.selected_file = Some(changes[0].path.clone());
+        state.selected_file = scoped.first().map(|c| c.change.path.clone());
     }
 
     if narrow {
-        render_file_strip_horizontal(ui, state, theme, changes);
+        render_file_strip_horizontal(ui, state, theme, &scoped);
     } else {
         egui::Panel::left("harutal_review_files")
             .resizable(false)
@@ -90,21 +82,58 @@ pub fn show_review(
                     .inner_margin(Margin::symmetric(8, 12)),
             )
             .show(ui, |ui| {
-                render_file_list_vertical(ui, state, theme, changes);
+                render_file_list_vertical(ui, state, theme, &scoped);
             });
     }
-    render_review_diff_main(ui, state, theme, changes, &mut actions);
+
+    if scoped.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(48.0);
+            let message = match state.scope {
+                ChangeScope::Turn => "No successful file edits recorded in this turn yet.",
+                ChangeScope::Session => "No successful file edits recorded in this session yet.",
+            };
+            ui.label(RichText::new(message).color(theme.fg_muted));
+        });
+        return actions;
+    }
+    render_review_diff_main(ui, state, theme, &scoped, &mut actions);
 
     actions
+}
+
+fn render_scope_switch(ui: &mut Ui, state: &mut ReviewState, theme: &HarutalTheme) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(RichText::new("Diff scope").small().color(theme.fg_muted));
+        if ui
+            .add(theme.quiet_button("This turn", state.scope == ChangeScope::Turn))
+            .on_hover_text("Successful changes made during the latest or active turn")
+            .clicked()
+        {
+            state.scope = ChangeScope::Turn;
+            state.cancel_comment();
+        }
+        if ui
+            .add(theme.quiet_button("Whole session", state.scope == ChangeScope::Session))
+            .on_hover_text("Every successful recorded edit in this session")
+            .clicked()
+        {
+            state.scope = ChangeScope::Session;
+            state.cancel_comment();
+        }
+    });
 }
 
 fn render_file_list_vertical(
     ui: &mut Ui,
     state: &mut ReviewState,
     theme: &HarutalTheme,
-    changes: &[SessionFileChange],
+    changes: &[ScopedFileChange<'_>],
 ) {
     ui.spacing_mut().item_spacing.y = 4.0;
+    render_scope_switch(ui, state, theme);
+    ui.add_space(2.0);
     ui.label(
         RichText::new(format!("Changed files ({})", changes.len()))
             .small()
@@ -119,7 +148,8 @@ fn render_file_list_vertical(
         .show_rows(ui, row_h, changes.len(), |ui, row_range| {
             ui.spacing_mut().item_spacing.y = 3.0;
             for file in &changes[row_range] {
-                let selected = state.selected_file.as_deref() == Some(file.path.as_str());
+                let path = file.change.path.as_str();
+                let selected = state.selected_file.as_deref() == Some(path);
                 let fill = if selected {
                     theme.view_bg
                 } else {
@@ -130,7 +160,7 @@ fn render_file_list_vertical(
                 } else {
                     Stroke::NONE
                 };
-                let btn_id = ui.scope_id().with(("harutal_rfile", file.path.as_str()));
+                let btn_id = ui.scope_id().with(("harutal_rfile", path));
                 let frame = egui::Frame::new()
                     .fill(fill)
                     .stroke(stroke)
@@ -141,7 +171,7 @@ fn render_file_list_vertical(
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&file.basename)
+                                RichText::new(&file.change.basename)
                                     .monospace()
                                     .small()
                                     .color(if selected { theme.fg } else { theme.fg_sec }),
@@ -176,7 +206,7 @@ fn render_file_list_vertical(
                     .interact(frame.response.rect, btn_id, Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if resp.clicked() {
-                    state.selected_file = Some(file.path.clone());
+                    state.selected_file = Some(file.change.path.clone());
                     state.cancel_comment();
                 }
             }
@@ -187,25 +217,27 @@ fn render_file_strip_horizontal(
     ui: &mut Ui,
     state: &mut ReviewState,
     theme: &HarutalTheme,
-    changes: &[SessionFileChange],
+    changes: &[ScopedFileChange<'_>],
 ) {
     egui::Frame::new()
         .fill(theme.win_alt)
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
+            render_scope_switch(ui, state, theme);
+            ui.add_space(4.0);
             ScrollArea::horizontal()
                 .id_salt("harutal_review_files_hscroll")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         for file in changes {
-                            let selected =
-                                state.selected_file.as_deref() == Some(file.path.as_str());
+                            let path = file.change.path.as_str();
+                            let selected = state.selected_file.as_deref() == Some(path);
                             if ui
-                                .add(theme.quiet_button(&file.basename, selected))
+                                .add(theme.quiet_button(&file.change.basename, selected))
                                 .clicked()
                             {
-                                state.selected_file = Some(file.path.clone());
+                                state.selected_file = Some(file.change.path.clone());
                                 state.cancel_comment();
                             }
                         }
@@ -218,25 +250,26 @@ fn render_review_diff_main(
     ui: &mut Ui,
     state: &mut ReviewState,
     theme: &HarutalTheme,
-    changes: &[SessionFileChange],
+    changes: &[ScopedFileChange<'_>],
     actions: &mut Vec<ReviewAction>,
 ) {
     let Some(file) = state
         .selected_file
         .as_deref()
-        .and_then(|sel| changes.iter().find(|c| c.path == sel))
+        .and_then(|sel| changes.iter().find(|c| c.change.path == sel))
         .or_else(|| changes.first())
     else {
         return;
     };
 
+    let change = file.change;
+    let path = change.path.as_str();
     let add_bg = theme.diff_add_bg();
     let del_bg = theme.diff_del_bg();
     let hunk_bg = theme.view_alt;
-    let lines: Vec<&str> = file.diff.lines().collect();
 
     ScrollArea::vertical()
-        .id_salt(("harutal_review_main", file.path.as_str()))
+        .id_salt(("harutal_review_main", path))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             crate::os_theme::centered_column(ui, 980.0, 20.0, |ui| {
@@ -261,7 +294,7 @@ fn render_review_diff_main(
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&file.path)
+                                            RichText::new(&change.path)
                                                 .monospace()
                                                 .strong()
                                                 .color(theme.fg),
@@ -313,9 +346,40 @@ fn render_review_diff_main(
                             Stroke::new(1.0, theme.hairline),
                         );
 
+                        if file.latest_preview_unavailable && file.preview.is_some() {
+                            egui::Frame::new()
+                                .fill(theme.view_bg)
+                                .inner_margin(Margin::symmetric(14, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "The latest change recorded no diff preview; showing the most recent available diff.",
+                                        )
+                                        .small()
+                                        .color(theme.fg_muted),
+                                    );
+                                });
+                        }
+
+                        let Some(diff) = file.preview else {
+                            egui::Frame::new()
+                                .fill(theme.code_bg)
+                                .inner_margin(Margin::symmetric(14, 14))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "This change succeeded, but no diff preview was recorded.",
+                                        )
+                                        .small()
+                                        .color(theme.fg_muted),
+                                    );
+                                });
+                            return;
+                        };
+
                         // Diff lines in horizontal scroll area with click-to-comment.
                         ScrollArea::horizontal()
-                            .id_salt(("harutal_review_diff_hscroll", file.path.as_str()))
+                            .id_salt(("harutal_review_diff_hscroll", path))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 egui::Frame::new()
@@ -328,6 +392,7 @@ fn render_review_diff_main(
                                         let mut new_ln = 0_usize;
                                         let row_h = (theme.mono_px() + 6.0).max(19.0);
                                         let inner_w = ui.available_width().max(640.0);
+                                        let lines: Vec<&str> = diff.lines().collect();
 
                                         for (line_idx, raw_line) in lines.iter().enumerate() {
                                             let is_hunk = raw_line.starts_with("@@");
@@ -456,7 +521,7 @@ fn render_review_diff_main(
 
                                             if !is_hunk && !is_header && row_resp.clicked() {
                                                 state.commenting =
-                                                    Some((file.path.clone(), line_idx));
+                                                    Some((change.path.clone(), line_idx));
                                                 state.comment_draft.clear();
                                                 state.focus_comment = true;
                                             }
@@ -464,7 +529,7 @@ fn render_review_diff_main(
                                             // Inline comment editor attached directly beneath the clicked line.
                                             let is_commenting =
                                                 state.commenting.as_ref().is_some_and(|(p, i)| {
-                                                    p == &file.path && *i == line_idx
+                                                    p == &change.path && *i == line_idx
                                                 });
                                             if is_commenting {
                                                 render_inline_comment_editor(
@@ -490,10 +555,11 @@ fn render_inline_comment_editor(
     ui: &mut Ui,
     state: &mut ReviewState,
     theme: &HarutalTheme,
-    file: &SessionFileChange,
+    file: &ScopedFileChange<'_>,
     line_no: usize,
     actions: &mut Vec<ReviewAction>,
 ) {
+    let change = file.change;
     egui::Frame::new()
         .fill(theme.view_bg)
         .stroke(Stroke::new(1.0, theme.border))
@@ -502,7 +568,7 @@ fn render_inline_comment_editor(
             ui.set_min_width((ui.available_width() - 28.0).max(240.0));
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(
-                RichText::new(format!("Comment on {}:{}", file.basename, line_no))
+                RichText::new(format!("Comment on {}:{}", change.basename, line_no))
                     .monospace()
                     .small()
                     .color(theme.fg_muted),
@@ -534,8 +600,11 @@ fn render_inline_comment_editor(
                 {
                     let note = state.comment_draft.trim().to_owned();
                     actions.push(ReviewAction::StageComment {
-                        label: format!("{}:{} — {note}", file.basename, line_no),
-                        prompt_text: format!("Review note on `{}:{}`:\n{note}", file.path, line_no),
+                        label: format!("{}:{} — {note}", change.basename, line_no),
+                        prompt_text: format!(
+                            "Review note on `{}:{}`:\n{note}",
+                            change.path, line_no
+                        ),
                     });
                     state.cancel_comment();
                 }
