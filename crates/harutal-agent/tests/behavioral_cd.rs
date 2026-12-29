@@ -2518,8 +2518,7 @@ async fn child_crash_recovered_worker() -> HarnessResult<()> {
         session_id,
         Arc::<CrashEventSink>::clone(&sink),
     ));
-    let worker_binary =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/harutal-monty-worker");
+    let worker_binary = common::worker::resolve_worker_binary()?;
     let mut tools = harutal_agent::tools::fs::descriptors();
     tools.push(harutal_agent::tools::shell::shell_descriptor());
     tools.extend(harutal_agent::tools::context_read::descriptors());

@@ -1,5 +1,7 @@
 //! Shared behavioral environment and crash barriers for M4 tests.
 
+pub mod worker;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
@@ -177,18 +179,7 @@ impl HarnessEnvironment {
                 options.protocol,
             )?;
         }
-        let worker_binary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/debug/harutal-monty-worker");
-        if !worker_binary.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "owned worker missing at {}; build harutal-runtime first",
-                    worker_binary.display()
-                ),
-            )
-            .into());
-        }
+        let worker_binary = worker::resolve_worker_binary()?;
         let mut tools = harutal_agent::tools::fs::descriptors();
         tools.push(harutal_agent::tools::shell::shell_descriptor());
         tools.extend(harutal_agent::tools::context_read::descriptors());

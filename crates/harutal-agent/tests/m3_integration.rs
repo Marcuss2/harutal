@@ -6,6 +6,9 @@
     reason = "integration test helpers treat panics as assertion failures"
 )]
 
+#[path = "common/worker.rs"]
+mod worker;
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -46,17 +49,7 @@ const GLOB_PATTERN: &str = "**/*.rs";
 const SHELL_COMMAND: &str = "echo lines=$(grep -c 42 src/lib.rs)";
 
 fn worker_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("HARUTAL_MONTY_WORKER") {
-        return PathBuf::from(path);
-    }
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let candidate = manifest_dir.join("../../target/debug/harutal-monty-worker");
-    assert!(
-        candidate.is_file(),
-        "owned worker binary missing at {}; run cargo build -p harutal-runtime --bin harutal-monty-worker",
-        candidate.display()
-    );
-    std::fs::canonicalize(&candidate).unwrap_or(candidate)
+    worker::resolve_worker_binary().unwrap_or_else(|error| panic!("{error}"))
 }
 
 fn create_fixture(workspace: &Path) {
