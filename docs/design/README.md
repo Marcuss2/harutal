@@ -22,6 +22,7 @@ Concrete behavior and schemas. If a behavior is not specified here (or in an acc
 | [plugins.md](plugins.md) | Agent Plugins 1.1 packages, `.agents/plugins`, hooks, approvals, sandbox and audit |
 | [mcp.md](mcp.md) | MCP transports, lifecycle, tool projection, security, OAuth (deferred) |
 | [memory.md](memory.md) | Built-in memory tools: storage, scopes, native code-mode tool surface, injection, compaction, security |
+| [workspace-delta.md](workspace-delta.md) | Post-v1 read-only workspace delta vs historical actions: references, baselines, capture limits/retention, attribution, non-Git and missing-baseline behavior |
 
 ## Test instructions, diagrams, and glossary
 
@@ -29,4 +30,5 @@ Concrete behavior and schemas. If a behavior is not specified here (or in an acc
 |---|---|
 | [diagrams/README.md](diagrams/README.md) | PlantUML (`.puml` + `.svg`) v1 module, `harutal-core` class, store/projection, sequence, and state-machine diagrams |
 | [compaction-behavioral-tests.md](compaction-behavioral-tests.md) | Behavioral mock-LLM-server scenarios and event-log assertions required for ADR 0028 compaction, recovery, wire-mapping, and text-tool fixes |
+| [workspace-delta-test-matrix.md](workspace-delta-test-matrix.md) | Deterministic fixture, reference/edge-case matrix, and non-mutation/UI assertions for ADR 0045 workspace delta |
 | [glossary.md](../glossary.md) | Canonical definitions for session, block/summary, compaction, code-mode, LLM wire, and post-v1 terms |
