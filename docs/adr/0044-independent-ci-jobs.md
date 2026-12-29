@@ -59,4 +59,6 @@ Separate jobs duplicate setup and dependency compilation. In recorded run `52416
 ## Validation
 
 - `actionlint` 1.7.12 accepts `.github/workflows/ci.yml`.
-- The status matrix above was checked against GitHub Actions job/step semantics and the workflow's `needs`, `if`, and default success-gating conditions; no intentionally broken change was pushed to `main` to test it.
+- The status matrix above was checked against GitHub Actions job/step semantics and the workflow's `needs`, `if`, and default success-gating conditions.
+- GitHub run `52516399981` (commit `28f04a4`) exercised the split on `main`: `lint` failed and the `test` and `doc` jobs still ran instead of being skipped. That run exposed the missing `libdbus-1-dev` prerequisite, fixed in commit `3f749f5`.
+- GitHub run `52517597051` (commit `3f749f5`) completed `lint`, `doc`, and `supply-chain` successfully and reported `test` independently: the test step completed with one failing `harutal-app` unit test, and the `rust` aggregate failed as required. No intentionally broken change was published to `main`.
