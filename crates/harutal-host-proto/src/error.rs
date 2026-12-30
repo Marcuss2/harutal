@@ -17,7 +17,7 @@ pub struct FieldError {
 
 /// Typed error returned by every [`crate::HostClient`] operation.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum HostError {
     /// The request was syntactically or semantically invalid.
     #[error("invalid request: {0}")]

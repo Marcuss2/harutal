@@ -459,7 +459,7 @@ pub enum ConfirmationReason {
 
 /// Outcome returned by `config.apply_edit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum ConfigCommitOutcome {
     /// Edits validated and were committed atomically via `toml_edit`.
     Applied(Box<LoadedConfigView>),

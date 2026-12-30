@@ -12,6 +12,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
@@ -29,7 +30,10 @@ use harutal_core::llm::{
 use harutal_core::policy::ApprovalDecision;
 use harutal_core::tools::RunCodeArgs;
 use harutal_core::traits::{BlobReader, CancelToken, LlmClient};
-use harutal_host::{HostService, HostServiceConfig, InProcessHost};
+use harutal_host::{
+    DaemonConfig, HarutaldServer, HostService, HostServiceConfig, InProcessHost,
+    UnixSocketHostClient,
+};
 use harutal_host_proto::{
     BlobGetChunkRequest, BlobPutChunkRequest, ConfigCommitOutcome, ConfigEditOp, ConfigEditRequest,
     DEFAULT_MAX_FRAME_BYTES, HandshakeRequest, HostClient, HostError, HostEvent, PROTOCOL_VERSION,
@@ -37,6 +41,7 @@ use harutal_host_proto::{
 };
 use image::{ImageFormat, RgbImage};
 use tempfile::TempDir;
+use tokio::sync::{mpsc, oneshot};
 
 const BASE_CONFIG: &str = r#"# User header comment — must survive config.apply_edit!
 version = 1
@@ -231,6 +236,65 @@ fn make_env(
     (tmp, xdg, service, client)
 }
 
+struct TestDaemon {
+    shutdown: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<Result<(), HostError>>,
+}
+
+impl TestDaemon {
+    fn start(service: Arc<HostService>, socket_path: &Path) -> Self {
+        let server = HarutaldServer::bind(
+            service,
+            DaemonConfig {
+                socket_path: socket_path.to_path_buf(),
+                idle_actor_ttl: None,
+            },
+        )
+        .unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            server
+                .run(async move {
+                    let _ignored = shutdown_rx.await;
+                })
+                .await
+        });
+        Self {
+            shutdown: Some(shutdown_tx),
+            task,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ignored = tx.send(());
+        }
+        let _ignored = self.task.await;
+    }
+}
+
+async fn wait_for_event(
+    rx: &mut mpsc::Receiver<HostEvent>,
+    timeout: Duration,
+    mut predicate: impl FnMut(&HostEvent) -> bool,
+) -> Option<HostEvent> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(event)) => {
+                if predicate(&event) {
+                    return Some(event);
+                }
+            }
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
 async fn run_conformance_suite<C: HostClient + ?Sized>(
     client: &C,
     service: &HostService,
@@ -373,7 +437,10 @@ async fn run_conformance_suite<C: HostClient + ?Sized>(
             data_b64: BASE64.encode(&png),
         })
         .await;
-    assert!(matches!(err, Err(HostError::BlobIntegrity(_))));
+    assert!(
+        matches!(err, Err(HostError::BlobIntegrity(_))),
+        "expected BlobIntegrity, got {err:?}"
+    );
 
     // 7. apply_config_edit preserves TOML comments + enforces ConfigRevision CAS
     let cfg_before = client.get_config().await.unwrap();
@@ -441,13 +508,11 @@ async fn run_conformance_suite<C: HostClient + ?Sized>(
             Some(Seq(seq)),
         );
     }
-    let mut saw_resync = false;
-    while let Ok(ev) = slow_rx.try_recv() {
-        if matches!(ev, HostEvent::ResyncRequired { .. }) {
-            saw_resync = true;
-            break;
-        }
-    }
+    let saw_resync = wait_for_event(&mut slow_rx, Duration::from_secs(5), |event| {
+        matches!(event, HostEvent::ResyncRequired { .. })
+    })
+    .await
+    .is_some();
     assert!(
         saw_resync,
         "expected ResyncRequired on slow subscriber overflow"
@@ -481,13 +546,11 @@ async fn run_conformance_suite<C: HostClient + ?Sized>(
         true,
         Some(Seq(0)),
     );
-    let mut saw_child_event = false;
-    while let Ok(ev) = tree_rx.try_recv() {
-        if matches!(ev, HostEvent::EventAppended { session_id, .. } if session_id == child_id) {
-            saw_child_event = true;
-            break;
-        }
-    }
+    let saw_child_event = wait_for_event(&mut tree_rx, Duration::from_secs(5), |event| {
+        matches!(event, HostEvent::EventAppended { session_id, .. } if *session_id == child_id)
+    })
+    .await
+    .is_some();
     assert!(
         saw_child_event,
         "expected subscribe_tree root to receive child event"
@@ -617,4 +680,367 @@ async fn in_process_host_handles_turn_stop_approval_race_and_provider_sanity() {
     // Confirm invalid provider/model identifiers are rejected cleanly
     assert!(ProviderId::try_new(String::new()).is_err());
     assert!(ModelId::try_new(String::new()).is_err());
+}
+
+#[tokio::test]
+async fn unix_socket_host_passes_core_conformance_suite() {
+    let (tmp, xdg, service, _inproc) = make_env(vec![ScriptedReply::Text("ok".to_owned())], 2);
+    let socket_path = tmp.path().join("run").join("daemon.sock");
+    let daemon = TestDaemon::start(Arc::clone(&service), &socket_path);
+    let client = UnixSocketHostClient::connect(socket_path).await.unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    run_conformance_suite(&client, &service, &xdg, &workspace).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_clients_racing_send_message_has_one_winner() {
+    let (tmp, _xdg, service, _inproc) = make_env(Vec::new(), 64);
+    let socket_path = tmp.path().join("run").join("daemon.sock");
+    let daemon = TestDaemon::start(Arc::clone(&service), &socket_path);
+    let client_a = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    let client_b = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let item = client_a.create_session(workspace).await.unwrap();
+    let (ack, _rx) = client_a
+        .subscribe_session(SubscribeRequest {
+            session_id: item.session_id,
+            since_seq: None,
+            generation: 1,
+            subscribe_tree: false,
+        })
+        .await
+        .unwrap();
+    let expected = ack.snapshot_last_seq;
+    let request = |text: &str| SendMessageRequest {
+        session_id: item.session_id,
+        expected_last_seq: expected,
+        text: text.to_owned(),
+        attachments: Vec::new(),
+        reattachments: Vec::new(),
+    };
+    let (result_a, result_b) = tokio::join!(
+        client_a.send_message(request("from client a")),
+        client_b.send_message(request("from client b")),
+    );
+    let winners = usize::from(result_a.is_ok()) + usize::from(result_b.is_ok());
+    let mut losers: Vec<&HostError> = Vec::new();
+    if let Err(error) = &result_a {
+        losers.push(error);
+    }
+    if let Err(error) = &result_b {
+        losers.push(error);
+    }
+    assert_eq!(winners, 1, "exactly one racing send_message must win");
+    assert_eq!(losers.len(), 1, "exactly one racing send_message must lose");
+    assert!(
+        matches!(losers[0], HostError::StaleSession { .. }),
+        "loser must receive StaleSession, got {:?}",
+        losers[0]
+    );
+    let _ignored = client_a.stop_session(item.session_id).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn two_clients_racing_decide_approval_has_one_winner() {
+    let (tmp, _xdg, service, _inproc) = make_env(
+        vec![
+            ScriptedReply::RunCode("await tools.shell.exec(command='echo hi')".to_owned()),
+            ScriptedReply::Text("after-approval".to_owned()),
+        ],
+        64,
+    );
+    let socket_path = tmp.path().join("run").join("daemon.sock");
+    let daemon = TestDaemon::start(Arc::clone(&service), &socket_path);
+    let client_a = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    let client_b = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let item = client_a.create_session(workspace).await.unwrap();
+    let (ack, mut rx) = client_a
+        .subscribe_session(SubscribeRequest {
+            session_id: item.session_id,
+            since_seq: None,
+            generation: 1,
+            subscribe_tree: false,
+        })
+        .await
+        .unwrap();
+    client_a
+        .send_message(SendMessageRequest {
+            session_id: item.session_id,
+            expected_last_seq: ack.snapshot_last_seq,
+            text: "run shell".to_owned(),
+            attachments: Vec::new(),
+            reattachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let approval_event = wait_for_event(&mut rx, Duration::from_secs(10), |event| {
+        matches!(event, HostEvent::ApprovalRequired { .. })
+    })
+    .await
+    .expect("expected ApprovalRequired over Unix socket");
+    let HostEvent::ApprovalRequired { approval_id, .. } = approval_event else {
+        panic!("wait_for_event returned wrong variant");
+    };
+    let (result_a, result_b) = tokio::join!(
+        client_a.decide_approval(item.session_id, approval_id, ApprovalDecision::Deny),
+        client_b.decide_approval(item.session_id, approval_id, ApprovalDecision::Once),
+    );
+    let winners = usize::from(result_a.is_ok()) + usize::from(result_b.is_ok());
+    let mut losers: Vec<&HostError> = Vec::new();
+    if let Err(error) = &result_a {
+        losers.push(error);
+    }
+    if let Err(error) = &result_b {
+        losers.push(error);
+    }
+    assert_eq!(winners, 1, "exactly one racing approval decision must win");
+    assert_eq!(
+        losers.len(),
+        1,
+        "exactly one racing approval decision must lose"
+    );
+    assert!(
+        matches!(
+            losers[0],
+            HostError::ApprovalAlreadyResolved { approval_id: id } if *id == approval_id
+        ),
+        "loser must receive ApprovalAlreadyResolved, got {:?}",
+        losers[0]
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn out_of_band_stop_from_second_client_cancels_blocked_turn() {
+    let (tmp, _xdg, service, _inproc) = make_env(vec![ScriptedReply::BlockUntilCancelled], 64);
+    let socket_path = tmp.path().join("run").join("daemon.sock");
+    let daemon = TestDaemon::start(Arc::clone(&service), &socket_path);
+    let client_a = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    let client_b = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let item = client_a.create_session(workspace).await.unwrap();
+    let (ack, mut rx) = client_a
+        .subscribe_session(SubscribeRequest {
+            session_id: item.session_id,
+            since_seq: None,
+            generation: 1,
+            subscribe_tree: false,
+        })
+        .await
+        .unwrap();
+    client_a
+        .send_message(SendMessageRequest {
+            session_id: item.session_id,
+            expected_last_seq: ack.snapshot_last_seq,
+            text: "block".to_owned(),
+            attachments: Vec::new(),
+            reattachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stop_started = tokio::time::Instant::now();
+    client_b.stop_session(item.session_id).await.unwrap();
+    let saw_turn_end = wait_for_event(&mut rx, Duration::from_secs(5), |event| {
+        matches!(
+            event,
+            HostEvent::EventAppended { envelope, .. }
+                if matches!(
+                    envelope.event,
+                    harutal_core::events::SessionEvent::TurnEnd { .. }
+                )
+        )
+    })
+    .await
+    .is_some();
+    assert!(
+        saw_turn_end,
+        "expected TurnEnd after out-of-band Stop from client B"
+    );
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(5),
+        "Stop should cancel blocked turn promptly"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_subscriber_overflow_emits_resync_required_over_unix_socket() {
+    let (tmp, _xdg, service, _inproc) = make_env(Vec::new(), 64);
+    let socket_path = tmp.path().join("run").join("daemon.sock");
+    let daemon = TestDaemon::start(Arc::clone(&service), &socket_path);
+    let client = UnixSocketHostClient::connect_with_subscription_capacity(&socket_path, 2)
+        .await
+        .unwrap();
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let item = client.create_session(workspace).await.unwrap();
+    client
+        .rename_session(item.session_id, "overflow-title".to_owned())
+        .await
+        .unwrap();
+    let (_ack, mut rx) = client
+        .subscribe_session(SubscribeRequest {
+            session_id: item.session_id,
+            since_seq: Some(Seq(0)),
+            generation: 1,
+            subscribe_tree: false,
+        })
+        .await
+        .unwrap();
+    for seq in 1..=20u64 {
+        let envelope = harutal_core::events::EventEnvelope::new(
+            Seq(seq),
+            jiff::Timestamp::now(),
+            harutal_core::events::SessionEvent::SessionRenamed {
+                title: format!("t{seq}"),
+            },
+        );
+        service.publish_event_for_session(
+            item.session_id,
+            &HostEvent::EventAppended {
+                session_id: item.session_id,
+                envelope,
+            },
+            true,
+            Some(Seq(seq)),
+        );
+    }
+    let saw_resync = wait_for_event(&mut rx, Duration::from_secs(5), |event| {
+        matches!(event, HostEvent::ResyncRequired { .. })
+    })
+    .await
+    .is_some();
+    assert!(
+        saw_resync,
+        "expected ResyncRequired over Unix socket on slow subscriber overflow"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn sun_path_over_104_bytes_is_rejected_before_bind() {
+    let (tmp, _xdg, service, _inproc) = make_env(Vec::new(), 64);
+    let long_dir = tmp.path().join("a".repeat(120));
+    let long_path = long_dir.join("daemon.sock");
+    assert!(long_path.to_string_lossy().len() > 104);
+    let result = HarutaldServer::bind(
+        Arc::clone(&service),
+        DaemonConfig {
+            socket_path: long_path,
+            idle_actor_ttl: None,
+        },
+    );
+    match result {
+        Err(HostError::InvalidRequest(message)) => {
+            assert!(
+                message.contains("104"),
+                "error should mention 104-byte limit: {message}"
+            );
+        }
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(_server) => panic!("expected oversized socket path rejection"),
+    }
+}
+
+#[tokio::test]
+async fn exclusive_daemon_lock_rejects_second_server() {
+    let (tmp, _xdg, service, _inproc) = make_env(Vec::new(), 64);
+    let socket_path = tmp.path().join("run").join("daemon.sock");
+    let first = HarutaldServer::bind(
+        Arc::clone(&service),
+        DaemonConfig {
+            socket_path: socket_path.clone(),
+            idle_actor_ttl: None,
+        },
+    )
+    .unwrap();
+    let second = HarutaldServer::bind(
+        Arc::clone(&service),
+        DaemonConfig {
+            socket_path: socket_path.clone(),
+            idle_actor_ttl: None,
+        },
+    );
+    match second {
+        Err(HostError::InvalidRequest(message)) => {
+            assert!(
+                message.contains("daemon.lock"),
+                "error should mention daemon.lock: {message}"
+            );
+        }
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(_server) => panic!("second server must be rejected while daemon.lock is held"),
+    }
+    drop(first);
+    let third = HarutaldServer::bind(
+        Arc::clone(&service),
+        DaemonConfig {
+            socket_path,
+            idle_actor_ttl: None,
+        },
+    );
+    assert!(third.is_ok(), "lock must be released after server drop");
+}
+
+#[tokio::test]
+async fn handshake_rejects_protocol_and_xdg_mismatches() {
+    let (tmp, xdg, service, _inproc) = make_env(Vec::new(), 64);
+    let socket_path = tmp.path().join("run").join("daemon.sock");
+    let daemon = TestDaemon::start(Arc::clone(&service), &socket_path);
+    let client = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    let wrong_protocol = client
+        .handshake(HandshakeRequest {
+            protocol_version: PROTOCOL_VERSION + 1,
+            harutal_version: "0.0.1".to_owned(),
+            xdg_data_dir: xdg.data_dir(),
+            xdg_config_dir: xdg.config_dir(),
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+        })
+        .await;
+    assert_eq!(
+        wrong_protocol,
+        Err(HostError::ProtocolMismatch {
+            client: PROTOCOL_VERSION + 1,
+            server: PROTOCOL_VERSION,
+        })
+    );
+    let wrong_data = client
+        .handshake(HandshakeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            harutal_version: "0.0.1".to_owned(),
+            xdg_data_dir: tmp.path().join("other-data"),
+            xdg_config_dir: xdg.config_dir(),
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+        })
+        .await;
+    assert_eq!(
+        wrong_data,
+        Err(HostError::XdgMismatch {
+            field: "xdg_data_dir".to_owned(),
+        })
+    );
+    let wrong_config = client
+        .handshake(HandshakeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            harutal_version: "0.0.1".to_owned(),
+            xdg_data_dir: xdg.data_dir(),
+            xdg_config_dir: tmp.path().join("other-config"),
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+        })
+        .await;
+    assert_eq!(
+        wrong_config,
+        Err(HostError::XdgMismatch {
+            field: "xdg_config_dir".to_owned(),
+        })
+    );
+    daemon.shutdown().await;
 }

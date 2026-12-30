@@ -6,6 +6,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -51,7 +52,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike};
 use crate::resolver::{HostProviderResolver, resolve_worker_binary};
 
 const DEFAULT_SUBSCRIBER_CAPACITY: usize = 4096;
-const SNAPSHOT_CHUNK_BUDGET_BYTES: usize = 4 * 1024 * 1024;
+const SNAPSHOT_CHUNK_BUDGET_BYTES: usize = 3 * 1024 * 1024;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LICENSE_NAME: &str = "MITNC-1.1";
 
@@ -132,6 +133,18 @@ impl SubscriberRegistry {
 
     fn clear_session(&mut self, session_id: SessionId) {
         self.by_session.remove(&session_id);
+    }
+
+    fn has_subscribers(&mut self, session_id: SessionId) -> bool {
+        let Some(entries) = self.by_session.get_mut(&session_id) else {
+            return false;
+        };
+        entries.retain(|entry| !entry.tx.is_closed());
+        if entries.is_empty() {
+            self.by_session.remove(&session_id);
+            return false;
+        }
+        true
     }
 
     fn remove_entry(&mut self, session_id: SessionId, entry_id: u64) {
@@ -229,6 +242,7 @@ enum ActorWork {
 #[derive(Default)]
 struct SessionLiveState {
     last_seq: Option<Seq>,
+    reserved_seq: Option<Seq>,
     running: bool,
     pending_approvals: BTreeSet<ApprovalId>,
     status: SessionStatusKind,
@@ -238,6 +252,7 @@ struct ManagedSession {
     work_tx: mpsc::UnboundedSender<ActorWork>,
     cancel: Arc<Mutex<CancelToken>>,
     live: Arc<Mutex<SessionLiveState>>,
+    last_activity: Arc<Mutex<Instant>>,
     _runtime: Arc<MontyRuntime>,
 }
 
@@ -262,9 +277,11 @@ pub struct HostService {
     llm: Arc<dyn LlmClient>,
     config_lock: Mutex<(ConfigRevision, LoadedConfig)>,
     sessions: tokio::sync::Mutex<BTreeMap<SessionId, ManagedSession>>,
+    actor_init_lock: tokio::sync::Mutex<()>,
+    send_cas_lock: tokio::sync::Mutex<()>,
     subscribers: Arc<Mutex<SubscriberRegistry>>,
     uploads: Mutex<BTreeMap<UploadId, PendingBlobUpload>>,
-    model_refreshes: Mutex<BTreeMap<(ProviderId, u64), CancelToken>>,
+    model_refreshes: Arc<Mutex<BTreeMap<(ProviderId, u64), CancelToken>>>,
     next_generation: AtomicU64,
 }
 
@@ -318,9 +335,11 @@ impl HostService {
             llm,
             config_lock: Mutex::new((ConfigRevision(1), loaded)),
             sessions: tokio::sync::Mutex::new(BTreeMap::new()),
+            actor_init_lock: tokio::sync::Mutex::new(()),
+            send_cas_lock: tokio::sync::Mutex::new(()),
             subscribers: Arc::new(Mutex::new(SubscriberRegistry::default())),
             uploads: Mutex::new(BTreeMap::new()),
-            model_refreshes: Mutex::new(BTreeMap::new()),
+            model_refreshes: Arc::new(Mutex::new(BTreeMap::new())),
             next_generation: AtomicU64::new(1),
         }))
     }
@@ -358,9 +377,11 @@ impl HostService {
             llm,
             config_lock: Mutex::new((ConfigRevision(1), loaded)),
             sessions: tokio::sync::Mutex::new(BTreeMap::new()),
+            actor_init_lock: tokio::sync::Mutex::new(()),
+            send_cas_lock: tokio::sync::Mutex::new(()),
             subscribers: Arc::new(Mutex::new(SubscriberRegistry::default())),
             uploads: Mutex::new(BTreeMap::new()),
-            model_refreshes: Mutex::new(BTreeMap::new()),
+            model_refreshes: Arc::new(Mutex::new(BTreeMap::new())),
             next_generation: AtomicU64::new(1),
         }))
     }
@@ -604,6 +625,20 @@ impl HostService {
         &self,
         req: SubscribeRequest,
     ) -> Result<(SubscribeAck, mpsc::Receiver<HostEvent>), HostError> {
+        let (ack, rx, _subscriber_id) = self.subscribe_session_managed(req).await?;
+        Ok((ack, rx))
+    }
+
+    /// Like [`Self::subscribe_session`], also returning the internal subscriber id so the
+    /// daemon can deregister exactly one connection's subscription on unsubscribe/disconnect.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::SessionNotFound`] or [`HostError::Internal`].
+    pub async fn subscribe_session_managed(
+        &self,
+        req: SubscribeRequest,
+    ) -> Result<(SubscribeAck, mpsc::Receiver<HostEvent>, u64), HostError> {
         let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &req.session_id);
         if !dir.events_path().is_file() {
             return Err(HostError::SessionNotFound(req.session_id));
@@ -614,6 +649,7 @@ impl HostService {
             req.subscribe_tree,
             self.subscriber_capacity,
         );
+        let subscriber_id = entry.id;
         // 2. Capture snapshot from the active prefix.
         let log = JsonlLog::for_session(&dir);
         let prefix = tokio::task::spawn_blocking(move || log.read_active_prefix())
@@ -622,6 +658,7 @@ impl HostService {
             .map_err(|error| HostError::Internal(format!("snapshot read failed: {error}")))?;
         let snapshot_last_seq = prefix.last_seq();
         if let Some(managed) = self.sessions.lock().await.get(&req.session_id) {
+            *lock_unpoison(&managed.last_activity) = Instant::now();
             let mut live = lock_unpoison(&managed.live);
             if live.last_seq < snapshot_last_seq {
                 live.last_seq = snapshot_last_seq;
@@ -660,12 +697,18 @@ impl HostService {
                 generation: req.generation,
             },
             rx,
+            subscriber_id,
         ))
     }
 
     /// Removes subscribers registered for `session_id` without stopping any active turn.
     pub fn unsubscribe_session(&self, session_id: SessionId) {
         lock_unpoison(&self.subscribers).clear_session(session_id);
+    }
+
+    /// Removes one specific subscriber registration (used by `harutald` on unsubscribe/disconnect).
+    pub fn unsubscribe_subscription(&self, session_id: SessionId, subscriber_id: u64) {
+        lock_unpoison(&self.subscribers).remove_entry(session_id, subscriber_id);
     }
 
     /// Validates `expected_last_seq` CAS and dispatches `SendMessage` onto the session worker.
@@ -680,17 +723,7 @@ impl HostService {
             return Err(HostError::SessionNotFound(req.session_id));
         }
         let log = JsonlLog::for_session(&dir);
-        let actual_last_seq = log
-            .read_active_prefix()
-            .map_err(|error| HostError::Internal(format!("log read failed: {error}")))?
-            .last_seq();
-        if actual_last_seq != req.expected_last_seq {
-            return Err(HostError::StaleSession {
-                expected: req.expected_last_seq,
-                actual: actual_last_seq,
-            });
-        }
-        // Load staged blobs back from session store.
+        // Load staged blobs back from session store before acquiring the CAS lock.
         let blob_store = BlobStore::new(dir.clone());
         let mut images = Vec::with_capacity(req.attachments.len());
         for staged in &req.attachments {
@@ -725,23 +758,58 @@ impl HostService {
                 reattachments,
             }
         };
+        let _cas_guard = self.send_cas_lock.lock().await;
+        let actual_last_seq = log
+            .read_active_prefix()
+            .map_err(|error| HostError::Internal(format!("log read failed: {error}")))?
+            .last_seq();
         let (work_tx, cancel_slot, live) = self.ensure_actor(req.session_id).await?;
+        let actual_after_actor_init = log
+            .read_active_prefix()
+            .map_err(|error| HostError::Internal(format!("log read failed: {error}")))?
+            .last_seq();
+        let reserved = {
+            let state = lock_unpoison(&live);
+            state
+                .reserved_seq
+                .filter(|reserved| actual_after_actor_init.is_none_or(|actual| *reserved > actual))
+        };
+        if let Some(reserved) = reserved {
+            return Err(HostError::StaleSession {
+                expected: req.expected_last_seq,
+                actual: Some(reserved),
+            });
+        }
+        if actual_last_seq != req.expected_last_seq {
+            return Err(HostError::StaleSession {
+                expected: req.expected_last_seq,
+                actual: actual_last_seq,
+            });
+        }
+        let next_seq = actual_after_actor_init.map_or(Seq(0), |seq| Seq(seq.0.saturating_add(1)));
         let cancel = CancelToken::new();
         *lock_unpoison(&cancel_slot) = cancel.clone();
         {
             let mut state = lock_unpoison(&live);
-            state.last_seq = actual_last_seq;
+            state.last_seq = actual_after_actor_init;
+            state.reserved_seq = Some(next_seq);
             state.running = true;
             state.status = SessionStatusKind::Running;
         }
         let (reply_tx, _reply_rx) = oneshot::channel();
-        work_tx
+        if work_tx
             .send(ActorWork::Command {
                 command,
                 cancel: Some(cancel),
                 reply: reply_tx,
             })
-            .map_err(|_err| HostError::Internal("session actor channel closed".to_owned()))?;
+            .is_err()
+        {
+            lock_unpoison(&live).reserved_seq = None;
+            return Err(HostError::Internal(
+                "session actor channel closed".to_owned(),
+            ));
+        }
         Ok(SendAck {
             accepted_after_seq: actual_last_seq,
         })
@@ -779,16 +847,13 @@ impl HostService {
     ///
     /// Returns [`HostError::ApprovalAlreadyResolved`] if another caller already resolved it or the
     /// approval is not pending.
-    pub fn decide_approval(
+    pub async fn decide_approval(
         &self,
         session_id: SessionId,
         approval_id: ApprovalId,
         decision: ApprovalDecision,
     ) -> Result<(), HostError> {
-        let sessions = self
-            .sessions
-            .try_lock()
-            .map_err(|_err| HostError::Internal("session table busy".to_owned()))?;
+        let sessions = self.sessions.lock().await;
         let Some(managed) = sessions.get(&session_id) else {
             return Err(HostError::ApprovalAlreadyResolved { approval_id });
         };
@@ -798,6 +863,7 @@ impl HostService {
         if !removed {
             return Err(HostError::ApprovalAlreadyResolved { approval_id });
         }
+        *lock_unpoison(&managed.last_activity) = Instant::now();
         let (reply_tx, _reply_rx) = oneshot::channel();
         let _ignored = managed.work_tx.send(ActorWork::Command {
             command: SessionCommand::DecideApproval {
@@ -1142,8 +1208,7 @@ impl HostService {
             base_url: provider.base_url.clone(),
             api: provider.api,
         };
-        let refreshes = self.model_refreshes.lock().ok().map(|_| ());
-        let _ = refreshes;
+        let refreshes = Arc::clone(&self.model_refreshes);
         tokio::spawn(async move {
             let result = match resolver.credential(&provider_id) {
                 Ok(secret) => resolver
@@ -1153,6 +1218,7 @@ impl HostService {
                     .map_err(|error| ProviderErrorSummary::from(&error)),
                 Err(error) => Err(ProviderErrorSummary::from(&error)),
             };
+            lock_unpoison(&refreshes).remove(&(provider_id.clone(), generation));
             lock_unpoison(&subscribers).broadcast_global(&HostEvent::ModelRefreshFinished {
                 provider_id,
                 generation,
@@ -1200,6 +1266,47 @@ impl HostService {
         })
     }
 
+    /// Evicts idle, unsubscribed session actors older than `idle_ttl`, closing their Monty
+    /// workers while leaving the append-only session log intact for clean reload on re-subscribe.
+    ///
+    /// Running sessions, sessions awaiting approval, and recently subscribed sessions are never
+    /// evicted. Returns the number of evicted actors.
+    pub async fn evict_idle_actors(&self, idle_ttl: Duration) -> usize {
+        let now = Instant::now();
+        let candidates: Vec<SessionId> = {
+            let sessions = self.sessions.lock().await;
+            let mut ids = Vec::new();
+            for (&session_id, managed) in sessions.iter() {
+                let live = lock_unpoison(&managed.live);
+                if live.running
+                    || !live.pending_approvals.is_empty()
+                    || matches!(
+                        live.status,
+                        SessionStatusKind::Running
+                            | SessionStatusKind::AwaitingApproval
+                            | SessionStatusKind::Compacting
+                    )
+                {
+                    continue;
+                }
+                drop(live);
+                if lock_unpoison(&self.subscribers).has_subscribers(session_id) {
+                    continue;
+                }
+                let last_activity = *lock_unpoison(&managed.last_activity);
+                if now.saturating_duration_since(last_activity) < idle_ttl {
+                    continue;
+                }
+                ids.push(session_id);
+            }
+            ids
+        };
+        for session_id in &candidates {
+            self.close_actor(*session_id).await;
+        }
+        candidates.len()
+    }
+
     fn effective_config(&self) -> ConfigV1 {
         let mut cfg = self.resolver.config_snapshot();
         apply_overrides(&mut cfg, &self.overrides);
@@ -1217,13 +1324,28 @@ impl HostService {
         ),
         HostError,
     > {
-        let mut sessions = self.sessions.lock().await;
-        if let Some(existing) = sessions.get(&session_id) {
-            return Ok((
-                existing.work_tx.clone(),
-                Arc::clone(&existing.cancel),
-                Arc::clone(&existing.live),
-            ));
+        {
+            let sessions = self.sessions.lock().await;
+            if let Some(existing) = sessions.get(&session_id) {
+                *lock_unpoison(&existing.last_activity) = Instant::now();
+                return Ok((
+                    existing.work_tx.clone(),
+                    Arc::clone(&existing.cancel),
+                    Arc::clone(&existing.live),
+                ));
+            }
+        }
+        let _init_guard = self.actor_init_lock.lock().await;
+        {
+            let sessions = self.sessions.lock().await;
+            if let Some(existing) = sessions.get(&session_id) {
+                *lock_unpoison(&existing.last_activity) = Instant::now();
+                return Ok((
+                    existing.work_tx.clone(),
+                    Arc::clone(&existing.cancel),
+                    Arc::clone(&existing.live),
+                ));
+            }
         }
         let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
         let log = JsonlLog::for_session(&dir);
@@ -1283,6 +1405,7 @@ impl HostService {
             other => HostError::Internal(format!("actor init failed: {other}")),
         })?;
         let live = Arc::new(Mutex::new(SessionLiveState::default()));
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
         let (work_tx, mut work_rx) = mpsc::unbounded_channel::<ActorWork>();
         let subscribers = Arc::clone(&self.subscribers);
         let live_for_task = Arc::clone(&live);
@@ -1342,15 +1465,19 @@ impl HostService {
                 }
             }
         });
+        let mut sessions = self.sessions.lock().await;
         sessions.insert(
             session_id,
             ManagedSession {
                 work_tx: work_tx.clone(),
                 cancel: Arc::clone(&cancel),
                 live: Arc::clone(&live),
+                last_activity,
                 _runtime: runtime,
             },
         );
+        drop(sessions);
+        drop(_init_guard);
         Ok((work_tx, cancel, live))
     }
 
@@ -1371,6 +1498,12 @@ fn update_live_state(live: &Arc<Mutex<SessionLiveState>>, event: &UiEvent) {
     match event {
         UiEvent::EventAppended(envelope) => {
             state.last_seq = Some(envelope.seq);
+            if state
+                .reserved_seq
+                .is_some_and(|reserved| envelope.seq >= reserved)
+            {
+                state.reserved_seq = None;
+            }
         }
         UiEvent::ApprovalRequired { approval_id, .. } => {
             state.pending_approvals.insert(*approval_id);
@@ -1385,6 +1518,7 @@ fn update_live_state(live: &Arc<Mutex<SessionLiveState>>, event: &UiEvent) {
         UiEvent::StatusChanged(status) => match status {
             SessionStatus::Idle => {
                 state.running = false;
+                state.reserved_seq = None;
                 state.status = SessionStatusKind::Idle;
             }
             SessionStatus::RunningTurn => {
@@ -1401,6 +1535,7 @@ fn update_live_state(live: &Arc<Mutex<SessionLiveState>>, event: &UiEvent) {
             }
             SessionStatus::Closed => {
                 state.running = false;
+                state.reserved_seq = None;
                 state.status = SessionStatusKind::Closed;
             }
         },

@@ -27,6 +27,10 @@ pub struct CliArgs {
     pub timeout_secs: Option<u64>,
     /// Optional explicit `harutal-monty-worker` binary path.
     pub worker_bin: Option<PathBuf>,
+    /// Connect to an opt-in `harutald` daemon instead of running in-process.
+    pub daemon: bool,
+    /// Explicit daemon Unix socket path (defaults to the ambient `harutald` socket).
+    pub socket: Option<PathBuf>,
     /// Emit NDJSON `HostEvent`s + final `summary` JSON line on stdout.
     pub json: bool,
     /// Print help text and exit `0`.
@@ -45,6 +49,8 @@ impl Default for CliArgs {
             overrides: SessionOverrides::default(),
             timeout_secs: None,
             worker_bin: None,
+            daemon: false,
+            socket: None,
             json: false,
             help: false,
             version: false,
@@ -92,6 +98,8 @@ Options:
   --max-steps <N>             Override max steps per turn (in-memory)
   --timeout-secs <N>          Wall-clock timeout; calls out-of-band Stop (exit 124)
   --worker-bin <PATH>         Override harutal-monty-worker executable path
+  --daemon                    Connect to an opt-in harutald daemon instead of in-process
+  --socket <PATH>             Daemon Unix socket path (default: resolved harutald socket)
   --json                      Emit NDJSON HostEvents + final summary record on stdout
   -h, --help                  Show this help text
   -V, --version               Show version
@@ -122,6 +130,7 @@ where
                 return Ok(args);
             }
             "--json" => args.json = true,
+            "--daemon" => args.daemon = true,
             "--rlm" => args.overrides.subagents_enabled = Some(true),
             "--no-rlm" => args.overrides.subagents_enabled = Some(false),
             "--workspace" => {
@@ -135,6 +144,9 @@ where
             }
             "--worker-bin" => {
                 args.worker_bin = Some(PathBuf::from(next_os(&mut it, "--worker-bin")?));
+            }
+            "--socket" => {
+                args.socket = Some(PathBuf::from(next_os(&mut it, "--socket")?));
             }
             "--session" => {
                 let raw_id = next_str(&mut it, "--session")?;

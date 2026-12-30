@@ -16,7 +16,7 @@ use harutal_core::events::{SessionEvent, TurnEndReason};
 use harutal_core::ids::SessionId;
 use harutal_core::llm::UsageStats;
 use harutal_core::policy::ApprovalDecision;
-use harutal_host::{HostService, HostServiceConfig, InProcessHost};
+use harutal_host::{HostService, HostServiceConfig, InProcessHost, UnixSocketHostClient};
 use harutal_host_proto::{
     DEFAULT_MAX_FRAME_BYTES, HandshakeRequest, HostClient, HostEvent, PROTOCOL_VERSION,
     SendMessageRequest, SessionActivity, StreamChannel, SubscribeRequest,
@@ -77,6 +77,38 @@ pub async fn run_cli(
             return ExitCode::FAILURE;
         }
     };
+    if args.daemon {
+        if args.overrides != harutal_host_proto::SessionOverrides::default()
+            || args.worker_bin.is_some()
+        {
+            let _ignored = writeln!(
+                stderr,
+                "warning: runtime overrides and --worker-bin apply only to in-process host mode and are ignored with --daemon"
+            );
+        }
+        let socket_path = match &args.socket {
+            Some(path) => path.clone(),
+            None => match harutal_host::resolve_socket_path() {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ignored = writeln!(
+                        stderr,
+                        "error: failed to resolve daemon socket path: {error}"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+        };
+        let client = match UnixSocketHostClient::connect(socket_path).await {
+            Ok(client) => client,
+            Err(error) => {
+                let _ignored = writeln!(stderr, "error: failed to connect to harutald: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let host: Arc<dyn HostClient> = Arc::new(client);
+        return run_with_client(args, prompt, host, &xdg, stdout, stderr).await;
+    }
     let mut host_cfg = HostServiceConfig::new(xdg.clone());
     host_cfg.overrides = args.overrides.clone();
     host_cfg.worker_binary = args

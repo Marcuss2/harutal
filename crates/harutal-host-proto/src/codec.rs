@@ -3,6 +3,9 @@
 //! Readers enforce `AsyncReadExt::take(max_frame_bytes + 1)` *before* buffering a line so a peer
 //! cannot cause unbounded allocation before the size check runs (ADR 0051).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use secrecy::zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{
@@ -80,7 +83,7 @@ pub enum JsonRpcMessage {
 /// Bounded NDJSON JSON-RPC 2.0 frame reader/writer operating on any async stream.
 #[derive(Debug)]
 pub struct BoundedNdjsonCodec {
-    max_frame_bytes: u64,
+    max_frame_bytes: AtomicU64,
 }
 
 impl Default for BoundedNdjsonCodec {
@@ -101,14 +104,24 @@ impl BoundedNdjsonCodec {
             max_frame_bytes
         };
         Self {
-            max_frame_bytes: clamped,
+            max_frame_bytes: AtomicU64::new(clamped),
         }
     }
 
     /// Returns the configured maximum frame size in bytes (excluding trailing `\n`).
     #[must_use]
-    pub const fn max_frame_bytes(&self) -> u64 {
-        self.max_frame_bytes
+    pub fn max_frame_bytes(&self) -> u64 {
+        self.max_frame_bytes.load(Ordering::Acquire)
+    }
+
+    /// Updates the negotiated maximum frame size, clamped to `[1, HARD_MAX_FRAME_BYTES]`.
+    ///
+    /// Returns the effective limit stored in the codec. Both reader and writer tasks share one
+    /// codec so the effective limit negotiated by `host.handshake` applies to both directions.
+    pub fn set_max_frame_bytes(&self, max_frame_bytes: u64) -> u64 {
+        let clamped = max_frame_bytes.clamp(1, HARD_MAX_FRAME_BYTES);
+        self.max_frame_bytes.store(clamped, Ordering::Release);
+        clamped
     }
 
     /// Serializes `value` as a single NDJSON line and flushes `writer`.
@@ -123,12 +136,15 @@ impl BoundedNdjsonCodec {
         W: AsyncWrite + Unpin + Send,
         T: Serialize + Sync,
     {
-        let mut line = serde_json::to_string(value)
-            .map_err(|error| HostError::InvalidRequest(error.to_string()))?;
+        let max_frame_bytes = self.max_frame_bytes();
+        let mut line = Zeroizing::new(
+            serde_json::to_string(value)
+                .map_err(|error| HostError::InvalidRequest(error.to_string()))?,
+        );
         let line_bytes = u64::try_from(line.len()).unwrap_or(u64::MAX);
-        if line_bytes > self.max_frame_bytes {
+        if line_bytes > max_frame_bytes {
             return Err(HostError::FrameTooLarge {
-                limit_bytes: self.max_frame_bytes,
+                limit_bytes: max_frame_bytes,
             });
         }
         line.push('\n');
@@ -158,8 +174,9 @@ impl BoundedNdjsonCodec {
         R: AsyncRead + Unpin + Send,
         T: for<'de> Deserialize<'de>,
     {
-        let limit = self.max_frame_bytes.saturating_add(1);
-        let mut buf = Vec::new();
+        let max_frame_bytes = self.max_frame_bytes();
+        let limit = max_frame_bytes.saturating_add(1);
+        let mut buf = Zeroizing::new(Vec::new());
         let bytes_read = reader
             .take(limit)
             .read_until(b'\n', &mut buf)
@@ -173,15 +190,15 @@ impl BoundedNdjsonCodec {
             if buf.ends_with(b"\r") {
                 buf.pop();
             }
-        } else if u64::try_from(buf.len()).unwrap_or(u64::MAX) > self.max_frame_bytes {
+        } else if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_frame_bytes {
             return Err(HostError::FrameTooLarge {
-                limit_bytes: self.max_frame_bytes,
+                limit_bytes: max_frame_bytes,
             });
         }
         let payload_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        if payload_bytes > self.max_frame_bytes {
+        if payload_bytes > max_frame_bytes {
             return Err(HostError::FrameTooLarge {
-                limit_bytes: self.max_frame_bytes,
+                limit_bytes: max_frame_bytes,
             });
         }
         let decoded = serde_json::from_slice(&buf)

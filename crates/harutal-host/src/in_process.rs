@@ -109,6 +109,7 @@ impl HostClient for InProcessHost {
         Box::pin(async move {
             self.service
                 .decide_approval(session_id, approval_id, decision)
+                .await
         })
     }
 
