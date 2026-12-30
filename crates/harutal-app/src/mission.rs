@@ -25,7 +25,9 @@ use crate::approval_card::{
     ApprovalCardData, no_sandbox_caveat, paint_kbd_hint, show_approval_header_and_arguments,
 };
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, mix_color};
-use crate::sidebar::{format_updated_at, sanitize_untrusted_text, workspace_display_name};
+use crate::sidebar::{
+    SidebarNavState, format_updated_at, sanitize_untrusted_text, workspace_display_name,
+};
 use crate::view_model::{AppViewModel, SessionListItem, SessionUiStatus};
 
 /// Actions emitted by Mission Control back to the app shell.
@@ -467,7 +469,7 @@ pub fn show_mission_control(
         Stroke::new(1.0, theme.hairline),
     );
 
-    show_sessions_overview(ui, app, theme, "", true, review, &mut actions);
+    show_sessions_overview(ui, app, theme, "", true, review, None, &mut actions);
     show_mission_approval_review(ui.ctx(), app, theme, review, &mut actions);
     actions
 }
@@ -489,6 +491,10 @@ struct OverviewSection<'a> {
 /// Renders the Option B progressive-disclosure sessions overview inside the slide-out sidebar:
 /// - Flat hairline tree-table on the left (`Session`, optional `Activity`, `Context`, `Updated`).
 /// - Live right-hand Triage Inspector when `expanded && avail_w >= SIDEBAR_MASTER_DETAIL_WIDTH`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "overview coordinates app state, theme, filter, expansion, approval review, typed nav state, and emitted actions"
+)]
 pub fn show_sessions_overview(
     ui: &mut Ui,
     app: &AppViewModel,
@@ -496,6 +502,7 @@ pub fn show_sessions_overview(
     filter_q: &str,
     expanded: bool,
     review: &mut MissionApprovalReviewState,
+    nav: Option<&mut SidebarNavState>,
     actions: &mut Vec<MissionAction>,
 ) {
     let now = jiff::Timestamp::now();
@@ -518,10 +525,13 @@ pub fn show_sessions_overview(
     let listed_ids: std::collections::BTreeSet<SessionId> =
         app.sessions.iter().map(|item| item.session_id).collect();
     let fold_id = Id::unique("harutal_subagent_tree_fold");
-    let mut fold_map = ui
-        .ctx()
-        .data(|data| data.get_temp::<SubagentFoldMap>(fold_id))
-        .unwrap_or_default();
+    let mut fold_map = match nav.as_ref() {
+        Some(nav) => nav.subagent_folds.clone(),
+        None => ui
+            .ctx()
+            .data(|data| data.get_temp::<SubagentFoldMap>(fold_id))
+            .unwrap_or_default(),
+    };
     let mut fold_changed = false;
 
     let matches_item = |item: &SessionListItem| -> bool {
@@ -656,7 +666,10 @@ pub fn show_sessions_overview(
 
     // Persistent selection for Option B Master-Detail Triage Inspector.
     let sel_id = Id::unique("harutal_overview_selected_session");
-    let stored_sel = ui.ctx().data(|data| data.get_temp::<SessionId>(sel_id));
+    let stored_sel = match nav.as_ref() {
+        Some(nav) => nav.overview_selected,
+        None => ui.ctx().data(|data| data.get_temp::<SessionId>(sel_id)),
+    };
     let mut selected_id = stored_sel
         .filter(|id| visible_ids.contains(id))
         .or_else(|| app.active_session_id.filter(|id| visible_ids.contains(id)))
@@ -1030,12 +1043,21 @@ pub fn show_sessions_overview(
         }
     }
 
-    if let Some(sel) = next_selected {
-        ui.ctx().data_mut(|data| data.insert_temp(sel_id, sel));
-    }
-    if fold_changed {
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(fold_id, fold_map));
+    if let Some(nav) = nav {
+        if let Some(sel) = next_selected {
+            nav.overview_selected = Some(sel);
+        }
+        if fold_changed {
+            nav.subagent_folds = fold_map;
+        }
+    } else {
+        if let Some(sel) = next_selected {
+            ui.ctx().data_mut(|data| data.insert_temp(sel_id, sel));
+        }
+        if fold_changed {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(fold_id, fold_map));
+        }
     }
 }
 
@@ -1370,7 +1392,7 @@ fn render_tree_table_row(
                         } else if let Some(session) = loaded
                             && let Some(used) = session.projection.context.last_input_tokens
                         {
-                            let window = app.top_bar.context_window.max(1);
+                            let window = app.top_bar.context_window.get();
                             let bar_w = (ctx_col_w - 38.0).max(36.0);
                             let (strip_rect, _) =
                                 ui.allocate_exact_size(egui::vec2(bar_w, 5.0), Sense::hover());
@@ -1627,13 +1649,7 @@ fn render_triage_inspector(
             let raw_model = session_route
                 .map(|r| r.model.as_ref())
                 .or_else(|| sub_meta.as_ref().map(|m| m.model))
-                .or_else(|| {
-                    app.top_bar
-                        .model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                });
+                .or_else(|| app.top_bar.model.as_ref().map(AsRef::as_ref));
             let model_text = raw_model.map_or_else(
                 || "—".to_owned(),
                 |raw| {
@@ -1650,7 +1666,7 @@ fn render_triage_inspector(
                 .map_or_else(
                     || "—".to_owned(),
                     |used| {
-                        let window = app.top_bar.context_window.max(1);
+                        let window = app.top_bar.context_window.get();
                         let pct = (used as f64 / window as f64 * 100.0).min(100.0);
                         format!(
                             "{} / {} ({pct:.0}%)",
@@ -2951,8 +2967,12 @@ mod tests {
             "Fix Long-Session Scroll Lag & Narrow History Column (harutal-app) Two concrete causes";
         let sanitized_title = sanitize_untrusted_text(long_title, 72);
         fixture.app.sessions[0].title = Some(long_title.to_owned());
-        fixture.app.top_bar.model =
-            Some("accounts/fireworks/routers/deepseek-v4p1-flash-1214".to_owned());
+        fixture.app.top_bar.model = Some(
+            harutal_core::ids::ModelId::try_new(
+                "accounts/fireworks/routers/deepseek-v4p1-flash-1214".to_owned(),
+            )
+            .unwrap(),
+        );
 
         let viewport_w = 2000.0;
         let mut harness = mission_harness(fixture.app, viewport_w, 1080.0);

@@ -105,6 +105,7 @@ impl SettingsState {
                         let detected = self.effective_model_for(&provider_id).and_then(|model| {
                             self.detected_response_states
                                 .get(&(provider_id.clone(), model))
+                                .copied()
                         });
                         let warning = match provider_config.response_state {
                             ResponseState::Stateful => Some(
@@ -112,11 +113,10 @@ impl SettingsState {
                                     .to_owned(),
                             ),
                             ResponseState::Autodetect => Some(match detected {
-                                Some(resolved) if resolved == "stateful" => "Autodetected: this provider model validated stateful chain continuation, so requests use stateful Responses. The detection is cached per provider and model, and a positive result is re-checked periodically; choose an explicit mode to override it."
+                                Some(DetectedResponseState::Stateful) => "Autodetected: this provider model validated stateful chain continuation, so requests use stateful Responses. The detection is cached per provider and model, and a positive result is re-checked periodically; choose an explicit mode to override it."
                                     .to_owned(),
-                                Some(resolved) => format!(
-                                    "Autodetected: this provider model did not validate stateful chain continuation (it rejected or ignored the preflight probe), so requests use {resolved} Responses (`store: false`, full history). The detection is cached per provider and model; choose an explicit mode to override it."
-                                ),
+                                Some(DetectedResponseState::Stateless) => "Autodetected: this provider model did not validate stateful chain continuation (it rejected or ignored the preflight probe), so requests use stateless Responses (`store: false`, full history). The detection is cached per provider and model; choose an explicit mode to override it."
+                                    .to_owned(),
                                 None => "Autodetect starts stateful with a minimal synthetic preflight probe before the first request and falls back to stateless when the provider rejects or ignores chain continuation; provider retention and privacy policies apply while the chain is stateful. Each model behind the endpoint is detected on its own."
                                     .to_owned(),
                             }),

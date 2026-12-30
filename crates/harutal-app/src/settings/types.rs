@@ -885,6 +885,111 @@ pub(super) enum UiAction {
     ToggleTooltipLockMode,
 }
 
+/// Typed autodetected Responses-state cache outcome for one `(provider, model)` route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedResponseState {
+    /// Endpoint validated stateful `previous_response_id` chain continuation.
+    Stateful,
+    /// Endpoint rejected or ignored stateful continuation; requests fall back to stateless.
+    Stateless,
+}
+
+impl DetectedResponseState {
+    /// Parses the canonical cached string from `response_state.json`.
+    #[must_use]
+    pub fn from_cached(raw: &str) -> Option<Self> {
+        match raw {
+            "stateful" => Some(Self::Stateful),
+            "stateless" => Some(Self::Stateless),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stateful => "stateful",
+            Self::Stateless => "stateless",
+        }
+    }
+}
+
+/// Zeroized, Debug-redacted secret text buffer compatible with `egui::TextEdit`.
+pub(super) struct SecretDraft(secrecy::SecretBox<String>);
+
+impl Default for SecretDraft {
+    fn default() -> Self {
+        Self(secrecy::SecretBox::new(Box::new(String::new())))
+    }
+}
+
+impl fmt::Debug for SecretDraft {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+impl SecretDraft {
+    pub(super) fn set(&mut self, value: &str) {
+        use secrecy::ExposeSecretMut as _;
+        let buf = self.0.expose_secret_mut();
+        buf.clear();
+        buf.push_str(value);
+    }
+
+    pub(super) fn clear(&mut self) {
+        use secrecy::ExposeSecretMut as _;
+        self.0.expose_secret_mut().clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        use secrecy::ExposeSecret as _;
+        self.0.expose_secret().is_empty()
+    }
+
+    pub(super) fn take_secret(&mut self) -> Option<SecretString> {
+        use secrecy::ExposeSecretMut as _;
+        let text = std::mem::take(self.0.expose_secret_mut());
+        (!text.is_empty()).then(|| SecretString::from(text))
+    }
+}
+
+impl egui::TextBuffer for SecretDraft {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        use secrecy::ExposeSecret as _;
+        self.0.expose_secret().as_str()
+    }
+
+    fn insert_text(&mut self, text: &str, char_index: egui::text::CharIndex) -> usize {
+        use secrecy::ExposeSecretMut as _;
+        self.0.expose_secret_mut().insert_text(text, char_index)
+    }
+
+    fn delete_char_range(&mut self, char_range: std::ops::Range<egui::text::CharIndex>) {
+        use secrecy::ExposeSecretMut as _;
+        self.0.expose_secret_mut().delete_char_range(char_range);
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
+/// Mutually exclusive inline form or picker dialog open inside Settings.
+pub(super) enum SettingsDialog {
+    /// Inline form for creating a new provider.
+    AddProvider(NewProviderDraft),
+    /// Inline form for entering one manual wire model id under the selected provider.
+    AddModel { draft: String },
+    /// Searchable multi-select picker over discovered models for one provider.
+    ModelPicker(ModelPicker),
+}
+
 /// Schema-generated live Settings state.
 ///
 /// This type owns no network or session state: it edits `config.toml` through [`ConfigStore`],
@@ -906,11 +1011,11 @@ pub struct SettingsState {
     pub(super) dirty_drafts: BTreeSet<String>,
     pub(super) field_errors: BTreeMap<String, String>,
     pub(super) pending: Option<PendingConfirmation>,
-    pub(super) credential_input: String,
+    pub(super) credential_input: SecretDraft,
     pub(super) credential_previews: BTreeMap<ProviderId, Result<CredentialPreview, String>>,
     pub(super) credential_save_status: BTreeMap<ProviderId, CredentialSaveStatus>,
     pub(super) discovered: BTreeMap<ProviderId, Vec<DiscoveredModel>>,
-    pub(super) detected_response_states: BTreeMap<(ProviderId, ModelId), String>,
+    pub(super) detected_response_states: BTreeMap<(ProviderId, ModelId), DetectedResponseState>,
     pub(super) detected_cache_modified: Option<std::time::SystemTime>,
     pub(super) detected_cache_checked_at: Option<std::time::Instant>,
     pub(super) refresh: RefreshState,
@@ -919,11 +1024,7 @@ pub struct SettingsState {
     pub(super) applied_configs: Vec<ConfigV1>,
     pub(super) actions: Vec<SettingsAction>,
     pub(super) about: AboutInfo,
-    pub(super) new_provider: NewProviderDraft,
-    pub(super) add_provider_open: bool,
-    pub(super) add_model_open: bool,
-    pub(super) new_model: String,
-    pub(super) model_picker: Option<ModelPicker>,
+    pub(super) dialog: Option<SettingsDialog>,
 }
 
 impl fmt::Debug for SettingsState {
@@ -933,7 +1034,7 @@ impl fmt::Debug for SettingsState {
             .field("tab", &self.tab)
             .field("read_only", &self.read_only)
             .field("mid_session", &self.mid_session)
-            .field("credential_input", &"[REDACTED]")
+            .field("credential_input", &self.credential_input)
             .field("pending", &self.pending.is_some())
             .finish_non_exhaustive()
     }

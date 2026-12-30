@@ -71,6 +71,19 @@ pub enum SidebarAction {
     CloseDrawer,
 }
 
+/// Typed navigation & filter state for the sidebar and expanded Master-Detail overview.
+///
+/// Owned by the application shell instead of hidden inside `egui::Context::data()`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SidebarNavState {
+    /// Current session filter query string.
+    pub filter_query: String,
+    /// Selected session highlighted in the expanded Master-Detail Triage Inspector.
+    pub overview_selected: Option<SessionId>,
+    /// Per-root explicit fold overrides (`true` = expanded, `false` = collapsed).
+    pub subagent_folds: std::collections::BTreeMap<SessionId, bool>,
+}
+
 /// Options controlling sidebar presentation and interactive overlays.
 #[derive(Default)]
 pub struct SidebarOptions<'a> {
@@ -84,6 +97,8 @@ pub struct SidebarOptions<'a> {
     pub tooltips: Option<&'a mut ParadoxTooltipState>,
     /// Optional bound approval review state for the progressive-disclosure tree-table.
     pub review: Option<&'a mut MissionApprovalReviewState>,
+    /// Typed filter, selection, and tree-fold state owned by the app shell.
+    pub nav: Option<&'a mut SidebarNavState>,
 }
 
 /// User actions emitted by the contextual top bar.
@@ -257,7 +272,24 @@ pub fn show_sidebar_with_options(
         progressive_disclosure,
         tooltips,
         review,
+        nav,
     } = options;
+    let mut fallback_nav = SidebarNavState::default();
+    let use_temp_nav = nav.is_none();
+    let filter_id = egui::Id::unique(("harutal_sidebar_filter", show_close_button));
+    let fold_id = egui::Id::unique("harutal_subagent_tree_fold");
+    let nav = if let Some(nav) = nav {
+        nav
+    } else {
+        fallback_nav.filter_query = ui
+            .ctx()
+            .data(|data| data.get_temp::<String>(filter_id).unwrap_or_default());
+        fallback_nav.subagent_folds = ui.ctx().data(|data| {
+            data.get_temp::<std::collections::BTreeMap<SessionId, bool>>(fold_id)
+                .unwrap_or_default()
+        });
+        &mut fallback_nav
+    };
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut actions = Vec::new();
     let sidebar_width = ui.available_width();
@@ -344,10 +376,7 @@ pub fn show_sidebar_with_options(
         Stroke::new(1.0, theme.hairline),
     );
 
-    let filter_id = egui::Id::unique(("harutal_sidebar_filter", show_close_button));
-    let mut filter_text = ui
-        .ctx()
-        .data(|data| data.get_temp::<String>(filter_id).unwrap_or_default());
+    let filter_text = &mut nav.filter_query;
 
     let can_create = app.workspace.is_some();
     if show_tree_table {
@@ -427,7 +456,7 @@ pub fn show_sidebar_with_options(
                         if show_filter && !stack_filter_row {
                             let filter_w = if sidebar_width >= 840.0 { 210.0 } else { 148.0 };
                             ui.add(
-                                egui::TextEdit::singleline(&mut filter_text)
+                                egui::TextEdit::singleline(filter_text)
                                     .hint_text("Filter sessions…")
                                     .desired_width(filter_w),
                             );
@@ -436,7 +465,7 @@ pub fn show_sidebar_with_options(
                 );
                 if stack_filter_row {
                     ui.add(
-                        egui::TextEdit::singleline(&mut filter_text)
+                        egui::TextEdit::singleline(filter_text)
                             .hint_text("Filter sessions…")
                             .desired_width(ui.available_width()),
                     );
@@ -467,16 +496,18 @@ pub fn show_sidebar_with_options(
                 }
                 if app.sessions.len() > 1 || !filter_text.is_empty() {
                     ui.add(
-                        egui::TextEdit::singleline(&mut filter_text)
+                        egui::TextEdit::singleline(filter_text)
                             .hint_text("Filter sessions…")
                             .desired_width(ui.available_width()),
                     );
                 }
             });
     }
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(filter_id, filter_text.clone()));
     let filter_q = filter_text.trim().to_ascii_lowercase();
+    if use_temp_nav {
+        let saved = filter_text.clone();
+        ui.ctx().data_mut(|data| data.insert_temp(filter_id, saved));
+    }
 
     // Bottom-pinned workspace switcher + Settings footer mounted via `Panel::bottom` so it
     // auto-sizes cleanly at any OS font size and never clips off the bottom edge.
@@ -647,6 +678,7 @@ pub fn show_sidebar_with_options(
             &filter_q,
             expanded,
             active_review,
+            (!use_temp_nav).then_some(nav),
             &mut table_actions,
         );
         for act in table_actions {
@@ -685,15 +717,7 @@ pub fn show_sidebar_with_options(
                             );
                         } else {
                             let now = jiff::Timestamp::now();
-                            let fold_id = egui::Id::unique("harutal_subagent_tree_fold");
-                            let mut fold_map = ui
-                                .ctx()
-                                .data(|data| {
-                                    data.get_temp::<std::collections::BTreeMap<SessionId, bool>>(
-                                        fold_id,
-                                    )
-                                })
-                                .unwrap_or_default();
+                            let fold_map = &mut nav.subagent_folds;
                             let mut fold_changed = false;
                             let matches_item = |item: &SessionListItem| -> bool {
                                 if filter_q.is_empty() {
@@ -841,8 +865,9 @@ pub fn show_sidebar_with_options(
                                     render_with_children(ui, item, RowStatus::Idle);
                                 }
                             }
-                            if fold_changed {
-                                ui.ctx().data_mut(|data| data.insert_temp(fold_id, fold_map));
+                            if fold_changed && use_temp_nav {
+                                let saved = nav.subagent_folds.clone();
+                                ui.ctx().data_mut(|data| data.insert_temp(fold_id, saved));
                             }
                         }
                     });
@@ -1669,7 +1694,7 @@ pub fn show_session_top_bar(
                                     }
                                 }
 
-                                if top_bar.context_window < CONTEXT_WINDOW_BASELINE {
+                                if top_bar.context_window.get() < CONTEXT_WINDOW_BASELINE {
                                     theme
                                         .paint_pill(
                                             ui,
@@ -1870,11 +1895,11 @@ fn model_summary(top_bar: &TopBarView) -> String {
 }
 
 fn context_pressure_text(top_bar: &TopBarView) -> String {
-    let mut text = match top_bar.context_percent {
+    let mut text = match top_bar.context_percent() {
         Some(percent) if top_bar.effective_input_tokens > 0 => format!("Context {percent:.0}%"),
         _ => "Context —".to_owned(),
     };
-    if top_bar.context_window < CONTEXT_WINDOW_BASELINE {
+    if top_bar.context_window.get() < CONTEXT_WINDOW_BASELINE {
         text.push_str(" (sub-1M window)");
     }
     if top_bar.effective_input_tokens == 0 {

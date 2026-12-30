@@ -617,7 +617,7 @@ fn approval_refresh_converges_with_replay() {
         live.apply_ui_event(&UiEvent::EventAppended(envelope.event.clone()));
     }
     live.apply_events(&events);
-    assert_eq!(live, replay);
+    assert!(live.same_projected_state(&replay));
     assert_eq!(live.status, SessionUiStatus::AwaitingApproval);
 }
 
@@ -927,36 +927,6 @@ fn block_summaries_interrupted_turn_and_enforcement_violation() {
 }
 
 #[test]
-fn drafts_preserved_across_session_switches_and_refreshes() {
-    let mut app = AppViewModel::new();
-    app.open_workspace(workspace());
-    app.set_sessions(vec![
-        list_item(session_id(), 10),
-        list_item(session2_id(), 20),
-    ]);
-    app.apply_session_events(session_id(), workspace(), &[]);
-    app.apply_session_events(session2_id(), workspace(), &[]);
-    app.select_session(session_id());
-    app.set_active_draft("draft one".to_owned());
-    assert_eq!(app.active_draft(), "draft one");
-    app.select_session(session2_id());
-    assert_eq!(app.active_draft(), "");
-    app.set_active_draft("draft two".to_owned());
-    app.select_session(session_id());
-    assert_eq!(app.active_draft(), "draft one");
-    app.apply_session_projection(
-        session_id(),
-        workspace(),
-        ProjectionEngine::derive_ui_state(&[]),
-    );
-    assert_eq!(app.active_draft(), "draft one");
-    app.clear_active_draft();
-    assert_eq!(app.active_draft(), "");
-    app.select_session(session2_id());
-    assert_eq!(app.active_draft(), "draft two");
-}
-
-#[test]
 fn replay_rebuild_matches_live_state() {
     let events = full_turn_events();
     let replay = SessionViewModel::from_events(session_id(), workspace(), &events);
@@ -993,11 +963,15 @@ fn replay_rebuild_matches_live_state() {
     live.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::Idle));
     live.apply_events(&events);
 
-    assert_eq!(live, replay);
+    assert!(live.same_projected_state(&replay));
+    assert_ne!(
+        live, replay,
+        "honest PartialEq distinguishes distinct revision counters"
+    );
     assert_eq!(replay.status, SessionUiStatus::Idle);
     assert_eq!(replay.last_turn_end, Some(TurnEndReason::Complete));
-    assert!(replay.streaming_text.is_empty());
-    assert!(replay.streaming_reasoning.is_empty());
+    assert!(replay.provisional_text().is_empty());
+    assert!(replay.provisional_reasoning().is_empty());
     assert!(replay.pending_approvals.is_empty());
     assert!(replay.retry.is_none());
     assert_eq!(replay.raw_events, events);
@@ -1005,7 +979,7 @@ fn replay_rebuild_matches_live_state() {
 
     let mut idempotent = replay.clone();
     idempotent.apply_events(&events);
-    assert_eq!(idempotent, replay);
+    assert!(idempotent.same_projected_state(&replay));
 }
 
 #[test]
@@ -1106,7 +1080,7 @@ fn transient_notices_and_app_empty_error_states() {
     assert!(!app.top_bar.danger_full_access());
     assert!(!app.top_bar.stateful_responses);
     assert_eq!(app.top_bar.status, SessionUiStatus::Idle);
-    assert!(app.top_bar.context_percent.is_none());
+    assert!(app.top_bar.context_percent().is_none());
     assert_eq!(app.top_bar.effective_input_tokens, 869_952);
 
     app.push_notice(Notice::error("workspace open failed"));
@@ -1205,9 +1179,18 @@ fn config_summary_top_bar_badges_and_exact_pressure() {
     let capabilities = config.resolve_agent_capabilities(None).unwrap();
     let mut app = AppViewModel::new();
     app.apply_config(&config, &capabilities).unwrap();
-    assert_eq!(app.config_summary().provider.as_deref(), Some("deepseek"));
-    assert_eq!(app.config_summary().model.as_deref(), Some("deepseek-v4"));
-    assert_eq!(app.config_summary().reasoning.as_deref(), Some("high"));
+    assert_eq!(
+        app.config_summary().provider.as_ref().map(AsRef::as_ref),
+        Some("deepseek")
+    );
+    assert_eq!(
+        app.config_summary().model.as_ref().map(AsRef::as_ref),
+        Some("deepseek-v4")
+    );
+    assert_eq!(
+        app.config_summary().reasoning.as_ref().map(AsRef::as_ref),
+        Some("high")
+    );
     assert!(app.config_summary().provider_model_configured);
     assert!(app.config_summary().image_input);
     assert!(app.config_summary().stateful_responses);
@@ -1218,7 +1201,7 @@ fn config_summary_top_bar_badges_and_exact_pressure() {
     assert!(app.top_bar.danger_full_access());
     assert!(app.top_bar.stateful_responses);
     assert!(app.top_bar.provider_model_configured);
-    assert_eq!(app.top_bar.context_window, 1_000_000);
+    assert_eq!(app.top_bar.context_window.get(), 1_000_000);
     assert_eq!(app.top_bar.effective_input_tokens, 869_952);
 
     let debug = format!("{app:?}");
@@ -1255,7 +1238,7 @@ fn config_summary_top_bar_badges_and_exact_pressure() {
     app.select_session(session_id());
     assert_eq!(app.top_bar.last_input_tokens, Some(350_000));
     assert_eq!(app.top_bar.active_reminder_tier, Some(ReminderTier::Soft));
-    let percent = app.top_bar.context_percent.unwrap();
+    let percent = app.top_bar.context_percent().unwrap();
     assert!(
         (percent - 35.0_f32).abs() < 0.05,
         "unexpected context percent {percent}"
@@ -1271,13 +1254,11 @@ fn upsert_and_remove_session_views() {
     app.upsert_session(view);
     assert_eq!(app.active_session_id, Some(session_id()));
     assert!(app.active_session().is_some());
-    app.set_active_draft("keep me".to_owned());
     app.upsert_session(SessionViewModel::from_events(
         session_id(),
         workspace(),
         &[],
     ));
-    assert_eq!(app.active_draft(), "keep me");
     app.upsert_session(SessionViewModel::from_events(
         session2_id(),
         workspace(),

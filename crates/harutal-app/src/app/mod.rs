@@ -1,6 +1,6 @@
 //! Native eframe application shell and panel coordination.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,7 @@ use harutal_core::content::ImageRef;
 use harutal_core::error::ToolError;
 use harutal_core::events::{EventEnvelope, SessionEvent, SessionHeader};
 use harutal_core::ids::Sha256Digest;
-use harutal_core::ids::{BlockId, ModelId, ProviderId, Seq, SessionId};
+use harutal_core::ids::{BlockId, ModelId, ProviderId, ReasoningLevel, Seq, SessionId};
 use harutal_core::llm::{
     DiscoveredModel, ModelCapabilities, ModelDiscoveryRequest, ProviderError, ProviderErrorKind,
 };
@@ -65,9 +65,9 @@ use crate::settings::{
     CommitOutcome, ModelRefreshJob, ModelRefreshStatus, SettingsAction, SettingsState, SettingsTab,
 };
 use crate::sidebar::{
-    MAX_SESSION_TITLE_CHARS, SessionTopBarOptions, SidebarAction, SidebarOptions, TopBarAction,
-    WorkspaceMode, pick_workspace_folder, sanitize_untrusted_text, show_session_top_bar,
-    show_sidebar_with_options, show_utility_top_bar, workspace_display_name,
+    MAX_SESSION_TITLE_CHARS, SessionTopBarOptions, SidebarAction, SidebarNavState, SidebarOptions,
+    TopBarAction, WorkspaceMode, pick_workspace_folder, sanitize_untrusted_text,
+    show_session_top_bar, show_sidebar_with_options, show_utility_top_bar, workspace_display_name,
 };
 use crate::timeline::{
     TimelineAction, TimelineOptions, request_block_jump, request_summary_jump,
@@ -339,6 +339,15 @@ impl LightboxPreview {
     }
 }
 
+/// Mutually exclusive blocking modal currently open over the main workspace.
+#[derive(Debug, Clone)]
+enum ActiveModal {
+    /// Full-resolution in-app image lightbox.
+    Lightbox(LightboxPreview),
+    /// Bounded verbatim viewer for one original user-message source.
+    SourceViewer(SourceViewer),
+}
+
 struct FullCompactionTracking {
     state: FullCompactionState,
     drive_sent: bool,
@@ -371,7 +380,7 @@ struct CachedReviewSources {
 /// Cached composer reasoning levels keyed on the applied config revision.
 struct CachedReasoningLevels {
     revision: u64,
-    levels: Vec<String>,
+    levels: Vec<ReasoningLevel>,
 }
 
 /// Native `eframe` application shell owning one open workspace and its session panels.
@@ -394,8 +403,8 @@ pub struct HarutalApp {
     cached_reasoning_levels: Option<CachedReasoningLevels>,
     config_revision: u64,
     sidebar_drawer_open: bool,
-    lightbox_image: Option<LightboxPreview>,
-    source_viewer: Option<SourceViewer>,
+    sidebar_nav: SidebarNavState,
+    active_modal: Option<ActiveModal>,
     tooltips: ParadoxTooltipState,
     composer_services: ComposerServices,
     composers: BTreeMap<SessionId, ComposerState>,
@@ -415,7 +424,7 @@ pub struct HarutalApp {
     session_cursors: BTreeMap<SessionId, LogCursor>,
     /// Sidebar summaries keyed by session, reused while the log file is unchanged so a list
     /// refresh never re-parses every session log on the UI thread.
-    session_summaries: HashMap<SessionId, CachedSessionSummary>,
+    session_summaries: BTreeMap<SessionId, CachedSessionSummary>,
     /// Sessions whose appended events still need a durable reload, and whether the reload is
     /// forced past the reload interval (the session just went idle or ended a turn).
     pending_reloads: BTreeMap<SessionId, bool>,
@@ -524,8 +533,8 @@ impl HarutalApp {
             cached_reasoning_levels: None,
             config_revision: 0,
             sidebar_drawer_open: false,
-            lightbox_image: None,
-            source_viewer: None,
+            sidebar_nav: SidebarNavState::default(),
+            active_modal: None,
             tooltips: ParadoxTooltipState::default(),
             composer_services: ComposerServices::native(&runtime),
             composers: BTreeMap::new(),
@@ -542,7 +551,7 @@ impl HarutalApp {
             in_memory_sessions: BTreeMap::new(),
             full_compaction: BTreeMap::new(),
             session_cursors: BTreeMap::new(),
-            session_summaries: HashMap::new(),
+            session_summaries: BTreeMap::new(),
             pending_reloads: BTreeMap::new(),
             last_reload_at: None,
             last_reload_cost: Duration::ZERO,
@@ -716,28 +725,19 @@ impl HarutalApp {
             composer.request_focus();
             self.composers.insert(session_id, composer);
         }
-        self.view.set_session_draft(session_id, String::new());
     }
 
     fn select_session(&mut self, session_id: SessionId) {
-        if let Some(active) = self.view.active_session_id
-            && let Some(composer) = self.composers.get(&active)
-        {
-            let draft = composer.draft().to_owned();
-            self.view.set_session_draft(active, draft);
-        }
         self.view.select_session(session_id);
         self.view.set_session_load_error(None);
         if self.view.session(session_id).is_none() {
             self.load_session_from_log(session_id);
         }
-        let draft = self.view.active_draft().to_owned();
         let should_focus = self
             .view
             .session(session_id)
             .is_some_and(|view| view.is_empty());
         let composer = self.composers.entry(session_id).or_default();
-        composer.set_draft(draft);
         if should_focus {
             composer.request_focus();
         }
@@ -1132,12 +1132,34 @@ impl HarutalApp {
         ))
     }
 
+    fn source_viewer(&self) -> Option<&SourceViewer> {
+        match self.active_modal.as_ref() {
+            Some(ActiveModal::SourceViewer(viewer)) => Some(viewer),
+            _ => None,
+        }
+    }
+
+    fn source_viewer_mut(&mut self) -> Option<&mut SourceViewer> {
+        match self.active_modal.as_mut() {
+            Some(ActiveModal::SourceViewer(viewer)) => Some(viewer),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn lightbox_image(&self) -> Option<&LightboxPreview> {
+        match self.active_modal.as_ref() {
+            Some(ActiveModal::Lightbox(preview)) => Some(preview),
+            _ => None,
+        }
+    }
+
     /// Opens the bounded verbatim viewer for one original user-message source.
     ///
     /// Selecting a source never stages or sends text; the user must explicitly confirm in the
     /// viewer after inspecting the exact redacted page that will be attached.
     fn open_source_viewer(&mut self, session_id: SessionId, seq: Seq, ctx: &egui::Context) {
-        self.source_viewer = Some(SourceViewer {
+        self.active_modal = Some(ActiveModal::SourceViewer(SourceViewer {
             session_id,
             seq,
             offset: 0,
@@ -1145,15 +1167,14 @@ impl HarutalApp {
             output: None,
             unavailable: None,
             error: None,
-        });
+        }));
         self.load_source_viewer(ctx);
     }
 
     /// Loads the current viewer page with the host redactor applied before display/staging.
     fn load_source_viewer(&mut self, ctx: &egui::Context) {
         let Some((session_id, seq, offset, limit)) = self
-            .source_viewer
-            .as_ref()
+            .source_viewer()
             .map(|viewer| (viewer.session_id, viewer.seq, viewer.offset, viewer.limit))
         else {
             return;
@@ -1161,7 +1182,7 @@ impl HarutalApp {
         let tools = match self.source_tools() {
             Ok(tools) => tools,
             Err(error) => {
-                if let Some(viewer) = self.source_viewer.as_mut() {
+                if let Some(viewer) = self.source_viewer_mut() {
                     viewer.output = None;
                     viewer.unavailable = None;
                     viewer.error = Some(error);
@@ -1177,7 +1198,7 @@ impl HarutalApp {
                 limit: Some(limit),
             },
         );
-        let Some(viewer) = self.source_viewer.as_mut() else {
+        let Some(viewer) = self.source_viewer_mut() else {
             return;
         };
         match result {
@@ -1202,7 +1223,7 @@ impl HarutalApp {
 
     /// Moves the source viewer one bounded Unicode-character page forward or backward.
     fn page_source_viewer(&mut self, forward: bool, ctx: &egui::Context) {
-        let Some(viewer) = self.source_viewer.as_mut() else {
+        let Some(viewer) = self.source_viewer_mut() else {
             return;
         };
         let Some(output) = &viewer.output else {
@@ -1225,7 +1246,7 @@ impl HarutalApp {
 
     /// Explicitly stages the viewer's currently displayed redacted page on the composer.
     fn stage_source_viewer(&mut self, ctx: &egui::Context) {
-        let Some(viewer) = self.source_viewer.as_ref() else {
+        let Some(viewer) = self.source_viewer() else {
             return;
         };
         if viewer.unavailable.is_some() || viewer.error.is_some() {
@@ -1266,7 +1287,7 @@ impl HarutalApp {
             composer.push_staged_source(label, prompt_text, reattachment);
             composer.request_focus();
         }
-        self.source_viewer = None;
+        self.active_modal = None;
         ctx.request_repaint();
     }
 
@@ -1570,9 +1591,9 @@ impl HarutalApp {
         for provider in self.settings.providers() {
             for model in self.settings.models_for_provider(provider.id.as_ref()) {
                 options.push(ComposerModelOption {
-                    provider: provider.id.to_string(),
+                    provider: provider.id.clone(),
                     provider_name: provider.display_name.clone(),
-                    model: model.id.to_string(),
+                    model: model.id.clone(),
                     display_name: model.display_name.clone(),
                 });
             }
@@ -1580,7 +1601,7 @@ impl HarutalApp {
         options
     }
 
-    fn composer_reasoning_levels(&mut self) -> Vec<String> {
+    fn composer_reasoning_levels(&mut self) -> Vec<ReasoningLevel> {
         if let Some(cached) = &self.cached_reasoning_levels
             && cached.revision == self.config_revision
         {
@@ -1588,13 +1609,7 @@ impl HarutalApp {
         }
         let config = self.settings.config();
         let capabilities = self.resolver.agent_capabilities(config);
-        let levels: Vec<String> = capabilities
-            .reasoning
-            .value
-            .levels()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let levels: Vec<ReasoningLevel> = capabilities.reasoning.value.levels().to_vec();
         self.cached_reasoning_levels = Some(CachedReasoningLevels {
             revision: self.config_revision,
             levels: levels.clone(),

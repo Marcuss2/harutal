@@ -1090,9 +1090,11 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     // 4c. Long provider/model names in TipId::ResponseState must never overlap in header.
     {
         let app = harness.state_mut();
-        app.view.top_bar.provider = Some("fireworks-nexus".to_owned());
-        app.view.top_bar.model =
-            Some("accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned());
+        app.view.top_bar.provider = Some(ProviderId::try_new("fireworks-nexus".to_owned()).unwrap());
+        app.view.top_bar.model = Some(
+            ModelId::try_new("accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned())
+                .unwrap(),
+        );
         app.view.top_bar.stateful_responses = true;
         app.tooltips.open_locked(
             TipId::ResponseState,
@@ -1119,8 +1121,8 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
     {
         let app = harness.state_mut();
         app.tooltips.close_all();
-        app.view.top_bar.provider = Some("mock".to_owned());
-        app.view.top_bar.model = Some("mock-model".to_owned());
+        app.view.top_bar.provider = Some(ProviderId::try_new("mock".to_owned()).unwrap());
+        app.view.top_bar.model = Some(ModelId::try_new("mock-model".to_owned()).unwrap());
         app.view.top_bar.stateful_responses = false;
     }
 
@@ -2430,7 +2432,7 @@ fn visual_reasoning_rows_show_settled_think_and_live_streaming_tail() {
         .view
         .active_session_mut()
         .expect("selected session")
-        .streaming_reasoning = format!("First live line hidden in body.\n{live_tail}\n");
+        .set_provisional_reasoning(format!("First live line hidden in body.\n{live_tail}\n"));
     for _ in 0..4 {
         harness.step();
     }
@@ -3000,7 +3002,7 @@ fn visual_parity_source_viewer_reattach_and_unavailable_states() {
         .click_accesskit();
     harness.step();
     harness.step();
-    assert!(harness.state().source_viewer.is_some());
+    assert!(harness.state().source_viewer().is_some());
     assert!(
         harness
             .query_all_by_label_contains("User source seq 1")
@@ -3024,7 +3026,7 @@ fn visual_parity_source_viewer_reattach_and_unavailable_states() {
         .click_accesskit();
     harness.step();
     harness.step();
-    assert!(harness.state().source_viewer.is_none());
+    assert!(harness.state().source_viewer().is_none());
     assert!(
         harness
             .state()

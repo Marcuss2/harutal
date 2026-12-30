@@ -67,6 +67,13 @@ const VIEWPORT_OVERSCAN: f32 = 240.0;
 const MINIMAP_BASE_WIDTH: f32 = 22.0;
 /// Base radius of the minimap's "latest message" teardrop at 1× scale.
 const MINIMAP_BASE_TEARDROP_RADIUS: f32 = 4.8;
+/// Typed identity for one committed reasoning part inside an assistant message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReasoningPartKey {
+    seq: Seq,
+    part_index: usize,
+}
+
 /// Per-session timeline view state kept in egui temporary memory.
 #[derive(Debug, Clone)]
 struct TimelineState {
@@ -91,11 +98,11 @@ struct TimelineState {
     /// Open state waiting to seed the next newly committed trailing reasoning part.
     pending_reasoning_seed: Option<bool>,
     /// One-frame seed for a newly committed trailing reasoning part.
-    reasoning_seed: Option<((u64, usize), bool)>,
+    reasoning_seed: Option<(ReasoningPartKey, bool)>,
     /// Whether the streaming reasoning slot must reset to closed before its next render.
     reset_streaming_reasoning: bool,
     /// Identity of the last trailing committed reasoning part observed.
-    last_reasoning_key: Option<(u64, usize)>,
+    last_reasoning_key: Option<ReasoningPartKey>,
 }
 
 impl Default for TimelineState {
@@ -126,7 +133,7 @@ pub enum TimelineAction {
     /// Explicitly repair a truncated trailing record, preserving its bytes first.
     RepairTruncatedLog,
     /// Open the right Inspector drawer on the `Changes` tab selected to this file path.
-    OpenFileInInspector(String),
+    OpenFileInInspector(std::path::PathBuf),
     /// Open the full-resolution in-app image lightbox for this attachment.
     OpenImageLightbox(ImageRef),
     /// Open the bounded verbatim viewer for an original user-message source.
@@ -438,7 +445,7 @@ fn render_session_timeline(
     // Reasoning never auto-opens or auto-closes. Track the provisional streaming row's manual
     // open state so it carries seamlessly into the committed reasoning part, then reset the
     // streaming slot so the next step's thought starts collapsed again.
-    let streaming_reasoning_present = !session.streaming_reasoning.is_empty();
+    let streaming_reasoning_present = !session.provisional_reasoning().is_empty();
     if state.streaming_reasoning_active && !streaming_reasoning_present {
         state.pending_reasoning_seed = Some(state.streaming_reasoning_open);
         state.reset_streaming_reasoning = true;
@@ -453,7 +460,10 @@ fn render_session_timeline(
                 content
                     .iter()
                     .rposition(|part| matches!(part, AssistantPart::Reasoning { .. }))
-                    .map(|part| (seq.0, part)),
+                    .map(|part_index| ReasoningPartKey {
+                        seq: *seq,
+                        part_index,
+                    }),
             ),
             _ => None,
         })
@@ -857,8 +867,8 @@ fn render_row(
             render_streaming_assistant(
                 ui,
                 session.session_id,
-                &session.streaming_reasoning,
-                &session.streaming_text,
+                session.provisional_reasoning(),
+                session.provisional_text(),
                 state,
             );
         }
@@ -1117,7 +1127,10 @@ fn render_activity_cluster(
                     matches!(
                         item,
                         UiTimelineItem::AssistantMessage { seq, .. }
-                            if (seq.0, *part) == key
+                            if ReasoningPartKey {
+                                seq: *seq,
+                                part_index: *part,
+                            } == key
                     )
                 })
             }
@@ -1197,9 +1210,13 @@ fn render_cluster_step(
             }) = session.timeline().get(*item)
                 && let Some(AssistantPart::Reasoning { text }) = content.get(*part)
             {
+                let part_key = ReasoningPartKey {
+                    seq: *seq,
+                    part_index: *part,
+                };
                 let seed = state
                     .reasoning_seed
-                    .and_then(|(key, open)| (key == (seq.0, *part)).then_some(open));
+                    .and_then(|(key, open)| (key == part_key).then_some(open));
                 if seed.is_some() {
                     state.reasoning_seed = None;
                 }
@@ -1271,9 +1288,13 @@ fn render_intermediate_step(
             }) = session.timeline().get(*item)
                 && let Some(AssistantPart::Reasoning { text }) = content.get(*part)
             {
+                let part_key = ReasoningPartKey {
+                    seq: *seq,
+                    part_index: *part,
+                };
                 let seed = state
                     .reasoning_seed
-                    .and_then(|(key, open)| (key == (seq.0, *part)).then_some(open));
+                    .and_then(|(key, open)| (key == part_key).then_some(open));
                 if seed.is_some() {
                     state.reasoning_seed = None;
                 }
@@ -1488,7 +1509,9 @@ fn render_file_edits_step(
                         )
                         .clicked()
                     {
-                        actions.push(TimelineAction::OpenFileInInspector(file.path.clone()));
+                        actions.push(TimelineAction::OpenFileInInspector(
+                            std::path::PathBuf::from(&file.path),
+                        ));
                     }
                 });
                 if !file.diff.is_empty() {
@@ -1504,7 +1527,9 @@ fn render_file_edits_step(
         },
     );
     if let Some(path) = header_inspector_path {
-        actions.push(TimelineAction::OpenFileInInspector(path));
+        actions.push(TimelineAction::OpenFileInInspector(
+            std::path::PathBuf::from(path),
+        ));
     }
 }
 

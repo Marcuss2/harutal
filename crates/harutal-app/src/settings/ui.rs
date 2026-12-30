@@ -122,6 +122,9 @@ impl SettingsState {
         theme: &HarutalTheme,
         actions: &mut Vec<UiAction>,
     ) {
+        let Some(SettingsDialog::AddProvider(draft)) = self.dialog.as_mut() else {
+            return;
+        };
         egui::Frame::new()
             .fill(theme.view_alt)
             .stroke(egui::Stroke::new(1.0, theme.border))
@@ -131,67 +134,56 @@ impl SettingsState {
                 ui.strong("Add provider");
                 ui.horizontal(|ui| {
                     ui.label("Provider id");
-                    ui.add(egui::TextEdit::singleline(&mut self.new_provider.id));
+                    ui.add(egui::TextEdit::singleline(&mut draft.id));
                 });
                 ui.horizontal(|ui| {
                     ui.label("Display name");
-                    ui.add(egui::TextEdit::singleline(
-                        &mut self.new_provider.display_name,
-                    ));
+                    ui.add(egui::TextEdit::singleline(&mut draft.display_name));
                 });
                 ui.horizontal(|ui| {
                     ui.label("Base URL");
-                    ui.add(egui::TextEdit::singleline(&mut self.new_provider.base_url));
+                    ui.add(egui::TextEdit::singleline(&mut draft.base_url));
                 });
                 ui.horizontal(|ui| {
                     ui.label("API protocol");
                     egui::ComboBox::from_id_salt("settings_new_provider_api")
-                        .selected_text(self.new_provider.api.clone())
+                        .selected_text(draft.api.clone())
                         .show_ui(ui, |ui| {
                             for option in ["responses", "chat_completions"] {
-                                if ui
-                                    .selectable_label(self.new_provider.api == option, option)
-                                    .clicked()
-                                {
-                                    self.new_provider.api = option.to_owned();
+                                if ui.selectable_label(draft.api == option, option).clicked() {
+                                    draft.api = option.to_owned();
                                 }
                             }
                         });
                 });
                 ui.horizontal(|ui| {
                     ui.label("Response state");
-                    let stateful_enabled = self.new_provider.api == "responses";
+                    let stateful_enabled = draft.api == "responses";
                     ui.add_enabled_ui(stateful_enabled, |ui| {
                         egui::ComboBox::from_id_salt("settings_new_provider_state")
-                            .selected_text(self.new_provider.response_state.clone())
+                            .selected_text(draft.response_state.clone())
                             .show_ui(ui, |ui| {
                                 for option in ["autodetect", "stateless", "stateful"] {
                                     if ui
-                                        .selectable_label(
-                                            self.new_provider.response_state == option,
-                                            option,
-                                        )
+                                        .selectable_label(draft.response_state == option, option)
                                         .clicked()
                                     {
-                                        self.new_provider.response_state = option.to_owned();
+                                        draft.response_state = option.to_owned();
                                     }
                                 }
                             });
                     });
                     if !stateful_enabled {
-                        self.new_provider.response_state = "stateless".to_owned();
+                        draft.response_state = "stateless".to_owned();
                     }
                 });
-                let derived_env = if self.new_provider.id.trim().is_empty() {
+                let derived_env = if draft.id.trim().is_empty() {
                     "<PROVIDER_ID>_API_KEY".to_owned()
                 } else {
-                    derive_provider_env_var(self.new_provider.id.trim()).to_string()
+                    derive_provider_env_var(draft.id.trim()).to_string()
                 };
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(
-                        &mut self.new_provider.use_env_var,
-                        "Use environment variable",
-                    );
+                    ui.checkbox(&mut draft.use_env_var, "Use environment variable");
                     ui.label(
                         RichText::new(&derived_env)
                             .monospace()
@@ -199,11 +191,11 @@ impl SettingsState {
                             .color(theme.accent),
                     );
                 });
-                if !self.new_provider.use_env_var {
+                if !draft.use_env_var {
                     ui.horizontal(|ui| {
                         ui.label("API key");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.new_provider.api_key)
+                            egui::TextEdit::singleline(&mut draft.api_key)
                                 .password(true)
                                 .hint_text("Optional — save now or later"),
                         );
@@ -1239,9 +1231,12 @@ impl SettingsState {
                 self.selected_model = None;
             }
             UiAction::ToggleAddModel => {
-                self.add_model_open = !self.add_model_open;
-                if !self.add_model_open {
-                    self.new_model.clear();
+                if matches!(self.dialog, Some(SettingsDialog::AddModel { .. })) {
+                    self.dialog = None;
+                } else {
+                    self.dialog = Some(SettingsDialog::AddModel {
+                        draft: String::new(),
+                    });
                 }
             }
             UiAction::SetFieldText { segments, raw } => {
@@ -1296,19 +1291,25 @@ impl SettingsState {
                 let _ = self.cancel_model_refresh();
             }
             UiAction::ToggleAddProvider => {
-                self.add_provider_open = !self.add_provider_open;
+                if matches!(self.dialog, Some(SettingsDialog::AddProvider(_))) {
+                    self.dialog = None;
+                } else {
+                    self.dialog = Some(SettingsDialog::AddProvider(NewProviderDraft::default()));
+                }
             }
             UiAction::AddProvider => {
-                let draft = self.new_provider.clone();
-                let _ = self.add_provider(&draft);
+                if let Some(SettingsDialog::AddProvider(draft)) = self.dialog.as_ref() {
+                    let draft = draft.clone();
+                    let _ = self.add_provider(&draft);
+                }
             }
             UiAction::DeleteProvider { provider } => {
                 let _ = self.delete_provider(&provider);
             }
             UiAction::AddModel { provider } => {
-                let model = self.new_model.clone();
-                if self.add_model(&provider, &model) == CommitOutcome::Applied {
-                    self.add_model_open = false;
+                if let Some(SettingsDialog::AddModel { draft }) = self.dialog.as_ref() {
+                    let model = draft.clone();
+                    let _ = self.add_model(&provider, &model);
                 }
             }
             UiAction::RemoveModel { provider, model } => {

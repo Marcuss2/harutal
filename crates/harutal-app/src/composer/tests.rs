@@ -1270,17 +1270,20 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
     let mut harness = Harness::builder().allow_missing_glyphs().build_ui_state(
         |ui, state: &mut TipApp| {
             let theme = crate::os_theme::HarutalTheme::from_ctx_arc(ui.ctx());
+            let mock_provider = ProviderId::try_new("mock".to_owned()).unwrap();
+            let model_a = ModelId::try_new("model-a".to_owned()).unwrap();
+            let model_b = ModelId::try_new("model-b".to_owned()).unwrap();
             let options = [
                 ComposerModelOption {
-                    provider: "mock".to_owned(),
+                    provider: mock_provider.clone(),
                     provider_name: "Mock".to_owned(),
-                    model: "model-a".to_owned(),
+                    model: model_a.clone(),
                     display_name: "model-a".to_owned(),
                 },
                 ComposerModelOption {
-                    provider: "mock".to_owned(),
+                    provider: mock_provider.clone(),
                     provider_name: "Mock".to_owned(),
-                    model: "model-b".to_owned(),
+                    model: model_b,
                     display_name: "model-b".to_owned(),
                 },
             ];
@@ -1292,8 +1295,8 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
                 &mut state.services,
                 Some(ComposerFooterControls {
                     permission_mode: PermissionMode::WorkspaceWrite,
-                    active_provider: Some("mock"),
-                    active_model: Some("model-a"),
+                    active_provider: Some(&mock_provider),
+                    active_model: Some(&model_a),
                     model_options: &options,
                     active_reasoning: None,
                     reasoning_levels: &[],
@@ -1667,29 +1670,45 @@ fn composer_keeps_inline_controls_inside_the_box_without_a_bottom_telemetry_bar(
         env: ComposerEnvironment,
         services: ComposerServices,
         options: Vec<ComposerModelOption>,
-        reasoning_levels: Vec<String>,
+        reasoning_levels: Vec<ReasoningLevel>,
+        active_provider: ProviderId,
+        active_model: ModelId,
+        active_reasoning: ReasoningLevel,
         last_output: ComposerOutput,
     }
 
+    let fw_provider = ProviderId::try_new("fireworks-nexus".to_owned()).unwrap();
+    let ds_model =
+        ModelId::try_new("accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned()).unwrap();
+    let kimi_model =
+        ModelId::try_new("accounts/fireworks/models/kimi-k3p1-pro".to_owned()).unwrap();
+    let high_reasoning = ReasoningLevel::try_new("high".to_owned()).unwrap();
     let app = LayoutApp {
         composer: ComposerState::new(),
         env: env(),
         services: test_services(),
         options: vec![
             ComposerModelOption {
-                provider: "fireworks-nexus".to_owned(),
+                provider: fw_provider.clone(),
                 provider_name: "Fireworks Nexus".to_owned(),
-                model: "accounts/fireworks/models/deepseek-v4p1-flash-1214".to_owned(),
+                model: ds_model.clone(),
                 display_name: "deepseek-v4p1-flash-1214".to_owned(),
             },
             ComposerModelOption {
-                provider: "fireworks-nexus".to_owned(),
+                provider: fw_provider.clone(),
                 provider_name: "Fireworks Nexus".to_owned(),
-                model: "accounts/fireworks/models/kimi-k3p1-pro".to_owned(),
+                model: kimi_model,
                 display_name: "kimi-k3p1-pro".to_owned(),
             },
         ],
-        reasoning_levels: vec!["low".to_owned(), "high".to_owned(), "max".to_owned()],
+        reasoning_levels: vec![
+            ReasoningLevel::try_new("low".to_owned()).unwrap(),
+            high_reasoning.clone(),
+            ReasoningLevel::try_new("max".to_owned()).unwrap(),
+        ],
+        active_provider: fw_provider,
+        active_model: ds_model,
+        active_reasoning: high_reasoning,
         last_output: ComposerOutput::default(),
     };
     let _ = CompactionPolicy::default();
@@ -1707,10 +1726,10 @@ fn composer_keeps_inline_controls_inside_the_box_without_a_bottom_telemetry_bar(
                     &mut state.services,
                     Some(ComposerFooterControls {
                         permission_mode: PermissionMode::WorkspaceWrite,
-                        active_provider: Some("fireworks-nexus"),
-                        active_model: Some("accounts/fireworks/models/deepseek-v4p1-flash-1214"),
+                        active_provider: Some(&state.active_provider),
+                        active_model: Some(&state.active_model),
                         model_options: &state.options,
-                        active_reasoning: Some("high"),
+                        active_reasoning: Some(&state.active_reasoning),
                         reasoning_levels: &state.reasoning_levels,
                         tooltips: None,
                     }),

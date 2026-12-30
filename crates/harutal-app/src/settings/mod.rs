@@ -77,7 +77,7 @@ impl SettingsState {
             dirty_drafts: BTreeSet::new(),
             field_errors: BTreeMap::new(),
             pending: None,
-            credential_input: String::new(),
+            credential_input: SecretDraft::default(),
             credential_previews: BTreeMap::new(),
             credential_save_status: BTreeMap::new(),
             discovered: BTreeMap::new(),
@@ -90,11 +90,7 @@ impl SettingsState {
             applied_configs: Vec::new(),
             actions: Vec::new(),
             about,
-            new_provider: NewProviderDraft::default(),
-            add_provider_open: false,
-            add_model_open: false,
-            new_model: String::new(),
-            model_picker: None,
+            dialog: None,
         };
         state.reload();
         state
@@ -115,7 +111,7 @@ impl SettingsState {
         self.field_errors.clear();
         self.drafts.clear();
         self.dirty_drafts.clear();
-        self.model_picker = None;
+        self.close_model_picker();
         match self.store.load() {
             Ok(loaded) => {
                 self.diagnostics = loaded.diagnostics().to_vec();
@@ -167,7 +163,7 @@ impl SettingsState {
     /// Selects the visible tab.
     pub fn select_tab(&mut self, tab: SettingsTab) {
         if tab != SettingsTab::Models {
-            self.model_picker = None;
+            self.close_model_picker();
         }
         self.tab = tab;
     }
@@ -239,7 +235,7 @@ impl SettingsState {
         }
         if self.selected_provider.as_ref() != Some(&provider_id) {
             self.credential_input.clear();
-            self.model_picker = None;
+            self.close_model_picker();
         }
         self.selected_provider = Some(provider_id);
         self.selected_model = None;
@@ -500,7 +496,7 @@ impl SettingsState {
 
     /// Sets the write-only credential input draft (never rendered back from storage).
     pub fn set_credential_input(&mut self, value: &str) {
-        self.credential_input = value.to_owned();
+        self.credential_input.set(value);
     }
 
     /// Returns whether the write-only credential input draft is empty.
@@ -650,7 +646,8 @@ impl SettingsState {
     pub fn detected_response_state(&self, provider: &ProviderId, model: &ModelId) -> Option<&str> {
         self.detected_response_states
             .get(&(provider.clone(), model.clone()))
-            .map(String::as_str)
+            .copied()
+            .map(DetectedResponseState::as_str)
     }
 
     /// Reloads detected `response_state = "autodetect"` results from the rebuildable cache.
@@ -700,7 +697,12 @@ impl SettingsState {
                     .map(move |model| (id.clone(), model, provider.base_url.clone(), provider.api))
             })
             .collect();
-        self.detected_response_states = cached_resolved_response_states(&path, &routes);
+        self.detected_response_states = cached_resolved_response_states(&path, &routes)
+            .into_iter()
+            .filter_map(|(key, raw)| {
+                DetectedResponseState::from_cached(&raw).map(|state| (key, state))
+            })
+            .collect();
     }
 
     /// Returns the model whose detected Responses state the provider row describes.
@@ -1225,8 +1227,9 @@ impl SettingsState {
             self.selected_provider = Some(provider_id);
             self.selected_model = None;
             self.credential_input.clear();
-            self.new_provider = NewProviderDraft::default();
-            self.add_provider_open = false;
+            if matches!(self.dialog, Some(SettingsDialog::AddProvider(_))) {
+                self.dialog = None;
+            }
             self.refresh_selected();
         }
         outcome
@@ -1275,7 +1278,7 @@ impl SettingsState {
         {
             self.selected_provider = None;
             self.selected_model = None;
-            self.model_picker = None;
+            self.close_model_picker();
             self.refresh_selected();
         }
         outcome
@@ -1327,7 +1330,9 @@ impl SettingsState {
         if outcome == CommitOutcome::Applied {
             self.selected_provider = Some(provider_id);
             self.selected_model = Some(model_id);
-            self.new_model.clear();
+            if matches!(self.dialog, Some(SettingsDialog::AddModel { .. })) {
+                self.dialog = None;
+            }
         }
         outcome
     }
@@ -1381,15 +1386,29 @@ impl SettingsState {
         if outcome == CommitOutcome::Applied {
             self.selected_provider = Some(provider_id);
             self.selected_model = new_models.first().cloned();
-            self.model_picker = None;
+            self.close_model_picker();
         }
         outcome
+    }
+
+    fn model_picker(&self) -> Option<&ModelPicker> {
+        match self.dialog.as_ref() {
+            Some(SettingsDialog::ModelPicker(picker)) => Some(picker),
+            _ => None,
+        }
+    }
+
+    fn model_picker_mut(&mut self) -> Option<&mut ModelPicker> {
+        match self.dialog.as_mut() {
+            Some(SettingsDialog::ModelPicker(picker)) => Some(picker),
+            _ => None,
+        }
     }
 
     /// Returns whether the searchable model-picker dialog is open.
     #[must_use]
     pub fn model_picker_open(&self) -> bool {
-        self.model_picker.is_some()
+        self.model_picker().is_some()
     }
 
     /// Opens the searchable model-picker dialog for a provider (Refresh models).
@@ -1400,35 +1419,36 @@ impl SettingsState {
         if !self.config().providers.contains_key(&provider_id) {
             return;
         }
-        self.model_picker = Some(ModelPicker {
+        self.dialog = Some(SettingsDialog::ModelPicker(ModelPicker {
             provider: provider_id,
             query: String::new(),
             selected: BTreeSet::new(),
-        });
+        }));
     }
 
     /// Closes the model-picker dialog without adding models.
     pub fn close_model_picker(&mut self) {
-        self.model_picker = None;
+        if matches!(self.dialog, Some(SettingsDialog::ModelPicker(_))) {
+            self.dialog = None;
+        }
     }
 
     /// Returns the provider of the open model picker, if any.
     #[must_use]
     pub fn model_picker_provider(&self) -> Option<&ProviderId> {
-        self.model_picker.as_ref().map(|picker| &picker.provider)
+        self.model_picker().map(|picker| &picker.provider)
     }
 
     /// Returns the current model-picker search query.
     #[must_use]
     pub fn model_picker_query(&self) -> &str {
-        self.model_picker
-            .as_ref()
+        self.model_picker()
             .map_or("", |picker| picker.query.as_str())
     }
 
     /// Sets the model-picker search query.
     pub fn set_model_picker_query(&mut self, query: &str) {
-        if let Some(picker) = self.model_picker.as_mut() {
+        if let Some(picker) = self.model_picker_mut() {
             picker.query = query.to_owned();
         }
     }
@@ -1436,7 +1456,7 @@ impl SettingsState {
     /// Returns discovered models shown in the picker, filtered by the search query.
     #[must_use]
     pub fn model_picker_entries(&self) -> Vec<ModelPickerEntry> {
-        let Some(picker) = self.model_picker.as_ref() else {
+        let Some(picker) = self.model_picker() else {
             return Vec::new();
         };
         let needle = picker.query.trim().to_lowercase();
@@ -1471,8 +1491,7 @@ impl SettingsState {
     /// Returns the number of models checked in the open picker.
     #[must_use]
     pub fn model_picker_selection_count(&self) -> usize {
-        self.model_picker
-            .as_ref()
+        self.model_picker()
             .map_or(0, |picker| picker.selected.len())
     }
 
@@ -1481,7 +1500,7 @@ impl SettingsState {
         let Ok(model_id) = ModelId::try_new(model.to_owned()) else {
             return false;
         };
-        let Some(picker) = self.model_picker.as_mut() else {
+        let Some(picker) = self.model_picker_mut() else {
             return false;
         };
         if !picker.selected.remove(&model_id) {
@@ -1492,7 +1511,7 @@ impl SettingsState {
 
     /// Adds the checked models as configured entries and closes the picker.
     pub fn confirm_model_picker(&mut self) -> CommitOutcome {
-        let Some(picker) = self.model_picker.clone() else {
+        let Some(picker) = self.model_picker().cloned() else {
             return CommitOutcome::Unchanged;
         };
         let models: Vec<ModelId> = picker.selected.iter().cloned().collect();
@@ -1501,7 +1520,7 @@ impl SettingsState {
         }
         let outcome = self.add_models(picker.provider.as_ref(), &models);
         if outcome == CommitOutcome::Applied {
-            self.model_picker = None;
+            self.close_model_picker();
         }
         outcome
     }
@@ -1568,11 +1587,9 @@ impl SettingsState {
                 "credential is an explicit env:<VAR> reference; change the reference to credential:<name> to store a key",
             );
         };
-        let secret_text = std::mem::take(&mut self.credential_input);
-        if secret_text.is_empty() {
+        let Some(secret) = self.credential_input.take_secret() else {
             return self.reject_at(&target, "credential value must not be empty");
-        }
-        let secret = SecretString::from(secret_text);
+        };
         match self.credentials.save(&name, &secret) {
             Ok(outcome) => {
                 self.field_errors.remove(&target);

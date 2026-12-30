@@ -43,7 +43,7 @@ impl SettingsState {
                 });
             }
         });
-        if self.add_provider_open {
+        if matches!(self.dialog, Some(SettingsDialog::AddProvider(_))) {
             ui.add_space(6.0);
             self.render_add_provider_form(ui, theme, actions);
         }
@@ -213,7 +213,7 @@ impl SettingsState {
 
         ui.add_space(4.0);
         let editable = self.writes_blocked_reason().is_none();
-        if self.add_model_open {
+        if let Some(SettingsDialog::AddModel { draft }) = self.dialog.as_mut() {
             egui::Frame::new()
                 .fill(theme.view_alt)
                 .stroke(egui::Stroke::new(1.0, theme.border_strong))
@@ -226,7 +226,7 @@ impl SettingsState {
                         let input_w = (ui.available_width() - 148.0).clamp(160.0, 560.0);
                         let resp = ui.add_enabled(
                             editable,
-                            egui::TextEdit::singleline(&mut self.new_model)
+                            egui::TextEdit::singleline(draft)
                                 .font(egui::TextStyle::Monospace)
                                 .hint_text(
                                     "Enter wire model id (e.g. accounts/fireworks/models/...)",
@@ -235,7 +235,7 @@ impl SettingsState {
                         );
                         let enter_pressed =
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let can_add = editable && !self.new_model.trim().is_empty();
+                        let can_add = editable && !draft.trim().is_empty();
                         if ui
                             .add_enabled(can_add, theme.primary_button("Add"))
                             .clicked()
@@ -1027,7 +1027,7 @@ impl SettingsState {
         theme: &HarutalTheme,
         actions: &mut Vec<UiAction>,
     ) {
-        let Some(picker) = self.model_picker.as_ref() else {
+        let Some(picker) = self.model_picker() else {
             return;
         };
         let provider = picker.provider.clone();

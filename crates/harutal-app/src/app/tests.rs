@@ -402,9 +402,13 @@ fn sending_clears_the_view_model_draft_copy() {
     harness.event(egui::Event::Text("send me".to_owned()));
     harness.step();
     assert_eq!(
-        harness.state().view.active_draft(),
-        "send me",
-        "typing syncs the draft into the view model"
+        harness
+            .state()
+            .composers
+            .get(&session_id)
+            .map(ComposerState::draft),
+        Some("send me"),
+        "typing updates the session's composer draft"
     );
     click_button(&mut harness, "Send");
     pump_until(&mut harness, Duration::from_secs(10), |app| {
@@ -421,9 +425,15 @@ fn sending_clears_the_view_model_draft_copy() {
             .is_some_and(|composer| composer.draft().is_empty()),
         "the composer clears its draft after sending"
     );
+    harness.state_mut().new_session();
+    harness.state_mut().select_session(session_id);
     assert!(
-        harness.state().view.active_draft().is_empty(),
-        "the view-model draft copy must be re-synced after the send clears it"
+        harness
+            .state()
+            .composers
+            .get(&session_id)
+            .is_some_and(|composer| composer.draft().is_empty()),
+        "switching away and back never resurrects a stale draft copy"
     );
     harness.state_mut().shutdown();
 }
@@ -1809,7 +1819,13 @@ fn mid_session_model_switch_confirms_on_the_session_screen_without_opening_setti
     );
     harness.step();
     assert_eq!(
-        harness.state().view.top_bar.model.as_deref(),
+        harness
+            .state()
+            .view
+            .top_bar
+            .model
+            .as_ref()
+            .map(AsRef::as_ref),
         Some("extra-model"),
         "the confirmed model applies to the session UI without leaving the screen"
     );
@@ -1900,11 +1916,23 @@ fn mid_session_cross_provider_model_switch_applies_provider_and_model_together()
     );
     harness.step();
     assert_eq!(
-        harness.state().view.top_bar.provider.as_deref(),
+        harness
+            .state()
+            .view
+            .top_bar
+            .provider
+            .as_ref()
+            .map(AsRef::as_ref),
         Some("other")
     );
     assert_eq!(
-        harness.state().view.top_bar.model.as_deref(),
+        harness
+            .state()
+            .view
+            .top_bar
+            .model
+            .as_ref()
+            .map(AsRef::as_ref),
         Some("vision-model")
     );
     assert!(
@@ -1938,13 +1966,13 @@ fn clicking_the_attached_composer_image_opens_the_lightbox_preview() {
         .unwrap();
     harness.step();
     harness.step();
-    assert!(harness.state().lightbox_image.is_none());
+    assert!(harness.state().lightbox_image().is_none());
 
     harness.get_by_label("Inspect attached image").click();
     harness.step();
     harness.step();
     assert!(
-        harness.state().lightbox_image.is_some(),
+        harness.state().lightbox_image().is_some(),
         "clicking the attached image thumbnail opens the lightbox"
     );
     assert!(
@@ -1955,7 +1983,7 @@ fn clicking_the_attached_composer_image_opens_the_lightbox_preview() {
     harness.key_press(egui::Key::Escape);
     harness.step();
     assert!(
-        harness.state().lightbox_image.is_none(),
+        harness.state().lightbox_image().is_none(),
         "Escape closes the lightbox preview"
     );
     harness.state_mut().shutdown();
@@ -2926,8 +2954,7 @@ fn review_source_navigation_opens_the_verbatim_viewer() {
     harness.step();
     let viewer = harness
         .state()
-        .source_viewer
-        .as_ref()
+        .source_viewer()
         .expect("review source button opens the viewer");
     assert_eq!(viewer.seq, Seq(1));
     assert_eq!(
@@ -2968,7 +2995,7 @@ fn source_navigation_opens_redacted_verbatim_viewer_and_stages_only_on_confirm()
     harness.step();
     harness.step();
     assert!(
-        harness.state().source_viewer.is_some(),
+        harness.state().source_viewer().is_some(),
         "selecting a source opens the verbatim viewer"
     );
     assert!(
@@ -2979,7 +3006,7 @@ fn source_navigation_opens_redacted_verbatim_viewer_and_stages_only_on_confirm()
             .is_none_or(|composer| composer.staged_refs.is_empty()),
         "selecting a source must not stage or send anything before explicit confirmation"
     );
-    let viewer = harness.state().source_viewer.as_ref().unwrap();
+    let viewer = harness.state().source_viewer().unwrap();
     let output = viewer.output.as_ref().expect("source page loaded");
     assert_eq!(viewer.seq, seq);
     assert_eq!(output.text, "Use CRLF with [REDACTED] for the export.");
@@ -2990,7 +3017,7 @@ fn source_navigation_opens_redacted_verbatim_viewer_and_stages_only_on_confirm()
 
     click_button(&mut harness, "Stage reattach");
     harness.step();
-    assert!(harness.state().source_viewer.is_none());
+    assert!(harness.state().source_viewer().is_none());
     let composer = harness
         .state()
         .composers
@@ -3031,8 +3058,7 @@ fn source_viewer_paginates_multibyte_text_and_stages_the_displayed_page() {
     harness.step();
     let first = harness
         .state()
-        .source_viewer
-        .as_ref()
+        .source_viewer()
         .and_then(|viewer| viewer.output.clone())
         .expect("first page loaded");
     assert_eq!(first.offset, 0);
@@ -3046,8 +3072,7 @@ fn source_viewer_paginates_multibyte_text_and_stages_the_displayed_page() {
     harness.step();
     let second = harness
         .state()
-        .source_viewer
-        .as_ref()
+        .source_viewer()
         .and_then(|viewer| viewer.output.clone())
         .expect("second page loaded");
     assert_eq!(second.offset, 8_000);
@@ -3058,8 +3083,7 @@ fn source_viewer_paginates_multibyte_text_and_stages_the_displayed_page() {
     harness.step();
     let back = harness
         .state()
-        .source_viewer
-        .as_ref()
+        .source_viewer()
         .and_then(|viewer| viewer.output.clone())
         .expect("first page reloaded");
     assert_eq!(back.offset, 0);
@@ -3203,7 +3227,7 @@ fn archived_unavailable_source_disables_reattach_with_a_clear_reason() {
         .open_source_viewer(session_id, Seq(1), &ctx);
     harness.step();
     harness.step();
-    let viewer = harness.state().source_viewer.as_ref().unwrap();
+    let viewer = harness.state().source_viewer().unwrap();
     assert!(viewer.output.is_none());
     assert!(viewer.unavailable.is_some());
     assert!(has_label_contains(&harness, "Archived source unavailable"));
@@ -3221,7 +3245,7 @@ fn archived_unavailable_source_disables_reattach_with_a_clear_reason() {
             .is_none_or(|composer| composer.staged_refs.is_empty()),
         "unavailable archived history never stages or substitutes summary text"
     );
-    assert!(harness.state().source_viewer.is_some());
+    assert!(harness.state().source_viewer().is_some());
     harness.state_mut().shutdown();
 }
 

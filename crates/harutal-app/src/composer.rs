@@ -23,7 +23,7 @@ use harutal_agent::{SessionStatus, UserImageAttachment};
 use harutal_config::schema::LimitsConfig;
 use harutal_core::content::ImageMediaType;
 use harutal_core::error::ImageError;
-use harutal_core::ids::{SessionId, Sha256Digest};
+use harutal_core::ids::{ModelId, ProviderId, ReasoningLevel, SessionId, Sha256Digest};
 use harutal_core::policy::PermissionMode;
 use harutal_store::blobs::{BlobLimits, DEFAULT_MAX_PIXELS, ImageMetadata, validate_image};
 use image::ImageEncoder as _;
@@ -1531,11 +1531,11 @@ impl ComposerServices {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposerModelOption {
     /// Owning provider key.
-    pub provider: String,
+    pub provider: ProviderId,
     /// Effective provider display name (used to disambiguate when multiple providers exist).
     pub provider_name: String,
     /// Wire model id.
-    pub model: String,
+    pub model: ModelId,
     /// Effective local display name: the user alias, else the wire-id tail.
     pub display_name: String,
 }
@@ -1545,15 +1545,15 @@ pub struct ComposerFooterControls<'a> {
     /// Active session permission mode.
     pub permission_mode: PermissionMode,
     /// Active provider key, when configured.
-    pub active_provider: Option<&'a str>,
+    pub active_provider: Option<&'a ProviderId>,
     /// Active wire model id, when configured.
-    pub active_model: Option<&'a str>,
+    pub active_model: Option<&'a ModelId>,
     /// Configured models available to pick directly from the composer.
     pub model_options: &'a [ComposerModelOption],
     /// Active reasoning effort level (`None` = model default).
-    pub active_reasoning: Option<&'a str>,
+    pub active_reasoning: Option<&'a ReasoningLevel>,
     /// Supported reasoning effort levels for the active model (empty hides the selector).
-    pub reasoning_levels: &'a [String],
+    pub reasoning_levels: &'a [ReasoningLevel],
     /// Paradox nested tooltip controller.
     pub tooltips: Option<&'a mut ParadoxTooltipState>,
 }
@@ -1574,13 +1574,11 @@ pub struct ComposerOutput {
     /// The user selected a different permission mode from inside the composer box.
     pub permission_change: Option<PermissionMode>,
     /// The user selected a different `(provider, model)` from inside the composer box.
-    pub model_change: Option<(String, String)>,
+    pub model_change: Option<(ProviderId, ModelId)>,
     /// The user selected a different reasoning level (`None` = model default) from inside the box.
-    pub reasoning_change: Option<Option<String>>,
+    pub reasoning_change: Option<Option<ReasoningLevel>>,
     /// The user clicked an attached image thumbnail to inspect it full-size.
     pub preview_attachment: Option<PendingImage>,
-    /// The draft text changed this frame, so the shell must re-sync its per-session draft.
-    pub draft_changed: bool,
 }
 
 fn is_plain_key_press(event: &Event, key: Key) -> bool {
@@ -1917,7 +1915,6 @@ pub fn show_with_footer(
                                 .inner
                         })
                         .inner;
-                    output.draft_changed = response.changed();
                     if send_enabled && state.focus_requested {
                         response.request_focus();
                         state.focus_requested = false;
@@ -1959,8 +1956,6 @@ pub fn show_with_footer(
                                 && let Ok(request) = state.submit(env)
                             {
                                 output.send = Some(request);
-                                // `submit` cleared the draft; re-sync the shell's copy.
-                                output.draft_changed = true;
                             }
                         }
                         ComposerMode::Stop => {
@@ -2222,24 +2217,24 @@ fn render_composer_model_combo(
                 .model_options
                 .iter()
                 .find(|option| {
-                    option.model == model
+                    option.model == *model
                         && controls
                             .active_provider
-                            .is_none_or(|provider| option.provider == provider)
+                            .is_none_or(|provider| option.provider == *provider)
                 })
                 .map(|option| option.display_name.clone())
         })
         .or_else(|| {
             controls
                 .active_model
-                .map(short_model_name)
+                .map(|model| short_model_name(model.as_ref()))
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "Select model".to_owned());
     let multi_provider = {
         let mut distinct = BTreeSet::new();
         for option in controls.model_options {
-            distinct.insert(option.provider.as_str());
+            distinct.insert(option.provider.as_ref());
         }
         distinct.len() > 1
     };
@@ -2271,8 +2266,8 @@ fn render_composer_model_combo(
                 );
             } else {
                 for option in model_options {
-                    let is_selected = active_provider == Some(option.provider.as_str())
-                        && active_model == Some(option.model.as_str());
+                    let is_selected = active_provider == Some(&option.provider)
+                        && active_model == Some(&option.model);
                     let label = if multi_provider {
                         format!("{} / {}", option.provider_name, option.display_name)
                     } else {
@@ -2326,7 +2321,7 @@ fn render_composer_reasoning_combo(
         return;
     }
     let selected = controls.active_reasoning;
-    let selected_label = selected.unwrap_or("default");
+    let selected_label = selected.map_or("default", ReasoningLevel::as_ref);
     let text_w = ui
         .painter()
         .layout_no_wrap(
@@ -2349,8 +2344,8 @@ fn render_composer_reasoning_combo(
                 output.reasoning_change = Some(None);
             }
             for level in controls.reasoning_levels {
-                let is_selected = selected == Some(level.as_str());
-                if ui.selectable_label(is_selected, level).clicked() && !is_selected {
+                let is_selected = selected == Some(level);
+                if ui.selectable_label(is_selected, level.as_ref()).clicked() && !is_selected {
                     output.reasoning_change = Some(Some(level.clone()));
                 }
             }
@@ -2395,8 +2390,6 @@ fn render_composer_primary_button(
                 && let Ok(request) = state.submit(env)
             {
                 output.send = Some(request);
-                // `submit` cleared the draft; re-sync the shell's copy.
-                output.draft_changed = true;
             }
         }
         ComposerMode::Stop => {

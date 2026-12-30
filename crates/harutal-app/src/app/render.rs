@@ -93,6 +93,7 @@ impl eframe::App for HarutalApp {
                             progressive_disclosure: true,
                             tooltips: Some(&mut self.tooltips),
                             review: Some(&mut self.mission_review),
+                            nav: Some(&mut self.sidebar_nav),
                         },
                     )
                 })
@@ -124,6 +125,7 @@ impl eframe::App for HarutalApp {
                                 progressive_disclosure: true,
                                 tooltips: Some(&mut self.tooltips),
                                 review: Some(&mut self.mission_review),
+                                nav: Some(&mut self.sidebar_nav),
                             },
                         )
                     });
@@ -300,11 +302,10 @@ impl eframe::App for HarutalApp {
                                                     services,
                                                     Some(ComposerFooterControls {
                                                         permission_mode: perm_mode,
-                                                        active_provider: active_provider.as_deref(),
-                                                        active_model: active_model.as_deref(),
+                                                        active_provider: active_provider.as_ref(),
+                                                        active_model: active_model.as_ref(),
                                                         model_options: &model_options,
-                                                        active_reasoning: active_reasoning
-                                                            .as_deref(),
+                                                        active_reasoning: active_reasoning.as_ref(),
                                                         reasoning_levels: &reasoning_levels,
                                                         tooltips: Some(tooltips),
                                                     }),
@@ -314,12 +315,6 @@ impl eframe::App for HarutalApp {
                                     })
                                 })
                                 .inner;
-                            if composer_output.draft_changed
-                                && let Some(composer) = self.composers.get(&session_id)
-                            {
-                                let draft = composer.draft().to_owned();
-                                self.view.set_session_draft(session_id, draft);
-                            }
                         }
 
                         match self.workspace_mode {
@@ -479,6 +474,7 @@ impl eframe::App for HarutalApp {
                                     progressive_disclosure: false,
                                     tooltips: Some(&mut self.tooltips),
                                     review: None,
+                                    nav: Some(&mut self.sidebar_nav),
                                 },
                             )
                         })
@@ -567,13 +563,15 @@ impl eframe::App for HarutalApp {
             self.change_permission_mode(mode);
         }
         if let Some((provider, model)) = composer_output.model_change {
-            self.change_agent_model(&provider, &model);
+            self.change_agent_model(provider.as_ref(), model.as_ref());
         }
         if let Some(reasoning) = composer_output.reasoning_change {
-            self.change_agent_reasoning(reasoning.as_deref());
+            self.change_agent_reasoning(reasoning.as_ref().map(AsRef::as_ref));
         }
         if let Some(attachment) = composer_output.preview_attachment {
-            self.lightbox_image = Some(LightboxPreview::from_attachment(&attachment));
+            self.active_modal = Some(ActiveModal::Lightbox(LightboxPreview::from_attachment(
+                &attachment,
+            )));
         }
         if let Some(request) = composer_output.send {
             self.workspace_mode = WorkspaceMode::Session;
@@ -609,11 +607,12 @@ impl eframe::App for HarutalApp {
                     }
                 }
                 TimelineAction::OpenFileInInspector(path) => {
-                    self.review.selected_file = Some(path);
+                    self.review.selected_file = Some(path.display().to_string());
                     self.workspace_mode = WorkspaceMode::Review;
                 }
                 TimelineAction::OpenImageLightbox(image) => {
-                    self.lightbox_image = Some(LightboxPreview::from_session(image));
+                    self.active_modal =
+                        Some(ActiveModal::Lightbox(LightboxPreview::from_session(image)));
                 }
                 TimelineAction::OpenSource(seq) => {
                     if let Some(session_id) = self.view.active_session_id {
@@ -631,42 +630,34 @@ impl eframe::App for HarutalApp {
             self.settings.render_pending_confirmation(&ctx);
         }
 
-        // In-app Image Lightbox modal.
-        if let Some(preview) = self.lightbox_image.clone() {
-            let session_dir = active_session_dir(&self.xdg, self.view.active_session_id);
-            if render_image_lightbox(&ctx, &self.theme, session_dir.as_deref(), &preview) {
-                self.lightbox_image = None;
+        // Mutually exclusive blocking workspace modal (Image Lightbox or Source Viewer).
+        match self.active_modal.clone() {
+            Some(ActiveModal::Lightbox(preview)) => {
+                let session_dir = active_session_dir(&self.xdg, self.view.active_session_id);
+                if render_image_lightbox(&ctx, &self.theme, session_dir.as_deref(), &preview) {
+                    self.active_modal = None;
+                }
             }
-        }
-
-        // Bounded verbatim user-source viewer modal.
-        if let Some(viewer) = self.source_viewer.clone() {
-            match render_source_viewer(&ctx, &self.theme, &viewer) {
-                SourceViewerAction::None => {}
-                SourceViewerAction::Close => self.source_viewer = None,
-                SourceViewerAction::PreviousPage => self.page_source_viewer(false, &ctx),
-                SourceViewerAction::NextPage => self.page_source_viewer(true, &ctx),
-                SourceViewerAction::Stage => self.stage_source_viewer(&ctx),
+            Some(ActiveModal::SourceViewer(viewer)) => {
+                match render_source_viewer(&ctx, &self.theme, &viewer) {
+                    SourceViewerAction::None => {}
+                    SourceViewerAction::Close => self.active_modal = None,
+                    SourceViewerAction::PreviousPage => self.page_source_viewer(false, &ctx),
+                    SourceViewerAction::NextPage => self.page_source_viewer(true, &ctx),
+                    SourceViewerAction::Stage => self.stage_source_viewer(&ctx),
+                }
             }
+            None => {}
         }
 
         // Paradox nested lockable tooltips.
         let tooltip_action = {
-            let active_provider = self
+            let detected = self
                 .view
                 .top_bar
                 .provider
-                .as_deref()
-                .and_then(|id| ProviderId::try_new(id.to_owned()).ok());
-            let active_model = self
-                .view
-                .top_bar
-                .model
-                .as_deref()
-                .and_then(|id| ModelId::try_new(id.to_owned()).ok());
-            let detected = active_provider
                 .as_ref()
-                .zip(active_model.as_ref())
+                .zip(self.view.top_bar.model.as_ref())
                 .and_then(|(id, model)| self.settings.detected_response_state(id, model));
             let data = build_tooltip_data(
                 &self.view,
@@ -690,10 +681,8 @@ impl eframe::App for HarutalApp {
 
         // Global Escape hierarchy.
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            if self.source_viewer.is_some() {
-                self.source_viewer = None;
-            } else if self.lightbox_image.is_some() {
-                self.lightbox_image = None;
+            if self.active_modal.is_some() {
+                self.active_modal = None;
             } else if self.settings.pending_confirmation().is_some() {
                 self.settings.cancel_pending();
             } else if self.settings.model_picker_open() {
@@ -830,9 +819,8 @@ pub(super) fn build_tooltip_data<'a>(
     let limits = &config.limits;
     let response_state_mode = top
         .provider
-        .as_deref()
-        .and_then(|id| ProviderId::try_new(id.to_owned()).ok())
-        .and_then(|id| config.providers.get(&id))
+        .as_ref()
+        .and_then(|id| config.providers.get(id))
         .map_or("stateless", |provider| {
             if provider.api == harutal_core::ids::ApiProtocol::ChatCompletions {
                 "stateless"
@@ -840,20 +828,15 @@ pub(super) fn build_tooltip_data<'a>(
                 provider.response_state.as_str()
             }
         });
-    let model_display = top.model.as_deref().map(|wire_id| {
-        ModelId::try_new(wire_id.to_owned()).map_or_else(
-            |_| harutal_config::schema::short_model_id(wire_id).to_owned(),
-            |model_id| {
-                config
-                    .providers
-                    .get(&config.agent.provider)
-                    .and_then(|provider| provider.models.get(&model_id))
-                    .map_or_else(
-                        || harutal_config::schema::default_model_display_name(&model_id).to_owned(),
-                        |model| model.effective_display_name(&model_id).to_owned(),
-                    )
-            },
-        )
+    let model_display = top.model.as_ref().map(|model_id| {
+        config
+            .providers
+            .get(&config.agent.provider)
+            .and_then(|provider| provider.models.get(model_id))
+            .map_or_else(
+                || harutal_config::schema::default_model_display_name(model_id).to_owned(),
+                |model| model.effective_display_name(model_id).to_owned(),
+            )
     });
     TooltipData {
         idle: meter_model.is_some_and(|m| m.idle),
@@ -868,15 +851,15 @@ pub(super) fn build_tooltip_data<'a>(
             s.projection.context.since_compaction_cache
         }),
         effective_input_tokens: top.effective_input_tokens,
-        context_window: top.context_window,
-        output_limit_tokens: top.output_limit_tokens,
+        context_window: top.context_window.get(),
+        output_limit_tokens: top.output_limit_tokens.get(),
         policy,
         summaries_count,
         summaries_chars,
-        provider: top.provider.as_deref(),
-        model: top.model.as_deref(),
+        provider: top.provider.as_ref().map(AsRef::as_ref),
+        model: top.model.as_ref().map(AsRef::as_ref),
         model_display,
-        reasoning: top.reasoning.as_deref(),
+        reasoning: top.reasoning.as_ref().map(AsRef::as_ref),
         stateful_responses: top.stateful_responses,
         response_state_mode,
         detected_response_state,

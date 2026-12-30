@@ -285,18 +285,17 @@ fn app_with(session: SessionViewModel) -> AppViewModel {
     app.workspace = Some(workspace());
     app.top_bar = TopBarView {
         workspace: Some(workspace()),
-        provider: Some("openai".to_owned()),
-        model: Some("gpt-5.2".to_owned()),
-        reasoning: Some("high".to_owned()),
+        provider: Some(harutal_core::ids::ProviderId::try_new("openai".to_owned()).unwrap()),
+        model: Some(harutal_core::ids::ModelId::try_new("gpt-5.2".to_owned()).unwrap()),
+        reasoning: Some(harutal_core::ids::ReasoningLevel::try_new("high".to_owned()).unwrap()),
         permission_mode: PermissionMode::WorkspaceWrite,
         stateful_responses: false,
         provider_model_configured: true,
         last_input_tokens: Some(400_000),
         last_cached_input_tokens: None,
         effective_input_tokens: 869_952,
-        context_window: 1_000_000,
-        output_limit_tokens: 128_000,
-        context_percent: Some(45.98),
+        context_window: std::num::NonZeroU64::new(1_000_000).unwrap(),
+        output_limit_tokens: std::num::NonZeroU64::new(128_000).unwrap(),
         status: SessionUiStatus::Idle,
         active_reminder_tier: None,
     };
@@ -631,8 +630,8 @@ fn streaming_assistant_mutates_only_the_active_row() {
         }],
     )];
     let mut session = SessionViewModel::from_events(session_id(), workspace(), &events);
-    session.streaming_text = "partial one".to_owned();
-    session.streaming_reasoning = "live thought".to_owned();
+    session.set_provisional_text("partial one");
+    session.set_provisional_reasoning("live thought");
     let mut app = app_with(session);
     let first = render_text(&app, None, &events);
     assert!(first.contains("committed message"), "{first}");
@@ -648,7 +647,9 @@ fn streaming_assistant_mutates_only_the_active_row() {
         1,
         "the active streaming reasoning stays collapsed once answer text starts: {first}"
     );
-    app.active_session_mut().unwrap().streaming_text = "partial two".to_owned();
+    app.active_session_mut()
+        .unwrap()
+        .set_provisional_text("partial two");
     let second = render_text(&app, None, &events);
     assert!(second.contains("committed message"), "{second}");
     assert!(second.contains("partial two"), "{second}");
@@ -1702,7 +1703,7 @@ fn streaming_reasoning_stays_collapsed_with_live_tail_preview() {
         }],
     )];
     let mut session = SessionViewModel::from_events(session_id(), workspace(), &events);
-    session.streaming_reasoning = reasoning;
+    session.set_provisional_reasoning(reasoning);
     let app = app_with(session);
     let text = render_text(&app, None, &events);
     assert!(text.contains("Thinking"), "{text}");
@@ -1734,7 +1735,7 @@ fn reasoning_settles_to_think_without_auto_open_or_close() {
     let reasoning = "first line of thought\nsecond line hidden\n\n".to_owned();
     let sid = session_id();
     let mut session = SessionViewModel::from_events(sid, workspace(), &base_events);
-    session.streaming_reasoning = reasoning.clone();
+    session.set_provisional_reasoning(reasoning.clone());
     let app = std::cell::RefCell::new(app_with(session));
     let mut harness = Harness::builder()
         .with_context_setup(crate::app::install_system_fonts)
@@ -1756,7 +1757,7 @@ fn reasoning_settles_to_think_without_auto_open_or_close() {
     app.borrow_mut()
         .active_session_mut()
         .unwrap()
-        .streaming_text = "partial answer".to_owned();
+        .set_provisional_text("partial answer");
     for _ in 0..3 {
         harness.step();
     }
@@ -1861,7 +1862,7 @@ fn manually_expanded_streaming_reasoning_stays_open_across_commit_and_next_step(
     let reasoning = "streaming hidden body line\nstreaming tail marker".to_owned();
     let sid = session_id();
     let mut session = SessionViewModel::from_events(sid, workspace(), &base_events);
-    session.streaming_reasoning = reasoning.clone();
+    session.set_provisional_reasoning(reasoning.clone());
     let app = std::cell::RefCell::new(app_with(session));
     let mut harness = Harness::builder()
         .with_context_setup(crate::app::install_system_fonts)
@@ -1952,7 +1953,7 @@ fn manually_expanded_streaming_reasoning_stays_open_across_commit_and_next_step(
     app.borrow_mut()
         .active_session_mut()
         .unwrap()
-        .streaming_reasoning = "next hidden body line\nnext tail marker".to_owned();
+        .set_provisional_reasoning("next hidden body line\nnext tail marker");
     for _ in 0..5 {
         harness.step();
     }

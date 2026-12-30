@@ -24,8 +24,8 @@ use harutal_core::events::{
     ViolationReason,
 };
 use harutal_core::ids::{
-    ApiProtocol, ApprovalId, BlockId, CallId, RequestId, Seq, SessionId, StepId, ToolName, TurnId,
-    UserMessageRef,
+    ApiProtocol, ApprovalId, BlockId, CallId, ModelId, ProviderId, ReasoningLevel, RequestId, Seq,
+    SessionId, StepId, ToolName, TurnId, UserMessageRef,
 };
 use harutal_core::llm::{ModelCapabilities, ProviderErrorSummary};
 use harutal_core::policy::{ApprovalPrompt, PermissionMode, SessionGrantKey};
@@ -289,11 +289,11 @@ pub struct ContextMeterView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigSummary {
     /// Active provider identifier.
-    pub provider: Option<String>,
+    pub provider: Option<ProviderId>,
     /// Active model identifier.
-    pub model: Option<String>,
+    pub model: Option<ModelId>,
     /// Active reasoning effort level.
-    pub reasoning: Option<String>,
+    pub reasoning: Option<ReasoningLevel>,
     /// Session-wide permission mode.
     pub permission_mode: PermissionMode,
     /// Whether the active provider uses stateful Responses.
@@ -347,17 +347,9 @@ impl ConfigSummary {
                 )
         });
         Ok(Self {
-            provider: Some(config.agent.provider.as_ref().to_owned()),
-            model: config
-                .agent
-                .model
-                .as_ref()
-                .map(|model| model.as_ref().to_owned()),
-            reasoning: config
-                .agent
-                .reasoning
-                .as_ref()
-                .map(|level| level.as_ref().to_owned()),
+            provider: Some(config.agent.provider.clone()),
+            model: config.agent.model.clone(),
+            reasoning: config.agent.reasoning.clone(),
             permission_mode: config.permissions.mode,
             stateful_responses,
             provider_model_configured: provider.is_some() && config.agent.model.is_some(),
@@ -380,16 +372,16 @@ impl ConfigSummary {
 }
 
 /// Top-bar data rendered for the open workspace and active session.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopBarView {
     /// Open workspace path.
     pub workspace: Option<PathBuf>,
     /// Active provider identifier.
-    pub provider: Option<String>,
+    pub provider: Option<ProviderId>,
     /// Active model identifier.
-    pub model: Option<String>,
+    pub model: Option<ModelId>,
     /// Active reasoning effort level.
-    pub reasoning: Option<String>,
+    pub reasoning: Option<ReasoningLevel>,
     /// Session-wide permission mode.
     pub permission_mode: PermissionMode,
     /// Persistent stateful Responses indicator.
@@ -403,11 +395,9 @@ pub struct TopBarView {
     /// Effective input budget `E = max(0, W - O - B)`.
     pub effective_input_tokens: u64,
     /// Effective context window `W`.
-    pub context_window: u64,
+    pub context_window: NonZeroU64,
     /// Effective output reserve `O`.
-    pub output_limit_tokens: u64,
-    /// Context pressure percentage `last_input_tokens / E`, or `None`.
-    pub context_percent: Option<f32>,
+    pub output_limit_tokens: NonZeroU64,
     /// Active-session status.
     pub status: SessionUiStatus,
     /// Active tail reminder or enforcement tier, if any.
@@ -419,6 +409,14 @@ impl TopBarView {
     #[must_use]
     pub fn danger_full_access(&self) -> bool {
         self.permission_mode == PermissionMode::DangerFullAccess
+    }
+
+    /// Context pressure percentage `last_input_tokens / context_window * 100`, or `None` when unmeasured.
+    #[must_use]
+    pub fn context_percent(&self) -> Option<f32> {
+        let tokens = self.last_input_tokens?;
+        let percent = tokens as f64 / self.context_window.get() as f64 * 100.0;
+        Some(percent as f32)
     }
 }
 
@@ -507,8 +505,8 @@ impl SessionLoadError {
 
 static NEXT_SESSION_REVISION: AtomicU64 = AtomicU64::new(1);
 
-/// Monotonic per-instance revision counter for view-layer caches; ignored by `PartialEq`.
-#[derive(Debug, Clone, Copy)]
+/// Monotonic per-instance revision counter for view-layer caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RevisionCounter(u64);
 
 impl RevisionCounter {
@@ -525,9 +523,24 @@ impl RevisionCounter {
     }
 }
 
-impl PartialEq for RevisionCounter {
-    fn eq(&self, _other: &Self) -> bool {
-        true
+/// Provisional streamed output owned by one active assistant step (never persisted to the log).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveStream {
+    /// Turn owning the stream, when reported by live `StreamDelta` events.
+    pub turn_id: Option<TurnId>,
+    /// Step owning the stream, when reported by live `StreamDelta` events.
+    pub step_id: Option<StepId>,
+    /// Provisional streamed assistant text.
+    pub text: String,
+    /// Provisional streamed reasoning text.
+    pub reasoning: String,
+}
+
+impl ActiveStream {
+    /// Returns whether neither streamed text nor streamed reasoning contains content.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.reasoning.is_empty()
     }
 }
 
@@ -636,10 +649,8 @@ pub struct SessionViewModel {
     pub projection: UiProjection,
     /// Active-session status derived from durable and live state.
     pub status: SessionUiStatus,
-    /// Provisional streamed assistant text; never committed to the log.
-    pub streaming_text: String,
-    /// Provisional streamed reasoning text; never committed to the log.
-    pub streaming_reasoning: String,
+    /// Provisional streamed assistant/reasoning output for the active step; never committed to the log.
+    pub active_stream: Option<ActiveStream>,
     /// Transient sanitized errors and warnings from live UI events.
     pub notices: Vec<Notice>,
     /// Whether the last turn ended interrupted (streams are never auto-retried).
@@ -648,8 +659,6 @@ pub struct SessionViewModel {
     pub last_turn_end: Option<TurnEndReason>,
     /// Pending host approval cards.
     pub pending_approvals: Vec<PendingApproval>,
-    /// In-memory composer text draft preserved across session switches.
-    pub draft: String,
     /// Exact block metadata from `block/completed` events.
     pub block_summaries: BTreeMap<BlockId, BlockSummary>,
     /// Inline retry status, when a request is waiting to retry.
@@ -660,8 +669,6 @@ pub struct SessionViewModel {
     pub raw_events: Vec<EventEnvelope>,
     live_status: Option<SessionStatus>,
     live_compaction: Option<bool>,
-    stream_turn_id: Option<TurnId>,
-    stream_step_id: Option<StepId>,
     durable_revision: RevisionCounter,
 }
 
@@ -684,21 +691,17 @@ impl SessionViewModel {
             workspace,
             projection,
             status: SessionUiStatus::Idle,
-            streaming_text: String::new(),
-            streaming_reasoning: String::new(),
+            active_stream: None,
             notices: Vec::new(),
             interrupted,
             last_turn_end,
             pending_approvals,
-            draft: String::new(),
             block_summaries,
             retry,
             enforcement_violation,
             raw_events: events.to_vec(),
             live_status: None,
             live_compaction: None,
-            stream_turn_id: None,
-            stream_step_id: None,
             durable_revision: RevisionCounter::fresh(),
         };
         view.recompute_status();
@@ -719,21 +722,17 @@ impl SessionViewModel {
             workspace,
             projection,
             status: SessionUiStatus::Idle,
-            streaming_text: String::new(),
-            streaming_reasoning: String::new(),
+            active_stream: None,
             notices: Vec::new(),
             interrupted: false,
             last_turn_end: None,
             pending_approvals,
-            draft: String::new(),
             block_summaries: BTreeMap::new(),
             retry,
             enforcement_violation: None,
             raw_events: Vec::new(),
             live_status: None,
             live_compaction: None,
-            stream_turn_id: None,
-            stream_step_id: None,
             durable_revision: RevisionCounter::fresh(),
         };
         view.recompute_status();
@@ -789,14 +788,22 @@ impl SessionViewModel {
                 channel,
                 text,
             } => {
-                if self.stream_turn_id != Some(*turn_id) || self.stream_step_id != Some(*step_id) {
-                    self.clear_provisional();
-                    self.stream_turn_id = Some(*turn_id);
-                    self.stream_step_id = Some(*step_id);
+                let needs_reset = self.active_stream.as_ref().is_none_or(|stream| {
+                    stream.turn_id != Some(*turn_id) || stream.step_id != Some(*step_id)
+                });
+                if needs_reset {
+                    self.active_stream = Some(ActiveStream {
+                        turn_id: Some(*turn_id),
+                        step_id: Some(*step_id),
+                        text: String::new(),
+                        reasoning: String::new(),
+                    });
                 }
-                match channel {
-                    StreamChannel::Text => self.streaming_text.push_str(text),
-                    StreamChannel::Reasoning => self.streaming_reasoning.push_str(text),
+                if let Some(stream) = self.active_stream.as_mut() {
+                    match channel {
+                        StreamChannel::Text => stream.text.push_str(text),
+                        StreamChannel::Reasoning => stream.reasoning.push_str(text),
+                    }
                 }
             }
             UiEvent::EventAppended(event) => {
@@ -896,23 +903,69 @@ impl SessionViewModel {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.projection.timeline.is_empty()
-            && self.streaming_text.is_empty()
-            && self.streaming_reasoning.is_empty()
+            && !self.has_provisional_stream()
             && self.status == SessionUiStatus::Idle
             && self.pending_approvals.is_empty()
             && self.retry.is_none()
     }
 
+    /// Returns whether provisional streamed assistant or reasoning output is present.
+    #[must_use]
+    pub fn has_provisional_stream(&self) -> bool {
+        self.active_stream
+            .as_ref()
+            .is_some_and(|stream| !stream.is_empty())
+    }
+
     /// Returns the provisional streamed assistant text.
     #[must_use]
     pub fn provisional_text(&self) -> &str {
-        &self.streaming_text
+        self.active_stream
+            .as_ref()
+            .map_or("", |stream| stream.text.as_str())
     }
 
     /// Returns the provisional streamed reasoning text.
     #[must_use]
     pub fn provisional_reasoning(&self) -> &str {
-        &self.streaming_reasoning
+        self.active_stream
+            .as_ref()
+            .map_or("", |stream| stream.reasoning.as_str())
+    }
+
+    /// Replaces the provisional streamed assistant text for headless test fixtures.
+    #[cfg(test)]
+    pub(crate) fn set_provisional_text(&mut self, text: impl Into<String>) {
+        let stream = self.active_stream.get_or_insert_with(ActiveStream::default);
+        stream.text = text.into();
+    }
+
+    /// Replaces the provisional streamed reasoning text for headless test fixtures.
+    #[cfg(test)]
+    pub(crate) fn set_provisional_reasoning(&mut self, reasoning: impl Into<String>) {
+        let stream = self.active_stream.get_or_insert_with(ActiveStream::default);
+        stream.reasoning = reasoning.into();
+    }
+
+    /// Compares every semantic projected and live field, ignoring only the monotonic local
+    /// cache-invalidation revision counter.
+    #[must_use]
+    pub fn same_projected_state(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.workspace == other.workspace
+            && self.projection == other.projection
+            && self.status == other.status
+            && self.active_stream == other.active_stream
+            && self.notices == other.notices
+            && self.interrupted == other.interrupted
+            && self.last_turn_end == other.last_turn_end
+            && self.pending_approvals == other.pending_approvals
+            && self.block_summaries == other.block_summaries
+            && self.retry == other.retry
+            && self.enforcement_violation == other.enforcement_violation
+            && self.raw_events == other.raw_events
+            && self.live_status == other.live_status
+            && self.live_compaction == other.live_compaction
     }
 
     /// Returns the raw event envelopes from the last full replay refresh.
@@ -1283,7 +1336,9 @@ impl SessionViewModel {
             SessionEvent::AssistantMessage {
                 turn_id, step_id, ..
             } => {
-                if self.stream_turn_id == Some(*turn_id) && self.stream_step_id == Some(*step_id) {
+                if self.active_stream.as_ref().is_some_and(|stream| {
+                    stream.turn_id == Some(*turn_id) && stream.step_id == Some(*step_id)
+                }) {
                     self.clear_provisional();
                 }
                 self.retry = None;
@@ -1440,10 +1495,7 @@ impl SessionViewModel {
     }
 
     fn clear_provisional(&mut self) {
-        self.streaming_text.clear();
-        self.streaming_reasoning.clear();
-        self.stream_turn_id = None;
-        self.stream_step_id = None;
+        self.active_stream = None;
     }
 
     fn reconcile_provisional(&mut self) {
@@ -1458,14 +1510,14 @@ impl SessionViewModel {
             self.clear_provisional();
             return;
         };
-        if self
-            .stream_turn_id
-            .is_some_and(|turn_id| turn_id != active_turn)
-        {
+        let Some(stream) = self.active_stream.as_ref() else {
+            return;
+        };
+        if stream.turn_id.is_some_and(|turn_id| turn_id != active_turn) {
             self.clear_provisional();
             return;
         }
-        if let (Some(turn_id), Some(step_id)) = (self.stream_turn_id, self.stream_step_id) {
+        if let (Some(turn_id), Some(step_id)) = (stream.turn_id, stream.step_id) {
             let committed = self.projection.timeline.iter().any(|item| {
                 matches!(
                     item,
@@ -1545,7 +1597,7 @@ impl SessionViewModel {
                 matches!(self.projection.status, UiStatus::TurnActive { .. })
             }
         };
-        if !self.streaming_text.is_empty() || !self.streaming_reasoning.is_empty() {
+        if self.has_provisional_stream() {
             self.status = SessionUiStatus::Streaming;
         } else if turn_active {
             self.status = SessionUiStatus::Running;
@@ -1702,9 +1754,9 @@ impl AppViewModel {
                 last_input_tokens: None,
                 last_cached_input_tokens: None,
                 effective_input_tokens: 0,
-                context_window: 0,
-                output_limit_tokens: 0,
-                context_percent: None,
+                context_window: NonZeroU64::new(CONTEXT_WINDOW_BASELINE).unwrap_or(NonZeroU64::MIN),
+                output_limit_tokens: NonZeroU64::new(DEFAULT_OUTPUT_LIMIT_TOKENS)
+                    .unwrap_or(NonZeroU64::MIN),
                 status: SessionUiStatus::Idle,
                 active_reminder_tier: None,
             },
@@ -1910,15 +1962,8 @@ impl AppViewModel {
         self.views.get_mut(&session_id)
     }
 
-    /// Inserts or replaces a session view, preserving an existing draft and selecting it when none
-    /// is active.
-    pub fn upsert_session(&mut self, mut session: SessionViewModel) {
-        if let Some(existing) = self.views.get(&session.session_id)
-            && session.draft.is_empty()
-            && !existing.draft.is_empty()
-        {
-            session.draft = existing.draft.clone();
-        }
+    /// Inserts or replaces a session view, selecting it when none is active.
+    pub fn upsert_session(&mut self, session: SessionViewModel) {
         let session_id = session.session_id;
         self.views.insert(session_id, session);
         if self.active_session_id.is_none() {
@@ -2000,35 +2045,6 @@ impl AppViewModel {
         self.refresh_top_bar();
     }
 
-    /// Returns the active session composer draft, or an empty string when none is active.
-    #[must_use]
-    pub fn active_draft(&self) -> &str {
-        self.active_session().map_or("", |view| view.draft.as_str())
-    }
-
-    /// Updates the active session composer draft.
-    pub fn set_active_draft(&mut self, text: String) {
-        let Some(session_id) = self.active_session_id else {
-            return;
-        };
-        let Some(view) = self.views.get_mut(&session_id) else {
-            return;
-        };
-        view.draft = text;
-    }
-
-    /// Clears the active session composer draft after a successful send.
-    pub fn clear_active_draft(&mut self) {
-        self.set_active_draft(String::new());
-    }
-
-    /// Updates one session composer draft by identifier.
-    pub fn set_session_draft(&mut self, session_id: SessionId, text: String) {
-        if let Some(view) = self.views.get_mut(&session_id) {
-            view.draft = text;
-        }
-    }
-
     /// Pushes an app-level transient notice.
     pub fn push_notice(&mut self, notice: Notice) {
         self.notices.push(notice);
@@ -2059,14 +2075,6 @@ impl AppViewModel {
                 ),
                 None => (None, None, SessionUiStatus::Idle, None),
             };
-        let context_window = budget.context_window.get();
-        let context_percent = match last_input_tokens {
-            Some(tokens) if context_window > 0 => {
-                let percent = tokens as f64 / context_window as f64 * 100.0;
-                Some(percent as f32)
-            }
-            _ => None,
-        };
         self.top_bar = TopBarView {
             workspace: self.workspace.clone(),
             provider: self.config.provider.clone(),
@@ -2078,9 +2086,8 @@ impl AppViewModel {
             last_input_tokens,
             last_cached_input_tokens,
             effective_input_tokens,
-            context_window: budget.context_window.get(),
-            output_limit_tokens: budget.output_limit_tokens.get(),
-            context_percent,
+            context_window: budget.context_window,
+            output_limit_tokens: budget.output_limit_tokens,
             status,
             active_reminder_tier,
         };

@@ -47,18 +47,17 @@ fn session_id(seconds: u64) -> SessionId {
 fn sample_top_bar() -> TopBarView {
     TopBarView {
         workspace: Some(PathBuf::from("/workspace/demo")),
-        provider: Some("openai".to_owned()),
-        model: Some("gpt-5.2".to_owned()),
-        reasoning: Some("high".to_owned()),
+        provider: Some(harutal_core::ids::ProviderId::try_new("openai".to_owned()).unwrap()),
+        model: Some(harutal_core::ids::ModelId::try_new("gpt-5.2".to_owned()).unwrap()),
+        reasoning: Some(harutal_core::ids::ReasoningLevel::try_new("high".to_owned()).unwrap()),
         permission_mode: PermissionMode::WorkspaceWrite,
         stateful_responses: false,
         provider_model_configured: true,
         last_input_tokens: Some(400_000),
         last_cached_input_tokens: None,
         effective_input_tokens: 869_952,
-        context_window: 1_000_000,
-        output_limit_tokens: 128_000,
-        context_percent: Some(45.98),
+        context_window: std::num::NonZeroU64::new(1_000_000).unwrap(),
+        output_limit_tokens: std::num::NonZeroU64::new(128_000).unwrap(),
         status: SessionUiStatus::Idle,
         active_reminder_tier: None,
     }
@@ -660,7 +659,7 @@ fn top_bar_renders_workspace_model_permission_badges_context_and_state() {
         "{text}"
     );
     assert!(text.contains("Responses: stateful"), "{text}");
-    assert!(text.contains("Context 46%"), "{text}");
+    assert!(text.contains("Context 40%"), "{text}");
     assert!(text.contains("reminder: hard"), "{text}");
     assert!(text.contains("state: retrying 2/3"), "{text}");
 }
@@ -698,8 +697,7 @@ fn top_bar_shows_unconfigured_model_and_context_warnings() {
     top_bar.provider_model_configured = false;
     top_bar.last_input_tokens = None;
     top_bar.effective_input_tokens = 0;
-    top_bar.context_window = 500_000;
-    top_bar.context_percent = None;
+    top_bar.context_window = std::num::NonZeroU64::new(500_000).unwrap();
     let text = render_ui_text(|ui| show_top_bar(ui, &top_bar));
     assert!(
         text.contains("No provider/model configured — open Settings"),

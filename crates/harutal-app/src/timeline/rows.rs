@@ -404,8 +404,7 @@ pub(super) fn cached_timeline_rows_for_width(
         session_id: session.session_id,
         durable_revision: session.durable_revision(),
         timeline_len: session.timeline().len(),
-        has_streaming: !session.streaming_text.is_empty()
-            || !session.streaming_reasoning.is_empty(),
+        has_streaming: session.has_provisional_stream(),
         is_active: session.is_active(),
         interrupted: session.interrupted,
         session_notices_len: session.notices.len(),
@@ -831,8 +830,7 @@ pub(super) fn build_rows_with_options(
     let timing = TurnTiming::from_session(session);
     let call_turns = call_turns(session);
     let has_instructions = options.show_instructions_row && session.instructions().is_some();
-    let has_streaming =
-        !session.streaming_text.is_empty() || !session.streaming_reasoning.is_empty();
+    let has_streaming = session.has_provisional_stream();
     let has_session_content = !timeline.is_empty() || has_streaming;
     if has_instructions {
         rows.push(RowKind::Instructions);
@@ -1052,7 +1050,7 @@ pub(super) fn build_rows_with_options(
         flush_pending_steps(&mut rows, &mut pending_steps, turn, session);
     }
     if has_streaming {
-        if !session.streaming_reasoning.is_empty()
+        if !session.provisional_reasoning().is_empty()
             && let Some(turn) = current_turn.as_mut()
             && turn.active
         {

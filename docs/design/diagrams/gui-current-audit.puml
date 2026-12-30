@@ -1,0 +1,210 @@
+@startuml gui-current-audit
+title Harutal Current GUI (harutal-app) — Class Diagram & Rust-Idiomatic Audit
+
+top to bottom direction
+skinparam shadowing false
+skinparam roundCorner 6
+skinparam defaultFontName "SansSerif"
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam nodesep 20
+skinparam ranksep 24
+
+package "1. God-Object Shell — Mixes 5 Layers (app/mod.rs)" as P_APP #FEF2F2 {
+  class HarutalApp <<eframe::App · 43 fields>> {
+    -- Host / Backend (belongs in harutal-host) --
+    {field} -xdg: XdgRoots
+    {field} -runtime / owned_runtime: Tokio Handle + Runtime
+    {field} -worker_binary: PathBuf
+    {field} -resolver: Arc<AppProviderResolver>
+    {field} -llm: Arc<HttpLlmClient>
+    {field} -bridges: BTreeMap<SessionId, SessionBridge>
+    {field} -session_runtimes: BTreeMap<SessionId, Arc<MontyRuntime>>
+    -- Direct Disk I/O & Polling (UI-thread lag risk) --
+    {field} -session_cursors: BTreeMap<SessionId, LogCursor>
+    {field} -session_summaries: HashMap<SessionId, CachedSessionSummary>
+    {field} -pending_reloads: BTreeMap<SessionId, bool>
+    {field} -last_reload_at / last_reload_cost
+    -- Overlapping Modal / Nav Flags (impossible states) --
+    {field} -settings_open / sidebar_open / sidebar_expanded / sidebar_drawer_open: bool
+    {field} -workspace_mode: WorkspaceMode
+    {field} -lightbox_image: Option<LightboxPreview>
+    {field} -source_viewer: Option<SourceViewer>
+    {field} -mission_review: MissionApprovalReviewState
+    -- Sub-States & Frame Caches --
+    {field} -view: AppViewModel
+    {field} -settings: SettingsState
+    {field} -composers: BTreeMap<SessionId, ComposerState>
+    {field} -context_tape: ContextTapeState | -review: ReviewState
+    {field} -cached_file_changes / cached_review_sources / cached_reasoning_levels
+    -- Ephemeral Controllers & OS Channels --
+    {field} -ctx: egui::Context | -theme: HarutalTheme | -tooltips: ParadoxTooltipState
+    {field} -composer_services: ComposerServices | -approval_state: ApprovalCardState
+    {field} -model_refresh_rx / portal_theme_rx / open_logs: Box<dyn FnMut(&Path)>
+  }
+
+  class SessionBridge <<async channel>> {
+    {field} -sender: UnboundedSender<BridgeCommand>
+    {field} -settings_sender: UnboundedSender<ConfigV1>
+    {field} -receiver: UnboundedReceiver<UiEvent>
+    {field} -task: JoinHandle<()>
+    {field} -cancel: Arc<Mutex<CancelToken>>
+    {field} -latest_cancel: Mutex<Option<CancelToken>>
+  }
+
+  class SourceViewer <<modal state>> {
+    {field} -session_id: SessionId | -seq: Seq
+    {field} -offset / limit: u64
+    {field} -output: Option<ContextSourceOutput>
+    {field} -unavailable / error: Option<String>
+  }
+
+  class LightboxPreview <<modal state>> {
+    {field} -image: ImageRef
+    {field} -inline_bytes: Option<Vec<u8>>
+  }
+}
+
+package "2. View Models — Stringly Downgrades & Duplicated State (view_model.rs)" as P_VM #FFFBEB {
+  class AppViewModel {
+    {field} +workspace: Option<PathBuf>
+    {field} +sessions: Vec<SessionListItem>
+    {field} +active_session_id: Option<SessionId>
+    {field} +top_bar: TopBarView
+    {field} +notices: Vec<Notice>
+    {field} +session_load_error: Option<SessionLoadError>
+    {field} -config: ConfigSummary
+    {field} -views: BTreeMap<SessionId, SessionViewModel>
+  }
+
+  class SessionViewModel <<8 status/stream fields + dup draft>> {
+    {field} +session_id: SessionId | +workspace: PathBuf
+    {field} +projection: UiProjection
+    {field} +status: SessionUiStatus
+    {field} +streaming_text / streaming_reasoning: String
+    {field} +draft: String  [DUP of ComposerState]
+    {field} +interrupted: bool | +last_turn_end: Option<TurnEndReason>
+    {field} +pending_approvals: Vec<PendingApproval>
+    {field} +block_summaries: BTreeMap<BlockId, BlockSummary>
+    {field} +retry: Option<RetryView> | +raw_events: Vec<EventEnvelope>
+    {field} -live_status: Option<SessionStatus> | -live_compaction: Option<bool>
+    {field} -stream_turn_id: Option<TurnId> | -stream_step_id: Option<StepId>
+    {field} -durable_revision: RevisionCounter  [PartialEq = always true!]
+  }
+
+  class ConfigSummary <<stringly IDs>> {
+    {field} +provider: Option<String>  [was ProviderId]
+    {field} +model: Option<String>  [was ModelId]
+    {field} +reasoning: Option<String>  [was ReasoningLevel]
+    {field} +permission_mode: PermissionMode
+    {field} +context_window: NonZeroU64
+    {field} +output_limit_tokens: NonZeroU64
+    {field} +compaction_policy: CompactionPolicy
+  }
+
+  class TopBarView <<duplicated + bare u64/f32>> {
+    {field} +provider / model / reasoning: Option<String>
+    {field} +context_window: u64  [lost NonZeroU64]
+    {field} +output_limit_tokens: u64  [lost NonZeroU64]
+    {field} +context_percent: Option<f32>  [breaks Eq]
+    {field} +status: SessionUiStatus
+  }
+}
+
+package "3. Mutable Widget Sub-States With Embedded I/O" as P_SUB #EFF6FF {
+  class SettingsState <<owns ConfigStore + CredentialStore>> {
+    {field} ~store: ConfigStore  [direct TOML I/O]
+    {field} ~credentials: CredentialStore  [direct keychain I/O]
+    {field} ~tab: SettingsTab | ~loaded: Option<LoadedConfig>
+    {field} ~drafts / field_errors: BTreeMap<String, String>
+    {field} ~credential_input: String  [not SecretString!]
+    {field} ~detected_response_states: BTreeMap<(ProviderId, ModelId), String>
+    {field} ~add_provider_open / add_model_open: bool  [dialog soup]
+    {field} ~model_picker: Option<ModelPicker> | ~pending: Option<PendingConfirmation>
+    {field} ~applied_configs: Vec<ConfigV1> | ~actions: Vec<SettingsAction>
+  }
+
+  class ComposerState <<mutated in render>> {
+    {field} -draft: String
+    {field} -attachments: Vec<PendingImage>
+    {field} -staged_refs: Vec<StagedRef>
+    {field} -error: Option<ComposerError>
+  }
+
+  class ComposerServices <<blocking rfd + threads>> {
+    {field} -picker: Box<dyn ImagePicker>
+    {field} -pending_pastes: Vec<PendingPaste>
+  }
+
+  class ComposerOutput <<struct of bools + Option<String>>> {
+    {field} +send: Option<SendRequest>
+    {field} +stop / open_settings / open_models_settings / open_budget_settings: bool
+    {field} +permission_change: Option<PermissionMode>
+    {field} +model_change: Option<(String, String)>  [stringly!]
+    {field} +reasoning_change: Option<Option<String>>  [stringly!]
+    {field} +preview_attachment: Option<PendingImage>
+    {field} +draft_changed: bool  [manual sync glue]
+  }
+}
+
+package "4. Hidden ctx.data() Scratchpad & 10 Fragmented Action Types" as P_CTX #F3E8FF {
+  class "ctx.data() Temp Keys" as CtxData <<untyped global mutable state>> {
+    {field} harutal_sidebar_filter: String
+    {field} harutal_overview_selected_session: SessionId
+    {field} harutal_subagent_tree_fold: BTreeMap<SessionId, bool>
+    {field} harutal_block_jump: BlockId | harutal_summary_jump: Seq
+    {field} harutal_compaction_open: bool
+    {field} TimelineState.reasoning_seed: Option<((u64, usize), bool)>
+    {field} TimelineState.last_reasoning_key: Option<(u64, usize)>
+  }
+
+  enum "9 *Action Enums + ComposerOutput" as Actions <<dispatched inline in render.rs>> {
+    SidebarAction | TopBarAction | MissionAction
+    TimelineAction::OpenFileInInspector(String)
+    ReviewAction | ContextTapeAction | TooltipAction
+    SettingsAction | ApprovalCardAction
+  }
+}
+
+HarutalApp *-- SessionBridge : "0..*"
+HarutalApp o-- SourceViewer
+HarutalApp o-- LightboxPreview
+
+HarutalApp *-- AppViewModel
+AppViewModel *-- SessionViewModel : "0..*"
+AppViewModel *-- ConfigSummary
+AppViewModel *-- TopBarView
+
+SessionBridge -[hidden]down-> SettingsState
+SourceViewer -[hidden]down-> ComposerState
+LightboxPreview -[hidden]down-> ComposerServices
+
+HarutalApp *-- SettingsState
+HarutalApp *-- ComposerState : "0..*"
+HarutalApp *-- ComposerServices
+ComposerState ..> ComposerOutput : "returns"
+
+SessionViewModel -[hidden]down-> CtxData
+ConfigSummary -[hidden]down-> Actions
+SettingsState ..> Actions : "internal Vec"
+HarutalApp ..> CtxData : "hidden reads/writes"
+
+note right of HarutalApp
+  **Remaining Pre-MVU Structural Gaps (Waves 1–4):**
+  1. **God-object layering:** `HarutalApp` still owns Tokio runtime,
+     disk cursors, LLM client, bridges, caches, and rendering.
+  2. **I/O inside UI widgets:** `SettingsState` still writes TOML &
+     keychain; `ComposerServices` calls `rfd` & spawns threads.
+  3. **10 fragmented action/output types:** 9 `*Action` enums +
+     `ComposerOutput` dispatched inline in `render.rs`.
+  4. **Mutable render paths:** several views mutate `&mut State`
+     during rendering instead of read-only `view(&AppState)`.
+
+  **Fixed in Type-Hygiene Cleanup:**
+  • Strong `ProviderId`/`ModelId`/`ReasoningLevel`/`NonZeroU64`/`PathBuf`
+  • `ActiveModal`, `SettingsDialog`, `ActiveStream`, `DetectedResponseState`
+  • Zeroized `SecretDraft` for `credential_input`; `BTreeMap` summaries
+  • Typed `SidebarNavState` & `ReasoningPartKey`; honest `PartialEq`
+  • Removed duplicate `SessionViewModel::draft` & `TopBarView.context_percent`
+end note
+@enduml
