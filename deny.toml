@@ -32,7 +32,7 @@ allow = [
   "Unlicense",
 ]
 
-# Unpublished workspace crates use our repo-level MITNC-1.1 LICENSE file (`license-file = "LICENSE"`).
+# Unpublished workspace crates use our repo-level GNU GPL v3 license (`license = "GPL-3.0-only"`).
 [licenses.private]
 ignore = true
 

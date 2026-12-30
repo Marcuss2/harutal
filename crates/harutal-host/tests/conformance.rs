@@ -317,7 +317,7 @@ async fn run_conformance_suite<C: HostClient + ?Sized>(
         .about_info(Some(workspace.to_path_buf()))
         .await
         .unwrap();
-    assert_eq!(about.license, "MITNC-1.1");
+    assert_eq!(about.license, "GPL-3.0-only");
 
     // 2. Create, list, rename, delete session
     let created = client

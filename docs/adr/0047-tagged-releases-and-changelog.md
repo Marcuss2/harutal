@@ -7,7 +7,7 @@
 
 ## Context
 
-Harutal is a source-available desktop harness distributed from this repository.
+Harutal is a GPL-3.0-only desktop harness distributed from this repository.
 Its workspace version lives in the root `Cargo.toml` (`[workspace.package].version`
 and the internal `harutal-*` entries in `[workspace.dependencies]`), and v0.0.1
 was prepared by a version-bump commit (`3fba2c3`) without a tag or release notes.

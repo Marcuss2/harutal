@@ -1,12 +1,12 @@
 # Contributing to Harutal
 
-Harutal's v1 scope is fixed ([ADR 0017](docs/adr/0017-v1-bootstrap-scope.md)) and implementation is starting from the scaffold. Read [AGENTS.md](AGENTS.md) first; it routes to the roadmap, architecture, ADRs, and v1 design specs. The same rules apply to humans and coding agents.
+V1 is complete; post-v1 work follows [docs/roadmap.md](docs/roadmap.md) and the owning ADRs and design specs. Read [AGENTS.md](AGENTS.md) first; it routes to the roadmap, architecture, ADRs, and design specs. The same rules apply to humans and coding agents.
 
 ## Before you start
 
 - Check [docs/open-questions.md](docs/open-questions.md) for decisions that need the user.
 - Read the owning ADR/spec for the area you are changing. If none exists, write the decision first.
-- Keep the scope explicit: v1 is a single-agent Linux desktop coding harness with text and user-attached image input; desktop GUI only, code mode only, OpenAI-compatible APIs only, MITNC-1.1. Post-v1 features (MCP, skills, plugins/hooks, memory, web, audio/video and other non-image media, image output/tools, named agents/RLM/teams, OS sandboxing) must not enter the v1 milestones.
+- Keep the core invariants explicit: desktop GUI default (with opt-in local `harutald` daemon and thin `harutal-cli` client), code mode only, OpenAI-compatible APIs only, and GNU GPL v3 (`GPL-3.0-only`). Post-v1 `harutal-{skills,mcp,memory,web}` scaffolds stay outside the workspace until their feature has an owning spec.
 
 ## Development
 
@@ -18,16 +18,42 @@ mise run hooks    # installs pre-commit and pre-push hooks from prek.toml
 mise run check    # runs mise-fmt, fmt, typos, clippy, test, doc, deny, machete
 ```
 
-The workspace's only direct dependencies for `harutal-llm` are `reqwest` and `serde_json` (own wire layer; ADR 0019). When adding a dependency, justify it and check its license against MITNC-1.1. Never add any crate/SDK that includes Anthropic API code or provider wire modules/extensions; Harutal owns its API-only wire layer.
+The workspace's only direct dependencies for `harutal-llm` are `reqwest` and `serde_json` (own wire layer; ADR 0019). When adding a dependency, justify it and check its license compatibility with GNU GPL v3 (`GPL-3.0-only`). Never add any crate/SDK that includes Anthropic API code or provider wire modules/extensions; Harutal owns its API-only wire layer.
 
 ## Pull requests
 
 - One logical change per PR.
 - Include tests for behavior, not just types.
 - Update the relevant spec/README and add or supersede an ADR if a decision changes.
-- Do not commit secrets, sessions, caches, or local XDG Harutal data (`~/.config/harutal`, `~/.local/share/harutal`, `~/.local/state/harutal`, `~/.cache/harutal`). Project integration in v1 is only `AGENTS.md`/`AGENTS.local.md`; no project config files, skills, or plugin packages are loaded in v1.
+- Do not commit secrets, sessions, caches, or local XDG Harutal data (`~/.config/harutal`, `~/.local/share/harutal`, `~/.local/state/harutal`, `~/.cache/harutal`).
 - Explain any new permission, network, or sandbox capability in the PR description.
+
+## Pull Request Template & AI Authorship Disclosure
+
+AI-generated contributions are welcome and are **not a disqualifier**. Please disclose whether all code in your pull request was written by an AI model. Under U.S. copyright law, copyright requires human authorship, so noting AI-only code makes licensing and copyright provenance much simpler (while any human-authored code is contributed under GNU GPL v3).
+
+GitHub uses [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) automatically; if you open a PR elsewhere, use this template:
+
+```markdown
+## Summary
+<!-- Briefly describe what changed and why. -->
+
+## Owning ADR / spec
+<!-- Link the relevant ADR or design spec, or explain why none is needed. -->
+
+## Verification
+- [ ] `mise run check` passes (or explain why a check was skipped)
+- [ ] Added or updated deterministic tests for new behavior
+- [ ] For GUI changes: inspected `wgpu` snapshots and ran `mise run app`
+
+## Authorship & AI disclosure
+<!-- AI-written code is welcome and not a disqualifier; disclosing it simplifies licensing. -->
+- [ ] All code in this PR was written by an AI model (no human-authored copyrightable code).
+- [ ] This PR includes human-authored code (with or without AI assistance), and I agree to license my human-authored contributions under GNU GPL v3 (GPL-3.0-only).
+
+Model(s) / tools used (optional):
+```
 
 ## License
 
-By contributing, you agree that your contribution is licensed under [MITNC-1.1](LICENSE).
+By contributing human-authored code, you agree that your contribution is licensed under [GNU GPL v3 (`GPL-3.0-only`)](LICENSE).

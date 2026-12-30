@@ -1,7 +1,7 @@
 ---
 name: writing-for-agents
 description: Write or revise AGENTS.md instructions and Harutal skill bundles with progressive disclosure. Use when creating or rewriting AGENTS.md, or when an approved skill suggestion needs its SKILL.md, references, scripts, or assets authored.
-license: MITNC-1.1
+license: GPL-3.0-only
 metadata:
   harutal.origin: bundled
   harutal.version: "2"

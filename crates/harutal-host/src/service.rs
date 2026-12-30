@@ -54,7 +54,7 @@ use crate::resolver::{HostProviderResolver, resolve_worker_binary};
 const DEFAULT_SUBSCRIBER_CAPACITY: usize = 4096;
 const SNAPSHOT_CHUNK_BUDGET_BYTES: usize = 3 * 1024 * 1024;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const LICENSE_NAME: &str = "MITNC-1.1";
+const LICENSE_NAME: &str = "GPL-3.0-only";
 
 /// Startup configuration for [`HostService`].
 #[derive(Debug, Clone)]

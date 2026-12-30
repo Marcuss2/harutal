@@ -1,6 +1,6 @@
 # Harutal agent guide
 
-Harutal is a local-first Rust native desktop coding-agent harness. Models work in code mode: they write Python against a generated host-tool SDK, running in Monty. The only wire protocols are OpenAI-compatible Chat Completions and Responses. License: MITNC-1.1 (MIT + No Capture License; source-available, not OSI open source).
+Harutal is a local-first Rust native desktop coding-agent harness. Models work in code mode: they write Python against a generated host-tool SDK, running in Monty. The only wire protocols are OpenAI-compatible Chat Completions and Responses. License: GNU GPL v3 (`GPL-3.0-only`).
 
 **Status.** V1 is complete (Milestones 1–6 in [roadmap.md](docs/roadmap.md)). Work now follows the post-v1 backlog and the owning ADRs/design specs; the post-v1 `harutal-{skills,mcp,memory,web}` scaffolds remain outside the workspace until their feature has an owning spec.
 

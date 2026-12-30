@@ -497,7 +497,7 @@ pub struct CredentialStatus {
 pub struct AboutInfo {
     /// Harutal version string.
     pub app_version: String,
-    /// License identifier (`MITNC-1.1`).
+    /// License identifier (`GPL-3.0-only`).
     pub license: String,
     /// Resolved config directory.
     pub config_dir: PathBuf,

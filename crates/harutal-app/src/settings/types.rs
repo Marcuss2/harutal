@@ -5,7 +5,7 @@ use super::*;
 /// Application version shown in the Data & About section.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// License identifier shown in the Data & About section.
-pub const LICENSE_NAME: &str = "MITNC-1.1";
+pub const LICENSE_NAME: &str = "GPL-3.0-only";
 
 /// Top-level Settings section tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

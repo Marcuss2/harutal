@@ -6,7 +6,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 
 | ADR | Title | Status | V1 role |
 |---|---|---|---|
-| [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.1 | Accepted | Core |
+| [0001](0001-rust-desktop-and-mitnc.md) | Rust desktop harness under MITNC-1.1 | Accepted (license amended by ADR 0053) | Core |
 | [0002](0002-gui-framework.md) | Native GUI framework | Accepted (egui/eframe 0.38.x) | Core (minimal shell) |
 | [0003](0003-code-mode-runtime.md) | Code-mode runtime and language | Accepted (Python/Monty only, persistent worker; amended by ADR 0020, ADR 0029) | Core |
 | [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028, ADR 0031, ADR 0037, ADR 0038, ADR 0039, ADR 0040) | Core subset (ADR 0017–ADR 0019, ADR 0025, ADR 0026, ADR 0028, ADR 0040) |
@@ -57,6 +57,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0050](0050-mvu-gui-and-host-seam.md) | MVU GUI architecture and `HostClient` seam | Accepted | Post-v1 (`harutal-host-proto`, `harutal-host`, `harutal-app`) |
 | [0051](0051-local-harutald-daemon.md) | Opt-in local `harutald` daemon over NDJSON JSON-RPC 2.0 | Accepted (supersedes ADR 0009; amended by ADR 0052) | Post-v1 (default off; local Unix socket only) |
 | [0052](0052-thin-cli-client.md) | Official thin CLI client (`harutal-cli`) over `HostClient` | Accepted (amends ADR 0051) | Post-v1 (`harutal-cli`, default `InProcessHost`) |
+| [0053](0053-gpl-3-0-license-and-ai-contribution-disclosure.md) | GNU GPL v3 license and AI-authorship contribution disclosure | Accepted (amends ADR 0001) | Core (`LICENSE`, `Cargo.toml`, `CONTRIBUTING.md`) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

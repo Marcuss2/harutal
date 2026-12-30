@@ -1,6 +1,6 @@
 # ADR-0001: Rust desktop harness under MITNC
 
-- **Status:** Accepted
+- **Status:** Accepted (license decision amended by [ADR 0053](0053-gpl-3-0-license-and-ai-contribution-disclosure.md))
 - **Date:** 2026-12-21
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none

@@ -1621,7 +1621,7 @@ fn about_info_reports_xdg_paths_license_logs_and_session_count() {
     assert_eq!(about.sessions_dir, env.xdg.sessions_dir());
     assert_eq!(about.workspace_session_count, 2);
     assert_eq!(about.app_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(about.license, "MITNC-1.1");
+    assert_eq!(about.license, "GPL-3.0-only");
     assert!(!about.telemetry_enabled());
     assert!(!about.update_checks_enabled());
     state.request_open_logs();
