@@ -481,6 +481,7 @@ impl SettingsState {
                 // Row 2: Compact Input types & Capabilities (descriptions live in hover tooltips).
                 let image_row = find("image_input").cloned();
                 let tool_row = find("tool_calling").cloned();
+                let rlm_row = find("rlm_enabled").cloned();
                 let replay_row = find("reasoning_replay").cloned();
 
                 ui.add_space(10.0);
@@ -509,6 +510,9 @@ impl SettingsState {
                             if let Some(row) = &tool_row {
                                 render_compact_bool_toggle(ui, theme, "Tool calling", row, actions);
                             }
+                            if let Some(row) = &rlm_row {
+                                render_compact_bool_toggle(ui, theme, "RLM subagent", row, actions);
+                            }
                             if let Some(row) = &replay_row {
                                 render_compact_enum_selector(
                                     ui,
@@ -522,7 +526,10 @@ impl SettingsState {
                     });
                 });
 
-                for row in [&image_row, &tool_row, &replay_row].into_iter().flatten() {
+                for row in [&image_row, &tool_row, &rlm_row, &replay_row]
+                    .into_iter()
+                    .flatten()
+                {
                     render_row_alerts(ui, theme, row);
                 }
 

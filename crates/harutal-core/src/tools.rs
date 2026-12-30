@@ -15,14 +15,15 @@ use serde_with::{DurationMilliSeconds, serde_as};
 use crate::compaction::{ContextStats, ImageDropCutoff};
 use crate::content::ProgramValue;
 use crate::ids::{
-    BlockId, BlockRange, CallId, ModelId, PositiveDuration, ProviderId, QueryId, ReasoningLevel,
-    Seq, SessionId, Sha256Digest, ToolName, UserMessageRef,
+    BlockId, BlockRange, CallId, ModelId, ModelSelector, PositiveDuration, ProviderId, QueryId,
+    ReasoningLevel, Seq, SessionId, Sha256Digest, ToolName, UserMessageRef,
 };
 use crate::llm::UsageStats;
+use crate::policy::PermissionMode;
 use crate::source::SourceState;
 use crate::subagent::{
-    BoardParticipation, DataPayloadRef, GitBranchName, SpawnSeedRequest, SubagentName,
-    SubagentStatus, WorkspaceRequest, WorktreeDiffSummary,
+    BoardParticipation, DataPayloadRef, GitBranchName, SpawnSeedRequest, SubagentDepth,
+    SubagentName, SubagentStatus, WorkspaceRequest, WorktreeDiffSummary,
 };
 
 /// Typed, Python-friendly schema IR for one tool descriptor.
@@ -522,6 +523,12 @@ pub enum HostToolCall {
     /// `agents.set_result`
     #[serde(rename = "agents.set_result")]
     AgentsSetResult(AgentsSetResultArgs),
+    /// `agents.list_models`
+    #[serde(rename = "agents.list_models")]
+    AgentsListModels(AgentsListModelsArgs),
+    /// `agents.list_agents`
+    #[serde(rename = "agents.list_agents")]
+    AgentsListAgents(AgentsListAgentsArgs),
 }
 
 /// Logged arguments for `agents.query` (ADR 0049).
@@ -532,9 +539,9 @@ pub struct AgentsQueryArgs {
     /// Optional structured context reference (inline `<= 64 KiB` or blob-backed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<DataPayloadRef>,
-    /// Optional configured model override.
+    /// Optional configured model selector (display name, `provider/display_name`, or wire id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<ModelId>,
+    pub model: Option<ModelSelector>,
     /// Optional configured reasoning effort override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningLevel>,
@@ -575,9 +582,9 @@ pub struct AgentsSpawnRlmArgs {
     /// Optional structured context reference (inline `<= 64 KiB` or blob-backed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<DataPayloadRef>,
-    /// Optional configured model override.
+    /// Optional configured model selector (display name, `provider/display_name`, or wire id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<ModelId>,
+    pub model: Option<ModelSelector>,
     /// Optional configured reasoning effort override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningLevel>,
@@ -590,6 +597,12 @@ pub struct AgentsSpawnRlmArgs {
     /// Whether this child participates in the root Swarm Board.
     #[serde(default)]
     pub board: BoardParticipation,
+    /// Optional narrowed permission mode (`<= caller`'s active permission mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<PermissionMode>,
+    /// Optional explicit compaction handoff when swapping models on `resume`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_handoff: bool,
     /// Optional step limit override for this invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<NonZeroU32>,
@@ -645,6 +658,85 @@ pub struct AgentsSetResultOutput {
     pub stored: DataPayloadRef,
 }
 
+/// Logged arguments for `agents.list_models` (ADR 0049).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsListModelsArgs {}
+
+/// One RLM-eligible model entry returned by `agents.list_models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RlmModelEntry {
+    /// User-facing display name (local alias or compact wire-id tail).
+    pub display_name: String,
+    /// Unambiguous selector to pass to `model=` (`display_name` when unique, else `provider/display_name`).
+    pub selector: ModelSelector,
+    /// Provider display name.
+    pub provider: String,
+    /// Provider configuration id.
+    pub provider_id: ProviderId,
+    /// Whether this model is the effective default when `model=` is omitted.
+    pub is_default: bool,
+    /// Supported reasoning effort levels (empty when unsupported).
+    #[serde(default)]
+    pub reasoning_levels: Vec<ReasoningLevel>,
+    /// Default reasoning effort level, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning: Option<ReasoningLevel>,
+    /// Effective model context window `W`.
+    pub context_window: NonZeroU64,
+    /// Whether the model accepts image input.
+    pub image_input: bool,
+}
+
+/// Logged result for `agents.list_models` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsListModelsOutput {
+    /// RLM-eligible configured tool-calling models available to `spawn_rlm` / `query`.
+    pub models: Vec<RlmModelEntry>,
+}
+
+/// Logged arguments for `agents.list_agents` (ADR 0049).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsListAgentsArgs {}
+
+/// One durable child subagent entry returned by `agents.list_agents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RlmAgentEntry {
+    /// Durable child session identifier (pass to `spawn_rlm(resume=...)`).
+    pub agent_id: SessionId,
+    /// Roster name of the child.
+    pub name: SubagentName,
+    /// Nesting depth (`>= 1`).
+    pub depth: SubagentDepth,
+    /// Whether this child is currently executing an active turn.
+    pub active: bool,
+    /// Last recorded terminal status (`None` while running or if never settled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<SubagentStatus>,
+    /// Display name of the child's last recorded model (when known from its event log).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Whether that last recorded model is still configured and enabled for RLM subagents.
+    pub model_configured: bool,
+    /// Last recorded reasoning effort level, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningLevel>,
+    /// Workspace mode (`inherit` or `worktree`).
+    pub workspace: WorkspaceRequest,
+    /// Dedicated git branch when `workspace == Worktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<GitBranchName>,
+    /// Last recorded permission mode for this child, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+}
+
+/// Logged result for `agents.list_agents` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsListAgentsOutput {
+    /// Known child sessions in the current root session tree.
+    pub agents: Vec<RlmAgentEntry>,
+}
+
 impl HostToolCall {
     /// Returns the canonical dotted tool name.
     ///
@@ -672,6 +764,8 @@ impl HostToolCall {
             Self::AgentsQuery(_) => "agents.query",
             Self::AgentsSpawnRlm(_) => "agents.spawn_rlm",
             Self::AgentsSetResult(_) => "agents.set_result",
+            Self::AgentsListModels(_) => "agents.list_models",
+            Self::AgentsListAgents(_) => "agents.list_agents",
         };
         ToolName::try_new(name).unwrap()
     }
@@ -723,6 +817,12 @@ pub enum HostToolOutput {
     /// `agents.set_result` result.
     #[serde(rename = "agents.set_result")]
     AgentsSetResult(AgentsSetResultOutput),
+    /// `agents.list_models` result.
+    #[serde(rename = "agents.list_models")]
+    AgentsListModels(AgentsListModelsOutput),
+    /// `agents.list_agents` result.
+    #[serde(rename = "agents.list_agents")]
+    AgentsListAgents(AgentsListAgentsOutput),
 }
 
 /// Limits applied to one Python program run.

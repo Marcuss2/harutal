@@ -338,6 +338,15 @@ pub(super) mod payload {
     }
 
     #[derive(Deserialize)]
+    pub(crate) struct SessionRoute {
+        pub(crate) provider: ProviderId,
+        pub(crate) model: ModelId,
+        #[serde(default)]
+        pub(crate) reasoning: Option<ReasoningLevel>,
+        pub(crate) permission_mode: PermissionMode,
+    }
+
+    #[derive(Deserialize)]
     pub(crate) struct SubagentSpawned {
         pub(crate) child_session_id: SessionId,
         pub(crate) lineage: SubagentLineage,
@@ -348,6 +357,8 @@ pub(super) mod payload {
         pub(crate) seed: SubagentSeed,
         #[serde(default)]
         pub(crate) context_ref: Option<DataPayloadRef>,
+        #[serde(default)]
+        pub(crate) permission_mode: Option<PermissionMode>,
     }
 
     #[derive(Deserialize)]

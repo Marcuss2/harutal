@@ -31,13 +31,14 @@ use harutal_core::events::{
 };
 use harutal_core::ids::{
     ApiProtocol, ApprovalId, BlockId, BlockRange, CallId, ChainId, CompactionId, ModelId,
-    ProviderId, RequestId, ResponseId, Seq, Sha256Digest, StepId, ToolName, TurnId, UserMessageRef,
+    ProviderId, ReasoningLevel, RequestId, ResponseId, Seq, Sha256Digest, StepId, ToolName, TurnId,
+    UserMessageRef,
 };
 use harutal_core::llm::{
     FinishReason, HistoryItem, ProviderErrorSummary, RequestProtocol, ResponsesRequestState,
 };
 use harutal_core::memory::{MemoryState, format_reset_key_list};
-use harutal_core::policy::{ApprovalDecision, SessionGrantKey};
+use harutal_core::policy::{ApprovalDecision, PermissionMode, SessionGrantKey};
 use harutal_core::source::SourceState;
 use harutal_core::tools::{HostToolCall, OuterRunCodeCall};
 
@@ -792,20 +793,54 @@ pub fn live_events_for_checkpoint(events: &[EventEnvelope]) -> Vec<EventEnvelope
     events
         .into_iter()
         .filter(|event| {
-            let memory_event = matches!(
+            let durable_meta = matches!(
                 event.event,
                 SessionEvent::MemorySessionCommit(_)
                     | SessionEvent::MemorySessionSnapshot(_)
                     | SessionEvent::MemorySessionRejected(_)
                     | SessionEvent::MemoryReminder(_)
+                    | SessionEvent::SessionRoute { .. }
             );
             !matches!(event.event, SessionEvent::ContextCheckpoint { .. })
-                && (memory_event
+                && (durable_meta
                     || (!compaction.shadowed_seqs.contains(&event.seq)
                         && !shadowed_block_seqs.contains(&event.seq)))
         })
         .map(|event| event.with_checksum(None))
         .collect()
+}
+
+/// Durable active route and permission ceiling recovered from a session's event log (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRouteState {
+    /// Configured provider identifier serving this session.
+    pub provider: ProviderId,
+    /// Resolved wire model identifier serving this session.
+    pub model: ModelId,
+    /// Optional reasoning level applied to this session.
+    pub reasoning: Option<ReasoningLevel>,
+    /// Active permission mode enforced for this session.
+    pub permission_mode: PermissionMode,
+}
+
+/// Returns the most recent [`SessionRouteState`] recorded in `events` (expanding checkpoints).
+#[must_use]
+pub fn latest_session_route(events: &[EventEnvelope]) -> Option<SessionRouteState> {
+    let expanded = expand_context_checkpoints(events);
+    expanded.iter().rev().find_map(|env| match &env.event {
+        SessionEvent::SessionRoute {
+            provider,
+            model,
+            reasoning,
+            permission_mode,
+        } => Some(SessionRouteState {
+            provider: provider.clone(),
+            model: model.clone(),
+            reasoning: reasoning.clone(),
+            permission_mode: *permission_mode,
+        }),
+        _ => None,
+    })
 }
 
 mod engine;

@@ -48,7 +48,7 @@ use crate::memory::{
     MemoryManifest, MemoryReminder, MemorySessionCommit, MemorySessionRejected,
     MemorySessionSnapshot,
 };
-use crate::policy::{ApprovalDecision, SessionGrantKey};
+use crate::policy::{ApprovalDecision, PermissionMode, SessionGrantKey};
 use crate::source::SourceState;
 use crate::subagent::{
     DataPayloadRef, SubagentLineage, SubagentName, SubagentSeed, SubagentStatus,

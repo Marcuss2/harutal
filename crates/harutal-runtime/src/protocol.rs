@@ -736,6 +736,16 @@ fn normalize_subagent_kwargs(
                     message: "agents.spawn_rlm `timeout_ms` must be positive".to_owned(),
                 });
             }
+            if let Some(perm_val) = args.get("permissions")
+                && perm_val.is_null()
+            {
+                args.remove("permissions");
+            }
+            if let Some(compact_val) = args.get("compact_handoff")
+                && compact_val.is_null()
+            {
+                args.remove("compact_handoff");
+            }
         }
         "agents.set_result" => {
             let raw = args.remove("value").unwrap_or(Value::Null);

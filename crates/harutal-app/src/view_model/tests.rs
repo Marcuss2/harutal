@@ -414,6 +414,9 @@ fn test_config(stateful: bool) -> ConfigV1 {
             output_limit_tokens: NonZeroU64::new(128_000).unwrap(),
             max_steps_per_turn: NonZeroU32::new(100).unwrap(),
             subagents_enabled: true,
+            subagent_provider: None,
+            subagent_model: None,
+            subagent_reasoning: None,
         },
         permissions: PermissionsConfig {
             mode: PermissionMode::DangerFullAccess,

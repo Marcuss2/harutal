@@ -143,14 +143,26 @@ impl LlmClient for ScriptedLlm {
     }
 }
 
-struct StaticResolver;
+struct StaticResolver {
+    config: ConfigV1,
+}
 
 impl ProviderResolver for StaticResolver {
     fn credential(&self, _provider: &ProviderId) -> Result<SecretString, ProviderError> {
         Ok(SecretString::from("test-secret-token"))
     }
 
-    fn capabilities(&self, _provider: &ProviderId, _model: &ModelId) -> ModelCapabilities {
+    fn capabilities(&self, provider: &ProviderId, model: &ModelId) -> ModelCapabilities {
+        if let Some(provider_cfg) = self.config.providers.get(provider)
+            && let Ok(caps) = harutal_config::schema::resolve_model_capabilities(
+                provider,
+                provider_cfg,
+                model,
+                None,
+            )
+        {
+            return caps;
+        }
         let mut caps = ModelCapabilities::conservative_fallback();
         caps.context_window = Resolved::new(
             NonZeroU64::new(1_000_000).unwrap_or(NonZeroU64::MIN),
@@ -314,7 +326,9 @@ impl RlmTestFixture {
             xdg: self.xdg.clone(),
             config: self.config.clone(),
             worker_binary: self.worker_binary.clone(),
-            resolver: Arc::new(StaticResolver),
+            resolver: Arc::new(StaticResolver {
+                config: self.config.clone(),
+            }),
             llm,
             runtime: Arc::clone(&self.runtime) as Arc<dyn CodeRuntime>,
             clock: Arc::clone(&self.runtime) as Arc<dyn harutal_agent::ProgramClockPause>,
@@ -1096,6 +1110,8 @@ async fn subagents_disabled_omits_sdk_prompt_and_fails_closed() -> TestResult {
                 workspace: WorkspaceRequest::Inherit,
                 seed: SpawnSeedRequest::Fresh,
                 board: BoardParticipation::Joined,
+                permissions: None,
+                compact_handoff: false,
                 max_steps: None,
                 timeout: None,
             }),
@@ -1420,6 +1436,290 @@ await tools.agents.set_result(value={"leaked": "test-secret-token", "pad": "x" *
     assert!(
         program_out.contains("[REDACTED]") && !program_out.contains("test-secret-token"),
         "hydrated parent data must be redacted: {program_out}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rlm_list_models_display_names_permissions_log_route_and_model_swap() -> TestResult {
+    let main_provider = ProviderId::try_new("mock").unwrap();
+    let alt_provider = ProviderId::try_new("alt").unwrap();
+    let main_model = ModelId::try_new("mock-model").unwrap();
+    let reviewer_model = ModelId::try_new("accounts/alt/models/reviewer-v2").unwrap();
+    let disabled_model = ModelId::try_new("accounts/alt/models/expensive-v9").unwrap();
+    let replay_model = ModelId::try_new("accounts/alt/models/strict-thinker").unwrap();
+
+    let mut fixture = RlmTestFixture::new(|config| {
+        let mut alt_models = std::collections::BTreeMap::new();
+        alt_models.insert(
+            reviewer_model.clone(),
+            harutal_config::schema::ModelConfig {
+                display_name: "Fast Reviewer".to_owned(),
+                rlm_enabled: true,
+                ..Default::default()
+            },
+        );
+        alt_models.insert(
+            disabled_model.clone(),
+            harutal_config::schema::ModelConfig {
+                display_name: "Expensive".to_owned(),
+                rlm_enabled: false,
+                ..Default::default()
+            },
+        );
+        alt_models.insert(
+            replay_model.clone(),
+            harutal_config::schema::ModelConfig {
+                display_name: "Strict Thinker".to_owned(),
+                rlm_enabled: true,
+                reasoning_replay: Some(
+                    harutal_core::llm::ReasoningReplayRequirement::ReasoningContent,
+                ),
+                ..Default::default()
+            },
+        );
+        config
+            .providers
+            .get_mut(&main_provider)
+            .unwrap()
+            .models
+            .insert(
+                main_model.clone(),
+                harutal_config::schema::ModelConfig {
+                    display_name: "Main Coder".to_owned(),
+                    rlm_enabled: true,
+                    ..Default::default()
+                },
+            );
+        config.providers.insert(
+            alt_provider.clone(),
+            harutal_config::schema::ProviderConfig {
+                display_name: "Alt Provider".to_owned(),
+                base_url: BaseUrl::parse("http://127.0.0.1:9999/v1").unwrap(),
+                api: ApiProtocol::ChatCompletions,
+                response_state: harutal_config::schema::ResponseState::Stateless,
+                credential: CredentialRef::parse("env:ALT_KEY").unwrap(),
+                timeout_ms: 30_000,
+                max_retries: 0,
+                prompt_cache_key: false,
+                models: alt_models,
+            },
+        );
+        config.permissions.mode = PermissionMode::WorkspaceWrite;
+    })
+    .await?;
+
+    let root_id = fixture.root_session_id;
+    let root_step = Arc::new(AtomicUsize::new(0));
+    let child_step = Arc::new(AtomicUsize::new(0));
+
+    let llm = ScriptedLlm::new({
+        let root_step = Arc::clone(&root_step);
+        let child_step = Arc::clone(&child_step);
+        move |req, _cancel| {
+            let root_step = Arc::clone(&root_step);
+            let child_step = Arc::clone(&child_step);
+            async move {
+                let sid = req.session_id.unwrap_or(root_id);
+                if sid == root_id {
+                    let step = root_step.fetch_add(1, Ordering::SeqCst);
+                    if step == 0 {
+                        code_step_events(
+                            "rlm_model_routing_checks",
+                            r#"
+models_res = await tools.agents.list_models()
+names = [m["display_name"] for m in models_res["models"]]
+assert "Fast Reviewer" in names, f"missing Fast Reviewer in {names}"
+assert "Expensive" not in names, f"disabled model leaked into {names}"
+
+errors = {}
+try:
+    await tools.agents.spawn_rlm(prompt="nope", model="Expensive")
+except Exception as exc:
+    errors["disabled_model"] = str(exc)
+
+try:
+    await tools.agents.spawn_rlm(prompt="nope", permissions="danger-full-access")
+except Exception as exc:
+    errors["escalation"] = str(exc)
+
+# Spawn a read-only reviewer using its display name.
+rev = await tools.agents.spawn_rlm(
+    name="rev-1",
+    prompt="try writing a file and report what happened",
+    model="Fast Reviewer",
+    permissions="read-only",
+)
+agents_res = await tools.agents.list_agents()
+{"names": names, "errors": errors, "rev_id": rev["agent_id"], "rev_text": rev["text"], "agents": agents_res["agents"]}
+"#,
+                            50,
+                        )
+                    } else {
+                        text_step_events("routing phase 1 complete", 80)
+                    }
+                } else if req.tool_mode == WireToolMode::None {
+                    text_step_events("Compacted handoff summary of rev-1 prior review.", 60)
+                } else {
+                    let step = child_step.fetch_add(1, Ordering::SeqCst);
+                    if step == 0 {
+                        code_step_events(
+                            "rev_try_write",
+                            r#"
+try:
+    await tools.fs.write(path="forbidden.txt", content="nope")
+    status = "unexpectedly_wrote"
+except Exception as exc:
+    status = f"blocked:{exc}"
+status
+"#,
+                            30,
+                        )
+                    } else {
+                        text_step_events("read-only reviewer verified write blocked", 40)
+                    }
+                }
+            }
+        }
+    });
+
+    let (mut actor, root_log) = fixture.build_actor(llm)?;
+    let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    actor
+        .handle_with_cancel(
+            SessionCommand::SendMessage {
+                text: "run RLM model routing checks".to_owned(),
+                images: Vec::new(),
+            },
+            None,
+            ui_tx.clone(),
+            None,
+        )
+        .await?;
+    actor.close().await?;
+
+    let root_events = root_log.read_active_prefix()?.events;
+    let rev_child_id = root_events
+        .iter()
+        .find_map(|env| match &env.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                model,
+                permission_mode,
+                ..
+            } => {
+                assert_eq!(*model, reviewer_model);
+                assert_eq!(*permission_mode, Some(PermissionMode::ReadOnly));
+                Some(*child_session_id)
+            }
+            _ => None,
+        })
+        .expect("rev-1 spawn event");
+
+    // Verify child's OWN event log durably recorded SessionEvent::SessionRoute!
+    let child_dir = SessionDir::for_session(&fixture.xdg.sessions_dir(), &rev_child_id);
+    let child_log = JsonlLog::for_session(&child_dir);
+    let child_events = child_log.read_active_prefix()?.events;
+    let recorded_route = harutal_store::projection::latest_session_route(&child_events)
+        .expect("child log must contain SessionEvent::SessionRoute");
+    assert_eq!(recorded_route.provider, alt_provider);
+    assert_eq!(recorded_route.model, reviewer_model);
+    assert_eq!(recorded_route.permission_mode, PermissionMode::ReadOnly);
+    assert!(
+        !fixture.workspace.join("forbidden.txt").exists(),
+        "read-only child must not create files"
+    );
+
+    // Phase 2: remove "Fast Reviewer" from config and rebuild a FRESH root actor
+    // (simulating an app restart with an empty in-memory KnownChild map!).
+    // 1. list_agents() discovers rev-1 from disk with model_configured == false.
+    // 2. resuming rev-1 with model=None fails with an actionable swap error.
+    // 3. resuming rev-1 with model="Strict Thinker" (ReasoningContent replay requirement)
+    //    auto-compacts the child log before running the resumed turn and updates SessionRoute.
+    fixture
+        .config
+        .providers
+        .get_mut(&alt_provider)
+        .unwrap()
+        .models
+        .remove(&reviewer_model);
+
+    let root_step_2 = Arc::new(AtomicUsize::new(0));
+    let rev_id_str = rev_child_id.to_string();
+    let llm2 = ScriptedLlm::new({
+        let root_step_2 = Arc::clone(&root_step_2);
+        move |req, _cancel| {
+            let root_step_2 = Arc::clone(&root_step_2);
+            let rev_id_str = rev_id_str.clone();
+            async move {
+                let sid = req.session_id.unwrap_or(root_id);
+                if sid == root_id {
+                    let step = root_step_2.fetch_add(1, Ordering::SeqCst);
+                    if step == 0 {
+                        let code = format!(
+                            r#"
+listed = await tools.agents.list_agents()
+rev_entries = [a for a in listed["agents"] if a["agent_id"] == "{rev_id_str}"]
+assert len(rev_entries) == 1, f"expected rev-1 from disk: {{listed}}"
+assert rev_entries[0]["model_configured"] is False, f"removed model should be unconfigured: {{rev_entries[0]}}"
+
+try:
+    await tools.agents.spawn_rlm(resume="{rev_id_str}", prompt="continue")
+    resume_err = "unexpected_ok"
+except Exception as exc:
+    resume_err = str(exc)
+
+assert "swap" in resume_err.lower(), f"expected actionable swap error: {{resume_err}}"
+
+swapped = await tools.agents.spawn_rlm(
+    resume="{rev_id_str}",
+    model="Strict Thinker",
+    prompt="continue on strict thinker",
+)
+{{"resume_err": resume_err, "swapped_status": swapped["status"], "swapped_text": swapped["text"]}}
+"#
+                        );
+                        code_step_events("resume_after_removal_and_swap", &code, 50)
+                    } else {
+                        text_step_events("swap verified", 80)
+                    }
+                } else if req.tool_mode == WireToolMode::None {
+                    text_step_events("Compacted handoff summary of rev-1.", 60)
+                } else {
+                    text_step_events("resumed cleanly on Strict Thinker", 50)
+                }
+            }
+        }
+    });
+
+    let (mut actor2, _) = fixture.build_actor(llm2)?;
+    actor2
+        .handle_with_cancel(
+            SessionCommand::SendMessage {
+                text: "verify restart discovery and swap compaction".to_owned(),
+                images: Vec::new(),
+            },
+            None,
+            ui_tx,
+            None,
+        )
+        .await?;
+    actor2.close().await?;
+
+    let child_events_after = child_log.read_active_prefix()?.events;
+    let updated_route = harutal_store::projection::latest_session_route(&child_events_after)
+        .expect("updated child SessionRoute");
+    assert_eq!(updated_route.model, replay_model);
+    assert_eq!(
+        updated_route.permission_mode,
+        PermissionMode::ReadOnly,
+        "resuming without explicit permissions preserves the child's narrowed permission mode"
+    );
+    assert!(
+        child_events_after
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::CompactionEnd { .. })),
+        "swapping onto a ReasoningContent model must automatically compact prior child turns"
     );
     Ok(())
 }

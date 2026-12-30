@@ -127,7 +127,8 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
         | SessionEvent::CompactionStart { .. }
         | SessionEvent::CompactionSummarizer { .. }
         | SessionEvent::CompactionViolation { .. }
-        | SessionEvent::SourceReattach { .. } => {}
+        | SessionEvent::SourceReattach { .. }
+        | SessionEvent::SessionRoute { .. } => {}
         SessionEvent::UserMessage { content, .. } => {
             for part in content {
                 redact_user_part(redactor, part);
@@ -352,7 +353,9 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
         }
         HostToolCall::ContextStats(_)
         | HostToolCall::ContextRecall(_)
-        | HostToolCall::ContextSource(_) => {}
+        | HostToolCall::ContextSource(_)
+        | HostToolCall::AgentsListModels(_)
+        | HostToolCall::AgentsListAgents(_) => {}
         HostToolCall::ContextCompact(args) => {
             if let Some(ranges) = &mut args.ranges {
                 for range in ranges {
@@ -434,6 +437,17 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
         }
         HostToolOutput::AgentsSetResult(output) => {
             redact_data_payload_ref(redactor, &mut output.stored);
+        }
+        HostToolOutput::AgentsListModels(output) => {
+            for model in &mut output.models {
+                redact_str(redactor, &mut model.display_name);
+                redact_str(redactor, &mut model.provider);
+            }
+        }
+        HostToolOutput::AgentsListAgents(output) => {
+            for agent in &mut output.agents {
+                redact_opt(redactor, &mut agent.model);
+            }
         }
     }
 }

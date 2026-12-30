@@ -20,6 +20,46 @@ pub enum PermissionMode {
     DangerFullAccess,
 }
 
+impl PermissionMode {
+    /// Returns the monotonically increasing privilege level (`0 = read-only`, `1 = workspace-write`,
+    /// `2 = danger-full-access`).
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::WorkspaceWrite => 1,
+            Self::DangerFullAccess => 2,
+        }
+    }
+
+    /// Returns `true` when `self` does not exceed `ceiling` (`self.rank() <= ceiling.rank()`).
+    #[must_use]
+    pub const fn is_within(self, ceiling: Self) -> bool {
+        self.rank() <= ceiling.rank()
+    }
+
+    /// Returns the canonical kebab-case wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::DangerFullAccess => "danger-full-access",
+        }
+    }
+
+    /// Parses a canonical kebab-case permission mode string.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "read-only" => Some(Self::ReadOnly),
+            "workspace-write" => Some(Self::WorkspaceWrite),
+            "danger-full-access" => Some(Self::DangerFullAccess),
+            _ => None,
+        }
+    }
+}
+
 /// Exact-call session grant key. A grant matches only identical canonical arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

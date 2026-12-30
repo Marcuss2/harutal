@@ -1537,10 +1537,11 @@ fn render_triage_inspector(
                 });
             });
 
-            // 2. 3-column metadata strip: Model | Context usage | Workspace.
-            let model_text = sub_meta
-                .as_ref()
-                .map(|m| m.model.to_owned())
+            // 2. Metadata strip: Model | Context usage | Workspace (plus Permissions when recorded).
+            let session_route = loaded.and_then(|s| s.projection.route.as_ref());
+            let model_text = session_route
+                .map(|r| harutal_config::schema::default_model_display_name(&r.model).to_owned())
+                .or_else(|| sub_meta.as_ref().map(|m| m.model.to_owned()))
                 .or_else(|| {
                     app.top_bar
                         .model
@@ -1584,6 +1585,15 @@ fn render_triage_inspector(
                     render_meta_kv(ui, "Model", &model_text, true, theme);
                     render_meta_kv(ui, "Context usage", &ctx_text, true, theme);
                     render_meta_kv(ui, "Workspace", &ws_text, true, theme);
+                    if let Some(route) = session_route {
+                        render_meta_kv(
+                            ui,
+                            "Permissions",
+                            route.permission_mode.as_str(),
+                            true,
+                            theme,
+                        );
+                    }
                 });
 
             // 3. Pending host approval triage callout (opens bound review modal; never one-click Allow once).

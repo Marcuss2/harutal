@@ -2549,3 +2549,81 @@ fn reasoning_toggle_hides_levels_when_off_and_seeds_starter_levels_when_toggled_
         "toggling reasoning back OFF hides the levels list cleanly"
     );
 }
+
+#[test]
+fn rlm_model_toggle_and_default_rlm_model_round_trip_through_settings() {
+    let env = TestEnv::new(
+        r#"version = 1
+
+[agent]
+provider = "openai"
+model = "gpt-5.2"
+
+[providers.openai]
+display_name = "OpenAI"
+base_url = "https://api.openai.com/v1"
+api = "responses"
+response_state = "stateless"
+credential = "credential:openai"
+
+[providers.openai.models."gpt-5.2"]
+display_name = "Main"
+
+[providers.openai.models."gpt-5.2-mini"]
+display_name = "Mini"
+"#,
+    );
+    let mut state = env.open();
+
+    // Select Mini as the default RLM subagent model.
+    assert_eq!(
+        state.set_field(
+            &["agent", "subagent_model"],
+            SettingInput::Text("gpt-5.2-mini".to_owned()),
+        ),
+        CommitOutcome::Applied
+    );
+    assert_eq!(
+        state
+            .config()
+            .agent
+            .subagent_model
+            .as_ref()
+            .map(AsRef::as_ref),
+        Some("gpt-5.2-mini")
+    );
+    assert_eq!(
+        state
+            .config()
+            .agent
+            .subagent_provider
+            .as_ref()
+            .map(AsRef::as_ref),
+        Some("openai")
+    );
+
+    // Toggle rlm_enabled off on gpt-5.2 (not the default RLM model).
+    assert_eq!(
+        state.set_field(
+            &["providers", "openai", "models", "gpt-5.2", "rlm_enabled"],
+            SettingInput::Bool(false),
+        ),
+        CommitOutcome::Applied
+    );
+    assert!(
+        !state.config().providers[&ProviderId::try_new("openai".to_owned()).unwrap()].models
+            [&ModelId::try_new("gpt-5.2".to_owned()).unwrap()]
+            .rlm_enabled
+    );
+
+    // Clearing default RLM model resets back to Same as main agent.
+    assert_eq!(
+        state.set_field(
+            &["agent", "subagent_model"],
+            SettingInput::Text(String::new())
+        ),
+        CommitOutcome::Applied
+    );
+    assert!(state.config().agent.subagent_model.is_none());
+    assert!(state.config().agent.subagent_provider.is_none());
+}

@@ -2472,6 +2472,8 @@ fn host_tool_summary(call: &HostToolCall) -> String {
             .map(ToString::to_string)
             .unwrap_or_else(|| args.prompt.clone()),
         HostToolCall::AgentsSetResult(args) => args.value.prompt_metadata_summary(),
+        HostToolCall::AgentsListModels(_) => "list models".to_owned(),
+        HostToolCall::AgentsListAgents(_) => "list agents".to_owned(),
     };
     let detail = detail.trim();
     if detail.is_empty() {

@@ -429,6 +429,8 @@ pub struct UiProjection {
     pub failed_compactions: Vec<CompactionId>,
     /// The protected current user message sequence number, if any.
     pub protected_user_seq: Option<Seq>,
+    /// Most recent durable session route and permission ceiling recorded in the log (ADR 0049).
+    pub route: Option<SessionRouteState>,
 }
 
 pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
@@ -851,6 +853,7 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
                 reasoning,
                 seed,
                 context_ref,
+                ..
             } => {
                 timeline.push(UiTimelineItem::Subagent {
                     seq,
@@ -950,6 +953,7 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
         chain_reset_needed: history.chain_reset_needed,
     };
 
+    let route = latest_session_route(events);
     UiProjection {
         system_prompt,
         instructions,
@@ -961,6 +965,7 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
         open_compactions,
         failed_compactions,
         protected_user_seq: protected,
+        route,
     }
 }
 

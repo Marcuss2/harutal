@@ -176,7 +176,9 @@ fn classify_tool_call(call: &HostToolCall, cats: &mut ActivityCategories) {
         HostToolCall::ContextCompact(_)
         | HostToolCall::AgentsQuery(_)
         | HostToolCall::AgentsSpawnRlm(_)
-        | HostToolCall::AgentsSetResult(_) => {}
+        | HostToolCall::AgentsSetResult(_)
+        | HostToolCall::AgentsListModels(_)
+        | HostToolCall::AgentsListAgents(_) => {}
     }
 }
 

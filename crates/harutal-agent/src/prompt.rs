@@ -84,8 +84,12 @@ The rubric is advisory: mechanical thresholds still protect the context window, 
 /// Compact RLM subagent guidance included only when `agent.subagents_enabled` is true (ADR 0049).
 const RLM_SUBAGENT_INSTRUCTIONS: &str = r#"## RLM subagents
 
+- **`tools.agents.list_models()`**: lists configured models enabled for RLM subagents with their `display_name`, unambiguous `selector`, `is_default`, `reasoning_levels`, `context_window`, and `image_input`. Call this before picking a non-default model (for example when the user asks for a different reviewer model).
+- **`tools.agents.list_agents()`**: lists child sessions in this session tree with their `agent_id`, `name`, `depth`, `active`, `status`, last recorded `model` (`display_name`), `model_configured`, `workspace`, and `permission_mode`.
 - **`tools.agents.query(prompt=..., context=..., model=..., reasoning=..., max_output_tokens=...)`**: single-shot leaf LLM query with no tools and no session log. Use `asyncio.gather(...)` to fan out parallel extraction, classification, or summarization over chunks in one Python program.
-- **`tools.agents.spawn_rlm(prompt=..., name=..., context=..., model=..., reasoning=..., workspace="inherit"|"worktree", fork=False, board=True, resume=..., max_steps=..., timeout_ms=...)`**: spawns (or resumes) a full recursive Harutal child session with its own Monty Python worker and tools.
+- **`tools.agents.spawn_rlm(prompt=..., name=..., context=..., model=..., reasoning=..., workspace="inherit"|"worktree", fork=False, board=True, resume=..., permissions=..., compact_handoff=False, max_steps=..., timeout_ms=...)`**: spawns (or resumes) a full recursive Harutal child session with its own Monty Python worker and tools.
+  - Omit `model` to use the configured default RLM model (or a resumed child's last recorded model); pass a `display_name` / `selector` from `tools.agents.list_models()` to override or swap a child's model.
+  - Passing `permissions="read-only"` narrows a child below your permission mode (for example a read-only reviewer); children can never escalate above your active permission mode.
   - Passing `context` injects it as a top-level Python variable named `context` inside the child worker without dumping its body into the child's prompt; inspect it programmatically in Python.
   - Use `workspace="worktree"` for independent file edits or parallel feature/fix work (gets its own git worktree and branch, sharing the root Cargo `target/` by default). Keep `workspace="inherit"` for read-only research, review, and verification.
   - Use `fork=True` when the child needs this session's completed-turn context (mutually exclusive with `resume`).

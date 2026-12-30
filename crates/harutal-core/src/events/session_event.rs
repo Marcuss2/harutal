@@ -410,6 +410,17 @@ pub enum SessionEvent {
         /// Optional structured context payload reference (inline `<= 64 KiB` or blob-backed).
         context_ref: Option<DataPayloadRef>,
     },
+    /// Durable active route and permission ceiling recorded in a session's own log (`session/route`, ADR 0049).
+    SessionRoute {
+        /// Configured provider identifier serving this session.
+        provider: ProviderId,
+        /// Resolved wire model identifier serving this session.
+        model: ModelId,
+        /// Optional reasoning level applied to this session.
+        reasoning: Option<ReasoningLevel>,
+        /// Active permission mode enforced for this session.
+        permission_mode: PermissionMode,
+    },
     /// A child RLM subagent was spawned or resumed (`subagent/spawned`, ADR 0049).
     SubagentSpawned {
         /// Durable child session identifier.
@@ -426,6 +437,8 @@ pub enum SessionEvent {
         seed: SubagentSeed,
         /// Optional structured context payload reference passed from parent to child.
         context_ref: Option<DataPayloadRef>,
+        /// Effective permission mode enforced for this child invocation (additive).
+        permission_mode: Option<PermissionMode>,
     },
     /// A child RLM subagent invocation settled (`subagent/settled`, ADR 0049).
     SubagentSettled {
@@ -498,6 +511,7 @@ impl SessionEvent {
             Self::CompactionEnd { .. } => "compaction/end",
             Self::ContextCheckpoint { .. } => "context/checkpoint",
             Self::AgentQuery { .. } => "agent/query",
+            Self::SessionRoute { .. } => "session/route",
             Self::SubagentSpawned { .. } => "subagent/spawned",
             Self::SubagentSettled { .. } => "subagent/settled",
             Self::Diagnostic(diagnostic) => diagnostic.event_type(),
@@ -886,6 +900,20 @@ impl SessionEvent {
                 insert_opt(&mut data, "context_ref", context_ref)?;
                 data
             }
+            Self::SessionRoute {
+                provider,
+                model,
+                reasoning,
+                permission_mode,
+            } => {
+                let mut data = payload_map!(
+                    "provider" => provider,
+                    "model" => model,
+                    "permission_mode" => permission_mode,
+                );
+                insert_opt(&mut data, "reasoning", reasoning)?;
+                data
+            }
             Self::SubagentSpawned {
                 child_session_id,
                 lineage,
@@ -894,6 +922,7 @@ impl SessionEvent {
                 reasoning,
                 seed,
                 context_ref,
+                permission_mode,
             } => {
                 let mut data = payload_map!(
                     "child_session_id" => child_session_id,
@@ -904,6 +933,7 @@ impl SessionEvent {
                 );
                 insert_opt(&mut data, "reasoning", reasoning)?;
                 insert_opt(&mut data, "context_ref", context_ref)?;
+                insert_opt(&mut data, "permission_mode", permission_mode)?;
                 data
             }
             Self::SubagentSettled {
@@ -1295,6 +1325,15 @@ impl SessionEvent {
                     context_ref: payload.context_ref,
                 }
             }
+            "session/route" => {
+                let payload: payload::SessionRoute = decode_payload(&data)?;
+                Self::SessionRoute {
+                    provider: payload.provider,
+                    model: payload.model,
+                    reasoning: payload.reasoning,
+                    permission_mode: payload.permission_mode,
+                }
+            }
             "subagent/spawned" => {
                 let payload: payload::SubagentSpawned = decode_payload(&data)?;
                 Self::SubagentSpawned {
@@ -1305,6 +1344,7 @@ impl SessionEvent {
                     reasoning: payload.reasoning,
                     seed: payload.seed,
                     context_ref: payload.context_ref,
+                    permission_mode: payload.permission_mode,
                 }
             }
             "subagent/settled" => {

@@ -464,6 +464,26 @@ non_empty_string_id!(
     /// A non-empty configured model identifier.
     ModelId
 );
+/// A trimmed, non-empty model reference passed by callers (display name, `provider/display_name`,
+/// or wire model id) before resolution to a configured `(ProviderId, ModelId)`.
+#[nutype(
+    sanitize(trim),
+    validate(not_empty),
+    derive(
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Display,
+        AsRef,
+        Serialize,
+        Deserialize
+    )
+)]
+pub struct ModelSelector(String);
 non_empty_string_id!(
     /// A non-empty canonical host tool name such as `fs.read`.
     ToolName

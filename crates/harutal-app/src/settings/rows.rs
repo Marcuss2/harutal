@@ -344,6 +344,30 @@ impl SettingsState {
                         warning,
                     )
                 }
+                "rlm_enabled" => {
+                    let model_cfg = config
+                        .providers
+                        .get(&provider_id)
+                        .and_then(|provider| provider.models.get(&model_id));
+                    let raw_enabled = model_cfg.is_none_or(|entry| entry.rlm_enabled);
+                    let tool_capable = capabilities.tool_calling.value;
+                    let value = raw_enabled && tool_capable;
+                    let provenance = if model_cfg.is_some_and(|entry| !entry.rlm_enabled) {
+                        Provenance::User
+                    } else {
+                        Provenance::Default
+                    };
+                    let disabled_reason =
+                        (!tool_capable).then(|| "Subagents require tool calling.".to_owned());
+                    (
+                        provenance,
+                        RowControl::Bool { value },
+                        value.to_string(),
+                        tool_capable,
+                        disabled_reason,
+                        None,
+                    )
+                }
                 "image_input" => {
                     let value = capabilities.image_input.value;
                     (
@@ -721,6 +745,125 @@ impl SettingsState {
                 None,
                 None,
             ),
+            "subagent_provider" => {
+                let selected = config
+                    .agent
+                    .subagent_provider
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                let mut options = vec![String::new()];
+                let mut labels = vec!["Same as main agent".to_owned()];
+                for (id, provider) in &config.providers {
+                    options.push(id.to_string());
+                    labels.push(provider.effective_display_name(id).to_owned());
+                }
+                if !selected.is_empty() && !options.contains(&selected) {
+                    options.push(selected.clone());
+                    labels.push(selected.clone());
+                }
+                let effective = if selected.is_empty() {
+                    "(same as main agent)".to_owned()
+                } else {
+                    selected.clone()
+                };
+                (
+                    RowControl::Choice {
+                        options,
+                        labels,
+                        selected,
+                    },
+                    effective,
+                    config.agent.subagents_enabled,
+                    (!config.agent.subagents_enabled)
+                        .then(|| "Enable RLM subagents first.".to_owned()),
+                    None,
+                )
+            }
+            "subagent_model" => {
+                let active_provider = config
+                    .agent
+                    .subagent_provider
+                    .as_ref()
+                    .unwrap_or(&config.agent.provider);
+                let selected = config
+                    .agent
+                    .subagent_model
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                let mut options = vec![String::new()];
+                let mut labels = vec!["Same as main agent".to_owned()];
+                if let Some(provider) = config.providers.get(active_provider) {
+                    for (id, model) in &provider.models {
+                        if !model.rlm_enabled || model.tool_calling == Some(false) {
+                            continue;
+                        }
+                        options.push(id.to_string());
+                        labels.push(model.effective_display_name(id).to_owned());
+                    }
+                }
+                if !selected.is_empty() && !options.contains(&selected) {
+                    options.push(selected.clone());
+                    labels.push(selected.clone());
+                }
+                let effective = if selected.is_empty() {
+                    "(same as main agent)".to_owned()
+                } else if let Some(model_id) = config.agent.subagent_model.as_ref() {
+                    config.model_display_name(active_provider, model_id)
+                } else {
+                    selected.clone()
+                };
+                (
+                    RowControl::Choice {
+                        options,
+                        labels,
+                        selected,
+                    },
+                    effective,
+                    config.agent.subagents_enabled,
+                    (!config.agent.subagents_enabled)
+                        .then(|| "Enable RLM subagents first.".to_owned()),
+                    None,
+                )
+            }
+            "subagent_reasoning" => {
+                let levels = self.subagent_reasoning_levels(config);
+                let selected = config
+                    .agent
+                    .subagent_reasoning
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                let effective = if selected.is_empty() {
+                    "(model default)".to_owned()
+                } else {
+                    selected.clone()
+                };
+                let has_model = config.agent.subagent_model.is_some();
+                let enabled = config.agent.subagents_enabled && has_model && !levels.is_empty();
+                let disabled_reason = if !config.agent.subagents_enabled {
+                    Some("Enable RLM subagents first.".to_owned())
+                } else if !has_model {
+                    Some("Set a default RLM model to override its reasoning level.".to_owned())
+                } else if levels.is_empty() {
+                    Some(
+                        "Selected default RLM model has no configured reasoning levels.".to_owned(),
+                    )
+                } else {
+                    None
+                };
+                (
+                    RowControl::ReasoningLevel {
+                        options: levels,
+                        selected,
+                    },
+                    effective,
+                    enabled,
+                    disabled_reason,
+                    None,
+                )
+            }
             _ => (
                 RowControl::ReadOnly,
                 String::new(),
@@ -728,6 +871,34 @@ impl SettingsState {
                 Some("unsupported agent setting".to_owned()),
                 None,
             ),
+        }
+    }
+
+    fn subagent_reasoning_levels(&self, config: &ConfigV1) -> Vec<String> {
+        let (Some(provider_id), Some(model_id)) = (
+            config.agent.subagent_provider.as_ref(),
+            config.agent.subagent_model.as_ref(),
+        ) else {
+            return Vec::new();
+        };
+        let Some(provider) = config.providers.get(provider_id) else {
+            return Vec::new();
+        };
+        let discovered = self.discovered_for(provider_id, model_id);
+        match harutal_config::schema::resolve_model_capabilities(
+            provider_id,
+            provider,
+            model_id,
+            discovered,
+        ) {
+            Ok(capabilities) => capabilities
+                .reasoning
+                .value
+                .levels()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            Err(_) => Vec::new(),
         }
     }
 

@@ -138,6 +138,105 @@ pub(super) fn apply_agent_input(
                 value: Value::from(enabled),
             });
         }
+        "subagent_provider" => {
+            let raw = input_text(input)?.trim().to_owned();
+            if raw.is_empty() {
+                config.agent.subagent_provider = None;
+                config.agent.subagent_model = None;
+                config.agent.subagent_reasoning = None;
+                for key in ["subagent_provider", "subagent_model", "subagent_reasoning"] {
+                    edits.push(DocEdit::Remove {
+                        segments: vec!["agent".to_owned(), key.to_owned()],
+                    });
+                }
+            } else {
+                let provider_id = ProviderId::try_new(raw)
+                    .map_err(|_error| "provider must not be empty".to_owned())?;
+                let first_model = config
+                    .providers
+                    .get(&provider_id)
+                    .and_then(|provider| {
+                        provider
+                            .models
+                            .iter()
+                            .find(|(_, m)| m.rlm_enabled && m.tool_calling != Some(false))
+                            .map(|(id, _)| id.clone())
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "provider `{provider_id}` has no RLM-enabled models; add or enable a model first"
+                        )
+                    })?;
+                config.agent.subagent_provider = Some(provider_id.clone());
+                config.agent.subagent_model = Some(first_model.clone());
+                config.agent.subagent_reasoning = None;
+                edits.push(DocEdit::SetValue {
+                    segments: vec!["agent".to_owned(), "subagent_provider".to_owned()],
+                    value: Value::from(provider_id.to_string()),
+                });
+                edits.push(DocEdit::SetValue {
+                    segments: vec!["agent".to_owned(), "subagent_model".to_owned()],
+                    value: Value::from(first_model.to_string()),
+                });
+                edits.push(DocEdit::Remove {
+                    segments: vec!["agent".to_owned(), "subagent_reasoning".to_owned()],
+                });
+            }
+        }
+        "subagent_model" => {
+            let raw = input_text(input)?.trim().to_owned();
+            if raw.is_empty() {
+                config.agent.subagent_provider = None;
+                config.agent.subagent_model = None;
+                config.agent.subagent_reasoning = None;
+                for key in ["subagent_provider", "subagent_model", "subagent_reasoning"] {
+                    edits.push(DocEdit::Remove {
+                        segments: vec!["agent".to_owned(), key.to_owned()],
+                    });
+                }
+            } else {
+                let model =
+                    ModelId::try_new(raw).map_err(|_error| "model must not be empty".to_owned())?;
+                let provider_id = config
+                    .agent
+                    .subagent_provider
+                    .clone()
+                    .unwrap_or_else(|| config.agent.provider.clone());
+                config.agent.subagent_provider = Some(provider_id.clone());
+                config.agent.subagent_model = Some(model.clone());
+                config.agent.subagent_reasoning = None;
+                edits.push(DocEdit::SetValue {
+                    segments: vec!["agent".to_owned(), "subagent_provider".to_owned()],
+                    value: Value::from(provider_id.to_string()),
+                });
+                edits.push(DocEdit::SetValue {
+                    segments: vec!["agent".to_owned(), "subagent_model".to_owned()],
+                    value: Value::from(model.to_string()),
+                });
+                edits.push(DocEdit::Remove {
+                    segments: vec!["agent".to_owned(), "subagent_reasoning".to_owned()],
+                });
+            }
+        }
+        "subagent_reasoning" => {
+            let raw = input_text(input)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                config.agent.subagent_reasoning = None;
+                edits.push(DocEdit::Remove {
+                    segments: segments.to_vec(),
+                });
+            } else {
+                let level = ReasoningLevel::try_new(trimmed.to_owned())
+                    .map_err(|_error| "reasoning level must not be empty".to_owned())?;
+                let value = Value::from(level.to_string());
+                config.agent.subagent_reasoning = Some(level);
+                edits.push(DocEdit::SetValue {
+                    segments: segments.to_vec(),
+                    value,
+                });
+            }
+        }
         _ => return Err(format!("unsupported agent setting `{}`", spec.path)),
     }
     Ok(())
@@ -597,6 +696,20 @@ pub(super) fn apply_model_input(
                 value: Value::from(value),
             });
         }
+        "rlm_enabled" => {
+            let value = input_bool(input)?;
+            model.rlm_enabled = value;
+            if value {
+                edits.push(DocEdit::Remove {
+                    segments: segments.to_vec(),
+                });
+            } else {
+                edits.push(DocEdit::SetValue {
+                    segments: segments.to_vec(),
+                    value: Value::from(false),
+                });
+            }
+        }
         "image_input" => {
             let value = input_bool(input)?;
             model.image_input = Some(value);
@@ -729,6 +842,20 @@ pub(super) fn apply_reset(
                 }
                 "subagents_enabled" => {
                     config.agent.subagents_enabled = true;
+                }
+                "subagent_provider" | "subagent_model" => {
+                    config.agent.subagent_provider = None;
+                    config.agent.subagent_model = None;
+                    config.agent.subagent_reasoning = None;
+                    for key in ["subagent_provider", "subagent_model", "subagent_reasoning"] {
+                        edits.push(DocEdit::Remove {
+                            segments: vec!["agent".to_owned(), key.to_owned()],
+                        });
+                    }
+                    return Ok(());
+                }
+                "subagent_reasoning" => {
+                    config.agent.subagent_reasoning = None;
                 }
                 _ => return Err(format!("unsupported agent setting `{}`", spec.path)),
             }
@@ -903,6 +1030,7 @@ pub(super) fn apply_reset(
                 "context_window" => model.context_window = None,
                 "max_output_tokens" => model.max_output_tokens = None,
                 "tool_calling" => model.tool_calling = None,
+                "rlm_enabled" => model.rlm_enabled = true,
                 "image_input" => model.image_input = None,
                 "reasoning_replay" => model.reasoning_replay = None,
                 "reasoning" => {

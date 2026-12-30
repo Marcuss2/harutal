@@ -540,6 +540,8 @@ impl ToolPipeline {
             HostToolCall::AgentsQuery(_)
                 | HostToolCall::AgentsSpawnRlm(_)
                 | HostToolCall::AgentsSetResult(_)
+                | HostToolCall::AgentsListModels(_)
+                | HostToolCall::AgentsListAgents(_)
         ) {
             if !self.subagents_enabled {
                 return Err(ToolError::PermissionDenied {
@@ -895,6 +897,22 @@ impl ToolPipeline {
                     message: "agents.set_result handler is not configured".to_owned(),
                 }),
             },
+            HostToolCall::AgentsListModels(args) => match &self.agents {
+                Some(handler) => handler
+                    .list_models(ctx, args)
+                    .map(HostToolOutput::AgentsListModels),
+                None => Err(ToolError::Validation {
+                    message: "agents.list_models handler is not configured".to_owned(),
+                }),
+            },
+            HostToolCall::AgentsListAgents(args) => match &self.agents {
+                Some(handler) => handler
+                    .list_agents(ctx, args)
+                    .map(HostToolOutput::AgentsListAgents),
+                None => Err(ToolError::Validation {
+                    message: "agents.list_agents handler is not configured".to_owned(),
+                }),
+            },
         }
     }
 
@@ -1089,6 +1107,8 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
             redact_data_payload_ref(redactor, &mut args.value);
             HostToolCall::AgentsSetResult(args)
         }
+        HostToolCall::AgentsListModels(args) => HostToolCall::AgentsListModels(args),
+        HostToolCall::AgentsListAgents(args) => HostToolCall::AgentsListAgents(args),
     }
 }
 
@@ -1188,6 +1208,19 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
         HostToolOutput::AgentsSetResult(mut out) => {
             redact_data_payload_ref(redactor, &mut out.stored);
             HostToolOutput::AgentsSetResult(out)
+        }
+        HostToolOutput::AgentsListModels(mut out) => {
+            for model in &mut out.models {
+                model.display_name = redactor.redact(&model.display_name);
+                model.provider = redactor.redact(&model.provider);
+            }
+            HostToolOutput::AgentsListModels(out)
+        }
+        HostToolOutput::AgentsListAgents(mut out) => {
+            for agent in &mut out.agents {
+                agent.model = agent.model.as_deref().map(|m| redactor.redact(m));
+            }
+            HostToolOutput::AgentsListAgents(out)
         }
     }
 }

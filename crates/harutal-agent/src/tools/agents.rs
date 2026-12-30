@@ -16,11 +16,12 @@ use harutal_core::content::{AssistantPart, OriginIdentity, UserContentPart};
 use harutal_core::error::ToolError;
 use harutal_core::events::{EventEnvelope, SessionEvent, SessionHeader, TurnEndReason};
 use harutal_core::ids::{
-    ModelId, PositiveDuration, ProviderId, QueryId, ReasoningLevel, Seq, SessionId, ToolName,
+    ModelId, ModelSelector, PositiveDuration, ProviderId, QueryId, ReasoningLevel, Seq, SessionId,
+    ToolName,
 };
 use harutal_core::llm::{
-    FinishReason, GenerateRequest, HistoryItem, RequestProtocol, ResponsesRequestState,
-    StreamEvent, UsageStats, WireToolMode,
+    FinishReason, GenerateRequest, HistoryItem, ReasoningReplayRequirement, RequestProtocol,
+    ResponsesRequestState, StreamEvent, UsageStats, WireToolMode,
 };
 use harutal_core::policy::ToolContext;
 use harutal_core::subagent::{
@@ -29,15 +30,19 @@ use harutal_core::subagent::{
     WorkspaceRequest, WorktreeCargoTarget, WorktreeDiffSummary,
 };
 use harutal_core::tools::{
+    AgentsListAgentsArgs, AgentsListAgentsOutput, AgentsListModelsArgs, AgentsListModelsOutput,
     AgentsQueryArgs, AgentsQueryOutput, AgentsSetResultArgs, AgentsSetResultOutput,
-    AgentsSpawnRlmArgs, AgentsSpawnRlmOutput, FieldSpec, ParamSpec, ToolAnnotations,
-    ToolDescriptor, ValueType,
+    AgentsSpawnRlmArgs, AgentsSpawnRlmOutput, FieldSpec, ParamSpec, RlmAgentEntry, RlmModelEntry,
+    ToolAnnotations, ToolDescriptor, ValueType,
 };
 use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::ProviderResolver;
 use harutal_store::blobs::{BlobLimits, BlobStore};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::{JsonlLog, JsonlWriter};
+use harutal_store::projection::{
+    ProjectionEngine, SessionRouteState, expand_context_checkpoints, latest_session_route,
+};
 use jiff::Timestamp;
 use serde_json::Value;
 use tokio::process::Command;
@@ -81,7 +86,7 @@ fn field(name: &str, ty: ValueType, required: bool, description: &str) -> FieldS
 }
 
 /// Returns the deterministic RLM subagent tool descriptors (`agents.query`,
-/// `agents.spawn_rlm`, `agents.set_result`).
+/// `agents.spawn_rlm`, `agents.set_result`, `agents.list_models`, `agents.list_agents`).
 #[must_use]
 pub fn descriptors() -> Vec<ToolDescriptor> {
     vec![
@@ -92,7 +97,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             params: vec![
                 param("prompt", ValueType::Str, true, "Instruction or question for the leaf query."),
                 param("context", ValueType::Any, false, "Optional JSON-compatible Python data passed as query context."),
-                param("model", ValueType::Str, false, "Optional configured model id override."),
+                param("model", ValueType::Str, false, "Optional RLM-enabled model display name, `provider/display_name`, or wire id (see `tools.agents.list_models`)."),
                 param("reasoning", ValueType::Str, false, "Optional reasoning effort level override."),
                 param("max_output_tokens", ValueType::Int, false, "Optional output token cap for this query."),
             ],
@@ -123,7 +128,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                 param("prompt", ValueType::Str, true, "Task prompt delegated to the child session."),
                 param("name", ValueType::Str, false, "Optional roster name (lowercase `[a-z0-9-_]`, 1-32 chars, not `lead` or `all`)."),
                 param("context", ValueType::Any, false, "Optional JSON-compatible Python value injected as top-level variable `context` in the child worker without dumping it into the child prompt."),
-                param("model", ValueType::Str, false, "Optional configured model id override."),
+                param("model", ValueType::Str, false, "Optional RLM-enabled model display name, `provider/display_name`, or wire id (see `tools.agents.list_models`). Omit to use the default RLM model or a resumed child's last model."),
                 param("reasoning", ValueType::Str, false, "Optional reasoning effort level override."),
                 param(
                     "workspace",
@@ -134,6 +139,17 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                 param("fork", ValueType::Bool, false, "When true, seed the child with the caller's completed-turn history prefix (mutually exclusive with `resume`)."),
                 param("board", ValueType::Bool, false, "Whether the child joins the root Swarm Board (default true)."),
                 param("resume", ValueType::Str, false, "Existing child `agent_id` from this session tree to resume with a follow-up prompt."),
+                param(
+                    "permissions",
+                    ValueType::Literal(vec![
+                        "read-only".to_owned(),
+                        "workspace-write".to_owned(),
+                        "danger-full-access".to_owned(),
+                    ]),
+                    false,
+                    "Optional narrowed permission mode for this child (cannot exceed the caller's active permission mode).",
+                ),
+                param("compact_handoff", ValueType::Bool, false, "When true on a model swap during `resume`, compact prior child history into a handoff summary even if not strictly required."),
                 param("max_steps", ValueType::Int, false, "Optional maximum step count for this child invocation."),
                 param("timeout_ms", ValueType::Int, false, "Optional wall-clock timeout in milliseconds."),
             ],
@@ -186,10 +202,54 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             },
             version: "1".to_owned(),
         },
+        ToolDescriptor {
+            name: canonical_tool_name("agents.list_models"),
+            display_name: "agents.list_models".to_owned(),
+            description: "List configured models enabled for RLM subagents (`rlm_enabled = true` with tool calling) using their user-facing display names.".to_owned(),
+            params: vec![],
+            returns: ValueType::Object {
+                name: "AgentModelsList".to_owned(),
+                fields: vec![field(
+                    "models",
+                    ValueType::List(Box::new(ValueType::Any)),
+                    true,
+                    "Available RLM models with `display_name`, unambiguous `selector`, `provider`, `provider_id`, `is_default`, `reasoning_levels`, `default_reasoning`, `context_window`, and `image_input`.",
+                )],
+            },
+            annotations: ToolAnnotations {
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            version: "1".to_owned(),
+        },
+        ToolDescriptor {
+            name: canonical_tool_name("agents.list_agents"),
+            display_name: "agents.list_agents".to_owned(),
+            description: "List child RLM sessions in the current root session tree with their status, last recorded model display name, availability, workspace, and permission mode.".to_owned(),
+            params: vec![],
+            returns: ValueType::Object {
+                name: "AgentChildrenList".to_owned(),
+                fields: vec![field(
+                    "agents",
+                    ValueType::List(Box::new(ValueType::Any)),
+                    true,
+                    "Child sessions in this tree with `agent_id`, `name`, `depth`, `active`, `status`, `model`, `model_configured`, `reasoning`, `workspace`, `branch`, and `permission_mode`.",
+                )],
+            },
+            annotations: ToolAnnotations {
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            version: "1".to_owned(),
+        },
     ]
 }
 
-/// Host handler seam for `agents.query`, `agents.spawn_rlm`, and `agents.set_result`.
+/// Host handler seam for `agents.*` RLM tools.
 pub trait AgentToolsHandler: Send + Sync {
     /// Executes one single-shot leaf `agents.query` call.
     fn query<'a>(
@@ -217,6 +277,28 @@ pub trait AgentToolsHandler: Send + Sync {
         ctx: &ToolContext,
         args: AgentsSetResultArgs,
     ) -> Result<AgentsSetResultOutput, ToolError>;
+
+    /// Lists all configured RLM-enabled, tool-calling models by display name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] when the model catalog cannot be evaluated.
+    fn list_models(
+        &self,
+        ctx: &ToolContext,
+        args: AgentsListModelsArgs,
+    ) -> Result<AgentsListModelsOutput, ToolError>;
+
+    /// Lists all durable child sessions in the current root tree from session logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] when child session metadata cannot be read.
+    fn list_agents(
+        &self,
+        ctx: &ToolContext,
+        args: AgentsListAgentsArgs,
+    ) -> Result<AgentsListAgentsOutput, ToolError>;
 }
 
 /// Shared slot where a child session stores its latest `agents.set_result` payload.
@@ -410,47 +492,259 @@ impl SubagentOrchestrator {
         }
     }
 
-    fn resolve_model_route(
-        &self,
-        model_override: Option<&ModelId>,
-        reasoning_override: Option<&ReasoningLevel>,
-    ) -> Result<(ProviderId, ModelId, Option<ReasoningLevel>), ToolError> {
-        let (provider_id, model_id) = match model_override {
-            None => {
-                let model =
-                    self.config
-                        .agent
-                        .model
-                        .clone()
-                        .ok_or_else(|| ToolError::Validation {
-                            message: "no model is configured on the parent session".to_owned(),
-                        })?;
-                (self.config.agent.provider.clone(), model)
+    /// Collects all configured models eligible for RLM subagents (`rlm_enabled == true` and
+    /// effective `tool_calling == true`), preserving deterministic provider/model ordering.
+    fn eligible_rlm_models(&self) -> Vec<EligibleModel> {
+        let mut out = Vec::new();
+        for (provider_id, provider) in &self.config.providers {
+            let mut seen_models: BTreeSet<ModelId> = BTreeSet::new();
+            for (model_id, model_cfg) in &provider.models {
+                seen_models.insert(model_id.clone());
+                if !model_cfg.rlm_enabled {
+                    continue;
+                }
+                let capabilities = self.resolver.capabilities(provider_id, model_id);
+                if !capabilities.tool_calling.value {
+                    continue;
+                }
+                let display_name = model_cfg.effective_display_name(model_id).to_owned();
+                out.push(EligibleModel {
+                    provider_id: provider_id.clone(),
+                    provider_display_name: provider.effective_display_name(provider_id).to_owned(),
+                    model_id: model_id.clone(),
+                    display_name,
+                    capabilities,
+                });
             }
-            Some(requested) => {
-                let on_caller_provider = self.config.agent.model.as_ref() == Some(requested)
-                    || self
-                        .config
-                        .providers
-                        .get(&self.config.agent.provider)
-                        .is_some_and(|provider| provider.models.contains_key(requested));
-                if on_caller_provider {
-                    (self.config.agent.provider.clone(), requested.clone())
-                } else if let Some((found_provider, _)) = self
-                    .config
-                    .providers
-                    .iter()
-                    .find(|(_, provider)| provider.models.contains_key(requested))
-                {
-                    (found_provider.clone(), requested.clone())
-                } else {
-                    return Err(ToolError::Validation {
-                        message: format!("model `{requested}` is not configured on any provider"),
+            // Also include the active main agent's model when configured directly under `[agent]`
+            // without an explicit `[providers.<p>.models.<m>]` override table.
+            if self.config.agent.provider == *provider_id
+                && let Some(active_model) = &self.config.agent.model
+                && !seen_models.contains(active_model)
+            {
+                let capabilities = self.resolver.capabilities(provider_id, active_model);
+                if capabilities.tool_calling.value {
+                    let display_name = self.config.model_display_name(provider_id, active_model);
+                    out.push(EligibleModel {
+                        provider_id: provider_id.clone(),
+                        provider_display_name: provider
+                            .effective_display_name(provider_id)
+                            .to_owned(),
+                        model_id: active_model.clone(),
+                        display_name,
+                        capabilities,
                     });
                 }
             }
-        };
+        }
+        out
+    }
 
+    /// Resolves the effective default `(provider, model, reasoning)` when `model=` is omitted on a
+    /// fresh/fork spawn or leaf query. Never silently falls back if an explicit `agent.subagent_*`
+    /// default was removed or disabled.
+    fn resolve_default_rlm_route(
+        &self,
+        eligible: &[EligibleModel],
+    ) -> Result<(ProviderId, ModelId, Option<ReasoningLevel>), ToolError> {
+        if let (Some(sub_provider), Some(sub_model)) = (
+            self.config.agent.subagent_provider.as_ref(),
+            self.config.agent.subagent_model.as_ref(),
+        ) {
+            if let Some(found) = eligible
+                .iter()
+                .find(|entry| entry.provider_id == *sub_provider && entry.model_id == *sub_model)
+            {
+                return Ok((
+                    found.provider_id.clone(),
+                    found.model_id.clone(),
+                    self.config
+                        .agent
+                        .subagent_reasoning
+                        .clone()
+                        .or_else(|| found.capabilities.reasoning.value.default_level().cloned()),
+                ));
+            }
+            let display = self.config.model_display_name(sub_provider, sub_model);
+            return Err(ToolError::Validation {
+                message: format!(
+                    "configured default RLM model `{display}` ({sub_provider}/{sub_model}) is no longer configured or is disabled for RLM subagents; update Settings → Agent or pass an explicit `model=` from `tools.agents.list_models()`"
+                ),
+            });
+        }
+        let Some(main_model) = self.config.agent.model.as_ref() else {
+            return Err(ToolError::Validation {
+                message: "no model is configured on the parent session".to_owned(),
+            });
+        };
+        let main_provider = &self.config.agent.provider;
+        if let Some(found) = eligible
+            .iter()
+            .find(|entry| entry.provider_id == *main_provider && entry.model_id == *main_model)
+        {
+            return Ok((
+                found.provider_id.clone(),
+                found.model_id.clone(),
+                self.config.agent.reasoning.clone(),
+            ));
+        }
+        let display = self.config.model_display_name(main_provider, main_model);
+        Err(ToolError::Validation {
+            message: format!(
+                "default model `{display}` is disabled for RLM subagents; enable it in Settings → Models, set a default RLM model in Settings → Agent, or pass an explicit `model=` from `tools.agents.list_models()`"
+            ),
+        })
+    }
+
+    fn resolve_model_selector(
+        &self,
+        requested: &ModelSelector,
+        eligible: &[EligibleModel],
+    ) -> Result<(ProviderId, ModelId), ToolError> {
+        let needle = requested.as_ref();
+        let needle_lower = needle.to_ascii_lowercase();
+
+        // 1. Exact display_name match.
+        let exact_display: Vec<&EligibleModel> = eligible
+            .iter()
+            .filter(|entry| entry.display_name == needle)
+            .collect();
+        if exact_display.len() == 1 {
+            return Ok((
+                exact_display[0].provider_id.clone(),
+                exact_display[0].model_id.clone(),
+            ));
+        }
+        if exact_display.len() > 1 {
+            return Err(ambiguous_model_error(needle, &exact_display));
+        }
+
+        // 2. Case-insensitive display_name match.
+        let ci_display: Vec<&EligibleModel> = eligible
+            .iter()
+            .filter(|entry| entry.display_name.to_ascii_lowercase() == needle_lower)
+            .collect();
+        if ci_display.len() == 1 {
+            return Ok((
+                ci_display[0].provider_id.clone(),
+                ci_display[0].model_id.clone(),
+            ));
+        }
+        if ci_display.len() > 1 {
+            return Err(ambiguous_model_error(needle, &ci_display));
+        }
+
+        // 3. Disambiguated `<provider_id>/<display_name>` or `<provider_display_name>/<display_name>`.
+        let qualified: Vec<&EligibleModel> = eligible
+            .iter()
+            .filter(|entry| {
+                let by_id = format!("{}/{}", entry.provider_id.as_ref(), entry.display_name)
+                    .to_ascii_lowercase();
+                let by_name = format!("{}/{}", entry.provider_display_name, entry.display_name)
+                    .to_ascii_lowercase();
+                by_id == needle_lower || by_name == needle_lower
+            })
+            .collect();
+        if qualified.len() == 1 {
+            return Ok((
+                qualified[0].provider_id.clone(),
+                qualified[0].model_id.clone(),
+            ));
+        }
+        if qualified.len() > 1 {
+            return Err(ambiguous_model_error(needle, &qualified));
+        }
+
+        // 4. Exact wire ModelId fallback (preferring caller's active provider when duplicated).
+        let wire_matches: Vec<&EligibleModel> = eligible
+            .iter()
+            .filter(|entry| entry.model_id.as_ref() == needle)
+            .collect();
+        if wire_matches.len() == 1 {
+            return Ok((
+                wire_matches[0].provider_id.clone(),
+                wire_matches[0].model_id.clone(),
+            ));
+        }
+        if wire_matches.len() > 1 {
+            if let Some(on_caller) = wire_matches
+                .iter()
+                .find(|entry| entry.provider_id == self.config.agent.provider)
+            {
+                return Ok((on_caller.provider_id.clone(), on_caller.model_id.clone()));
+            }
+            return Err(ambiguous_model_error(needle, &wire_matches));
+        }
+
+        // 5. Distinguish disabled-for-RLM from completely unconfigured models.
+        for (provider_id, provider) in &self.config.providers {
+            for (model_id, model_cfg) in &provider.models {
+                let display = model_cfg.effective_display_name(model_id);
+                let matches_disabled = display.eq_ignore_ascii_case(needle)
+                    || model_id.as_ref() == needle
+                    || format!("{}/{display}", provider_id.as_ref()).eq_ignore_ascii_case(needle);
+                if matches_disabled {
+                    if !model_cfg.rlm_enabled {
+                        return Err(ToolError::Validation {
+                            message: format!(
+                                "model `{display}` is configured on `{provider_id}` but disabled for RLM subagents (`rlm_enabled = false`); call `tools.agents.list_models()` to see enabled models"
+                            ),
+                        });
+                    }
+                    let caps = self.resolver.capabilities(provider_id, model_id);
+                    if !caps.tool_calling.value {
+                        return Err(ToolError::Validation {
+                            message: format!(
+                                "model `{display}` does not support tool calling and cannot be used for RLM subagents"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        Err(ToolError::Validation {
+            message: format!(
+                "model `{needle}` is not configured or not enabled for RLM subagents; call `tools.agents.list_models()` to inspect available models"
+            ),
+        })
+    }
+
+    fn resolve_model_route(
+        &self,
+        model_override: Option<&ModelSelector>,
+        reasoning_override: Option<&ReasoningLevel>,
+    ) -> Result<(ProviderId, ModelId, Option<ReasoningLevel>), ToolError> {
+        let eligible = self.eligible_rlm_models();
+        let (provider_id, model_id, default_reasoning) = match model_override {
+            None => self.resolve_default_rlm_route(&eligible)?,
+            Some(requested) => {
+                let (provider_id, model_id) = self.resolve_model_selector(requested, &eligible)?;
+                let default_reasoning = if provider_id == self.config.agent.provider
+                    && self.config.agent.model.as_ref() == Some(&model_id)
+                {
+                    self.config.agent.reasoning.clone()
+                } else {
+                    self.resolver
+                        .capabilities(&provider_id, &model_id)
+                        .reasoning
+                        .value
+                        .default_level()
+                        .cloned()
+                };
+                (provider_id, model_id, default_reasoning)
+            }
+        };
+        self.finalize_reasoning(provider_id, model_id, reasoning_override, default_reasoning)
+    }
+
+    fn finalize_reasoning(
+        &self,
+        provider_id: ProviderId,
+        model_id: ModelId,
+        reasoning_override: Option<&ReasoningLevel>,
+        fallback_reasoning: Option<ReasoningLevel>,
+    ) -> Result<(ProviderId, ModelId, Option<ReasoningLevel>), ToolError> {
         let capabilities = self.resolver.capabilities(&provider_id, &model_id);
         let reasoning_cap = &capabilities.reasoning.value;
         let reasoning = match reasoning_override {
@@ -458,23 +752,193 @@ impl SubagentOrchestrator {
                 if !reasoning_cap.supports(level) {
                     return Err(ToolError::Validation {
                         message: format!(
-                            "reasoning level `{level}` is not supported by model `{model_id}`"
+                            "reasoning level `{level}` is not supported by model `{}`",
+                            self.config.model_display_name(&provider_id, &model_id)
                         ),
                     });
                 }
                 Some(level.clone())
             }
-            None => {
-                if provider_id == self.config.agent.provider
-                    && self.config.agent.model.as_ref() == Some(&model_id)
-                {
-                    self.config.agent.reasoning.clone()
-                } else {
-                    reasoning_cap.default_level().cloned()
-                }
-            }
+            None => fallback_reasoning
+                .filter(|level| reasoning_cap.supports(level))
+                .or_else(|| reasoning_cap.default_level().cloned()),
         };
         Ok((provider_id, model_id, reasoning))
+    }
+
+    fn execute_list_models(&self) -> Result<AgentsListModelsOutput, ToolError> {
+        let eligible = self.eligible_rlm_models();
+        let default_pair = self
+            .resolve_default_rlm_route(&eligible)
+            .ok()
+            .map(|(provider_id, model_id, _)| (provider_id, model_id));
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for entry in &eligible {
+            *counts
+                .entry(entry.display_name.to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+        let mut models = Vec::with_capacity(eligible.len());
+        for entry in eligible {
+            let collides = counts
+                .get(&entry.display_name.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let raw_selector = if collides {
+                format!("{}/{}", entry.provider_id.as_ref(), entry.display_name)
+            } else {
+                entry.display_name.clone()
+            };
+            let selector =
+                ModelSelector::try_new(raw_selector).map_err(|error| ToolError::Validation {
+                    message: format!("invalid model selector for `{}`: {error}", entry.model_id),
+                })?;
+            let (reasoning_levels, default_reasoning) = match &entry.capabilities.reasoning.value {
+                harutal_core::llm::ReasoningCapability::Unsupported => (Vec::new(), None),
+                harutal_core::llm::ReasoningCapability::Supported { levels, default } => {
+                    (levels.clone(), default.clone())
+                }
+            };
+            let is_default = default_pair
+                .as_ref()
+                .is_some_and(|(p, m)| *p == entry.provider_id && *m == entry.model_id);
+            models.push(RlmModelEntry {
+                display_name: entry.display_name,
+                selector,
+                provider: entry.provider_display_name,
+                provider_id: entry.provider_id,
+                is_default,
+                reasoning_levels,
+                default_reasoning,
+                context_window: entry.capabilities.context_window.value,
+                image_input: entry.capabilities.image_input.value,
+            });
+        }
+        Ok(AgentsListModelsOutput { models })
+    }
+
+    fn discover_child_on_disk(&self, child_id: SessionId) -> Option<DiskChildRecord> {
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &child_id);
+        let log = JsonlLog::for_session(&dir);
+        if !log.path().exists() {
+            return None;
+        }
+        let header = log.read_header().ok()?;
+        let lineage = header.lineage()?.clone();
+        if lineage.root_session_id != self.tree.root_session_id {
+            return None;
+        }
+        let events = log
+            .read_active_prefix()
+            .map(|prefix| prefix.events)
+            .unwrap_or_default();
+        let route =
+            latest_session_route(&events).or_else(|| self.fallback_route_from_parent_log(child_id));
+        let status = last_status_from_events(&events);
+        Some(DiskChildRecord {
+            lineage,
+            workspace_path: header.workspace,
+            route,
+            status,
+        })
+    }
+
+    fn fallback_route_from_parent_log(&self, child_id: SessionId) -> Option<SessionRouteState> {
+        let prefix = self.log.read_active_prefix().ok()?;
+        let expanded = expand_context_checkpoints(&prefix.events);
+        expanded.iter().rev().find_map(|env| match &env.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                provider,
+                model,
+                reasoning,
+                permission_mode,
+                ..
+            } if *child_session_id == child_id => Some(SessionRouteState {
+                provider: provider.clone(),
+                model: model.clone(),
+                reasoning: reasoning.clone(),
+                permission_mode: permission_mode.unwrap_or(self.config.permissions.mode),
+            }),
+            _ => None,
+        })
+    }
+
+    fn execute_list_agents(&self) -> AgentsListAgentsOutput {
+        let eligible = self.eligible_rlm_models();
+        let known_snapshot: BTreeMap<SessionId, KnownChild> =
+            lock(&self.tree.known_children).clone();
+        let mut by_id: BTreeMap<SessionId, DiskChildRecord> = BTreeMap::new();
+
+        // Discover durable children directly from session logs on disk (survives restarts).
+        if let Ok(entries) = std::fs::read_dir(self.xdg.sessions_dir()) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                    continue;
+                };
+                let Ok(session_id) = name.parse::<SessionId>() else {
+                    continue;
+                };
+                if let Some(record) = self.discover_child_on_disk(session_id) {
+                    by_id.insert(session_id, record);
+                }
+            }
+        }
+        // Include any in-memory known children whose log is still initializing.
+        for (child_id, known) in &known_snapshot {
+            by_id.entry(*child_id).or_insert_with(|| DiskChildRecord {
+                lineage: known.lineage.clone(),
+                workspace_path: known.workspace_path.clone(),
+                route: self.fallback_route_from_parent_log(*child_id),
+                status: None,
+            });
+        }
+
+        let mut agents = Vec::with_capacity(by_id.len());
+        for (child_id, record) in by_id {
+            let active = known_snapshot.get(&child_id).is_some_and(|k| k.in_use);
+            let (model_display, model_configured, reasoning, permission_mode) =
+                if let Some(route) = &record.route {
+                    let configured = eligible.iter().any(|entry| {
+                        entry.provider_id == route.provider && entry.model_id == route.model
+                    });
+                    (
+                        Some(
+                            self.config
+                                .model_display_name(&route.provider, &route.model),
+                        ),
+                        configured,
+                        route.reasoning.clone(),
+                        Some(route.permission_mode),
+                    )
+                } else {
+                    (None, false, None, None)
+                };
+            let (workspace, branch) = match &record.lineage.workspace {
+                SubagentWorkspace::Inherit => (WorkspaceRequest::Inherit, None),
+                SubagentWorkspace::Worktree { branch, .. } => {
+                    (WorkspaceRequest::Worktree, Some(branch.clone()))
+                }
+            };
+            agents.push(RlmAgentEntry {
+                agent_id: child_id,
+                name: record.lineage.name,
+                depth: record.lineage.depth,
+                active,
+                status: if active { None } else { record.status },
+                model: model_display,
+                model_configured,
+                reasoning,
+                workspace,
+                branch,
+                permission_mode,
+            });
+        }
+        AgentsListAgentsOutput { agents }
     }
 
     fn hydrate_payload(&self, payload: &DataPayloadRef) -> Result<Value, ToolError> {
@@ -676,8 +1140,76 @@ impl SubagentOrchestrator {
                 Some(candidate)
             }
         };
-        let (provider_id, model_id, reasoning) =
-            self.resolve_model_route(args.model.as_ref(), args.reasoning.as_ref())?;
+        if let Some(requested_perm) = args.permissions
+            && !requested_perm.is_within(ctx.permission_mode)
+        {
+            return Err(ToolError::PermissionDenied {
+                tool: canonical_tool_name("agents.spawn_rlm"),
+                reason: format!(
+                    "requested permission mode `{}` exceeds caller mode `{}`",
+                    requested_perm.as_str(),
+                    ctx.permission_mode.as_str()
+                ),
+            });
+        }
+
+        // For Resume, read the child's durable route from its own session log BEFORE resolving the
+        // target model so omitting `model=` reuses (or errors if removed) the child's last model.
+        let (previous_route, resumed_disk_record) = match args.seed {
+            SpawnSeedRequest::Resume {
+                child_session_id: resume_id,
+            } => {
+                let disk = self.discover_child_on_disk(resume_id);
+                let route = disk
+                    .as_ref()
+                    .and_then(|record| record.route.clone())
+                    .or_else(|| self.fallback_route_from_parent_log(resume_id));
+                (route, disk)
+            }
+            SpawnSeedRequest::Fresh | SpawnSeedRequest::Fork => (None, None),
+        };
+
+        let eligible = self.eligible_rlm_models();
+        let (provider_id, model_id, reasoning) = match (&args.seed, args.model.as_ref()) {
+            (SpawnSeedRequest::Resume { child_session_id }, None) => {
+                if let Some(prev) = &previous_route {
+                    let still_eligible = eligible.iter().any(|entry| {
+                        entry.provider_id == prev.provider && entry.model_id == prev.model
+                    });
+                    if !still_eligible {
+                        let display = self.config.model_display_name(&prev.provider, &prev.model);
+                        return Err(ToolError::Validation {
+                            message: format!(
+                                "child session `{child_session_id}` previously used model `{display}` ({}/{}), which is no longer configured or is disabled for RLM subagents; call `tools.agents.list_models()` and pass `model=...` to swap it",
+                                prev.provider, prev.model
+                            ),
+                        });
+                    }
+                    self.finalize_reasoning(
+                        prev.provider.clone(),
+                        prev.model.clone(),
+                        args.reasoning.as_ref(),
+                        prev.reasoning.clone(),
+                    )?
+                } else {
+                    self.resolve_model_route(None, args.reasoning.as_ref())?
+                }
+            }
+            _ => self.resolve_model_route(args.model.as_ref(), args.reasoning.as_ref())?,
+        };
+
+        // Effective permission ceiling: requested narrowed mode, or previous child mode (clamped
+        // to caller ceiling if the parent was narrowed since), or caller's active permission mode.
+        let effective_permission_mode = match args.permissions {
+            Some(requested) => requested,
+            None => match &previous_route {
+                Some(prev) if prev.permission_mode.is_within(ctx.permission_mode) => {
+                    prev.permission_mode
+                }
+                _ => ctx.permission_mode,
+            },
+        };
+
         let active_guard = self
             .tree
             .try_acquire_child_slot(self.config.limits.subagent_max_active)?;
@@ -706,6 +1238,32 @@ impl SubagentOrchestrator {
                 child_session_id: resume_id,
             } => {
                 let mut known = lock(&self.tree.known_children);
+                if !known.contains_key(&resume_id)
+                    && let Some(disk) = resumed_disk_record
+                {
+                    let cargo_target_dir = match disk.lineage.workspace {
+                        SubagentWorkspace::Inherit => self.cargo_target_dir.clone(),
+                        SubagentWorkspace::Worktree { .. } => {
+                            if self.config.limits.worktree_cargo_target
+                                == WorktreeCargoTarget::Shared
+                                && self.tree.root_workspace.join("Cargo.toml").is_file()
+                            {
+                                Some(self.tree.root_workspace.join("target"))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    known.insert(
+                        resume_id,
+                        KnownChild {
+                            lineage: disk.lineage,
+                            workspace_path: disk.workspace_path,
+                            cargo_target_dir,
+                            in_use: false,
+                        },
+                    );
+                }
                 let Some(record) = known.get_mut(&resume_id) else {
                     return Err(ToolError::Validation {
                         message: format!(
@@ -822,18 +1380,18 @@ impl SubagentOrchestrator {
             .max_steps
             .unwrap_or(self.config.limits.subagent_default_max_steps);
         // Never allow a child to escalate above the caller's active permission mode.
-        child_config.permissions.mode = ctx.permission_mode;
+        child_config.permissions.mode = effective_permission_mode;
 
         let child_dir = SessionDir::for_session(&self.xdg.sessions_dir(), &child_session_id);
         child_dir.ensure_layout().map_err(|error| ToolError::Io {
             message: format!("failed to create child session directory: {error}"),
         })?;
         let child_log = JsonlLog::for_session(&child_dir);
-        let events_before_count = if child_log.path().exists() {
+        let prior_child_events = if child_log.path().exists() {
             child_log
                 .read_active_prefix()
-                .map(|prefix| prefix.events.len())
-                .unwrap_or(0)
+                .map(|prefix| prefix.events)
+                .unwrap_or_default()
         } else {
             let header = SessionHeader::new(
                 child_session_id,
@@ -845,8 +1403,48 @@ impl SubagentOrchestrator {
             child_log.create(&header).map_err(|error| ToolError::Io {
                 message: format!("failed to create child session header: {error}"),
             })?;
-            0
+            Vec::new()
         };
+
+        // Evaluate smart compaction requirements BEFORE mutating the child log on a model swap.
+        let is_model_swap = matches!(args.seed, SpawnSeedRequest::Resume { .. })
+            && previous_route
+                .as_ref()
+                .is_some_and(|prev| prev.provider != provider_id || prev.model != model_id);
+        let needs_swap_compaction = if is_model_swap && !prior_child_events.is_empty() {
+            self.evaluate_swap_compaction(
+                &child_config,
+                &provider_id,
+                &model_id,
+                &prior_child_events,
+                args.compact_handoff,
+            )?
+        } else {
+            false
+        };
+
+        // Persist the child's active route in its own append-only event log on fresh spawn or any change.
+        let route_changed = previous_route.as_ref().is_none_or(|prev| {
+            prev.provider != provider_id
+                || prev.model != model_id
+                || prev.reasoning != reasoning
+                || prev.permission_mode != effective_permission_mode
+        });
+        if route_changed {
+            append_fork_events(
+                &child_log,
+                &[SessionEvent::SessionRoute {
+                    provider: provider_id.clone(),
+                    model: model_id.clone(),
+                    reasoning: reasoning.clone(),
+                    permission_mode: effective_permission_mode,
+                }],
+            )?;
+        }
+        let events_before_count = child_log
+            .read_active_prefix()
+            .map(|prefix| prefix.events.len())
+            .unwrap_or(prior_child_events.len());
 
         // Ensure any blob-backed context is also present in the child's own BlobStore.
         if let Some(value) = &hydrated_context {
@@ -872,6 +1470,7 @@ impl SubagentOrchestrator {
             reasoning,
             seed,
             context_ref: args.context.clone(),
+            permission_mode: Some(effective_permission_mode),
         }])?;
 
         let child_sink: Arc<dyn EventSink> = Arc::new(SessionEventSink::new(child_log.clone()));
@@ -940,6 +1539,35 @@ impl SubagentOrchestrator {
                     cancel_for_timeout.cancel();
                 })
             });
+
+        if needs_swap_compaction {
+            let compact_result = child_actor
+                .handle_with_cancel(
+                    SessionCommand::FullCompaction,
+                    Some(child_cancel.clone()),
+                    ui_tx.clone(),
+                    None,
+                )
+                .await;
+            match compact_result {
+                Ok(())
+                | Err(crate::protocol::AgentError::Tool(ToolError::Compaction(
+                    harutal_core::error::CompactionError::Noop { .. },
+                ))) => {}
+                Err(error) => {
+                    if let Some(handle) = timeout_handle {
+                        handle.abort();
+                    }
+                    let _close_result = child_actor.close().await;
+                    drop(active_guard);
+                    return Err(ToolError::Io {
+                        message: format!(
+                            "compaction required during RLM model swap failed: {error}"
+                        ),
+                    });
+                }
+            }
+        }
 
         let turn_result = child_actor
             .handle_with_cancel(
@@ -1105,6 +1733,7 @@ impl SubagentOrchestrator {
                     | SessionEvent::ResponseChain { .. }
                     | SessionEvent::ResponseChainReset { .. }
                     | SessionEvent::ContextCheckpoint { .. }
+                    | SessionEvent::SessionRoute { .. }
             ) {
                 continue;
             }
@@ -1112,6 +1741,119 @@ impl SubagentOrchestrator {
         }
         Ok((last_seq, copied))
     }
+
+    /// Evaluates whether a `resume` model swap requires running `FullCompaction` before the next
+    /// turn, or must be rejected because uncompacted history already exceeds `W_new`.
+    fn evaluate_swap_compaction(
+        &self,
+        child_config: &ConfigV1,
+        provider_id: &ProviderId,
+        model_id: &ModelId,
+        prior_events: &[EventEnvelope],
+        compact_handoff: bool,
+    ) -> Result<bool, ToolError> {
+        let capabilities = self.resolver.capabilities(provider_id, model_id);
+        let new_window = capabilities.context_window.value;
+        let output_limit = child_config.effective_output_limit(&capabilities);
+        let ui = ProjectionEngine::derive_ui_state(prior_events);
+        if let Some(last_tokens) = ui.context.last_input_tokens {
+            if last_tokens > new_window.get() {
+                let display = self.config.model_display_name(provider_id, model_id);
+                return Err(ToolError::Validation {
+                    message: format!(
+                        "cannot swap child session to `{display}`: existing history ({last_tokens} input tokens) exceeds target context window ({} tokens); start a fresh subagent or choose a larger-context model",
+                        new_window.get()
+                    ),
+                });
+            }
+            if let Ok(policy) = child_config.compaction_policy() {
+                let effective_budget = policy.effective_input_budget(new_window, output_limit);
+                let tiers = policy
+                    .thresholds
+                    .tier_thresholds(new_window.get(), effective_budget);
+                if tiers.complete > 0 && last_tokens >= tiers.complete {
+                    return Ok(true);
+                }
+            }
+        }
+        if compact_handoff {
+            return Ok(true);
+        }
+        // If the target model requires `reasoning_content` replay on every prior assistant turn,
+        // swapping from another origin strips those provider items and requires compaction first.
+        if capabilities.reasoning_replay.value == ReasoningReplayRequirement::ReasoningContent
+            && let Some(provider) = self.config.providers.get(provider_id)
+        {
+            let probe_digest = harutal_core::ids::Sha256Digest::from_bytes(b"swap-probe");
+            let new_origin = OriginIdentity {
+                provider: provider_id.clone(),
+                base_url: provider.base_url.clone(),
+                model: model_id.clone(),
+                api: provider.api,
+                prompt_sha256: probe_digest,
+                sdk_sha256: probe_digest,
+            };
+            let projected = ProjectionEngine::derive_model_history(prior_events, &new_origin, None);
+            let missing_reasoning_content = projected.items.iter().any(|item| {
+                let HistoryItem::Assistant { provider_items, .. } = item else {
+                    return false;
+                };
+                !provider_items.iter().any(|provider_item| {
+                    provider_item
+                        .payload
+                        .as_value()
+                        .get("reasoning_content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+                })
+            });
+            if missing_reasoning_content {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+struct EligibleModel {
+    provider_id: ProviderId,
+    provider_display_name: String,
+    model_id: ModelId,
+    display_name: String,
+    capabilities: harutal_core::llm::ModelCapabilities,
+}
+
+struct DiskChildRecord {
+    lineage: SubagentLineage,
+    workspace_path: PathBuf,
+    route: Option<SessionRouteState>,
+    status: Option<SubagentStatus>,
+}
+
+fn ambiguous_model_error(requested: &str, matches: &[&EligibleModel]) -> ToolError {
+    let options: Vec<String> = matches
+        .iter()
+        .map(|entry| format!("{}/{}", entry.provider_id.as_ref(), entry.display_name))
+        .collect();
+    ToolError::Validation {
+        message: format!(
+            "ambiguous model `{requested}` matches multiple RLM-enabled models ({}); specify one of those `provider/display_name` selectors",
+            options.join(", ")
+        ),
+    }
+}
+
+fn last_status_from_events(events: &[EventEnvelope]) -> Option<SubagentStatus> {
+    let expanded = expand_context_checkpoints(events);
+    expanded.iter().rev().find_map(|env| match &env.event {
+        SessionEvent::TurnEnd { reason, .. } => Some(match reason {
+            TurnEndReason::Complete => SubagentStatus::Completed,
+            TurnEndReason::Limit => SubagentStatus::MaxStepsReached,
+            TurnEndReason::Cancelled | TurnEndReason::Interrupted => SubagentStatus::Cancelled,
+            TurnEndReason::Error => SubagentStatus::Failed,
+        }),
+        _ => None,
+    })
 }
 
 impl AgentToolsHandler for SubagentOrchestrator {
@@ -1140,6 +1882,22 @@ impl AgentToolsHandler for SubagentOrchestrator {
     ) -> Result<AgentsSetResultOutput, ToolError> {
         *lock(&self.result_slot) = Some(args.value.clone());
         Ok(AgentsSetResultOutput { stored: args.value })
+    }
+
+    fn list_models(
+        &self,
+        _ctx: &ToolContext,
+        _args: AgentsListModelsArgs,
+    ) -> Result<AgentsListModelsOutput, ToolError> {
+        self.execute_list_models()
+    }
+
+    fn list_agents(
+        &self,
+        _ctx: &ToolContext,
+        _args: AgentsListAgentsArgs,
+    ) -> Result<AgentsListAgentsOutput, ToolError> {
+        Ok(self.execute_list_agents())
     }
 }
 

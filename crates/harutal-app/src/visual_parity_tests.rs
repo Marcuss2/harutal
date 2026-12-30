@@ -3247,6 +3247,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
                 reasoning: None,
                 seed: SubagentSeed::Fresh,
                 context_ref: None,
+                permission_mode: None,
             },
         ),
         EventEnvelope::new(
@@ -3283,6 +3284,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
                 reasoning: None,
                 seed: SubagentSeed::Fresh,
                 context_ref: None,
+                permission_mode: None,
             },
         ),
         EventEnvelope::new(
@@ -3333,6 +3335,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
                 reasoning: None,
                 seed: SubagentSeed::Fresh,
                 context_ref: None,
+                permission_mode: None,
             },
         ),
         EventEnvelope::new(
@@ -3364,6 +3367,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
                 reasoning: None,
                 seed: SubagentSeed::Fresh,
                 context_ref: None,
+                permission_mode: None,
             },
         ),
         EventEnvelope::new(

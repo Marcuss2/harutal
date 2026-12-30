@@ -308,7 +308,9 @@ impl PolicyEngine {
             | HostToolCall::ContextSource(_)
             | HostToolCall::AgentsQuery(_)
             | HostToolCall::AgentsSpawnRlm(_)
-            | HostToolCall::AgentsSetResult(_) => Ok(PolicyDecision::Allow),
+            | HostToolCall::AgentsSetResult(_)
+            | HostToolCall::AgentsListModels(_)
+            | HostToolCall::AgentsListAgents(_) => Ok(PolicyDecision::Allow),
             HostToolCall::ShellExec(args) => self.evaluate_shell(call, args, mode, grants),
             HostToolCall::FsRead(args) => {
                 self.evaluate_path(call, &args.path, PathAccess::Read, mode, grants)

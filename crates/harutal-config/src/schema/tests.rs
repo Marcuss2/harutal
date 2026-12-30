@@ -848,6 +848,7 @@ fn every_v1_setting_has_schema_metadata_with_help_and_default() {
         "providers.<name>.models.<id>.context_window",
         "providers.<name>.models.<id>.max_output_tokens",
         "providers.<name>.models.<id>.tool_calling",
+        "providers.<name>.models.<id>.rlm_enabled",
         "providers.<name>.models.<id>.image_input",
         "providers.<name>.models.<id>.reasoning_replay",
         "providers.<name>.models.<id>.reasoning",
@@ -990,4 +991,67 @@ fn assert_issue_path(config: &ConfigV1, expected: &str) {
         }
         other => panic!("unexpected error: {other}"),
     }
+}
+
+#[test]
+fn rlm_model_toggle_default_override_and_duplicate_display_name_warnings() {
+    let parsed: ConfigV1 = toml::from_str(
+        r#"
+version = 1
+[agent]
+provider = "fireworks"
+model = "accounts/fireworks/models/deepseek-v4"
+subagent_provider = "openrouter"
+subagent_model = "deepseek/deepseek-v4-fast"
+
+[providers.fireworks]
+display_name = "Fireworks"
+base_url = "https://api.fireworks.ai/v1"
+credential = "credential:fireworks"
+[providers.fireworks.models."accounts/fireworks/models/deepseek-v4"]
+display_name = "DeepSeek V4"
+[providers.fireworks.models."accounts/fireworks/models/expensive"]
+display_name = "Expensive"
+rlm_enabled = false
+
+[providers.openrouter]
+display_name = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+credential = "credential:openrouter"
+[providers.openrouter.models."deepseek/deepseek-v4-fast"]
+display_name = "Fast Reviewer"
+[providers.openrouter.models."deepseek/deepseek-v4"]
+display_name = "DeepSeek V4"
+"#,
+    )
+    .expect("valid RLM routing config");
+    parsed.validate().expect("config validates");
+    assert!(
+        parsed.providers[&provider_id("fireworks")].models
+            [&model_id("accounts/fireworks/models/deepseek-v4")]
+            .rlm_enabled
+    );
+    assert!(
+        !parsed.providers[&provider_id("fireworks")].models
+            [&model_id("accounts/fireworks/models/expensive")]
+            .rlm_enabled
+    );
+    let warnings = parsed.warnings();
+    assert!(
+        warnings.iter().any(|w| w
+            .message
+            .contains("duplicate RLM model display name `deepseek v4`")),
+        "expected duplicate display-name warning, got {warnings:?}"
+    );
+
+    // Selecting an rlm_enabled=false model as default RLM model fails validation.
+    let mut invalid_default = parsed.clone();
+    invalid_default.agent.subagent_provider = Some(provider_id("fireworks"));
+    invalid_default.agent.subagent_model = Some(model_id("accounts/fireworks/models/expensive"));
+    assert_issue_path(&invalid_default, "agent.subagent_model");
+
+    // Half-configured subagent_provider without subagent_model fails validation.
+    let mut half_pair = parsed;
+    half_pair.agent.subagent_model = None;
+    assert_issue_path(&half_pair, "agent.subagent_model");
 }

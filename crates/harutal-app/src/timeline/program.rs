@@ -619,6 +619,8 @@ pub(super) fn host_tool_label(call: &HostToolCall) -> &'static str {
         HostToolCall::AgentsQuery(_) => "Agent query",
         HostToolCall::AgentsSpawnRlm(_) => "Spawn subagent",
         HostToolCall::AgentsSetResult(_) => "Set subagent result",
+        HostToolCall::AgentsListModels(_) => "List RLM models",
+        HostToolCall::AgentsListAgents(_) => "List subagents",
     }
 }
 
@@ -653,6 +655,8 @@ pub(super) fn host_tool_preview(call: &HostToolCall) -> String {
             .map(ToString::to_string)
             .unwrap_or_else(|| sanitize_untrusted_text(&args.prompt, 72)),
         HostToolCall::AgentsSetResult(args) => args.value.prompt_metadata_summary(),
+        HostToolCall::AgentsListModels(_) => "enabled models".to_owned(),
+        HostToolCall::AgentsListAgents(_) => "child sessions".to_owned(),
     }
 }
 
@@ -900,6 +904,14 @@ pub(super) fn render_host_tool_output(ui: &mut Ui, call: &HostToolCall, output: 
                 ))
                 .small(),
             );
+        }
+        HostToolOutput::AgentsListModels(output) => {
+            ui.label(
+                RichText::new(format!("{} RLM-enabled model(s)", output.models.len())).small(),
+            );
+        }
+        HostToolOutput::AgentsListAgents(output) => {
+            ui.label(RichText::new(format!("{} child session(s)", output.agents.len())).small());
         }
     }
 }

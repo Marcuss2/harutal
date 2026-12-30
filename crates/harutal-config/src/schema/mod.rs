@@ -474,6 +474,24 @@ fn default_max_retries() -> u32 {
     DEFAULT_MAX_RETRIES
 }
 
+fn deserialize_optional_provider_id<'de, D>(deserializer: D) -> Result<Option<ProviderId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(text) if text.trim().is_empty() => Ok(None),
+        Some(text) => ProviderId::try_new(text)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn deserialize_reasoning_level<'de, D>(deserializer: D) -> Result<Option<ReasoningLevel>, D::Error>
 where
     D: Deserializer<'de>,
@@ -592,6 +610,27 @@ pub struct AgentConfig {
     /// Whether RLM subagents (`tools.agents.*`) are exposed in the SDK and harness prompt (ADR 0049).
     #[serde(default = "default_true")]
     pub subagents_enabled: bool,
+    /// Optional default provider override for RLM subagents (`None` = inherit main agent).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_provider_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subagent_provider: Option<ProviderId>,
+    /// Optional default wire model id override for RLM subagents (`None` = inherit main agent).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_model_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subagent_model: Option<ModelId>,
+    /// Optional default reasoning effort override for RLM subagents (`None` = model default).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_reasoning_level",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subagent_reasoning: Option<ReasoningLevel>,
 }
 
 impl Default for AgentConfig {
@@ -604,6 +643,9 @@ impl Default for AgentConfig {
             output_limit_tokens: default_output_limit_tokens(),
             max_steps_per_turn: default_max_steps_per_turn(),
             subagents_enabled: true,
+            subagent_provider: None,
+            subagent_model: None,
+            subagent_reasoning: None,
         }
     }
 }
@@ -856,7 +898,7 @@ impl LimitsConfig {
 }
 
 /// User overrides for one model's capability fields.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelConfig {
     /// Optional local display alias shown in the GUI; never sent to the provider.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -870,6 +912,9 @@ pub struct ModelConfig {
     /// Tool-calling override; must be true in v1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calling: Option<bool>,
+    /// Whether this model may be used by RLM subagents (`tools.agents.*`, ADR 0049; default true).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub rlm_enabled: bool,
     /// Image-input override; fallback false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_input: Option<bool>,
@@ -879,6 +924,21 @@ pub struct ModelConfig {
     /// Reasoning-replay preflight requirement override; fallback none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_replay: Option<ReasoningReplayRequirement>,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            display_name: String::new(),
+            context_window: None,
+            max_output_tokens: None,
+            tool_calling: None,
+            rlm_enabled: true,
+            image_input: None,
+            reasoning: None,
+            reasoning_replay: None,
+        }
+    }
 }
 
 impl ModelConfig {
@@ -1076,6 +1136,7 @@ impl ConfigV1 {
         if let Some(level) = &self.agent.reasoning {
             self.validate_agent_reasoning(level, &mut issues);
         }
+        self.validate_subagent_default(&mut issues);
 
         for (provider_id, provider) in &self.providers {
             Self::validate_provider(provider_id, provider, &mut issues);
@@ -1224,6 +1285,71 @@ impl ConfigV1 {
                     "subagent default max steps must be in 1..={MAX_SUBAGENT_DEFAULT_MAX_STEPS_CEILING}"
                 ),
             ));
+        }
+    }
+
+    fn validate_subagent_default(&self, issues: &mut Vec<ConfigIssue>) {
+        match (&self.agent.subagent_provider, &self.agent.subagent_model) {
+            (None, None) => {
+                if self.agent.subagent_reasoning.is_some() {
+                    issues.push(ConfigIssue::new(
+                        "agent.subagent_reasoning",
+                        "subagent_reasoning requires agent.subagent_provider and agent.subagent_model to be set",
+                    ));
+                }
+            }
+            (Some(_), None) => issues.push(ConfigIssue::new(
+                "agent.subagent_model",
+                "agent.subagent_model must be set when agent.subagent_provider is configured",
+            )),
+            (None, Some(_)) => issues.push(ConfigIssue::new(
+                "agent.subagent_provider",
+                "agent.subagent_provider must be set when agent.subagent_model is configured",
+            )),
+            (Some(provider_id), Some(model_id)) => {
+                let Some(provider) = self.providers.get(provider_id) else {
+                    issues.push(ConfigIssue::new(
+                        "agent.subagent_provider",
+                        format!("provider `{provider_id}` is not configured"),
+                    ));
+                    return;
+                };
+                if let Some(model) = provider.models.get(model_id) {
+                    if !model.rlm_enabled {
+                        issues.push(ConfigIssue::new(
+                            "agent.subagent_model",
+                            format!(
+                                "model `{}` is disabled for RLM subagents (`rlm_enabled = false`)",
+                                model.effective_display_name(model_id)
+                            ),
+                        ));
+                    }
+                    if let Some(level) = &self.agent.subagent_reasoning
+                        && let Some(capability) = &model.reasoning
+                    {
+                        match capability {
+                            ReasoningCapability::Unsupported => issues.push(ConfigIssue::new(
+                                "agent.subagent_reasoning",
+                                format!(
+                                    "model `{}` does not support reasoning levels",
+                                    model_id.as_ref()
+                                ),
+                            )),
+                            ReasoningCapability::Supported { levels, .. } => {
+                                if !levels.contains(level) {
+                                    issues.push(ConfigIssue::new(
+                                        "agent.subagent_reasoning",
+                                        format!(
+                                            "reasoning level `{level}` is not one of the configured levels for model `{}`",
+                                            model_id.as_ref()
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1438,7 +1564,64 @@ impl ConfigV1 {
                 }
             }
         }
+        for (lower_name, matches) in self.duplicate_rlm_display_names() {
+            let routes: Vec<String> = matches
+                .iter()
+                .map(|(provider_id, model_id)| {
+                    format!(
+                        "{}/{}",
+                        provider_id.as_ref(),
+                        self.model_display_name(provider_id, model_id)
+                    )
+                })
+                .collect();
+            for (provider_id, model_id) in matches {
+                warnings.push(ConfigDiagnostic::warning(
+                    model_path(&provider_id, &model_id, "display_name"),
+                    format!(
+                        "duplicate RLM model display name `{lower_name}` matches multiple enabled models ({}); subagents will require `provider/display_name` disambiguation until renamed",
+                        routes.join(", ")
+                    ),
+                ));
+            }
+        }
         warnings
+    }
+
+    /// Returns the effective display name for `(provider_id, model_id)` using configured overrides
+    /// or falling back to the compact wire-id tail.
+    #[must_use]
+    pub fn model_display_name(&self, provider_id: &ProviderId, model_id: &ModelId) -> String {
+        self.providers
+            .get(provider_id)
+            .and_then(|provider| provider.models.get(model_id))
+            .map_or_else(
+                || default_model_display_name(model_id).to_owned(),
+                |model| model.effective_display_name(model_id).to_owned(),
+            )
+    }
+
+    /// Returns lowercase display names that collide across two or more RLM-enabled configured models.
+    #[must_use]
+    pub fn duplicate_rlm_display_names(&self) -> BTreeMap<String, Vec<(ProviderId, ModelId)>> {
+        let mut grouped: BTreeMap<String, Vec<(ProviderId, ModelId)>> = BTreeMap::new();
+        for (provider_id, provider) in &self.providers {
+            for (model_id, model) in &provider.models {
+                if !model.rlm_enabled || model.tool_calling == Some(false) {
+                    continue;
+                }
+                let key = model
+                    .effective_display_name(model_id)
+                    .trim()
+                    .to_ascii_lowercase();
+                grouped
+                    .entry(key)
+                    .or_default()
+                    .push((provider_id.clone(), model_id.clone()));
+            }
+        }
+        grouped.retain(|_, entries| entries.len() > 1);
+        grouped
     }
 }
 

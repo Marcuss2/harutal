@@ -32,6 +32,9 @@ const AGENT_KEYS: &[&str] = &[
     "output_limit_tokens",
     "max_steps_per_turn",
     "subagents_enabled",
+    "subagent_provider",
+    "subagent_model",
+    "subagent_reasoning",
 ];
 const PERMISSIONS_KEYS: &[&str] = &["mode"];
 const COMPACTION_KEYS: &[&str] = &[
@@ -78,6 +81,7 @@ const MODEL_KEYS: &[&str] = &[
     "context_window",
     "max_output_tokens",
     "tool_calling",
+    "rlm_enabled",
     "image_input",
     "reasoning_replay",
     "reasoning",
