@@ -168,6 +168,10 @@ fn classify_tool_call(call: &HostToolCall, cats: &mut ActivityCategories) {
         | HostToolCall::FsList(_)
         | HostToolCall::FsGlob(_)
         | HostToolCall::FsGrep(_)
+        | HostToolCall::GitStatus(_)
+        | HostToolCall::GitDiff(_)
+        | HostToolCall::GitLog(_)
+        | HostToolCall::GitShow(_)
         | HostToolCall::ContextStats(_)
         | HostToolCall::ContextRecall(_)
         | HostToolCall::ContextSource(_) => cats.read_files = true,

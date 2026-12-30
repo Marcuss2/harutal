@@ -502,6 +502,7 @@ impl PolicyFixture {
 
 fn read_call(path: &str) -> HostToolCall {
     HostToolCall::FsRead(FsReadArgs {
+        end_line: None,
         path: path.to_owned(),
         offset: None,
         limit: None,
@@ -543,6 +544,9 @@ fn glob_call(pattern: &str, path: Option<&str>) -> HostToolCall {
 
 fn grep_call(pattern: &str, path: Option<&str>) -> HostToolCall {
     HostToolCall::FsGrep(FsGrepArgs {
+        paths: None,
+        before_context: None,
+        after_context: None,
         pattern: pattern.to_owned(),
         path: path.map(str::to_owned),
         glob: None,

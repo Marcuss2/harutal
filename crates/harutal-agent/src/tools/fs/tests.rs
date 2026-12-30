@@ -53,6 +53,7 @@ fn read_text(dir: &Path, relative: &str) -> String {
 
 fn read_call(path: &str, offset: Option<u64>, limit: Option<u64>) -> HostToolCall {
     HostToolCall::FsRead(FsReadArgs {
+        end_line: None,
         path: path.to_owned(),
         offset,
         limit,
@@ -81,6 +82,9 @@ fn grep_call(
     include_ignored: Option<bool>,
 ) -> HostToolCall {
     HostToolCall::FsGrep(FsGrepArgs {
+        paths: None,
+        before_context: None,
+        after_context: None,
         pattern: pattern.to_owned(),
         path: path.map(str::to_owned),
         glob: glob.map(str::to_owned),

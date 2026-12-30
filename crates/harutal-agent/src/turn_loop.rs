@@ -2480,6 +2480,19 @@ fn host_tool_summary(call: &HostToolCall) -> String {
         HostToolCall::FsWrite(args) => args.path.clone(),
         HostToolCall::FsEdit(args) => args.path.clone(),
         HostToolCall::ShellExec(args) => args.command.clone(),
+        HostToolCall::GitStatus(_) => "status".to_owned(),
+        HostToolCall::GitDiff(args) => match (&args.base, &args.target) {
+            (Some(base), Some(target)) => format!("{base}..{target}"),
+            (Some(base), None) => format!("{base} worktree"),
+            (None, _) if args.staged.unwrap_or(false) => "staged".to_owned(),
+            _ => "worktree".to_owned(),
+        },
+        HostToolCall::GitLog(args) => args
+            .rev
+            .clone()
+            .or_else(|| args.path.clone())
+            .unwrap_or_else(|| "HEAD".to_owned()),
+        HostToolCall::GitShow(args) => args.rev.clone().unwrap_or_else(|| "HEAD".to_owned()),
         HostToolCall::ContextStats(args) => match &args.range {
             Some(range) => format!("{}..{}", range.from, range.to),
             None => "all".to_owned(),
@@ -2774,6 +2787,7 @@ mod tests {
     #[test]
     fn preview_from_tools_prefers_the_first_nested_host_call_then_the_code_line() {
         let read = HostToolCall::FsRead(harutal_core::tools::FsReadArgs {
+            end_line: None,
             path: "docs/design/gui.md".to_owned(),
             offset: None,
             limit: None,

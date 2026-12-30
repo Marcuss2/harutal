@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use harutal_config::XdgRoots;
 use harutal_core::error::ToolError;
+use harutal_core::ids::ToolName;
 use harutal_core::policy::{
     ApprovalDecision, ApprovalPrompt, PermissionMode, PolicyDecision, SessionGrantKey,
 };
@@ -313,7 +314,11 @@ impl PolicyEngine {
             | HostToolCall::AgentsListModels(_)
             | HostToolCall::AgentsListAgents(_)
             | HostToolCall::SwarmPost(_)
-            | HostToolCall::SwarmRead(_) => Ok(PolicyDecision::Allow),
+            | HostToolCall::SwarmRead(_)
+            | HostToolCall::GitStatus(_)
+            | HostToolCall::GitDiff(_)
+            | HostToolCall::GitLog(_)
+            | HostToolCall::GitShow(_) => Ok(PolicyDecision::Allow),
             HostToolCall::ShellExec(args) => self.evaluate_shell(call, args, mode, grants),
             HostToolCall::FsRead(args) => {
                 self.evaluate_path(call, &args.path, PathAccess::Read, mode, grants)
@@ -332,13 +337,16 @@ impl PolicyEngine {
                 mode,
                 grants,
             ),
-            HostToolCall::FsGrep(args) => self.evaluate_path(
-                call,
-                args.path.as_deref().unwrap_or("."),
-                PathAccess::Read,
-                mode,
-                grants,
-            ),
+            HostToolCall::FsGrep(args) => match &args.paths {
+                Some(paths) => self.evaluate_grep_paths(call, paths),
+                None => self.evaluate_path(
+                    call,
+                    args.path.as_deref().unwrap_or("."),
+                    PathAccess::Read,
+                    mode,
+                    grants,
+                ),
+            },
             HostToolCall::FsWrite(args) => {
                 self.evaluate_path(call, &args.path, PathAccess::Write, mode, grants)
             }
@@ -346,6 +354,49 @@ impl PolicyEngine {
                 self.evaluate_path(call, &args.path, PathAccess::Write, mode, grants)
             }
         }
+    }
+
+    /// Resolves `raw` and requires it to remain inside the canonical workspace root both
+    /// lexically and after symlink resolution, rejecting escapes and protected credential
+    /// paths with no approval path (ADR 0054). Returns the canonical target path.
+    pub(crate) fn resolve_confined_path(
+        &self,
+        tool: &ToolName,
+        raw: &str,
+    ) -> Result<PathBuf, ToolError> {
+        if raw.is_empty() {
+            return Err(ToolError::Validation {
+                message: "path must not be empty".to_owned(),
+            });
+        }
+        let resolved = self.resolve_target(raw)?;
+        if self.protected_paths.matches(&resolved.canonical) {
+            return Err(ToolError::PermissionDenied {
+                tool: tool.clone(),
+                reason: "the Harutal credentials file is protected from file tools in all modes"
+                    .to_owned(),
+            });
+        }
+        if resolved.escaped_via_symlink
+            || !resolved.inside_workspace
+            || !resolved.lexical.starts_with(&self.workspace_root)
+        {
+            return Err(ToolError::PathEscape {
+                path: resolved.canonical,
+            });
+        }
+        Ok(resolved.canonical)
+    }
+
+    fn evaluate_grep_paths(
+        &self,
+        call: &HostToolCall,
+        paths: &[String],
+    ) -> Result<PolicyDecision, ToolError> {
+        for raw in paths {
+            self.resolve_confined_path(&call.tool_name(), raw)?;
+        }
+        Ok(PolicyDecision::Allow)
     }
 
     fn resolve_target(&self, raw: &str) -> Result<ResolvedPath, ToolError> {

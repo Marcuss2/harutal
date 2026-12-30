@@ -612,6 +612,10 @@ pub(super) fn host_tool_label(call: &HostToolCall) -> &'static str {
         HostToolCall::FsWrite(_) => "Write file",
         HostToolCall::FsEdit(_) => "Edit file",
         HostToolCall::ShellExec(_) => "Run command",
+        HostToolCall::GitStatus(_) => "Git status",
+        HostToolCall::GitDiff(_) => "Git diff",
+        HostToolCall::GitLog(_) => "Git log",
+        HostToolCall::GitShow(_) => "Git show",
         HostToolCall::ContextStats(_) => "Context stats",
         HostToolCall::ContextCompact(_) => "Context compact",
         HostToolCall::ContextRecall(_) => "Context recall",
@@ -637,6 +641,19 @@ pub(super) fn host_tool_preview(call: &HostToolCall) -> String {
         HostToolCall::FsWrite(args) => args.path.clone(),
         HostToolCall::FsEdit(args) => args.path.clone(),
         HostToolCall::ShellExec(args) => args.command.clone(),
+        HostToolCall::GitStatus(_) => "status".to_owned(),
+        HostToolCall::GitDiff(args) => match (&args.base, &args.target) {
+            (Some(base), Some(target)) => format!("{base}..{target}"),
+            (Some(base), None) => format!("{base} vs worktree"),
+            (None, _) if args.staged.unwrap_or(false) => "staged".to_owned(),
+            _ => "worktree".to_owned(),
+        },
+        HostToolCall::GitLog(args) => args
+            .rev
+            .clone()
+            .or_else(|| args.path.clone())
+            .unwrap_or_else(|| "HEAD".to_owned()),
+        HostToolCall::GitShow(args) => args.rev.clone().unwrap_or_else(|| "HEAD".to_owned()),
         HostToolCall::ContextStats(args) => match &args.range {
             Some(range) => format!("block {}..{}", range.from.as_u64(), range.to.as_u64()),
             None => "all".to_owned(),
@@ -814,6 +831,47 @@ pub(super) fn render_host_tool_output(ui: &mut Ui, call: &HostToolCall, output: 
                 .collect::<Vec<_>>()
                 .join("\n");
             scroll_code(ui, "fs-grep-matches", &lines, CODE_BLOCK_MAX_HEIGHT);
+        }
+        HostToolOutput::GitStatus(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "{} staged, {} unstaged, {} untracked (detached: {})",
+                    output.staged.len(),
+                    output.unstaged.len(),
+                    output.untracked.len(),
+                    if output.detached { "yes" } else { "no" }
+                ))
+                .small(),
+            );
+        }
+        HostToolOutput::GitDiff(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "{} file(s) changed; truncated: {}",
+                    output.files.len(),
+                    if output.truncated { "yes" } else { "no" }
+                ))
+                .small(),
+            );
+            if let Some(patch) = &output.patch {
+                scroll_code(ui, "git-diff-patch", patch, CODE_BLOCK_MAX_HEIGHT);
+            }
+        }
+        HostToolOutput::GitLog(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "{} commit(s); truncated: {}",
+                    output.commits.len(),
+                    if output.truncated { "yes" } else { "no" }
+                ))
+                .small(),
+            );
+        }
+        HostToolOutput::GitShow(output) => {
+            ui.label(RichText::new(format!("{} — {}", output.short_oid, output.subject)).small());
+            if let Some(patch) = &output.patch {
+                scroll_code(ui, "git-show-patch", patch, CODE_BLOCK_MAX_HEIGHT);
+            }
         }
         HostToolOutput::ContextStats(stats) | HostToolOutput::ContextCompact(stats) => {
             scroll_code_lang(

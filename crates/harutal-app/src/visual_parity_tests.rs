@@ -378,6 +378,7 @@ fn build_rich_session(env: &TestEnv) -> SessionId {
                 payload: ToolCallPayload::HostTool {
                     parent_call_id: outer.clone(),
                     call: HostToolCall::FsRead(FsReadArgs {
+                        end_line: None,
                         path: format!("crates/harutal-app/src/mod_{i}.rs"),
                         offset: Some(1),
                         limit: Some(80),

@@ -344,6 +344,11 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
         HostToolCall::FsGrep(args) => {
             redact_str(redactor, &mut args.pattern);
             redact_opt(redactor, &mut args.path);
+            if let Some(paths) = &mut args.paths {
+                for path in paths {
+                    redact_str(redactor, path);
+                }
+            }
             redact_opt(redactor, &mut args.glob);
         }
         HostToolCall::FsWrite(args) => {
@@ -365,6 +370,23 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
             redact_str(redactor, &mut args.command);
             redact_opt(redactor, &mut args.cwd);
         }
+        HostToolCall::GitDiff(args) => {
+            redact_opt(redactor, &mut args.base);
+            redact_opt(redactor, &mut args.target);
+            if let Some(paths) = &mut args.paths {
+                for path in paths {
+                    redact_str(redactor, path);
+                }
+            }
+        }
+        HostToolCall::GitLog(args) => {
+            redact_opt(redactor, &mut args.rev);
+            redact_opt(redactor, &mut args.path);
+        }
+        HostToolCall::GitShow(args) => {
+            redact_opt(redactor, &mut args.rev);
+            redact_opt(redactor, &mut args.path);
+        }
         HostToolCall::ContextStats(_)
         | HostToolCall::ContextRecall(_)
         | HostToolCall::ContextSource(_)
@@ -372,7 +394,8 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
         | HostToolCall::AgentsCancel(_)
         | HostToolCall::AgentsListModels(_)
         | HostToolCall::AgentsListAgents(_)
-        | HostToolCall::SwarmRead(_) => {}
+        | HostToolCall::SwarmRead(_)
+        | HostToolCall::GitStatus(_) => {}
         HostToolCall::SwarmPost(args) => redact_str(redactor, &mut args.body),
         HostToolCall::ContextCompact(args) => {
             if let Some(ranges) = &mut args.ranges {
@@ -424,7 +447,50 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
             for matched in &mut output.matches {
                 redact_str(redactor, &mut matched.path);
                 redact_str(redactor, &mut matched.text);
+                if let Some(lines) = &mut matched.before {
+                    for line in lines {
+                        redact_str(redactor, line);
+                    }
+                }
+                if let Some(lines) = &mut matched.after {
+                    for line in lines {
+                        redact_str(redactor, line);
+                    }
+                }
             }
+        }
+        HostToolOutput::GitStatus(output) => {
+            redact_opt(redactor, &mut output.branch);
+            for entry in &mut output.staged {
+                redact_str(redactor, &mut entry.path);
+            }
+            for entry in &mut output.unstaged {
+                redact_str(redactor, &mut entry.path);
+            }
+            for path in &mut output.untracked {
+                redact_str(redactor, path);
+            }
+        }
+        HostToolOutput::GitDiff(output) => {
+            for file in &mut output.files {
+                redact_str(redactor, &mut file.path);
+            }
+            redact_opt(redactor, &mut output.patch);
+        }
+        HostToolOutput::GitLog(output) => {
+            for commit in &mut output.commits {
+                redact_str(redactor, &mut commit.author);
+                redact_str(redactor, &mut commit.subject);
+            }
+        }
+        HostToolOutput::GitShow(output) => {
+            redact_str(redactor, &mut output.author);
+            redact_str(redactor, &mut output.subject);
+            redact_str(redactor, &mut output.body);
+            for file in &mut output.files {
+                redact_str(redactor, &mut file.path);
+            }
+            redact_opt(redactor, &mut output.patch);
         }
         HostToolOutput::FsWrite(output) => redact_opt(redactor, &mut output.diff),
         HostToolOutput::FsEdit(output) => redact_str(redactor, &mut output.diff),

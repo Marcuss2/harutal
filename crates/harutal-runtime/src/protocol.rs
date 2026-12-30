@@ -1158,6 +1158,7 @@ mod tests {
         assert_eq!(
             call,
             HostToolCall::FsRead(harutal_core::tools::FsReadArgs {
+                end_line: None,
                 path: "src/lib.rs".to_owned(),
                 offset: None,
                 limit: None,

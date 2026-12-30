@@ -108,6 +108,7 @@ impl FsExecutor {
         cancel: &CancelToken,
     ) -> Result<HostToolOutput, ToolError> {
         check_cancel(cancel)?;
+        validate_fs_tool_args(&call)?;
         match call {
             HostToolCall::FsRead(args) => {
                 fs_read(&self.policy, &args, cancel).map(HostToolOutput::FsRead)
@@ -132,6 +133,103 @@ impl FsExecutor {
             }),
         }
     }
+}
+
+/// Validates `fs.read` and `fs.grep` semantic bounds and conflicts (ADR 0054).
+///
+/// Called both pre-policy by `ToolPipeline::validate_typed_call` and by `FsExecutor::execute`;
+/// `fs_read` and `fs_grep` also call `validate_read_args`/`validate_grep_args` directly.
+pub(crate) fn validate_fs_tool_args(call: &HostToolCall) -> Result<(), ToolError> {
+    match call {
+        HostToolCall::FsRead(args) => validate_read_args(args),
+        HostToolCall::FsGrep(args) => validate_grep_args(args),
+        _ => Ok(()),
+    }
+}
+
+/// Validates `fs.read` `offset`/`limit`/`end_line` bounds and conflicts.
+pub(crate) fn validate_read_args(args: &FsReadArgs) -> Result<(), ToolError> {
+    let offset = args.offset.unwrap_or(1);
+    if offset == 0 {
+        return Err(ToolError::Validation {
+            message: "offset must be at least 1 (1-based line number)".to_owned(),
+        });
+    }
+    if args.limit.is_some() && args.end_line.is_some() {
+        return Err(ToolError::Validation {
+            message: "limit and end_line are mutually exclusive".to_owned(),
+        });
+    }
+    if let Some(limit) = args.limit
+        && limit == 0
+    {
+        return Err(ToolError::Validation {
+            message: "limit must be at least 1".to_owned(),
+        });
+    }
+    if let Some(end_line) = args.end_line
+        && (end_line == 0 || end_line < offset)
+    {
+        return Err(ToolError::Validation {
+            message: format!(
+                "end_line must be at least 1 and >= offset ({offset}); got {end_line}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validates `fs.grep` `path`/`paths`, context bounds, and `limit`.
+pub(crate) fn validate_grep_args(args: &FsGrepArgs) -> Result<(), ToolError> {
+    if args.path.is_some() && args.paths.is_some() {
+        return Err(ToolError::Validation {
+            message: "path and paths are mutually exclusive".to_owned(),
+        });
+    }
+    if let Some(paths) = &args.paths {
+        if paths.is_empty() {
+            return Err(ToolError::Validation {
+                message: "paths must contain at least 1 entry".to_owned(),
+            });
+        }
+        if paths.len() > harutal_core::tools::FS_GREP_MAX_PATHS {
+            return Err(ToolError::Validation {
+                message: format!(
+                    "paths must contain at most {} entries; got {}",
+                    harutal_core::tools::FS_GREP_MAX_PATHS,
+                    paths.len()
+                ),
+            });
+        }
+        if paths.iter().any(|path| path.is_empty()) {
+            return Err(ToolError::Validation {
+                message: "paths entries must not be empty strings".to_owned(),
+            });
+        }
+    }
+    for (name, value) in [
+        ("before_context", args.before_context),
+        ("after_context", args.after_context),
+    ] {
+        if let Some(value) = value
+            && value > harutal_core::tools::FS_GREP_MAX_CONTEXT_LINES
+        {
+            return Err(ToolError::Validation {
+                message: format!(
+                    "{name} must be between 0 and {}; got {value}",
+                    harutal_core::tools::FS_GREP_MAX_CONTEXT_LINES
+                ),
+            });
+        }
+    }
+    if let Some(limit) = args.limit
+        && limit == 0
+    {
+        return Err(ToolError::Validation {
+            message: "limit must be at least 1".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 #[expect(

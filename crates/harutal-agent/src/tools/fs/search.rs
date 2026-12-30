@@ -312,6 +312,8 @@ impl<'a> GrepLineScanner<'a> {
         };
         if self.regex.is_match(line) {
             let entry = FsGrepMatch {
+                before: None,
+                after: None,
                 path: self.display.to_owned(),
                 line: self.line_no,
                 text: capped_match_text(line),

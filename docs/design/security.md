@@ -21,6 +21,7 @@ This describes the v1 boundary in [ADR 0017](../adr/0017-v1-bootstrap-scope.md),
 | `workspace-write` (default) | allow | allow | ask | ask |
 | `danger-full-access` | allow | allow | allow | allow |
 
+- `tools.git.{status,diff,log,show}` are read-only host tools: `allow` without approval in all three modes (including linked worktrees), confined pathspecs inside the workspace, hardened direct `git` argv with hooks/fsmonitor/pagers/ext-diff/textconv/lazy-fetch disabled, bounded redacted output, and process-group kill on Stop/timeout (ADR 0054).
 - Default mode is `workspace-write`. Mode is shown in the session header and can be changed in Settings; changes apply to the next tool call. `danger-full-access` requires an explicit confirmation and a persistent visible indicator; the change is logged.
 - Deny always wins. A policy decision and its reason are logged before a tool runs.
 

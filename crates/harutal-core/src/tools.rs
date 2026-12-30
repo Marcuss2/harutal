@@ -9,6 +9,11 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Typed contracts for the read-only `git.*` host tools (ADR 0054).
+pub mod git;
+
+pub use git::*;
+
 use serde::{Deserialize, Serialize};
 use serde_with::{DurationMilliSeconds, serde_as};
 
@@ -149,9 +154,12 @@ pub struct FsReadArgs {
     /// Optional 1-based starting line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
-    /// Optional maximum number of lines (default 2000).
+    /// Optional maximum number of lines (default 2000; mutually exclusive with `end_line`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
+    /// Optional 1-based inclusive ending line (mutually exclusive with `limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u64>,
 }
 
 /// Arguments for `fs.list`.
@@ -175,14 +183,22 @@ pub struct FsGlobArgs {
     pub include_ignored: Option<bool>,
 }
 
+/// Maximum number of entries accepted in `fs.grep` `paths`.
+pub const FS_GREP_MAX_PATHS: usize = 64;
+/// Maximum `before_context` / `after_context` lines accepted in `fs.grep`.
+pub const FS_GREP_MAX_CONTEXT_LINES: u64 = 20;
+
 /// Arguments for `fs.grep`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsGrepArgs {
     /// Rust regular expression to search for.
     pub pattern: String,
-    /// Optional file or directory path.
+    /// Optional file or directory path (mutually exclusive with `paths`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Optional multiple files/directories to search, confined to the workspace (1–64 entries; mutually exclusive with `path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
     /// Optional glob filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glob: Option<String>,
@@ -192,6 +208,12 @@ pub struct FsGrepArgs {
     /// Whether to include `.gitignore`d paths (still pruning `.git/`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_ignored: Option<bool>,
+    /// Optional number of preceding lines attached to each match (`0..=20`, default `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_context: Option<u64>,
+    /// Optional number of following lines attached to each match (`0..=20`, default `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_context: Option<u64>,
 }
 
 /// Arguments for `fs.write`.
@@ -388,6 +410,12 @@ pub struct FsGrepMatch {
     pub line: u64,
     /// Matching line text.
     pub text: String,
+    /// Preceding context lines when `before_context > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Vec<String>>,
+    /// Following context lines when `after_context > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Vec<String>>,
 }
 
 /// Result of `fs.grep`.
@@ -503,6 +531,18 @@ pub enum HostToolCall {
     /// `shell.exec`
     #[serde(rename = "shell.exec")]
     ShellExec(ShellExecArgs),
+    /// `git.status` (read-only, ADR 0054)
+    #[serde(rename = "git.status")]
+    GitStatus(GitStatusArgs),
+    /// `git.diff` (read-only, ADR 0054)
+    #[serde(rename = "git.diff")]
+    GitDiff(GitDiffArgs),
+    /// `git.log` (read-only, ADR 0054)
+    #[serde(rename = "git.log")]
+    GitLog(GitLogArgs),
+    /// `git.show` (read-only, ADR 0054)
+    #[serde(rename = "git.show")]
+    GitShow(GitShowArgs),
     /// `context.stats`
     #[serde(rename = "context.stats")]
     ContextStats(ContextStatsArgs),
@@ -868,6 +908,10 @@ impl HostToolCall {
             Self::FsWrite(_) => "fs.write",
             Self::FsEdit(_) => "fs.edit",
             Self::ShellExec(_) => "shell.exec",
+            Self::GitStatus(_) => "git.status",
+            Self::GitDiff(_) => "git.diff",
+            Self::GitLog(_) => "git.log",
+            Self::GitShow(_) => "git.show",
             Self::ContextStats(_) => "context.stats",
             Self::ContextCompact(_) => "context.compact",
             Self::ContextRecall(_) => "context.recall",
@@ -910,6 +954,18 @@ pub enum HostToolOutput {
     /// `shell.exec` result.
     #[serde(rename = "shell.exec")]
     ShellExec(ShellExecOutput),
+    /// `git.status` result.
+    #[serde(rename = "git.status")]
+    GitStatus(GitStatusOutput),
+    /// `git.diff` result.
+    #[serde(rename = "git.diff")]
+    GitDiff(GitDiffOutput),
+    /// `git.log` result.
+    #[serde(rename = "git.log")]
+    GitLog(GitLogOutput),
+    /// `git.show` result.
+    #[serde(rename = "git.show")]
+    GitShow(GitShowOutput),
     /// `context.stats` result.
     #[serde(rename = "context.stats")]
     ContextStats(Box<ContextStats>),
@@ -1094,6 +1150,7 @@ mod tests {
         let calls = vec![
             (
                 HostToolCall::FsRead(FsReadArgs {
+                    end_line: None,
                     path: "src/lib.rs".to_owned(),
                     offset: Some(1),
                     limit: Some(200),
@@ -1111,6 +1168,9 @@ mod tests {
             ),
             (
                 HostToolCall::FsGrep(FsGrepArgs {
+                    paths: None,
+                    before_context: None,
+                    after_context: None,
                     pattern: "fn ".to_owned(),
                     path: None,
                     glob: Some("*.rs".to_owned()),
@@ -1239,6 +1299,8 @@ mod tests {
             (
                 HostToolOutput::FsGrep(FsGrepOutput {
                     matches: vec![FsGrepMatch {
+                        before: None,
+                        after: None,
                         path: "src/lib.rs".to_owned(),
                         line: 3,
                         text: "fn main() {}".to_owned(),

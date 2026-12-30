@@ -39,6 +39,7 @@ use crate::swarm::SharedEndpoint;
 use crate::tools::agents::{self, AgentToolsHandler};
 use crate::tools::context_read::{self, ContextBudget, ContextTools};
 use crate::tools::fs::FsExecutor;
+use crate::tools::git::{self, GitExecutor};
 use crate::tools::shell::{self, ShellExecutor};
 
 /// Current step context required to log nested host tool events.
@@ -328,6 +329,7 @@ pub struct ToolPipeline {
     shell: ShellExecutor,
     context: ContextTools,
     fs: Arc<dyn FsToolHandler>,
+    git: GitExecutor,
     sink: Arc<dyn EventSink>,
     approvals: Arc<dyn ApprovalChannel>,
     clock: Option<Arc<dyn ProgramClockPause>>,
@@ -347,6 +349,7 @@ impl ToolPipeline {
     pub fn new(config: ToolPipelineConfig) -> Self {
         let mut descriptors = config.fs.descriptors().to_vec();
         descriptors.push(shell::shell_descriptor());
+        descriptors.extend(git::descriptors());
         descriptors.extend(context_read::descriptors());
         let shell =
             ShellExecutor::new(config.redactor.clone()).with_priority(config.shell_priority);
@@ -354,6 +357,7 @@ impl ToolPipeline {
         let context =
             ContextTools::new(config.sessions_root, config.redactor.clone(), config.budget)
                 .with_pending(Arc::clone(&pending_compaction));
+        let git = GitExecutor::new(config.policy.clone(), config.redactor.clone());
         Self {
             session_id: config.session_id,
             policy: config.policy,
@@ -366,6 +370,7 @@ impl ToolPipeline {
             shell,
             context,
             fs: config.fs,
+            git,
             sink: config.sink,
             approvals: config.approvals,
             clock: None,
@@ -633,6 +638,8 @@ impl ToolPipeline {
             }
             _ => {}
         }
+        crate::tools::fs::validate_fs_tool_args(&decoded)?;
+        git::validate_call_args(&self.policy, &decoded)?;
         Ok(decoded)
     }
 
@@ -900,6 +907,10 @@ impl ToolPipeline {
                 }
                 self.dispatch_read_only_fs(ctx.clone(), call, cancel).await
             }
+            call @ (HostToolCall::GitStatus(_)
+            | HostToolCall::GitDiff(_)
+            | HostToolCall::GitLog(_)
+            | HostToolCall::GitShow(_)) => self.git.execute(call, cancel).await,
             call @ (HostToolCall::FsWrite(_) | HostToolCall::FsEdit(_)) => {
                 if cancel.is_cancelled() {
                     return Err(ToolError::Cancelled);
@@ -1085,6 +1096,7 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
             path: redact(&args.path),
             offset: args.offset,
             limit: args.limit,
+            end_line: args.end_line,
         }),
         HostToolCall::FsList(args) => HostToolCall::FsList(FsListArgs {
             path: redact_opt(args.path),
@@ -1097,9 +1109,14 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
         HostToolCall::FsGrep(args) => HostToolCall::FsGrep(FsGrepArgs {
             pattern: redact(&args.pattern),
             path: redact_opt(args.path),
+            paths: args
+                .paths
+                .map(|paths| paths.into_iter().map(|path| redact(&path)).collect()),
             glob: redact_opt(args.glob),
             limit: args.limit,
             include_ignored: args.include_ignored,
+            before_context: args.before_context,
+            after_context: args.after_context,
         }),
         HostToolCall::FsWrite(args) => HostToolCall::FsWrite(FsWriteArgs {
             path: redact(&args.path),
@@ -1128,6 +1145,25 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
             cwd: redact_opt(args.cwd),
             timeout_ms: args.timeout_ms,
         }),
+        HostToolCall::GitStatus(args) => HostToolCall::GitStatus(args),
+        HostToolCall::GitDiff(mut args) => {
+            args.base = redact_opt(args.base);
+            args.target = redact_opt(args.target);
+            args.paths = args
+                .paths
+                .map(|paths| paths.into_iter().map(|path| redact(&path)).collect());
+            HostToolCall::GitDiff(args)
+        }
+        HostToolCall::GitLog(mut args) => {
+            args.rev = redact_opt(args.rev);
+            args.path = redact_opt(args.path);
+            HostToolCall::GitLog(args)
+        }
+        HostToolCall::GitShow(mut args) => {
+            args.rev = redact_opt(args.rev);
+            args.path = redact_opt(args.path);
+            HostToolCall::GitShow(args)
+        }
         HostToolCall::ContextStats(args) => HostToolCall::ContextStats(args),
         HostToolCall::ContextCompact(args) => HostToolCall::ContextCompact(ContextCompactArgs {
             ranges: args.ranges.map(|ranges| {
@@ -1202,6 +1238,12 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
                     path: redactor.redact(&matched.path),
                     line: matched.line,
                     text: redactor.redact(&matched.text),
+                    before: matched
+                        .before
+                        .map(|lines| lines.iter().map(|line| redactor.redact(line)).collect()),
+                    after: matched
+                        .after
+                        .map(|lines| lines.iter().map(|line| redactor.redact(line)).collect()),
                 })
                 .collect(),
             truncated: out.truncated,
@@ -1225,6 +1267,45 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
             stderr: redactor.redact(&out.stderr),
             timed_out: out.timed_out,
         }),
+        HostToolOutput::GitStatus(mut out) => {
+            out.branch = out.branch.map(|branch| redactor.redact(&branch));
+            for entry in &mut out.staged {
+                entry.path = redactor.redact(&entry.path);
+            }
+            for entry in &mut out.unstaged {
+                entry.path = redactor.redact(&entry.path);
+            }
+            out.untracked = out
+                .untracked
+                .iter()
+                .map(|path| redactor.redact(path))
+                .collect();
+            HostToolOutput::GitStatus(out)
+        }
+        HostToolOutput::GitDiff(mut out) => {
+            for file in &mut out.files {
+                file.path = redactor.redact(&file.path);
+            }
+            out.patch = out.patch.map(|patch| redactor.redact(&patch));
+            HostToolOutput::GitDiff(out)
+        }
+        HostToolOutput::GitLog(mut out) => {
+            for commit in &mut out.commits {
+                commit.author = redactor.redact(&commit.author);
+                commit.subject = redactor.redact(&commit.subject);
+            }
+            HostToolOutput::GitLog(out)
+        }
+        HostToolOutput::GitShow(mut out) => {
+            out.author = redactor.redact(&out.author);
+            out.subject = redactor.redact(&out.subject);
+            out.body = redactor.redact(&out.body);
+            for file in &mut out.files {
+                file.path = redactor.redact(&file.path);
+            }
+            out.patch = out.patch.map(|patch| redactor.redact(&patch));
+            HostToolOutput::GitShow(out)
+        }
         HostToolOutput::ContextStats(stats) => {
             HostToolOutput::ContextStats(Box::new(redact_context_stats(redactor, *stats)))
         }
