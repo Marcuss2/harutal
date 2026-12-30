@@ -395,6 +395,27 @@ pub(super) fn apply_limits_input(
         });
         return Ok(());
     }
+    if spec.key == "subagent_tree_max_tokens" {
+        let raw = input_text(input)?;
+        let trimmed = raw.trim();
+        let segments = vec!["limits".to_owned(), "subagent_tree_max_tokens".to_owned()];
+        if trimmed.is_empty() {
+            config.limits.subagent_tree_max_tokens = None;
+            edits.push(DocEdit::Remove { segments });
+        } else {
+            let value: u64 = trimmed
+                .parse()
+                .map_err(|_error| "must be a positive integer or empty (unlimited)".to_owned())?;
+            let nonzero = NonZeroU64::new(value)
+                .ok_or_else(|| "must be a positive integer or empty (unlimited)".to_owned())?;
+            config.limits.subagent_tree_max_tokens = Some(nonzero);
+            edits.push(DocEdit::SetValue {
+                segments,
+                value: integer_value(value)?,
+            });
+        }
+        return Ok(());
+    }
     let value = input_u64(input)?;
     let segments = vec!["limits".to_owned(), spec.key.to_owned()];
     match spec.key {
@@ -986,6 +1007,9 @@ pub(super) fn apply_reset(
                 }
                 "subagent_max_data_bytes" => {
                     config.limits.subagent_max_data_bytes = defaults.subagent_max_data_bytes;
+                }
+                "subagent_tree_max_tokens" => {
+                    config.limits.subagent_tree_max_tokens = defaults.subagent_tree_max_tokens;
                 }
                 "subagent_default_max_steps" => {
                     config.limits.subagent_default_max_steps = defaults.subagent_default_max_steps;

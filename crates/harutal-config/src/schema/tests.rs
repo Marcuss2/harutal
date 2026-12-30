@@ -72,6 +72,8 @@ fn defaults_match_v1_spec() {
     assert_eq!(config.limits.max_image_bytes, 10_485_760);
     assert_eq!(config.limits.max_images_per_message, 8);
     assert_eq!(config.limits.max_message_image_bytes, 20_971_520);
+    assert_eq!(config.limits.subagent_default_max_steps.get(), 80);
+    assert_eq!(config.limits.subagent_tree_max_tokens, None);
     config.validate().unwrap();
 }
 
@@ -88,6 +90,41 @@ fn toml_round_trip_preserves_typed_values() {
     assert_eq!(parsed, config);
     assert!(text.contains("version = 1"));
     assert!(text.contains("response_state = \"stateful\""));
+}
+
+#[test]
+fn subagent_tree_max_tokens_defaults_round_trips_and_rejects_zero() {
+    let defaults = LimitsConfig::default();
+    assert_eq!(defaults.subagent_default_max_steps.get(), 80);
+    assert_eq!(defaults.subagent_tree_max_tokens, None);
+    let default_toml = toml::to_string(&defaults).unwrap();
+    assert!(!default_toml.contains("subagent_tree_max_tokens"));
+
+    let steps_spec = setting_spec("limits.subagent_default_max_steps").unwrap();
+    assert_eq!(steps_spec.default, SettingDefault::Integer(80));
+    let tree_spec = setting_spec("limits.subagent_tree_max_tokens").unwrap();
+    assert_eq!(tree_spec.value_type, SettingType::OptionalInteger);
+    assert_eq!(tree_spec.default, SettingDefault::Optional);
+    assert_eq!(tree_spec.validation.min, Some(1));
+    assert_eq!(tree_spec.validation.max, None);
+
+    let text = "version = 1\n[limits]\nsubagent_tree_max_tokens = 250000\n";
+    let config: ConfigV1 = toml::from_str(text).unwrap();
+    assert_eq!(
+        config.limits.subagent_tree_max_tokens,
+        NonZeroU64::new(250_000)
+    );
+    assert_eq!(config.limits.subagent_default_max_steps.get(), 80);
+    config.validate().unwrap();
+    let serialized = toml::to_string(&config).unwrap();
+    assert!(serialized.contains("subagent_tree_max_tokens = 250000"));
+    let reparsed: ConfigV1 = toml::from_str(&serialized).unwrap();
+    assert_eq!(reparsed, config);
+
+    assert!(
+        toml::from_str::<ConfigV1>("version = 1\n[limits]\nsubagent_tree_max_tokens = 0\n")
+            .is_err()
+    );
 }
 
 #[test]
@@ -829,6 +866,8 @@ fn every_v1_setting_has_schema_metadata_with_help_and_default() {
         "limits.max_image_bytes",
         "limits.max_images_per_message",
         "limits.max_message_image_bytes",
+        "limits.subagent_tree_max_tokens",
+        "limits.subagent_default_max_steps",
         "session_memory.max_value_bytes",
         "session_memory.max_total_bytes",
         "session_memory.max_depth",

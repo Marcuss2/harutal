@@ -83,7 +83,7 @@ pub const DEFAULT_SUBAGENT_MAX_DATA_BYTES: u64 = DEFAULT_MAX_DATA_BYTES.get();
 /// Hard ceiling for one subagent `context` or `data` payload (64 MiB).
 pub const MAX_SUBAGENT_DATA_BYTES_CEILING: u64 = 67_108_864;
 /// Default step limit per `tools.agents.spawn_rlm` invocation (ADR 0049).
-pub const DEFAULT_SUBAGENT_DEFAULT_MAX_STEPS: u32 = 40;
+pub const DEFAULT_SUBAGENT_DEFAULT_MAX_STEPS: u32 = 80;
 /// Hard ceiling for `subagent_default_max_steps`.
 pub const MAX_SUBAGENT_DEFAULT_MAX_STEPS_CEILING: u32 = 1_000;
 /// Default session memory maximum bytes for one value.
@@ -855,7 +855,11 @@ pub struct LimitsConfig {
     /// Maximum serialized JSON bytes for one subagent `context` or `data` payload (default 8 MiB).
     #[serde(default = "default_subagent_max_data_bytes")]
     pub subagent_max_data_bytes: NonZeroU64,
-    /// Default maximum steps per `tools.agents.spawn_rlm` invocation (default 40, ADR 0049).
+    /// Optional aggregate subagent tree token cap across root and all descendants (`input_tokens + output_tokens`); `None` = unlimited.
+    /// Once total tree tokens reach or exceed it, new spawns and autonomous board wakeups are rejected (ADR 0049).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_tree_max_tokens: Option<NonZeroU64>,
+    /// Default maximum steps per `tools.agents.spawn_rlm` invocation (default 80, ADR 0049).
     #[serde(default = "default_subagent_default_max_steps")]
     pub subagent_default_max_steps: NonZeroU32,
     /// Whether worktree subagents share `<root_workspace>/target` via `CARGO_TARGET_DIR` (default `shared`).
@@ -881,6 +885,7 @@ impl Default for LimitsConfig {
             subagent_max_active: default_subagent_max_active(),
             swarm_max_autonomous_hops: default_swarm_max_autonomous_hops(),
             subagent_max_data_bytes: default_subagent_max_data_bytes(),
+            subagent_tree_max_tokens: None,
             subagent_default_max_steps: default_subagent_default_max_steps(),
             worktree_cargo_target: WorktreeCargoTarget::Shared,
         }

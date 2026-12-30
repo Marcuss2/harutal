@@ -63,6 +63,7 @@ const LIMITS_KEYS: &[&str] = &[
     "subagent_max_active",
     "swarm_max_autonomous_hops",
     "subagent_max_data_bytes",
+    "subagent_tree_max_tokens",
     "subagent_default_max_steps",
     "worktree_cargo_target",
 ];
@@ -783,6 +784,46 @@ mod tests {
             },
         );
         config
+    }
+
+    #[test]
+    fn limits_tree_max_tokens_is_a_known_key_and_persists() {
+        let (_home, store) = store_in_temp();
+        fs::write(
+            store.path(),
+            "version = 1\n[limits]\nsubagent_tree_max_tokens = 250000\n",
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert!(
+            loaded.diagnostics().is_empty(),
+            "subagent_tree_max_tokens must not be reported as unknown: {:?}",
+            loaded.diagnostics()
+        );
+        assert_eq!(
+            loaded.config().limits.subagent_tree_max_tokens,
+            std::num::NonZeroU64::new(250_000)
+        );
+        assert_eq!(
+            loaded.provenance(&["limits", "subagent_tree_max_tokens"]),
+            Provenance::User
+        );
+
+        let mut cleared = loaded.config().clone();
+        cleared.limits.subagent_tree_max_tokens = None;
+        store.save(&cleared).unwrap();
+        let reloaded = store.load().unwrap();
+        assert!(reloaded.diagnostics().is_empty());
+        assert_eq!(reloaded.config().limits.subagent_tree_max_tokens, None);
+        assert_eq!(
+            reloaded.provenance(&["limits", "subagent_tree_max_tokens"]),
+            Provenance::Default
+        );
+        assert!(
+            !fs::read_to_string(store.path())
+                .unwrap()
+                .contains("subagent_tree_max_tokens")
+        );
     }
 
     #[test]

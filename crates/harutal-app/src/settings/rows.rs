@@ -1126,6 +1126,28 @@ impl SettingsState {
                 None,
             );
         }
+        if spec.key == "subagent_tree_max_tokens" {
+            let text = config
+                .limits
+                .subagent_tree_max_tokens
+                .map(|value| value.get().to_string())
+                .unwrap_or_default();
+            let effective = if text.is_empty() {
+                "unlimited".to_owned()
+            } else {
+                text.clone()
+            };
+            return (
+                RowControl::Text {
+                    value: text,
+                    multiline: false,
+                },
+                effective,
+                true,
+                None,
+                None,
+            );
+        }
         let value = match spec.key {
             "program_timeout_ms" => Some(config.limits.program_timeout_ms),
             "max_timeout_ms" => Some(config.limits.max_timeout_ms),

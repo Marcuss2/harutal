@@ -316,6 +316,8 @@ pub struct ConfigSummary {
     pub output_limit_tokens: NonZeroU64,
     /// Validated compaction policy.
     pub compaction_policy: CompactionPolicy,
+    /// Effective context window `W` for each configured `(provider, model)` pair.
+    pub model_context_windows: BTreeMap<(ProviderId, ModelId), NonZeroU64>,
 }
 
 impl Default for ConfigSummary {
@@ -332,6 +334,7 @@ impl Default for ConfigSummary {
             output_limit_tokens: NonZeroU64::new(DEFAULT_OUTPUT_LIMIT_TOKENS)
                 .unwrap_or(NonZeroU64::MIN),
             compaction_policy: CompactionPolicy::default(),
+            model_context_windows: BTreeMap::new(),
         }
     }
 }
@@ -365,7 +368,20 @@ impl ConfigSummary {
             context_window: capabilities.context_window.value,
             output_limit_tokens: config.effective_output_limit(capabilities),
             compaction_policy: config.compaction_policy()?,
+            model_context_windows: build_model_context_windows(config, capabilities),
         })
+    }
+
+    /// Returns the effective context window `W` for `provider` and `model`, if configured.
+    #[must_use]
+    pub fn model_context_window(
+        &self,
+        provider: &ProviderId,
+        model: &ModelId,
+    ) -> Option<NonZeroU64> {
+        self.model_context_windows
+            .get(&(provider.clone(), model.clone()))
+            .copied()
     }
 
     /// Returns the resolved context budget for context-meter and threshold calculations.
@@ -377,6 +393,35 @@ impl ConfigSummary {
             policy: self.compaction_policy,
         }
     }
+}
+
+fn build_model_context_windows(
+    config: &ConfigV1,
+    capabilities: &ModelCapabilities,
+) -> BTreeMap<(ProviderId, ModelId), NonZeroU64> {
+    let mut windows = BTreeMap::new();
+    for (provider_id, provider_cfg) in &config.providers {
+        for (model_id, model_cfg) in &provider_cfg.models {
+            let window = config
+                .resolve_model_capabilities(provider_id, model_id, None)
+                .map_or_else(
+                    |_| {
+                        model_cfg
+                            .context_window
+                            .unwrap_or(capabilities.context_window.value)
+                    },
+                    |resolved| resolved.context_window.value,
+                );
+            windows.insert((provider_id.clone(), model_id.clone()), window);
+        }
+    }
+    if let Some(active_model_id) = &config.agent.model {
+        windows.insert(
+            (config.agent.provider.clone(), active_model_id.clone()),
+            capabilities.context_window.value,
+        );
+    }
+    windows
 }
 
 /// Top-bar data rendered for the open workspace and active session.

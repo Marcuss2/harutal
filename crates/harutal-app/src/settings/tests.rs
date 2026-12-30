@@ -541,6 +541,129 @@ fn shell_priority_is_low_by_default_and_applies_normal_and_reset() {
 }
 
 #[test]
+fn subagent_tree_max_tokens_row_commit_clear_reset_and_validation() {
+    let env = TestEnv::new(BASE_CONFIG);
+    let mut state = env.open();
+    let find_row = |state: &SettingsState, path: &str| {
+        state
+            .static_rows(SettingsTab::Limits)
+            .into_iter()
+            .find(|row| row.path == path)
+            .unwrap_or_else(|| panic!("missing limits row {path}"))
+    };
+
+    let steps = find_row(&state, "limits.subagent_default_max_steps");
+    assert_eq!(steps.effective, "80");
+    assert_eq!(steps.provenance, Provenance::Default);
+    assert!(matches!(
+        steps.control,
+        RowControl::Integer { value: 80, .. }
+    ));
+    assert_eq!(state.config().limits.subagent_default_max_steps.get(), 80);
+
+    let row = find_row(&state, "limits.subagent_tree_max_tokens");
+    assert_eq!(row.value_type, SettingType::OptionalInteger);
+    assert!(row.editable);
+    assert!(row.enabled);
+    assert_eq!(row.effective, "unlimited");
+    assert_eq!(row.default_text, "not set");
+    assert_eq!(row.provenance, Provenance::Default);
+    assert!(!row.can_reset);
+    assert!(matches!(
+        &row.control,
+        RowControl::Text { value, multiline: false } if value.is_empty()
+    ));
+
+    assert_eq!(
+        state.set_field(
+            &["limits", "subagent_tree_max_tokens"],
+            SettingInput::Text("250000".to_owned()),
+        ),
+        CommitOutcome::Applied
+    );
+    assert_eq!(
+        state.config().limits.subagent_tree_max_tokens,
+        NonZeroU64::new(250_000)
+    );
+    assert!(
+        env.config_text()
+            .contains("subagent_tree_max_tokens = 250000"),
+        "the cap is persisted to TOML: {}",
+        env.config_text()
+    );
+    let row = find_row(&state, "limits.subagent_tree_max_tokens");
+    assert_eq!(row.effective, "250000");
+    assert_eq!(row.provenance, Provenance::User);
+    assert!(row.can_reset);
+    assert!(matches!(
+        &row.control,
+        RowControl::Text { value, multiline: false } if value == "250000"
+    ));
+
+    for invalid in ["0", "-1", "abc"] {
+        let before_toml = env.config_text();
+        let outcome = state.set_field(
+            &["limits", "subagent_tree_max_tokens"],
+            SettingInput::Text(invalid.to_owned()),
+        );
+        assert!(
+            matches!(
+                &outcome,
+                CommitOutcome::Rejected(message)
+                    if message.contains("must be a positive integer or empty (unlimited)")
+            ),
+            "input {invalid:?} should be rejected, got {outcome:?}"
+        );
+        assert_eq!(env.config_text(), before_toml);
+        assert_eq!(
+            state.config().limits.subagent_tree_max_tokens,
+            NonZeroU64::new(250_000)
+        );
+    }
+
+    assert_eq!(
+        state.set_field(
+            &["limits", "subagent_tree_max_tokens"],
+            SettingInput::Text("   ".to_owned()),
+        ),
+        CommitOutcome::Applied
+    );
+    assert_eq!(state.config().limits.subagent_tree_max_tokens, None);
+    assert!(!env.config_text().contains("subagent_tree_max_tokens"));
+    let row = find_row(&state, "limits.subagent_tree_max_tokens");
+    assert_eq!(row.effective, "unlimited");
+    assert_eq!(row.provenance, Provenance::Default);
+    assert!(matches!(
+        &row.control,
+        RowControl::Text { value, multiline: false } if value.is_empty()
+    ));
+
+    assert_eq!(
+        state.set_text_field(&["limits", "subagent_tree_max_tokens"], "300000"),
+        CommitOutcome::Applied
+    );
+    assert_eq!(
+        state.config().limits.subagent_tree_max_tokens,
+        NonZeroU64::new(300_000)
+    );
+    assert_eq!(
+        find_row(&state, "limits.subagent_tree_max_tokens").provenance,
+        Provenance::User
+    );
+
+    assert_eq!(
+        state.reset_field(&["limits", "subagent_tree_max_tokens"]),
+        CommitOutcome::Applied
+    );
+    assert_eq!(state.config().limits.subagent_tree_max_tokens, None);
+    assert!(!env.config_text().contains("subagent_tree_max_tokens"));
+    let row = find_row(&state, "limits.subagent_tree_max_tokens");
+    assert_eq!(row.effective, "unlimited");
+    assert_eq!(row.provenance, Provenance::Default);
+    assert!(!row.can_reset);
+}
+
+#[test]
 fn prompt_cache_key_is_off_by_default_and_opt_in_per_provider() {
     let env = TestEnv::new(BASE_CONFIG);
     let mut state = env.open();
@@ -1480,7 +1603,7 @@ fn limits_rows_have_no_image_token_estimator() {
         .filter(|spec| spec.section == SettingSection::Limits)
         .collect();
     assert_eq!(rows.len(), specs.len());
-    assert_eq!(rows.len(), 17);
+    assert_eq!(rows.len(), 18);
     for row in &rows {
         let text = format!(
             "{} {} {} {:?}",
@@ -1497,6 +1620,8 @@ fn limits_rows_have_no_image_token_estimator() {
                 "{} is an enum control",
                 row.schema_path
             );
+        } else if row.schema_path == "limits.subagent_tree_max_tokens" {
+            assert!(matches!(row.control, RowControl::Text { .. }));
         } else {
             assert!(matches!(row.control, RowControl::Integer { .. }));
         }

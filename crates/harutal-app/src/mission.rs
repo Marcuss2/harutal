@@ -9,6 +9,8 @@
 //!   metadata, pending approval details (opening the bound focus-trapped review modal),
 //!   latest activity, worktree diff / changed files, and quick child navigation.
 
+use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use egui::{
@@ -16,7 +18,9 @@ use egui::{
     ScrollArea, Sense, Stroke, Ui, WidgetInfo,
 };
 use egui_phosphor::regular as icon;
+use harutal_core::events::SessionEvent;
 use harutal_core::ids::{ApprovalId, SessionId};
+use harutal_core::llm::UsageStats;
 use harutal_core::policy::ApprovalDecision;
 use harutal_core::subagent::{
     DataPayloadRef, SubagentStatus, SwarmAuthor, SwarmMention, WorktreeDiffSummary,
@@ -30,7 +34,7 @@ use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, mix_color};
 use crate::sidebar::{
     SidebarNavState, format_updated_at, sanitize_untrusted_text, workspace_display_name,
 };
-use crate::view_model::{AppViewModel, SessionListItem, SessionUiStatus};
+use crate::view_model::{AppViewModel, SessionListItem, SessionUiStatus, SessionViewModel};
 
 /// Actions emitted by Mission Control back to the app shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +274,88 @@ fn format_compact_tokens(tokens: u64) -> String {
     } else {
         tokens.to_string()
     }
+}
+
+fn session_context_window(
+    app: &AppViewModel,
+    session: &SessionViewModel,
+    item: &SessionListItem,
+) -> NonZeroU64 {
+    if let Some(route) = &session.projection.route {
+        if let Some(window) = app
+            .config_summary()
+            .model_context_window(&route.provider, &route.model)
+        {
+            return window;
+        }
+        if app.top_bar.provider.as_ref() == Some(&route.provider)
+            && app.top_bar.model.as_ref() == Some(&route.model)
+        {
+            return app.top_bar.context_window;
+        }
+    } else if let Some(lineage) = &item.lineage
+        && let Some(parent) = app.session(lineage.parent_session_id)
+        && let Some((provider, model)) =
+            parent
+                .timeline()
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    UiTimelineItem::Subagent {
+                        child_session_id,
+                        provider,
+                        model,
+                        ..
+                    } if *child_session_id == item.session_id => Some((provider, model)),
+                    _ => None,
+                })
+        && let Some(window) = app.config_summary().model_context_window(provider, model)
+    {
+        return window;
+    }
+    app.top_bar.context_window
+}
+
+fn session_total_usage(session: &SessionViewModel) -> UsageStats {
+    session
+        .raw_events()
+        .iter()
+        .fold(UsageStats::default(), |total, envelope| {
+            match &envelope.event {
+                SessionEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                    cached_input_tokens,
+                    ..
+                } => total.saturating_add(UsageStats {
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    reasoning_tokens: *reasoning_tokens,
+                    cached_input_tokens: *cached_input_tokens,
+                }),
+                _ => total,
+            }
+        })
+}
+
+fn root_tree_total_usage(app: &AppViewModel, root_session_id: SessionId) -> UsageStats {
+    let mut seen = BTreeSet::new();
+    let mut total = UsageStats::default();
+    for item in &app.sessions {
+        let belongs = item.session_id == root_session_id
+            || item
+                .lineage
+                .as_ref()
+                .is_some_and(|lineage| lineage.root_session_id == root_session_id);
+        if belongs
+            && seen.insert(item.session_id)
+            && let Some(session) = app.session(item.session_id)
+        {
+            total = total.saturating_add(session_total_usage(session));
+        }
+    }
+    total
 }
 
 fn format_compact_duration(duration: Duration) -> String {
@@ -1394,7 +1480,7 @@ fn render_tree_table_row(
                         } else if let Some(session) = loaded
                             && let Some(used) = session.projection.context.last_input_tokens
                         {
-                            let window = app.top_bar.context_window.get();
+                            let window = session_context_window(app, session, item).get();
                             let bar_w = (ctx_col_w - 38.0).max(36.0);
                             let (strip_rect, _) =
                                 ui.allocate_exact_size(egui::vec2(bar_w, 5.0), Sense::hover());
@@ -1784,12 +1870,15 @@ fn render_triage_inspector(
                 },
             );
             let model_hover = raw_model.filter(|raw| *raw != model_text.as_str());
+            let window = loaded.map_or_else(
+                || app.top_bar.context_window.get(),
+                |s| session_context_window(app, s, item).get(),
+            );
             let ctx_text = loaded
                 .and_then(|s| s.projection.context.last_input_tokens)
                 .map_or_else(
                     || "—".to_owned(),
                     |used| {
-                        let window = app.top_bar.context_window.get();
                         let pct = (used as f64 / window as f64 * 100.0).min(100.0);
                         format!(
                             "{} / {} ({pct:.0}%)",
@@ -1819,6 +1908,61 @@ fn render_triage_inspector(
                     ui.spacing_mut().item_spacing.y = 6.0;
                     render_meta_kv(ui, meta_inner_w, "Model", &model_text, model_hover, true, theme);
                     render_meta_kv(ui, meta_inner_w, "Context usage", &ctx_text, None, true, theme);
+                    if let Some(session) = loaded {
+                        let usage = session_total_usage(session);
+                        let usage_value =
+                            format!("{} tok", format_compact_tokens(usage.total_tokens()));
+                        let usage_hover = format!(
+                            "input {} / output {} tokens (total {})",
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            usage.total_tokens()
+                        );
+                        render_meta_kv(
+                            ui,
+                            meta_inner_w,
+                            "Token usage",
+                            &usage_value,
+                            Some(&usage_hover),
+                            true,
+                            theme,
+                        );
+                    }
+                    let root_session_id = item
+                        .lineage
+                        .as_ref()
+                        .map_or(item.session_id, |lineage| lineage.root_session_id);
+                    let tree_member_count = app
+                        .sessions
+                        .iter()
+                        .filter(|entry| {
+                            entry.session_id == root_session_id
+                                || entry
+                                    .lineage
+                                    .as_ref()
+                                    .is_some_and(|lineage| lineage.root_session_id == root_session_id)
+                        })
+                        .count();
+                    if tree_member_count > 1 || item.lineage.is_some() {
+                        let tree_usage = root_tree_total_usage(app, root_session_id);
+                        let tree_value =
+                            format!("{} tok", format_compact_tokens(tree_usage.total_tokens()));
+                        let tree_hover = format!(
+                            "root + all descendants: input {} / output {} tokens (total {})",
+                            tree_usage.input_tokens,
+                            tree_usage.output_tokens,
+                            tree_usage.total_tokens()
+                        );
+                        render_meta_kv(
+                            ui,
+                            meta_inner_w,
+                            "Tree usage",
+                            &tree_value,
+                            Some(&tree_hover),
+                            true,
+                            theme,
+                        );
+                    }
                     render_meta_kv(ui, meta_inner_w, "Workspace", &ws_text, None, true, theme);
                     if let Some(route) = session_route {
                         render_meta_kv(
@@ -3214,6 +3358,300 @@ mod tests {
             open_btn_rect.right() <= viewport_w - 8.0
                 && open_btn_rect.left() > updated_rect.right(),
             "Triage Inspector footer button ({open_btn_rect:?}) must sit inside the right inspector pane"
+        );
+    }
+
+    struct RouteTreeFixture {
+        app: AppViewModel,
+        root_id: SessionId,
+        small_id: SessionId,
+        large_id: SessionId,
+    }
+
+    fn route_tree_fixture() -> RouteTreeFixture {
+        use std::collections::BTreeMap;
+        use std::num::{NonZeroU32, NonZeroU64};
+
+        use harutal_config::credentials::CredentialRef;
+        use harutal_config::schema::{
+            ConfigV1, DEFAULT_MAX_RETRIES, DEFAULT_PROVIDER_TIMEOUT_MS, ModelConfig,
+            ProviderConfig, ResponseState,
+        };
+        use harutal_core::ids::{ApiProtocol, BaseUrl, ModelId, ProviderId, RequestId};
+        use harutal_core::policy::PermissionMode;
+        use harutal_core::subagent::{
+            BoardParticipation, SubagentDepth, SubagentLineage, SubagentName, SubagentRole,
+            SubagentWorkspace,
+        };
+
+        let provider_id = ProviderId::try_new("mock".to_owned()).unwrap();
+        let small_model = ModelId::try_new("small".to_owned()).unwrap();
+        let large_model = ModelId::try_new("large".to_owned()).unwrap();
+        let main_model = ModelId::try_new("main".to_owned()).unwrap();
+
+        let mut models = BTreeMap::new();
+        for (id, window) in [
+            (small_model.clone(), 200_000_u64),
+            (large_model.clone(), 1_000_000_u64),
+            (main_model.clone(), 500_000_u64),
+        ] {
+            models.insert(
+                id,
+                ModelConfig {
+                    context_window: NonZeroU64::new(window),
+                    tool_calling: Some(true),
+                    ..ModelConfig::default()
+                },
+            );
+        }
+        let mut config = ConfigV1::default();
+        config.agent.provider = provider_id.clone();
+        config.agent.model = Some(main_model.clone());
+        config.providers.insert(
+            provider_id.clone(),
+            ProviderConfig {
+                display_name: "Mock".to_owned(),
+                base_url: BaseUrl::parse("http://127.0.0.1:8080/v1").unwrap(),
+                api: ApiProtocol::ChatCompletions,
+                response_state: ResponseState::Stateless,
+                credential: CredentialRef::parse("credential:mock").unwrap(),
+                timeout_ms: DEFAULT_PROVIDER_TIMEOUT_MS,
+                max_retries: DEFAULT_MAX_RETRIES,
+                prompt_cache_key: false,
+                models,
+            },
+        );
+        config.validate().unwrap();
+        let agent_caps = config.resolve_agent_capabilities(None).unwrap();
+        assert_eq!(agent_caps.context_window.value.get(), 500_000);
+        for (model, expected_window) in [(&small_model, 200_000_u64), (&large_model, 1_000_000_u64)]
+        {
+            let resolved = config
+                .resolve_model_capabilities(&provider_id, model, None)
+                .unwrap();
+            assert!(resolved.tool_calling.value);
+            assert_eq!(resolved.context_window.value.get(), expected_window);
+        }
+
+        let root_ts = jiff::Timestamp::from_second(1_000).unwrap();
+        let small_ts = jiff::Timestamp::from_second(1_001).unwrap();
+        let large_ts = jiff::Timestamp::from_second(1_002).unwrap();
+        let root_id = SessionId::from_u128(0xA001);
+        let small_id = SessionId::from_u128(0xA002);
+        let large_id = SessionId::from_u128(0xA003);
+        let workspace = PathBuf::from("/tmp/mission-route-workspace");
+
+        let usage_session = |session_id: SessionId,
+                             model: ModelId,
+                             ts: jiff::Timestamp,
+                             seq_base: u64,
+                             input_tokens: u64,
+                             output_tokens: u64| {
+            SessionViewModel::from_events(
+                session_id,
+                workspace.clone(),
+                &[
+                    EventEnvelope::new(
+                        Seq(0),
+                        ts,
+                        SessionEvent::SessionRoute {
+                            provider: provider_id.clone(),
+                            model,
+                            reasoning: None,
+                            permission_mode: PermissionMode::WorkspaceWrite,
+                        },
+                    ),
+                    EventEnvelope::new(
+                        Seq(seq_base),
+                        ts,
+                        SessionEvent::Usage {
+                            request_id: RequestId::new_v7(uuid::Timestamp::from_unix(
+                                uuid::NoContext,
+                                ts.as_second() as u64,
+                                0,
+                            )),
+                            attempt: NonZeroU32::MIN,
+                            input_tokens,
+                            output_tokens,
+                            reasoning_tokens: None,
+                            cached_input_tokens: None,
+                        },
+                    ),
+                ],
+            )
+        };
+
+        let root_view = usage_session(root_id, main_model.clone(), root_ts, 10, 20_000, 1_000);
+        let small_view = usage_session(small_id, small_model, small_ts, 20, 100_000, 1_000);
+        let large_view = usage_session(large_id, large_model, large_ts, 30, 100_000, 2_000);
+
+        assert_eq!(root_view.projection.context.last_input_tokens, Some(20_000));
+        assert_eq!(
+            small_view.projection.context.last_input_tokens,
+            Some(100_000)
+        );
+        assert_eq!(
+            large_view.projection.context.last_input_tokens,
+            Some(100_000)
+        );
+
+        let lineage = |name: &str, role: Option<&str>| SubagentLineage {
+            root_session_id: root_id,
+            parent_session_id: root_id,
+            depth: SubagentDepth::new(NonZeroU32::MIN),
+            name: SubagentName::try_new(name).unwrap(),
+            role: role.map(|value| SubagentRole::try_new(value).unwrap()),
+            workspace: SubagentWorkspace::Inherit,
+            board: BoardParticipation::Joined,
+        };
+        let item = |session_id: SessionId,
+                    ts: jiff::Timestamp,
+                    title: &str,
+                    lineage: Option<SubagentLineage>| SessionListItem {
+            session_id,
+            workspace: workspace.clone(),
+            created_at: ts,
+            updated_at: ts,
+            preview: Some(title.to_owned()),
+            preview_role: None,
+            title: Some(title.to_owned()),
+            running: false,
+            lineage,
+        };
+
+        let root_item = item(root_id, root_ts, "Root session", None);
+        let small_item = item(
+            small_id,
+            small_ts,
+            "Small child",
+            Some(lineage("small-worker", Some("compact model worker"))),
+        );
+        let large_item = item(
+            large_id,
+            large_ts,
+            "Large child",
+            Some(lineage("large-worker", None)),
+        );
+
+        let mut app = AppViewModel::new();
+        app.open_workspace(workspace);
+        app.apply_config(&config, &agent_caps).unwrap();
+        app.set_sessions(vec![root_item, small_item, large_item]);
+        app.upsert_session(root_view);
+        app.upsert_session(small_view);
+        app.upsert_session(large_view);
+        app.select_session(root_id);
+        assert_eq!(app.top_bar.context_window.get(), 500_000);
+
+        RouteTreeFixture {
+            app,
+            root_id,
+            small_id,
+            large_id,
+        }
+    }
+
+    #[test]
+    fn mission_control_uses_per_child_session_route_context_window_for_context_percent() {
+        let fixture = route_tree_fixture();
+        let mut harness = mission_harness(fixture.app.clone(), 1440.0, 900.0);
+        for _ in 0..3 {
+            harness.step();
+        }
+        let shapes = &harness.output().shapes;
+        let small_positions = text_shape_positions(shapes, "50%");
+        let large_positions = text_shape_positions(shapes, "10%");
+        assert!(
+            !small_positions.is_empty(),
+            "small-window child must show 50% (100k / 200k), not top-bar 20%"
+        );
+        assert!(
+            !large_positions.is_empty(),
+            "large-window child must show 10% (100k / 1M), not top-bar 20%"
+        );
+        let small_pos = small_positions[0];
+        let large_pos = large_positions[0];
+        assert!(
+            (small_pos.x - large_pos.x).abs() < 1.0,
+            "both percentages must sit in the aligned Context column: {small_pos:?} vs {large_pos:?}"
+        );
+        assert!(
+            small_pos.y < large_pos.y,
+            "small child row must precede large child row in tree order: {small_pos:?} vs {large_pos:?}"
+        );
+        assert!(text_shape_positions(shapes, "20%").is_empty());
+        assert!(text_shape_positions(shapes, "50.0%").is_empty());
+
+        let mut child_app = fixture.app.clone();
+        child_app.select_session(fixture.small_id);
+        let mut child_harness = mission_harness(child_app, 1440.0, 900.0);
+        for _ in 0..3 {
+            child_harness.step();
+        }
+        assert!(
+            !text_shape_positions(&child_harness.output().shapes, "100k / 200k (50%)").is_empty(),
+            "Inspector Context usage for small child must use its 200k route window"
+        );
+
+        let mut root_app = fixture.app.clone();
+        root_app.select_session(fixture.root_id);
+        let mut root_harness = mission_harness(root_app, 1440.0, 900.0);
+        for _ in 0..3 {
+            root_harness.step();
+        }
+        assert!(
+            !text_shape_positions(&root_harness.output().shapes, "20k / 500k (4%)").is_empty(),
+            "Inspector Context usage for root uses main route window"
+        );
+    }
+
+    #[test]
+    fn mission_control_inspector_renders_token_and_tree_usage_totals() {
+        let fixture = route_tree_fixture();
+        let mut root_harness = mission_harness(fixture.app.clone(), 1440.0, 900.0);
+        for _ in 0..3 {
+            root_harness.step();
+        }
+        let root_shapes = &root_harness.output().shapes;
+        assert!(root_harness.query_by_label("Token usage").is_some());
+        assert!(root_harness.query_by_label("Tree usage").is_some());
+        assert!(
+            !text_shape_positions(root_shapes, "Token usage").is_empty(),
+            "Token usage label is painted"
+        );
+        assert!(
+            !text_shape_positions(root_shapes, "Tree usage").is_empty(),
+            "Tree usage label is painted"
+        );
+        assert!(
+            !text_shape_positions(root_shapes, "21k tok").is_empty(),
+            "root Token usage sums input + output (20k + 1k = 21k)"
+        );
+        assert!(
+            !text_shape_positions(root_shapes, "224k tok").is_empty(),
+            "Tree usage sums root + both children (21k + 101k + 102k = 224k)"
+        );
+
+        let mut child_app = fixture.app.clone();
+        child_app.select_session(fixture.large_id);
+        let mut child_harness = mission_harness(child_app, 1440.0, 900.0);
+        for _ in 0..3 {
+            child_harness.step();
+        }
+        let child_shapes = &child_harness.output().shapes;
+        assert!(child_harness.query_by_label("Token usage").is_some());
+        assert!(child_harness.query_by_label("Tree usage").is_some());
+        assert!(
+            !text_shape_positions(child_shapes, "102k tok").is_empty(),
+            "selected child Token usage sums 100k input + 2k output"
+        );
+        assert!(
+            !text_shape_positions(child_shapes, "224k tok").is_empty(),
+            "selected child's Tree usage aggregates the whole root tree"
+        );
+        assert!(
+            !text_shape_positions(child_shapes, "100k / 1.0M (10%)").is_empty(),
+            "selected large child's Inspector Context usage uses 1M window"
         );
     }
 }
