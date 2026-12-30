@@ -369,6 +369,36 @@ fn parser_patch_truncation_respects_utf8_and_max_bytes() {
     assert!(patch.len() <= 6);
 }
 
+#[test]
+fn parser_patch_truncation_dense_invalid_utf8_is_single_pass_bounded() {
+    // Dense 3-byte UTF-8 replacement expansion would make byte-by-byte re-decoding O(n^2).
+    let dense_invalid = vec![0xE9_u8; 1_048_576];
+    for max_bytes in [1_usize, 2, 3, 4, 65_535, 65_536, 262_144, 1_048_576] {
+        let patch = bounded_lossy_patch(&dense_invalid, max_bytes);
+        assert!(
+            patch.len() <= max_bytes,
+            "len {} > {max_bytes}",
+            patch.len()
+        );
+        if max_bytes >= 3 {
+            assert!(!patch.is_empty());
+        }
+    }
+
+    let mixed: Vec<u8> = std::iter::repeat_n(0xFF_u8, 200_000)
+        .chain(
+            "tail with valid UTF-8 \u{1f980}\u{00e9}"
+                .as_bytes()
+                .iter()
+                .copied(),
+        )
+        .collect();
+    for max_bytes in [10_000, 59_999, 60_000, 60_001, 200_100] {
+        let patch = bounded_lossy_patch(&mixed, max_bytes);
+        assert!(patch.len() <= max_bytes);
+    }
+}
+
 // ---------- Integration: status & worktrees ----------
 
 #[tokio::test]

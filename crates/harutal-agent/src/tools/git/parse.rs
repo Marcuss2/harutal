@@ -433,15 +433,20 @@ pub(super) fn parse_commit_meta(
 }
 
 /// Converts raw patch bytes into lossy UTF-8 whose byte length is at most `max_bytes`.
+///
+/// Decodes at most `max_bytes` raw bytes once and truncates the resulting valid UTF-8 `String`
+/// on a character boundary, running in O(n) time even on dense invalid-UTF-8 content.
 pub(super) fn bounded_lossy_patch(bytes: &[u8], max_bytes: usize) -> String {
-    let mut cut = bytes.len().min(max_bytes);
-    loop {
-        let text = String::from_utf8_lossy(&bytes[..cut]).into_owned();
-        if text.len() <= max_bytes {
-            return text;
-        }
-        cut = cut.saturating_sub(1);
+    if bytes.is_empty() || max_bytes == 0 {
+        return String::new();
     }
+    let raw = &bytes[..bytes.len().min(max_bytes)];
+    let mut text = String::from_utf8_lossy(raw).into_owned();
+    if text.len() > max_bytes {
+        let end = text.floor_char_boundary(max_bytes);
+        text.truncate(end);
+    }
+    text
 }
 
 /// Truncates a UTF-8 string to at most `max_bytes` on a character boundary.
