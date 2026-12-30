@@ -50,7 +50,9 @@ use crate::composer::{
 use crate::context_meter::{ContextMeterModel, FullCompactionOutcome, FullCompactionState};
 use crate::context_tape::{ContextTapeAction, ContextTapeState, show_context_tape};
 use crate::inspector::{collect_session_file_changes_for_workspace, latest_turn_id};
-use crate::mission::{MissionAction, MissionApprovalReviewState, show_mission_control};
+use crate::mission::{
+    MissionAction, MissionApprovalReviewState, SIDEBAR_MEDIUM_WIDTH, show_mission_approval_review,
+};
 use crate::os_theme::{
     BREAKPOINT_SIDEBAR_DRAWER, HarutalTheme, PortalAppearance, READING_MAX_WIDTH,
     SIDEBAR_DEFAULT_WIDTH, centered_column, install_fonts_for_theme, paint_brand_wordmark,
@@ -63,8 +65,8 @@ use crate::settings::{
     CommitOutcome, ModelRefreshJob, ModelRefreshStatus, SettingsAction, SettingsState, SettingsTab,
 };
 use crate::sidebar::{
-    MAX_SESSION_TITLE_CHARS, SessionTopBarOptions, SidebarAction, TopBarAction, WorkspaceMode,
-    pick_workspace_folder, sanitize_untrusted_text, show_session_top_bar,
+    MAX_SESSION_TITLE_CHARS, SessionTopBarOptions, SidebarAction, SidebarOptions, TopBarAction,
+    WorkspaceMode, pick_workspace_folder, sanitize_untrusted_text, show_session_top_bar,
     show_sidebar_with_options, show_utility_top_bar, workspace_display_name,
 };
 use crate::timeline::{
@@ -91,6 +93,18 @@ const RELOAD_COST_FACTOR: u32 = 4;
 const COMPOSER_MAX_HEIGHT_FRACTION: f32 = 0.45;
 /// Floor for the composer panel cap so short viewports still show a usable composer card.
 const COMPOSER_MAX_HEIGHT_FLOOR: f32 = 240.0;
+
+/// Minimum width of the docked left sidebar while side-by-side with the session canvas.
+const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+/// Minimum central stage width preserved while dragging the sidebar side-by-side.
+/// Dragging past this readability floor snaps cleanly into full-width expanded mode.
+const SIDEBAR_MIN_STAGE_WIDTH: f32 = 420.0;
+/// Maximum fraction of the viewport the sidebar can occupy side-by-side before snapping.
+const SIDEBAR_SNAP_FRACTION: f32 = 0.65;
+/// Extra drag distance past the side-by-side limit before snapping to full-width overview.
+const SIDEBAR_SNAP_PULL_PX: f32 = 24.0;
+/// Upper cap for the remembered side-by-side width restored when collapsing from full-width.
+const SIDEBAR_SAVED_WIDTH_CAP: f32 = 560.0;
 
 /// Installs Harutal's bundled OFL-1.1 brand & fallback fonts plus host system-font fallback
 /// (`egui_system_font_provider`) for native and headless contexts.
@@ -370,6 +384,9 @@ pub struct HarutalApp {
     settings_open: bool,
     workspace_mode: WorkspaceMode,
     sidebar_open: bool,
+    sidebar_expanded: bool,
+    sidebar_width: f32,
+    sidebar_saved_width: f32,
     context_tape: ContextTapeState,
     review: ReviewState,
     cached_file_changes: Option<CachedFileChanges>,
@@ -497,6 +514,9 @@ impl HarutalApp {
             settings_open: false,
             workspace_mode: WorkspaceMode::Session,
             sidebar_open: true,
+            sidebar_expanded: false,
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            sidebar_saved_width: SIDEBAR_DEFAULT_WIDTH,
             context_tape: ContextTapeState::default(),
             review: ReviewState::default(),
             cached_file_changes: None,
@@ -1931,7 +1951,37 @@ impl HarutalApp {
         }
     }
 
+    fn sidebar_max_side_by_side(viewport_width: f32) -> f32 {
+        let floor_cap = viewport_width - SIDEBAR_MIN_STAGE_WIDTH;
+        let frac_cap = viewport_width * SIDEBAR_SNAP_FRACTION;
+        floor_cap.min(frac_cap).max(SIDEBAR_MIN_WIDTH)
+    }
+
+    fn toggle_sidebar_expand(&mut self, viewport_width: f32) {
+        if self.sidebar_expanded {
+            self.collapse_sidebar_if_expanded(viewport_width);
+        } else {
+            self.sidebar_saved_width = self
+                .sidebar_width
+                .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_SAVED_WIDTH_CAP);
+            self.sidebar_expanded = true;
+            self.sidebar_open = true;
+            self.sidebar_drawer_open = false;
+            self.settings_open = false;
+        }
+    }
+
+    fn collapse_sidebar_if_expanded(&mut self, viewport_width: f32) {
+        if self.sidebar_expanded {
+            self.sidebar_expanded = false;
+            self.sidebar_open = true;
+            let max_w = Self::sidebar_max_side_by_side(viewport_width);
+            self.sidebar_width = self.sidebar_saved_width.clamp(SIDEBAR_MIN_WIDTH, max_w);
+        }
+    }
+
     fn handle_sidebar_action(&mut self, action: &SidebarAction) {
+        let viewport_width = self.ctx.content_rect().width().max(1.0);
         match action {
             SidebarAction::OpenWorkspace => {
                 self.sidebar_drawer_open = false;
@@ -1940,15 +1990,14 @@ impl HarutalApp {
             SidebarAction::NewSession => {
                 self.sidebar_drawer_open = false;
                 self.settings_open = false;
+                self.collapse_sidebar_if_expanded(viewport_width);
                 self.workspace_mode = WorkspaceMode::Session;
                 self.new_session();
             }
             SidebarAction::SelectSession(session_id) => {
                 self.sidebar_drawer_open = false;
                 self.settings_open = false;
-                if self.workspace_mode == WorkspaceMode::Mission {
-                    self.workspace_mode = WorkspaceMode::Session;
-                }
+                self.collapse_sidebar_if_expanded(viewport_width);
                 self.select_session(*session_id);
             }
             SidebarAction::RenameSession(session_id, title) => {
@@ -1957,17 +2006,20 @@ impl HarutalApp {
             SidebarAction::DeleteSession(session_id) => {
                 self.delete_session(*session_id);
             }
-            SidebarAction::ToggleMission => {
-                self.sidebar_drawer_open = false;
-                self.settings_open = false;
-                self.workspace_mode = if self.workspace_mode == WorkspaceMode::Mission {
-                    WorkspaceMode::Session
-                } else {
-                    WorkspaceMode::Mission
-                };
+            SidebarAction::ToggleExpand => {
+                self.toggle_sidebar_expand(viewport_width);
+            }
+            SidebarAction::DecideApproval {
+                session_id,
+                approval_id,
+                decision,
+            } => {
+                let ctx = self.ctx.clone();
+                self.decide_approval_for_session(*session_id, *approval_id, *decision, &ctx);
             }
             SidebarAction::ToggleSettings => {
                 self.sidebar_drawer_open = false;
+                self.collapse_sidebar_if_expanded(viewport_width);
                 self.settings_open = !self.settings_open;
             }
             SidebarAction::CloseDrawer => {
@@ -2048,6 +2100,61 @@ impl HarutalApp {
         sources
     }
 
+    fn session_breadcrumb_label(item: &SessionListItem) -> String {
+        if let Some(lineage) = &item.lineage {
+            return lineage.name.to_string();
+        }
+        if let Some(title) = item.title.as_deref() {
+            let cleaned = sanitize_untrusted_text(title, 36);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        if let Some(preview) = item.preview.as_deref() {
+            let cleaned = sanitize_untrusted_text(&clean_session_title(preview), 36);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        workspace_display_name(&item.workspace)
+    }
+
+    fn active_lineage_trail(&self) -> Vec<(SessionId, String)> {
+        let Some(active_id) = self.view.active_session_id else {
+            return Vec::new();
+        };
+        let mut trail = Vec::new();
+        let mut visited = BTreeSet::new();
+        visited.insert(active_id);
+        let mut current_parent = self
+            .view
+            .sessions
+            .iter()
+            .find(|entry| entry.session_id == active_id)
+            .and_then(|entry| entry.lineage.as_ref().map(|l| l.parent_session_id));
+
+        while let Some(parent_id) = current_parent {
+            if trail.len() >= 8 || !visited.insert(parent_id) {
+                break;
+            }
+            let Some(parent_item) = self
+                .view
+                .sessions
+                .iter()
+                .find(|entry| entry.session_id == parent_id)
+            else {
+                break;
+            };
+            trail.push((parent_id, Self::session_breadcrumb_label(parent_item)));
+            current_parent = parent_item
+                .lineage
+                .as_ref()
+                .map(|lineage| lineage.parent_session_id);
+        }
+        trail.reverse();
+        trail
+    }
+
     fn active_session_title(&self) -> String {
         if let Some(active_id) = self.view.active_session_id
             && let Some(item) = self
@@ -2056,6 +2163,9 @@ impl HarutalApp {
                 .iter()
                 .find(|entry| entry.session_id == active_id)
         {
+            if let Some(lineage) = &item.lineage {
+                return lineage.name.to_string();
+            }
             if let Some(title) = item.title.as_deref() {
                 let cleaned = sanitize_untrusted_text(title, 72);
                 if !cleaned.is_empty() {
@@ -2082,17 +2192,18 @@ impl HarutalApp {
         let toggle_settings =
             ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma));
         let toggle_sidebar = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::B));
-        let toggle_mission =
-            ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Num0));
+        let toggle_expand = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Num0));
         let toggle_review = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::D));
         let open_project = ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::O));
         if new_session {
             self.settings_open = false;
+            self.collapse_sidebar_if_expanded(viewport_width);
             self.workspace_mode = WorkspaceMode::Session;
             self.new_session();
         }
         if focus_composer {
             self.settings_open = false;
+            self.collapse_sidebar_if_expanded(viewport_width);
             if let Some(session_id) = self.view.active_session_id
                 && let Some(composer) = self.composers.get_mut(&session_id)
             {
@@ -2100,24 +2211,23 @@ impl HarutalApp {
             }
         }
         if toggle_settings {
+            self.collapse_sidebar_if_expanded(viewport_width);
             self.settings_open = !self.settings_open;
         }
         if toggle_sidebar {
             if viewport_width < BREAKPOINT_SIDEBAR_DRAWER {
                 self.sidebar_drawer_open = !self.sidebar_drawer_open;
+            } else if self.sidebar_expanded {
+                self.collapse_sidebar_if_expanded(viewport_width);
             } else {
                 self.sidebar_open = !self.sidebar_open;
             }
         }
-        if toggle_mission {
-            self.settings_open = false;
-            self.workspace_mode = if self.workspace_mode == WorkspaceMode::Mission {
-                WorkspaceMode::Session
-            } else {
-                WorkspaceMode::Mission
-            };
+        if toggle_expand {
+            self.toggle_sidebar_expand(viewport_width);
         }
         if toggle_review && !self.settings_open && self.view.active_session_id.is_some() {
+            self.collapse_sidebar_if_expanded(viewport_width);
             self.workspace_mode = if self.workspace_mode == WorkspaceMode::Review {
                 WorkspaceMode::Session
             } else {

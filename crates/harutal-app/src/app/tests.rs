@@ -2130,7 +2130,7 @@ fn mission_review_decision_stays_bound_to_displayed_session_and_approval() {
         app.view.upsert_session(alpha_view);
         app.view.upsert_session(beta_view);
         app.view.select_session(alpha_id);
-        app.workspace_mode = WorkspaceMode::Mission;
+        app.sidebar_expanded = true;
     }
     harness.step();
     harness.step();
@@ -2237,7 +2237,7 @@ fn mission_review_escape_cancel_and_replacement_never_approve_a_different_call()
         app.view.set_sessions(vec![alpha_item]);
         app.view.upsert_session(alpha_view);
         app.view.select_session(alpha_id);
-        app.workspace_mode = WorkspaceMode::Mission;
+        app.sidebar_expanded = true;
     }
     harness.step();
     harness.step();
@@ -2255,10 +2255,9 @@ fn mission_review_escape_cancel_and_replacement_never_approve_a_different_call()
     harness.step();
     harness.step();
     assert!(!harness.state().mission_review.is_open());
-    assert_eq!(
-        harness.state().workspace_mode,
-        WorkspaceMode::Mission,
-        "Escape closes the review without leaving Mission Control"
+    assert!(
+        harness.state().sidebar_expanded,
+        "Escape closes the review without collapsing the expanded sidebar overview"
     );
     assert!(alpha_log.0.lock().unwrap().is_empty());
 
@@ -3223,6 +3222,172 @@ fn archived_unavailable_source_disables_reattach_with_a_clear_reason() {
         "unavailable archived history never stages or substitutes summary text"
     );
     assert!(harness.state().source_viewer.is_some());
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn slide_out_sidebar_snap_toggle_and_width_guardrail() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1280.0, 800.0));
+    harness.step();
+    harness.step();
+
+    // Verify readability floor guardrail keeps >= 420 px for the stage and <= 65% for sidebar.
+    let max_1280 = HarutalApp::sidebar_max_side_by_side(1280.0);
+    assert!(
+        (max_1280 - 832.0).abs() < 1.0,
+        "at 1280 px, 65% (832) < 1280 - 420 (860); got {max_1280}"
+    );
+    let max_960 = HarutalApp::sidebar_max_side_by_side(960.0);
+    assert!(
+        (max_960 - 540.0).abs() < 1.0,
+        "at 960 px, readability floor 960 - 420 (540) < 65% (624); got {max_960}"
+    );
+
+    // Widen to a custom side-by-side width (480 px), then click `→` Expand sessions.
+    harness.state_mut().sidebar_width = 480.0;
+    harness.state_mut().sidebar_saved_width = 480.0;
+    harness.step();
+    harness.step();
+    click_button(&mut harness, "Expand sessions");
+    harness.step();
+    harness.step();
+    assert!(harness.state().sidebar_expanded);
+    assert!(harness.query_by_label("Collapse sessions").is_some());
+
+    // Collapse back via `← Collapse` and confirm remembered side-by-side width is restored.
+    click_button(&mut harness, "Collapse sessions");
+    harness.step();
+    harness.step();
+    assert!(!harness.state().sidebar_expanded);
+    assert!((harness.state().sidebar_width - 480.0).abs() < 1.0);
+
+    // Ctrl+0 toggles expanded mode on and Escape collapses it cleanly.
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+    harness.step();
+    harness.step();
+    assert!(harness.state().sidebar_expanded);
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    harness.step();
+    assert!(!harness.state().sidebar_expanded);
+    assert!((harness.state().sidebar_width - 480.0).abs() < 1.0);
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn top_bar_lineage_breadcrumb_navigates_to_parent_and_root_sessions() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1280.0, 800.0));
+    harness.step();
+    harness.step();
+
+    let now = jiff::Timestamp::now();
+    let root_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 950, 0));
+    let child_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 951, 0));
+    let grandchild_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 952, 0));
+    let child_lineage = harutal_core::subagent::SubagentLineage {
+        root_session_id: root_id,
+        parent_session_id: root_id,
+        depth: harutal_core::subagent::SubagentDepth::new(std::num::NonZeroU32::new(1).unwrap()),
+        name: harutal_core::subagent::SubagentName::try_new("impl-1").unwrap(),
+        workspace: harutal_core::subagent::SubagentWorkspace::Inherit,
+        board: harutal_core::subagent::BoardParticipation::Isolated,
+    };
+    let grandchild_lineage = harutal_core::subagent::SubagentLineage {
+        root_session_id: root_id,
+        parent_session_id: child_id,
+        depth: harutal_core::subagent::SubagentDepth::new(std::num::NonZeroU32::new(2).unwrap()),
+        name: harutal_core::subagent::SubagentName::try_new("test-runner").unwrap(),
+        workspace: harutal_core::subagent::SubagentWorkspace::Inherit,
+        board: harutal_core::subagent::BoardParticipation::Isolated,
+    };
+    {
+        let app = harness.state_mut();
+        app.view.set_sessions(vec![
+            SessionListItem {
+                session_id: root_id,
+                workspace: env.workspace.clone(),
+                created_at: now,
+                updated_at: now,
+                title: Some("Root Feature".to_owned()),
+                preview: None,
+                preview_role: None,
+                running: false,
+                lineage: None,
+            },
+            SessionListItem {
+                session_id: child_id,
+                workspace: env.workspace.clone(),
+                created_at: now,
+                updated_at: now,
+                title: None,
+                preview: None,
+                preview_role: None,
+                running: false,
+                lineage: Some(child_lineage),
+            },
+            SessionListItem {
+                session_id: grandchild_id,
+                workspace: env.workspace.clone(),
+                created_at: now,
+                updated_at: now,
+                title: None,
+                preview: None,
+                preview_role: None,
+                running: false,
+                lineage: Some(grandchild_lineage),
+            },
+        ]);
+        app.view.upsert_session(SessionViewModel::from_events(
+            root_id,
+            env.workspace.clone(),
+            &[],
+        ));
+        app.view.upsert_session(SessionViewModel::from_events(
+            child_id,
+            env.workspace.clone(),
+            &[],
+        ));
+        app.view.upsert_session(SessionViewModel::from_events(
+            grandchild_id,
+            env.workspace.clone(),
+            &[],
+        ));
+        app.view.select_session(grandchild_id);
+    }
+    harness.step();
+    harness.step();
+
+    assert_eq!(
+        harness.state().active_lineage_trail(),
+        vec![
+            (root_id, "Root Feature".to_owned()),
+            (child_id, "impl-1".to_owned()),
+        ]
+    );
+    // Click depth-1 parent in breadcrumb -> switches to child_id.
+    harness
+        .query_all_by_label("impl-1")
+        .find(|node| node.rect().top() < 56.0)
+        .expect("top bar impl-1 breadcrumb")
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().view.active_session_id, Some(child_id));
+
+    // Click root in breadcrumb -> switches to root_id.
+    harness
+        .query_all_by_label("Root Feature")
+        .find(|node| node.rect().top() < 56.0)
+        .expect("top bar Root Feature breadcrumb")
+        .click_accesskit();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().view.active_session_id, Some(root_id));
+    assert!(harness.state().active_lineage_trail().is_empty());
     harness.state_mut().shutdown();
 }
 

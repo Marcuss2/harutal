@@ -825,14 +825,22 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         whole_session.rect()
     );
 
-    harness.state_mut().workspace_mode = WorkspaceMode::Mission;
+    harness.state_mut().sidebar_expanded = true;
     harness.step();
     harness.step();
-    let img_mission = harness.render().expect("wgpu render mission 1440");
+    let img_mission = harness.render().expect("wgpu render expanded sessions 1440");
     save_if_requested("28-mission-dark-1440", &img_mission);
     assert!(
-        harness.query_by_label("Toggle sidebar").is_some(),
-        "Mission Control utility top bar includes the desktop sidebar toggle"
+        harness.query_by_label("Collapse sessions").is_some(),
+        "Expanded slide-out sidebar includes the instant Collapse button"
+    );
+    assert!(
+        harness.query_by_label("Activity").is_some(),
+        "Expanded Option B tree-table renders the Activity column header"
+    );
+    assert!(
+        harness.query_by_label("Open session").is_some(),
+        "Expanded Option B Master-Detail renders the right-hand Triage Inspector footer"
     );
     let mission_lines = collect_line_segments(&harness.output().shapes);
     let longest_header_hairline = mission_lines
@@ -840,40 +848,28 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         .filter(|(a, b, color)| {
             *color == dark.hairline
                 && (a.y - b.y).abs() < 0.5
-                && a.x.min(b.x) > 260.0
-                && a.y > 80.0
-                && a.y < 220.0
+                && a.y > 70.0
+                && a.y < 160.0
         })
         .map(|(a, b, _)| (a.x - b.x).abs())
         .fold(0.0_f32, f32::max);
     assert!(
         longest_header_hairline >= 900.0,
-        "Mission Control workspace header hairline must span the tile-grid width, got {longest_header_hairline}"
+        "Expanded Option B left tree-table header hairline must span the table width, got {longest_header_hairline}"
     );
-    let project_label = harness
-        .query_all_by_label("workspace")
-        .filter(|node| node.rect().left() > 260.0 && node.rect().top() > 80.0)
-        .min_by(|a, b| {
-            a.rect()
-                .top()
-                .partial_cmp(&b.rect().top())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .expect("Mission Control project header label");
-    let project_bottom = project_label.rect().bottom();
-    let grid_top = collect_filled_rects(&harness.output().shapes)
-        .into_iter()
-        .filter(|(r, fill)| {
-            *fill == dark.view_bg && r.width() > 200.0 && r.left() > 260.0 && r.top() > project_bottom
-        })
-        .map(|(r, _)| r.top())
-        .fold(f32::INFINITY, f32::min);
-    let header_gap = grid_top - project_bottom;
+    let has_inspector_divider = mission_lines.iter().any(|(a, b, color)| {
+        *color == dark.hairline
+            && (a.x - b.x).abs() < 0.5
+            && (a.y - b.y).abs() > 500.0
+            && a.x > 800.0
+            && a.x < 1200.0
+    });
     assert!(
-        header_gap.is_finite() && header_gap <= 24.0,
-        "Mission Control gap above the tile grid must stay tight, got {header_gap} px"
+        has_inspector_divider,
+        "Expanded Option B Master-Detail must separate the tree-table and Triage Inspector with a 1 px hairline"
     );
 
+    harness.state_mut().sidebar_expanded = false;
     harness.state_mut().workspace_mode = WorkspaceMode::Session;
     harness.step();
 
@@ -1023,6 +1019,7 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
 
     // 4b. There is no composer telemetry bar or Context stage: context telemetry lives on the
     // top-bar Context Tape readout, whose Paradox card carries the Context rows.
+    harness.state_mut().sidebar_expanded = false;
     harness.state_mut().workspace_mode = WorkspaceMode::Session;
     harness.step();
     assert!(
@@ -1664,18 +1661,18 @@ fn visual_parity_renders_all_blueprint_scenarios_with_exact_theme_pixels() {
         .push(egui::Event::PointerMoved(Pos2::new(476.0, 4.0)));
     harness.step();
     harness.step();
-    let drawer_grid = harness
-        .query_by_label("Grid")
-        .expect("portrait drawer keeps Mission Control Grid accessible beside close");
+    let drawer_expand = harness
+        .query_by_label("Expand sessions")
+        .expect("portrait drawer keeps Expand sessions accessible beside close");
     let drawer_close = harness
         .query_by_label("Close sidebar")
         .expect("portrait drawer close control");
     assert!(
-        drawer_grid.rect().right() <= drawer_close.rect().left() + 0.5
-            && drawer_grid.rect().right() <= 480.0
+        drawer_expand.rect().right() <= drawer_close.rect().left() + 0.5
+            && drawer_expand.rect().right() <= 480.0
             && drawer_close.rect().right() <= 480.0,
-        "portrait drawer header must fit Grid beside close inside 480 px: grid={:?}, close={:?}",
-        drawer_grid.rect(),
+        "portrait drawer header must fit Expand sessions beside close inside 480 px: expand={:?}, close={:?}",
+        drawer_expand.rect(),
         drawer_close.rect()
     );
     let img_portrait_drawer = harness.render().expect("wgpu render portrait drawer 480");
@@ -2910,7 +2907,7 @@ fn visual_parity_mission_control_approval_review_wide_and_portrait() {
         app.view.upsert_session(alpha_view);
         app.view.upsert_session(beta_view);
         app.view.select_session(alpha_id);
-        app.workspace_mode = WorkspaceMode::Mission;
+        app.sidebar_expanded = true;
     }
 
     harness.set_size(Vec2::new(1440.0, 900.0));
@@ -3139,7 +3136,8 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
     use harutal_core::llm::{FinishReason, UsageStats};
     use harutal_core::policy::SessionGrantKey;
     use harutal_core::subagent::{
-        BoardParticipation, DataPayloadRef, DataShape, GitBranchName, GitCommitOid, SubagentDepth,
+        BoardParticipation, DataPayloadRef, GitBranchName, GitCommitOid, InlineDataPayload,
+        SubagentDepth,
         SubagentLineage, SubagentName, SubagentSeed, SubagentStatus, SubagentWorkspace,
         WorktreeDiffSummary,
     };
@@ -3148,8 +3146,16 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
     let env = TestEnv::new();
     let root_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 200, 0));
     let child_wt_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 201, 0));
-    let child_rev_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 202, 0));
+    let grandchild_audit_id =
+        SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 202, 0));
+    let grandchild_test_id =
+        SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 203, 0));
+    let child_rev_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 204, 0));
     let now = jiff::Timestamp::now();
+    let t1 = jiff::Timestamp::from_second(now.as_second() - 90).unwrap();
+    let t2 = jiff::Timestamp::from_second(now.as_second() - 60).unwrap();
+    let t3 = jiff::Timestamp::from_second(now.as_second() - 30).unwrap();
+    let t4 = jiff::Timestamp::from_second(now.as_second() - 10).unwrap();
     let base_commit = GitCommitOid::from_hex(&"a".repeat(40)).unwrap();
     let wt_lineage = SubagentLineage {
         root_session_id: root_id,
@@ -3160,6 +3166,22 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
             branch: GitBranchName::try_new("harutal/0190root/impl-1").unwrap(),
             base_commit,
         },
+        board: BoardParticipation::Joined,
+    };
+    let audit_lineage = SubagentLineage {
+        root_session_id: root_id,
+        parent_session_id: child_wt_id,
+        depth: SubagentDepth::new(std::num::NonZeroU32::new(2).unwrap()),
+        name: SubagentName::try_new("type-audit").unwrap(),
+        workspace: SubagentWorkspace::Inherit,
+        board: BoardParticipation::Joined,
+    };
+    let test_runner_lineage = SubagentLineage {
+        root_session_id: root_id,
+        parent_session_id: child_wt_id,
+        depth: SubagentDepth::new(std::num::NonZeroU32::new(2).unwrap()),
+        name: SubagentName::try_new("test-runner").unwrap(),
+        workspace: SubagentWorkspace::Inherit,
         board: BoardParticipation::Joined,
     };
     let rev_lineage = SubagentLineage {
@@ -3177,11 +3199,11 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
     let model = ModelId::try_new("deepseek-v4-flash").unwrap();
     let query_id = QueryId::from_u128(uuid::Uuid::now_v7().as_u128());
     let data_value = serde_json::json!({"files": 2, "passed": true});
-    let data_ref = DataPayloadRef::Inline {
-        bytes: 28,
-        shape: DataShape::from_value(&data_value),
-        value: data_value,
-    };
+    let data_ref =
+        DataPayloadRef::Inline(InlineDataPayload::new_bounded(data_value).unwrap());
+    let audit_data_val = serde_json::json!({"newtypes": 6, "issues": 0});
+    let audit_data_ref =
+        DataPayloadRef::Inline(InlineDataPayload::new_bounded(audit_data_val).unwrap());
 
     let root_events = vec![
         EventEnvelope::new(Seq(0), now, SessionEvent::TurnStart { turn_id }),
@@ -3256,8 +3278,8 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
             SessionEvent::SubagentSpawned {
                 child_session_id: child_rev_id,
                 lineage: rev_lineage.clone(),
-                provider,
-                model,
+                provider: provider.clone(),
+                model: model.clone(),
                 reasoning: None,
                 seed: SubagentSeed::Fresh,
                 context_ref: None,
@@ -3270,7 +3292,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
                 turn_id,
                 step_id,
                 content: vec![AssistantPart::Text {
-                    text: "Worktree subagent `impl-1` completed; `reviewer` is checking the diff."
+                    text: "Worktree subagent `impl-1` completed (spawning `type-audit` and `test-runner`); `reviewer` is checking the diff."
                         .to_owned(),
                 }],
                 provider_items: Vec::new(),
@@ -3287,36 +3309,119 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
         ),
     ];
 
+    let wt_child_events = vec![
+        EventEnvelope::new(Seq(0), t1, SessionEvent::TurnStart { turn_id }),
+        EventEnvelope::new(
+            Seq(1),
+            t1,
+            SessionEvent::UserMessage {
+                turn_id,
+                content: vec![UserContentPart::Text {
+                    text: "Implement worktree changes and spawn depth-2 verification subagents."
+                        .to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            t2,
+            SessionEvent::SubagentSpawned {
+                child_session_id: grandchild_audit_id,
+                lineage: audit_lineage.clone(),
+                provider: provider.clone(),
+                model: model.clone(),
+                reasoning: None,
+                seed: SubagentSeed::Fresh,
+                context_ref: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            t2,
+            SessionEvent::SubagentSettled {
+                child_session_id: grandchild_audit_id,
+                name: audit_lineage.name.clone(),
+                status: SubagentStatus::Completed,
+                usage: UsageStats {
+                    input_tokens: 2_180,
+                    output_tokens: 340,
+                    reasoning_tokens: None,
+                    cached_input_tokens: Some(1_500),
+                },
+                duration: Duration::from_secs(4),
+                diff_summary: None,
+                data_ref: Some(audit_data_ref),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(4),
+            t3,
+            SessionEvent::SubagentSpawned {
+                child_session_id: grandchild_test_id,
+                lineage: test_runner_lineage.clone(),
+                provider,
+                model,
+                reasoning: None,
+                seed: SubagentSeed::Fresh,
+                context_ref: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(5),
+            t3,
+            SessionEvent::AssistantMessage {
+                turn_id,
+                step_id,
+                content: vec![AssistantPart::Text {
+                    text: "`type-audit` passed (6 strong domain types, 0 issues); waiting for `test-runner` shell approval."
+                        .to_owned(),
+                }],
+                provider_items: Vec::new(),
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(6),
+            t3,
+            SessionEvent::TurnEnd {
+                turn_id,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+    ];
+
     let approval_id = ApprovalId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 209, 0));
     let call = HostToolCall::ShellExec(ShellExecArgs {
         command: "cargo test -p harutal-agent".to_owned(),
         cwd: None,
         timeout_ms: None,
     });
-    let rev_events = vec![
-        EventEnvelope::new(Seq(0), now, SessionEvent::TurnStart { turn_id }),
+    let test_runner_events = vec![
+        EventEnvelope::new(Seq(0), t3, SessionEvent::TurnStart { turn_id }),
         EventEnvelope::new(
             Seq(1),
-            now,
+            t3,
             SessionEvent::UserMessage {
                 turn_id,
                 content: vec![UserContentPart::Text {
-                    text: "Verify worktree diff with tests.".to_owned(),
+                    text: "Run harutal-agent tests inside the impl-1 worktree.".to_owned(),
                 }],
             },
         ),
         EventEnvelope::new(
             Seq(2),
-            now,
+            t3,
             SessionEvent::ApprovalRequested {
                 approval_id,
-                call_id: CallId::try_new("call_rev_shell").unwrap(),
-                call: call.clone(),
+                call_id: CallId::try_new("call_test_runner_shell").unwrap(),
+                call,
                 grant_key: SessionGrantKey::shell_exec(
                     "cargo test -p harutal-agent".to_owned(),
                     env.workspace.clone(),
                 ),
-                reason: Some("[subagent:reviewer] run a shell command in the workspace".to_owned()),
+                reason: Some(
+                    "[subagent:test-runner] run a shell command in the workspace".to_owned(),
+                ),
             },
         ),
     ];
@@ -3334,13 +3439,23 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
         ));
         app.view.upsert_session(SessionViewModel::from_events(
             child_wt_id,
-            ws.clone(),
+            ws.join(".worktrees/impl-1"),
+            &wt_child_events,
+        ));
+        app.view.upsert_session(SessionViewModel::from_events(
+            grandchild_audit_id,
+            ws.join(".worktrees/impl-1"),
             &[],
+        ));
+        app.view.upsert_session(SessionViewModel::from_events(
+            grandchild_test_id,
+            ws.join(".worktrees/impl-1"),
+            &test_runner_events,
         ));
         app.view.upsert_session(SessionViewModel::from_events(
             child_rev_id,
             ws.clone(),
-            &rev_events,
+            &[],
         ));
         app.view.set_sessions(vec![
             SessionListItem {
@@ -3357,8 +3472,8 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
             SessionListItem {
                 session_id: child_wt_id,
                 workspace: ws.join(".worktrees/impl-1"),
-                created_at: now,
-                updated_at: now,
+                created_at: t1,
+                updated_at: t1,
                 preview: Some("Worktree edits complete".to_owned()),
                 preview_role: Some(PreviewRole::Assistant),
                 title: None,
@@ -3366,17 +3481,50 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
                 lineage: Some(wt_lineage),
             },
             SessionListItem {
+                session_id: grandchild_audit_id,
+                workspace: ws.join(".worktrees/impl-1"),
+                created_at: t2,
+                updated_at: t2,
+                preview: Some("Domain type audit complete".to_owned()),
+                preview_role: Some(PreviewRole::Assistant),
+                title: None,
+                running: false,
+                lineage: Some(audit_lineage),
+            },
+            SessionListItem {
+                session_id: grandchild_test_id,
+                workspace: ws.join(".worktrees/impl-1"),
+                created_at: t3,
+                updated_at: t3,
+                preview: Some("Running cargo test".to_owned()),
+                preview_role: Some(PreviewRole::Assistant),
+                title: None,
+                running: true,
+                lineage: Some(test_runner_lineage),
+            },
+            SessionListItem {
                 session_id: child_rev_id,
                 workspace: ws,
-                created_at: now,
-                updated_at: now,
-                preview: Some("Running verification checks".to_owned()),
+                created_at: t4,
+                updated_at: t4,
+                preview: Some("Reviewing worktree diff".to_owned()),
                 preview_role: Some(PreviewRole::Assistant),
                 title: None,
                 running: true,
                 lineage: Some(rev_lineage),
             },
         ]);
+        // Verify true DFS pre-order tree ordering: impl-1 -> type-audit -> test-runner -> reviewer.
+        let ordered_names: Vec<String> = app
+            .view
+            .child_sessions(root_id)
+            .into_iter()
+            .filter_map(|item| item.lineage.as_ref().map(|l| l.name.to_string()))
+            .collect();
+        assert_eq!(
+            ordered_names,
+            vec!["impl-1", "type-audit", "test-runner", "reviewer"]
+        );
         app.view.select_session(root_id);
         app.view.top_bar.permission_mode = PermissionMode::WorkspaceWrite;
         app.workspace_mode = WorkspaceMode::Session;
@@ -3389,21 +3537,67 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
     assert!(harness.query_all_by_label_contains("3 file(s) +42 -7").next().is_some());
     let session_img = harness
         .render()
-        .expect("wgpu render RLM subagents session view");
+        .expect("wgpu render RLM 2-level subagents session view");
     assert_eq!(session_img.dimensions(), (1280, 800));
     save_if_requested("38-rlm-subagents-session-1280", &session_img);
 
-    // Switch to Mission Control and verify root tile groups both subagents.
-    harness.state_mut().workspace_mode = WorkspaceMode::Mission;
+    // 2. Slide sidebar out to medium side-by-side width (520 px): progressive Context + Updated columns
+    //    appear while the active session canvas remains readable beside it.
+    harness.state_mut().sidebar_width = 520.0;
     harness.step();
     harness.step();
-    assert!(harness.query_all_by_label_contains("Subagents (2)").next().is_some());
-    assert!(harness.query_all_by_label_contains("impl-1").next().is_some());
-    assert!(harness.query_all_by_label_contains("reviewer").next().is_some());
-    let mission_img = harness
+    assert!(harness.query_by_label("Context").is_some());
+    assert!(harness.query_by_label("Updated").is_some());
+    let medium_img = harness
         .render()
-        .expect("wgpu render RLM subagents Mission Control");
-    assert_eq!(mission_img.dimensions(), (1280, 800));
-    save_if_requested("39-rlm-subagents-mission-1280", &mission_img);
+        .expect("wgpu render RLM 2-level subagents medium side-by-side sidebar");
+    assert_eq!(medium_img.dimensions(), (1280, 800));
+    save_if_requested("39-rlm-subagents-medium-1280", &medium_img);
+
+    // 3. Snap full-width expanded (1280 px): Option B flat hairline tree-table + right-hand Triage Inspector.
+    harness.state_mut().sidebar_expanded = true;
+    harness.step();
+    harness.step();
+    assert!(harness.query_by_label("Collapse sessions").is_some());
+    assert!(harness.query_by_label("Activity").is_some());
+    assert!(harness.query_by_label("Open session").is_some());
+    assert!(harness.query_all_by_label_contains("type-audit").next().is_some());
+    assert!(harness.query_all_by_label_contains("test-runner").next().is_some());
+    assert!(
+        harness.query_all_by_label("Review request…").next().is_some(),
+        "depth-2 subagent pending approval exposes inline Review request… action in expanded view"
+    );
+    let expanded_img = harness
+        .render()
+        .expect("wgpu render RLM 2-level subagents expanded slide-out canvas");
+    assert_eq!(expanded_img.dimensions(), (1280, 800));
+    save_if_requested("40-rlm-subagents-expanded-1280", &expanded_img);
+
+    // 4. Zoom into depth-1 `impl-1` (collapsing sidebar back to default) and verify clickable breadcrumb.
+    harness.state_mut().sidebar_expanded = false;
+    harness.state_mut().sidebar_width = crate::os_theme::SIDEBAR_DEFAULT_WIDTH;
+    harness.state_mut().view.select_session(child_wt_id);
+    harness.step();
+    harness.step();
+    assert!(harness.query_all_by_label_contains("RLM Phase 1 Rollout").next().is_some());
+    assert!(harness.query_all_by_label_contains("Subagent type-audit").next().is_some());
+    assert!(harness.query_all_by_label_contains("Subagent test-runner").next().is_some());
+    let depth1_img = harness
+        .render()
+        .expect("wgpu render RLM depth-1 child with clickable lineage breadcrumb");
+    assert_eq!(depth1_img.dimensions(), (1280, 800));
+    save_if_requested("41-rlm-subagents-depth1-child-1280", &depth1_img);
+
+    // 5. Verify depth-2 `test-runner` breadcrumb includes both root and depth-1 parent.
+    harness.state_mut().view.select_session(grandchild_test_id);
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness.state().active_lineage_trail(),
+        vec![
+            (root_id, "RLM Phase 1 Rollout".to_owned()),
+            (child_wt_id, "impl-1".to_owned()),
+        ]
+    );
     harness.state_mut().shutdown();
 }

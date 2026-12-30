@@ -530,6 +530,7 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
                 mode: WorkspaceMode::Session,
                 diff_added: 12,
                 diff_removed: 4,
+                lineage_trail: &[],
             },
         );
     });
@@ -555,6 +556,7 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
                 mode: WorkspaceMode::Review,
                 diff_added: 0,
                 diff_removed: 0,
+                lineage_trail: &[],
             },
         );
     });
@@ -574,6 +576,7 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
                 mode: WorkspaceMode::Session,
                 diff_added: 0,
                 diff_removed: 0,
+                lineage_trail: &[],
             },
         );
     });
@@ -582,6 +585,56 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
     assert!(
         !alerts.contains("Stateful"),
         "the top bar never advertises provider-side response state: {alerts}"
+    );
+}
+
+#[test]
+fn session_top_bar_renders_clickable_lineage_breadcrumb() {
+    let top_bar = sample_top_bar();
+    let root_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 910, 0));
+    let parent_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 911, 0));
+    let trail = vec![
+        (root_id, "RLM Phase 1 Rollout".to_owned()),
+        (parent_id, "impl-1".to_owned()),
+    ];
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(960.0, 120.0))
+        .with_context_setup(crate::app::install_system_fonts)
+        .allow_missing_glyphs()
+        .build_ui_state(
+            |ui, emitted: &mut Vec<TopBarAction>| {
+                emitted.extend(show_session_top_bar(
+                    ui,
+                    &top_bar,
+                    "test-runner",
+                    SessionTopBarOptions {
+                        narrow_sidebar: false,
+                        file_changes_count: 0,
+                        mode: WorkspaceMode::Session,
+                        diff_added: 0,
+                        diff_removed: 0,
+                        lineage_trail: &trail,
+                    },
+                ));
+            },
+            Vec::new(),
+        );
+    harness.step();
+    harness.get_by_label("RLM Phase 1 Rollout").click();
+    harness.step();
+    assert!(
+        harness
+            .state()
+            .contains(&TopBarAction::SelectSession(root_id)),
+        "clicking root breadcrumb must emit SelectSession(root_id)"
+    );
+    harness.get_by_label("impl-1").click();
+    harness.step();
+    assert!(
+        harness
+            .state()
+            .contains(&TopBarAction::SelectSession(parent_id)),
+        "clicking parent breadcrumb must emit SelectSession(parent_id)"
     );
 }
 

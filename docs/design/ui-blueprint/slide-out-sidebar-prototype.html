@@ -1,0 +1,1241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Harutal — Slide-Out Sidebar Canvas Prototype (Option A vs Option B)</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif;
+    font-size: 13px; line-height: 1.45; overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  code, pre, .mono {
+    font-family: ui-monospace, "JetBrains Mono", "IBM Plex Mono", "DejaVu Sans Mono", monospace;
+  }
+  .num { font-variant-numeric: tabular-nums; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+  /* Prototype Harness Chrome */
+  .shell { display: flex; flex-direction: column; height: 100vh; width: 100vw; background: #0c0d0f; color: #cfd5dd; }
+  .proto-bar {
+    flex: 0 0 40px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 0 14px; background: #0b0c0e; border-bottom: 1px solid #22262e; font-size: 11.5px;
+    overflow-x: auto; white-space: nowrap;
+  }
+  .proto-group { display: flex; align-items: center; gap: 6px; }
+  .proto-label { color: #7e8896; font-size: 11px; }
+  .seg {
+    display: inline-flex; background: #14171c; border: 1px solid #282e38; border-radius: 4px; padding: 2px; gap: 2px;
+  }
+  .seg button {
+    background: transparent; border: 1px solid transparent; border-radius: 3px;
+    padding: 3px 9px; color: #9aa4b2; font-size: 11.5px; font-weight: 500;
+  }
+  .seg button:hover { color: #e6ebf2; background: #1d222a; }
+  .seg button.active { background: #232a35; border-color: #3a4454; color: #ffffff; }
+  .proto-select {
+    background: #14171c; border: 1px solid #282e38; border-radius: 4px;
+    padding: 3px 8px; color: #d5dce6; font-size: 11.5px;
+  }
+  .width-readout {
+    padding: 2px 7px; border-radius: 3px; background: #14171c; border: 1px solid #242a33;
+    color: #9aa4b2; font-size: 11px;
+  }
+
+  /* Qt Theme Tokens */
+  .app[data-theme="breeze-dark"] {
+    --win-bg: #1b1e20; --win-alt: #141719; --view-bg: #232629; --view-alt: #1f2225;
+    --code-bg: #121517; --hover: #292d31; --selected: #242c34;
+    --fg: #eff0f1; --fg-sec: #bdc3c7; --fg-muted: #7f8c8d;
+    --border: #31363b; --border-strong: #4d5359; --hairline: #282c30;
+    --accent: #3daee9; --accent-fg: #0b1922; --accent-soft: rgba(61,174,233,0.14);
+    --pos: #27ae60; --pos-soft: rgba(39,174,96,0.14); --pos-border: rgba(39,174,96,0.38);
+    --warn: #f67400; --warn-soft: rgba(246,116,0,0.12); --warn-border: rgba(246,116,0,0.42);
+    --danger: #da4453; --danger-soft: rgba(218,68,83,0.14); --danger-border: rgba(218,68,83,0.45);
+  }
+  .app[data-theme="breeze-light"] {
+    --win-bg: #eff0f1; --win-alt: #e3e5e7; --view-bg: #fcfcfc; --view-alt: #f4f5f6;
+    --code-bg: #eaeced; --hover: #dfe3e6; --selected: #d6e7f2;
+    --fg: #232629; --fg-sec: #4d5359; --fg-muted: #707880;
+    --border: #c5c9cc; --border-strong: #9ca3a8; --hairline: #d4d7da;
+    --accent: #1d99f3; --accent-fg: #ffffff; --accent-soft: rgba(29,153,243,0.12);
+    --pos: #1e874b; --pos-soft: rgba(30,135,75,0.10); --pos-border: rgba(30,135,75,0.35);
+    --warn: #c45b00; --warn-soft: rgba(196,91,0,0.10); --warn-border: rgba(196,91,0,0.38);
+    --danger: #c0392b; --danger-soft: rgba(192,57,43,0.10); --danger-border: rgba(192,57,43,0.38);
+  }
+  .app[data-theme="kde-accent"] {
+    --win-bg: #17191e; --win-alt: #111317; --view-bg: #1e2128; --view-alt: #1a1d23;
+    --code-bg: #0e1014; --hover: #252933; --selected: #202736;
+    --fg: #eef1f7; --fg-sec: #b5bece; --fg-muted: #778196;
+    --border: #2c313d; --border-strong: #464e60; --hairline: #232731;
+    --accent: #6c8cff; --accent-fg: #0b1024; --accent-soft: rgba(108,140,255,0.15);
+    --pos: #34d399; --pos-soft: rgba(52,211,153,0.12); --pos-border: rgba(52,211,153,0.35);
+    --warn: #f59e0b; --warn-soft: rgba(245,158,11,0.12); --warn-border: rgba(245,158,11,0.40);
+    --danger: #f87171; --danger-soft: rgba(248,113,113,0.14); --danger-border: rgba(248,113,113,0.42);
+  }
+
+  /* Main App Frame */
+  .app {
+    flex: 1 1 auto; min-height: 0; display: flex; position: relative;
+    background: var(--win-bg); color: var(--fg); user-select: none;
+  }
+
+  /* Slide-Out Sidebar */
+  .sidebar {
+    flex: 0 0 auto; display: flex; flex-direction: column; min-height: 0;
+    background: var(--win-alt); position: relative;
+    transition: none;
+  }
+  .sidebar.expanded { flex: 1 1 100%; width: 100% !important; }
+
+  .sb-header {
+    flex: 0 0 44px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px; border-bottom: 1px solid var(--hairline); gap: 8px;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; letter-spacing: 0.08em; font-size: 13px; }
+  .brand svg { width: 22px; height: 22px; flex-shrink: 0; }
+
+  .quiet-btn {
+    background: transparent; border: 1px solid transparent; border-radius: 3px;
+    padding: 3px 8px; height: 24px; display: inline-flex; align-items: center; gap: 5px;
+    color: var(--fg-sec); font-size: 12px;
+  }
+  .quiet-btn:hover { background: var(--hover); border-color: var(--border); color: var(--fg); }
+  .sec-btn {
+    background: var(--view-bg); border: 1px solid var(--border); border-radius: 3px;
+    padding: 0 10px; height: 28px; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    color: var(--fg); font-size: 12.5px; font-weight: 500;
+  }
+  .sec-btn:hover { background: var(--hover); border-color: var(--border-strong); }
+  .prim-btn {
+    background: var(--accent); border: 1px solid var(--accent); border-radius: 3px;
+    padding: 0 10px; height: 24px; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    color: var(--accent-fg); font-size: 12px; font-weight: 600;
+  }
+  .prim-btn:hover { filter: brightness(1.08); }
+  .danger-btn {
+    background: transparent; border: 1px solid var(--danger-border); border-radius: 3px;
+    padding: 0 8px; height: 24px; display: inline-flex; align-items: center; gap: 4px;
+    color: var(--danger); font-size: 12px; font-weight: 500;
+  }
+  .danger-btn:hover { background: var(--danger-soft); }
+
+  /* Compact Controls */
+  .sb-compact-controls { padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+  .sb-compact-controls .sec-btn { width: 100%; }
+  .filter-input {
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 3px;
+    height: 28px; padding: 0 9px; color: var(--fg); font-size: 12.5px; width: 100%;
+  }
+  .filter-input::placeholder { color: var(--fg-muted); }
+  .filter-input:focus { border-color: var(--accent); outline: none; }
+
+  /* Expanded Overview Bar (Option A & Option B) */
+  .overview-bar {
+    flex: 0 0 auto; border-bottom: 1px solid var(--hairline);
+    padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .overview-bar.centered-wrap {
+    max-width: 1060px; width: 100%; margin: 0 auto; border-bottom: none; padding: 12px 20px 8px;
+  }
+  .ov-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .ov-title { font-weight: 600; font-size: 14px; color: var(--fg); }
+  .ov-counts { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--fg-muted); }
+  .ov-pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 3px;
+    font-size: 11px; font-weight: 500;
+  }
+  .ov-pill.warn { color: var(--warn); background: var(--warn-soft); border: 1px solid var(--warn-border); }
+  .ov-pill.accent { color: var(--accent); background: var(--accent-soft); }
+  .ov-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .ov-right .filter-input { width: 220px; height: 26px; }
+  .ov-right .sec-btn { height: 26px; padding: 0 10px; font-size: 12px; }
+
+  /* Body Area inside Sidebar */
+  .sb-body { flex: 1 1 auto; min-height: 0; display: flex; overflow: hidden; }
+  .sb-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+
+  /* Option A centered container */
+  .opt-a-container { max-width: 1060px; width: 100%; margin: 0 auto; padding: 0 20px 24px; }
+
+  /* Option B Master-Detail split */
+  .opt-b-split { flex: 1 1 auto; min-height: 0; display: flex; width: 100%; overflow: hidden; }
+  .opt-b-list {
+    flex: 1 1 58%; min-width: 440px; display: flex; flex-direction: column; min-height: 0;
+    border-right: 1px solid var(--hairline);
+  }
+  .opt-b-detail {
+    flex: 0 0 42%; min-width: 340px; max-width: 520px; display: flex; flex-direction: column;
+    min-height: 0; background: var(--win-bg); overflow-y: auto;
+  }
+
+  /* Compact Sidebar Rows (< 420 px) */
+  .compact-list { padding: 4px 8px 16px; display: flex; flex-direction: column; gap: 3px; }
+  .group-hdr {
+    font-size: 11px; font-weight: 500; padding: 8px 6px 3px; letter-spacing: 0.01em;
+  }
+  .group-hdr.warn { color: var(--warn); }
+  .group-hdr.accent { color: var(--accent); }
+  .group-hdr.muted { color: var(--fg-muted); }
+
+  .c-row {
+    padding: 6px 8px; border-radius: 3px; cursor: pointer; display: flex; flex-direction: column; gap: 3px;
+    border: 1px solid transparent;
+  }
+  .c-row:hover { background: var(--hover); }
+  .c-row.selected { background: var(--view-bg); border-color: var(--border); }
+  .c-row.attn { background: var(--warn-soft); border-color: var(--warn-border); }
+  .c-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .c-row-title { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .c-row-meta { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--fg-muted); padding-left: 12px; }
+  .c-sub {
+    position: relative; display: flex; align-items: center; gap: 6px;
+    padding: 4px 8px; border-radius: 3px; cursor: pointer; font-size: 12px; color: var(--fg-sec);
+    border: 1px solid transparent;
+  }
+  .c-sub:hover { background: var(--hover); color: var(--fg); }
+  .c-sub.selected { background: var(--view-bg); border-color: var(--border); color: var(--fg); }
+  .c-sub.attn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--fg); }
+  .guide-line {
+    position: absolute; top: -2px; bottom: -2px; width: 1px; background: var(--hairline); pointer-events: none;
+  }
+
+  /* Flat Hairline Tree-Table (Medium >= 420 px, Wide Option A, & Option B Left) */
+  .tbl-wrap { width: 100%; }
+  .tbl-head {
+    position: sticky; top: 0; z-index: 2; background: var(--win-alt);
+    display: flex; align-items: center; gap: 12px;
+    padding: 7px 14px; border-bottom: 1px solid var(--hairline);
+    font-size: 11px; color: var(--fg-muted); font-weight: 500;
+  }
+  .tbl-sec {
+    padding: 10px 14px 4px; font-size: 11px; font-weight: 600;
+    border-bottom: 1px solid var(--hairline); background: var(--win-alt);
+  }
+  .tbl-sec.warn { color: var(--warn); }
+  .tbl-sec.accent { color: var(--accent); }
+  .tbl-sec.muted { color: var(--fg-muted); }
+
+  .t-row {
+    display: flex; flex-direction: column;
+    padding: 7px 14px; border-bottom: 1px solid var(--hairline);
+    cursor: pointer; position: relative; background: transparent;
+  }
+  .t-row:hover { background: var(--hover); }
+  .t-row.selected { background: var(--selected); }
+  .t-row.attn {
+    background: var(--warn-soft);
+    box-shadow: inset 0 1px 0 var(--warn-border), inset 0 -1px 0 var(--warn-border);
+  }
+  .t-row.child { padding-top: 5px; padding-bottom: 5px; }
+  .t-main { display: flex; align-items: center; gap: 12px; min-height: 22px; width: 100%; }
+
+  /* Columns */
+  .col-session {
+    flex: 1 1 auto; min-width: 150px; display: flex; align-items: center; gap: 7px; overflow: hidden;
+    position: relative;
+  }
+  .col-state { flex: 0 0 270px; display: flex; align-items: center; gap: 7px; overflow: hidden; }
+  .col-state.compact { flex: 0 0 185px; }
+  .col-model { flex: 0 0 124px; font-size: 11.5px; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .col-ctx { flex: 0 0 104px; display: flex; align-items: center; gap: 6px; }
+  .col-age { flex: 0 0 58px; text-align: right; font-size: 11.5px; color: var(--fg-muted); white-space: nowrap; }
+
+  .dot { width: 6px; height: 6px; border-radius: 1.5px; flex-shrink: 0; }
+  .dot.warn { background: var(--warn); }
+  .dot.accent { background: var(--accent); }
+  .dot.pos { background: var(--pos); }
+  .dot.muted { background: var(--fg-muted); opacity: 0.6; }
+
+  .fold-btn {
+    width: 18px; height: 18px; padding: 0; border: none; background: transparent;
+    color: var(--fg-muted); display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 2px; flex-shrink: 0; font-size: 10px;
+  }
+  .fold-btn:hover { background: var(--hover); color: var(--fg); }
+
+  .row-name { font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .t-row.child .row-name { font-weight: 500; font-size: 12.5px; }
+  .sub-meta { font-size: 11px; color: var(--fg-muted); flex-shrink: 0; }
+  .wt-tag {
+    font-size: 10.5px; color: var(--fg-muted); background: var(--view-alt);
+    border: 1px solid var(--hairline); border-radius: 2px; padding: 0 5px; flex-shrink: 0;
+  }
+  .state-chip {
+    font-size: 11px; font-weight: 500; padding: 1px 6px; border-radius: 2px; flex-shrink: 0;
+  }
+  .state-chip.running { color: var(--accent); background: var(--accent-soft); }
+  .state-chip.done { color: var(--pos); background: var(--pos-soft); }
+  .state-chip.warn { color: var(--warn); background: var(--warn-soft); }
+  .diff-stat { font-size: 11.5px; white-space: nowrap; flex-shrink: 0; }
+  .diff-add { color: var(--pos); }
+  .diff-del { color: var(--danger); }
+  .activity-text { font-size: 12px; color: var(--fg-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tool-label { font-size: 11.5px; color: var(--warn); flex-shrink: 0; }
+
+  /* Approval subline inside attn row — zero clipping even at 520 px */
+  .t-attn-sub {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-top: 4px; padding-top: 4px; border-top: 1px dashed rgba(246,116,0,0.22);
+    font-size: 11.5px; min-width: 0;
+  }
+  .t-attn-reason {
+    color: var(--fg-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1;
+  }
+  .t-attn-redact {
+    color: var(--fg-muted); font-size: 10.5px; flex-shrink: 0; white-space: nowrap;
+  }
+
+  /* Mini context bar (only when usage known!) */
+  .ctx-bar { flex: 1 1 auto; height: 5px; background: var(--code-bg); border-radius: 2px; overflow: hidden; display: flex; }
+  .ctx-cached { background: var(--accent); opacity: 0.78; }
+  .ctx-recent { background: var(--warn); opacity: 0.75; }
+  .ctx-pct { font-size: 11px; color: var(--fg-muted); width: 30px; text-align: right; flex-shrink: 0; }
+  .ctx-none { font-size: 11.5px; color: var(--fg-muted); opacity: 0.55; }
+
+  /* Folded settled row */
+  .folded-row {
+    padding: 5px 14px 5px 46px; border-bottom: 1px solid var(--hairline);
+    font-size: 11.5px; color: var(--fg-muted); cursor: pointer;
+  }
+  .folded-row:hover { color: var(--fg); background: var(--hover); }
+
+  /* Option B Right-Hand Triage Inspector */
+  .det-hdr {
+    padding: 14px 18px 12px; border-bottom: 1px solid var(--hairline);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .det-crumb { font-size: 11.5px; color: var(--fg-muted); display: flex; align-items: center; gap: 5px; }
+  .det-title-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .det-title { font-size: 15px; font-weight: 600; color: var(--fg); }
+  .det-meta-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+    padding: 12px 18px; border-bottom: 1px solid var(--hairline);
+  }
+  .det-kv { display: flex; flex-direction: column; gap: 2px; }
+  .det-k { font-size: 10.5px; color: var(--fg-muted); }
+  .det-v { font-size: 12px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .det-sec { padding: 14px 18px; border-bottom: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 8px; }
+  .det-sec-title { font-size: 11px; font-weight: 600; color: var(--fg-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+
+  .det-approval {
+    background: var(--warn-soft); border: 1px solid var(--warn-border); border-radius: 4px;
+    padding: 12px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .det-code {
+    background: var(--code-bg); border: 1px solid var(--hairline); border-radius: 3px;
+    padding: 8px 10px; font-size: 11.5px; color: var(--fg); white-space: pre-wrap; word-break: break-all; margin: 0;
+  }
+  .det-caveat { font-size: 11px; color: var(--fg-muted); }
+  .det-actions { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+
+  .det-file {
+    display: flex; align-items: center; justify-content: space-between; font-size: 12px;
+    padding: 3px 0; border-bottom: 1px solid var(--hairline);
+  }
+  .det-file:last-child { border-bottom: none; }
+  .det-msg {
+    font-size: 12.5px; color: var(--fg-sec); line-height: 1.5;
+    background: var(--view-alt); border: 1px solid var(--hairline); border-radius: 3px; padding: 10px 12px;
+  }
+  .det-footer {
+    margin-top: auto; padding: 12px 18px; border-top: 1px solid var(--hairline);
+    display: flex; align-items: center; justify-content: space-between; background: var(--win-alt);
+  }
+
+  /* Sidebar Footer (compact & medium only; expanded integrates workspace in top bar + slim footer) */
+  .sb-footer {
+    flex: 0 0 auto; border-top: 1px solid var(--hairline);
+    padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: var(--win-alt);
+  }
+  .ws-info { min-width: 0; }
+  .ws-name { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ws-path { font-size: 10.5px; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* 6px Draggable Splitter */
+  .splitter {
+    flex: 0 0 6px; margin-left: -3px; margin-right: -3px; z-index: 5; cursor: col-resize;
+    position: relative; display: flex; justify-content: center;
+  }
+  .splitter::after {
+    content: ""; width: 1px; height: 100%; background: var(--hairline); transition: background 80ms, width 80ms;
+  }
+  .splitter:hover::after, .splitter.dragging::after { width: 2px; background: var(--accent); }
+
+  /* Central Session Stage (visible when not expanded) */
+  .stage {
+    flex: 1 1 auto; min-width: 420px; display: flex; flex-direction: column; min-height: 0;
+    background: var(--win-bg);
+  }
+  .stage.hidden { display: none; }
+  .top-bar {
+    flex: 0 0 44px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; border-bottom: 1px solid var(--hairline); gap: 10px;
+  }
+  .tb-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .ws-pill {
+    background: var(--view-alt); border-radius: 2px; padding: 2px 6px; font-size: 11px; color: var(--fg-sec);
+  }
+  .crumb-btn {
+    background: transparent; border: none; padding: 2px 5px; border-radius: 3px;
+    color: var(--fg-muted); font-size: 12.5px;
+  }
+  .crumb-btn:hover { background: var(--hover); color: var(--fg); }
+  .stage-body {
+    flex: 1 1 auto; overflow-y: auto; padding: 18px 28px; display: flex; flex-direction: column; gap: 14px;
+    max-width: 920px; width: 100%; margin: 0 auto;
+  }
+  .user-bubble {
+    align-self: flex-end; max-width: 78%; background: var(--view-alt); border: 1px solid var(--hairline);
+    border-radius: 4px; padding: 10px 14px; font-size: 13px;
+  }
+  .rlm-card {
+    background: var(--view-bg); border: 1px solid var(--border); border-radius: 4px;
+    padding: 10px 14px; display: flex; flex-direction: column; gap: 5px;
+  }
+  .rlm-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .rlm-card-meta { display: flex; align-items: center; gap: 10px; font-size: 11.5px; color: var(--fg-muted); flex-wrap: wrap; }
+  .assistant-text { font-size: 13px; color: var(--fg); line-height: 1.55; }
+  .composer-mock {
+    margin: 0 28px 14px; max-width: 864px; width: calc(100% - 56px); align-self: center;
+    background: var(--view-bg); border: 1px solid var(--border); border-radius: 4px; overflow: hidden;
+  }
+  .composer-area { padding: 10px 12px; color: var(--fg-muted); font-size: 12.5px; min-height: 44px; }
+  .composer-foot {
+    background: var(--view-alt); border-top: 1px solid var(--hairline); padding: 6px 10px;
+    display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--fg-sec);
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Interactive Prototype Controls -->
+  <div class="proto-bar">
+    <div class="proto-group">
+      <span class="proto-label">Design:</span>
+      <div class="seg" id="optionSeg">
+        <button data-opt="A">Option A · Flat Tree-Table</button>
+        <button data-opt="B" class="active">Option B · Master-Detail Triage</button>
+      </div>
+    </div>
+    <div class="proto-group">
+      <span class="proto-label">Sidebar State:</span>
+      <div class="seg" id="stateSeg">
+        <button data-state="compact">Compact (248px)</button>
+        <button data-state="medium">Medium (520px)</button>
+        <button data-state="expanded" class="active">Expanded (Full)</button>
+      </div>
+      <span class="width-readout mono num" id="widthReadout">Expanded</span>
+    </div>
+    <div class="proto-group">
+      <span class="proto-label">Qt Theme:</span>
+      <select class="proto-select" id="themeSelect">
+        <option value="breeze-dark">Breeze Dark</option>
+        <option value="breeze-light">Breeze Light</option>
+        <option value="kde-accent">KDE Dark Accent</option>
+      </select>
+    </div>
+  </div>
+
+  <!-- Live Interactive App Surface -->
+  <div class="app" id="app" data-theme="breeze-dark">
+    <aside class="sidebar expanded" id="sidebar" style="width: 248px;">
+      <div class="sb-header">
+        <div class="brand">
+          <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <path d="M12 8 H24 V27 L32 32 L24 37 V56 H12 Z" fill="currentColor"/>
+            <path d="M52 8 H40 V27 L32 32 L40 37 V56 H52 Z" fill="currentColor"/>
+            <rect x="26" y="29" width="12" height="6" rx="1" fill="var(--accent)"/>
+          </svg>
+          <span>HARUTAL</span>
+        </div>
+        <button class="quiet-btn" id="snapBtn" title="Toggle expanded overview (Ctrl+0)">← Collapse</button>
+      </div>
+
+      <!-- Compact controls (< 420px) -->
+      <div class="sb-compact-controls" id="compactControls" style="display:none;">
+        <button class="sec-btn">+ New session</button>
+        <input class="filter-input" id="compactFilter" placeholder="Filter sessions…" />
+      </div>
+
+      <!-- Expanded / Medium Overview Header -->
+      <div id="overviewBarMount"></div>
+
+      <!-- Main Body -->
+      <div class="sb-body" id="sbBody"></div>
+
+      <!-- Footer -->
+      <div class="sb-footer">
+        <div class="ws-info">
+          <div class="ws-name">harutal</div>
+          <div class="ws-path mono">/home/vrbkam/Projects/harutal</div>
+        </div>
+        <button class="quiet-btn">⚙ Settings</button>
+      </div>
+    </aside>
+
+    <div class="splitter" id="splitter" title="Drag to resize · Pull past floor to expand · Double-click to reset" style="display:none;"></div>
+
+    <main class="stage hidden" id="stage">
+      <div class="top-bar">
+        <div class="tb-left" id="topBarLeft"></div>
+        <div class="seg">
+          <button class="active">Session</button>
+          <button>Review <span class="diff-add">+42</span> <span class="diff-del">-7</span></button>
+        </div>
+      </div>
+      <div class="stage-body" id="stageBody"></div>
+      <div class="composer-mock">
+        <div class="composer-area">Message Harutal… (Enter to send, Shift+Enter for new line)</div>
+        <div class="composer-foot">
+          <span>workspace-write</span>
+          <span class="mono">deepseek-v4-flash · high</span>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<script>
+const SESSIONS = [
+  {
+    id: 'root-rlm',
+    parentId: null,
+    rootId: 'root-rlm',
+    depth: 0,
+    group: 'attention',
+    name: 'RLM Phase 1 Rollout',
+    model: 'deepseek-v4-flash',
+    state: 'running',
+    stateLabel: 'Active',
+    activity: 'Orchestrating worktree implementation & review',
+    worktree: null,
+    diff: { files: 3, add: 42, del: 7, paths: ['crates/harutal-core/src/subagent.rs', 'crates/harutal-agent/src/tools/agents.rs', 'crates/harutal-app/src/mission.rs'] },
+    ctx: { pct: 34, cached: 28, recent: 6, tokens: '341k / 1M', cacheHit: '84.2%' },
+    updated: 'just now',
+    summary: 'Worktree subagent `impl-1` completed (spawning `type-audit` and `test-runner`); `reviewer` is checking the diff while `test-runner` waits on shell approval.'
+  },
+  {
+    id: 'impl-1',
+    parentId: 'root-rlm',
+    rootId: 'root-rlm',
+    depth: 1,
+    group: 'attention',
+    name: 'impl-1',
+    model: 'deepseek-v4-flash',
+    state: 'done',
+    stateLabel: 'Completed',
+    activity: 'Implemented RLM core types & orchestrator',
+    worktree: 'harutal/0190/impl-1',
+    diff: { files: 3, add: 42, del: 7, paths: ['crates/harutal-core/src/subagent.rs', 'crates/harutal-agent/src/tools/agents.rs', 'crates/harutal-store/src/blobs.rs'] },
+    ctx: { pct: 22, cached: 18, recent: 4, tokens: '220k / 1M', cacheHit: '81.8%' },
+    updated: '1m ago',
+    summary: 'Completed worktree edits and returned structured result `dict (2 keys: files, passed)`. Spawned depth-2 verification subagents `type-audit` and `test-runner`.'
+  },
+  {
+    id: 'type-audit',
+    parentId: 'impl-1',
+    rootId: 'root-rlm',
+    depth: 2,
+    group: 'attention',
+    name: 'type-audit',
+    model: 'deepseek-v4-flash',
+    state: 'done',
+    stateLabel: 'Completed',
+    activity: 'Verified 6 domain newtypes, 0 issues',
+    worktree: null,
+    diff: null,
+    ctx: { pct: 9, cached: 7, recent: 2, tokens: '88k / 1M', cacheHit: '77.8%' },
+    updated: '1m ago',
+    summary: 'Audited `SubagentLineage`, `SubagentDepth`, `SubagentName`, `GitBranchName`, `GitCommitOid`, and `DataPayloadRef`. Returned `dict (2 keys: issues, newtypes)`.'
+  },
+  {
+    id: 'test-runner',
+    parentId: 'impl-1',
+    rootId: 'root-rlm',
+    depth: 2,
+    group: 'attention',
+    name: 'test-runner',
+    model: 'deepseek-v4-flash',
+    state: 'approval',
+    stateLabel: 'Approval',
+    activity: 'Waiting for shell approval',
+    worktree: null,
+    diff: null,
+    ctx: { pct: 12, cached: 9, recent: 3, tokens: '118k / 1M', cacheHit: '75.0%' },
+    updated: 'just now',
+    approval: {
+      tool: 'shell.exec',
+      reason: '[subagent:test-runner] run a shell command in the workspace',
+      cwd: '/home/vrbkam/.local/share/harutal/worktrees/0190root/impl-1',
+      command: 'cargo test -p harutal-agent --test rlm_subagents -- --nocapture',
+      redacted: true
+    },
+    summary: 'Paused before executing `shell.exec`. Approving executes only this exact call (no session-wide grant).'
+  },
+  {
+    id: 'reviewer',
+    parentId: 'root-rlm',
+    rootId: 'root-rlm',
+    depth: 1,
+    group: 'attention',
+    name: 'reviewer',
+    model: 'deepseek-v4-flash',
+    state: 'running',
+    stateLabel: 'Running',
+    activity: 'Inspecting worktree diff against base commit',
+    worktree: null,
+    diff: null,
+    ctx: { pct: 14, cached: 11, recent: 3, tokens: '142k / 1M', cacheHit: '78.6%' },
+    updated: 'just now',
+    summary: 'Reading `crates/harutal-agent/src/tools/agents.rs` and checking redaction order before `BlobStore::store_data_payload`.'
+  },
+  {
+    id: 'root-audit',
+    parentId: null,
+    rootId: 'root-audit',
+    depth: 0,
+    group: 'active',
+    name: 'Audit native Qt theme loader & spacing',
+    model: 'gpt-5.2',
+    state: 'running',
+    stateLabel: 'Streaming',
+    activity: 'Checking KDE Breeze accent token contrast',
+    worktree: null,
+    diff: { files: 1, add: 18, del: 4, paths: ['crates/harutal-app/src/os_theme.rs'] },
+    ctx: { pct: 26, cached: 21, recent: 5, tokens: '264k / 1M', cacheHit: '80.7%' },
+    updated: '2m ago',
+    summary: 'Updated `os_theme.rs` to enforce `2 px` radius and verified contrast ratios across dark and light schemes.'
+  },
+  {
+    id: 'root-fleet',
+    parentId: null,
+    rootId: 'root-fleet',
+    depth: 0,
+    group: 'recent',
+    name: 'Investigate JSONL compaction log growth',
+    model: 'deepseek-v4-flash',
+    state: 'idle',
+    stateLabel: 'Idle',
+    activity: '6 blocks · compacted seq 0–142',
+    worktree: null,
+    diff: null,
+    ctx: null, // Explicitly unknown usage — renders quiet "—" instead of a broken black bar!
+    updated: '1h ago',
+    summary: 'Verified segmented checkpoint compaction leaves sealed segments untouched and bounds startup projection scan.'
+  },
+  // 5 settled children under root-fleet to demonstrate auto-folding (> 4 subagents)
+  ...['scan-1','scan-2','scan-3','scan-4','scan-5'].map((n, i) => ({
+    id: `fleet-${n}`,
+    parentId: 'root-fleet',
+    rootId: 'root-fleet',
+    depth: 1,
+    group: 'recent',
+    name: n,
+    model: 'deepseek-v4-flash',
+    state: 'done',
+    stateLabel: 'Completed',
+    activity: `Checked segment ${i + 1} checksums`,
+    worktree: null,
+    diff: null,
+    ctx: null,
+    updated: '1h ago',
+    summary: `Verified segment ${i + 1} framing and SHA-256 tail checksum.`
+  }))
+];
+
+let state = {
+  option: 'B',         // 'A' | 'B'
+  expanded: true,
+  width: 248,
+  savedWidth: 248,
+  selectedId: 'test-runner',
+  openSessionId: 'root-rlm',
+  filter: '',
+  folded: { 'root-fleet': true }
+};
+
+const MIN_W = 200;
+const MEDIUM_W = 420;
+const WIDE_W = 720;
+const MIN_STAGE_W = 420;
+const SNAP_FRAC = 0.65;
+
+const elApp = document.getElementById('app');
+const elSidebar = document.getElementById('sidebar');
+const elSplitter = document.getElementById('splitter');
+const elStage = document.getElementById('stage');
+const elSnapBtn = document.getElementById('snapBtn');
+const elCompactControls = document.getElementById('compactControls');
+const elCompactFilter = document.getElementById('compactFilter');
+const elOverviewMount = document.getElementById('overviewBarMount');
+const elSbBody = document.getElementById('sbBody');
+const elWidthReadout = document.getElementById('widthReadout');
+const elTopBarLeft = document.getElementById('topBarLeft');
+const elStageBody = document.getElementById('stageBody');
+
+function maxSideBySide() {
+  const vw = elApp.clientWidth || window.innerWidth;
+  return Math.max(MIN_W, Math.min(vw - MIN_STAGE_W, vw * SNAP_FRAC));
+}
+
+function getById(id) { return SESSIONS.find(s => s.id === id); }
+function getChildren(rootId) { return SESSIONS.filter(s => s.rootId === rootId && s.id !== rootId); }
+
+function lineageTrail(id) {
+  const trail = [];
+  let cur = getById(id);
+  while (cur && cur.parentId) {
+    const p = getById(cur.parentId);
+    if (!p) break;
+    trail.unshift(p);
+    cur = p;
+  }
+  return trail;
+}
+
+function matchesFilter(item) {
+  const q = state.filter.trim().toLowerCase();
+  if (!q) return true;
+  return item.name.toLowerCase().includes(q)
+    || (item.activity || '').toLowerCase().includes(q)
+    || (item.model || '').toLowerCase().includes(q);
+}
+
+function renderCtxCell(s) {
+  if (!s.ctx) return `<span class="ctx-none mono">—</span>`;
+  return `
+    <div class="ctx-bar" title="${s.ctx.tokens} · cache ${s.ctx.cacheHit}">
+      <div class="ctx-cached" style="width:${s.ctx.cached}%"></div>
+      <div class="ctx-recent" style="width:${s.ctx.recent}%"></div>
+    </div>
+    <span class="ctx-pct mono num">${s.ctx.pct}%</span>
+  `;
+}
+
+function renderStateCell(s, compactCol) {
+  if (s.approval) {
+    if (compactCol) {
+      return `<button class="prim-btn" data-review="${s.id}" style="height:22px;padding:0 8px;">Review…</button><span class="tool-label mono">${s.approval.tool}</span>`;
+    }
+    return `
+      <button class="prim-btn" data-review="${s.id}" style="height:22px;padding:0 8px;">Review request…</button>
+      <button class="danger-btn" data-deny="${s.id}" style="height:22px;padding:0 7px;">× Deny</button>
+      <span class="tool-label mono">${s.approval.tool}</span>
+    `;
+  }
+  const chipCls = s.state === 'running' ? 'running' : (s.state === 'done' ? 'done' : '');
+  const chip = chipCls ? `<span class="state-chip ${chipCls}">${s.stateLabel}</span>` : '';
+  const diff = s.diff
+    ? `<span class="diff-stat mono num"><span class="diff-add">+${s.diff.add}</span> <span class="diff-del">-${s.diff.del}</span></span>`
+    : '';
+  const act = `<span class="activity-text">${s.activity}</span>`;
+  return `${chip}${diff}${act}`;
+}
+
+function renderTreeTable({ showState, showModel, compactStateCol }) {
+  const roots = SESSIONS.filter(s => s.depth === 0);
+  const groups = [
+    { key: 'attention', label: 'Needs attention', cls: 'warn' },
+    { key: 'active', label: 'Active', cls: 'accent' },
+    { key: 'recent', label: 'Recent', cls: 'muted' }
+  ];
+
+  let html = `<div class="tbl-wrap">`;
+  html += `<div class="tbl-head">
+    <div class="col-session">Session</div>
+    ${showState ? `<div class="col-state ${compactStateCol ? 'compact' : ''}">Activity</div>` : ''}
+    ${showModel ? `<div class="col-model">Model</div>` : ''}
+    <div class="col-ctx">Context</div>
+    <div class="col-age">Updated</div>
+  </div>`;
+
+  for (const g of groups) {
+    const gRoots = roots.filter(r => r.group === g.key && (matchesFilter(r) || getChildren(r.id).some(matchesFilter)));
+    if (!gRoots.length) continue;
+    html += `<div class="tbl-sec ${g.cls}">${g.label}</div>`;
+    for (const root of gRoots) {
+      const children = getChildren(root.id);
+      const isFolded = !state.filter && !!state.folded[root.id];
+      html += renderTableRow(root, children.length, isFolded, { showState, showModel, compactStateCol });
+
+      let hiddenSettled = 0;
+      for (const ch of children) {
+        if (state.filter && !matchesFilter(ch)) continue;
+        const urgent = ch.state === 'running' || ch.state === 'approval' || state.selectedId === ch.id;
+        if (isFolded && !urgent) { hiddenSettled++; continue; }
+        html += renderTableRow(ch, 0, false, { showState, showModel, compactStateCol });
+      }
+      if (hiddenSettled > 0) {
+        html += `<div class="folded-row" data-unfold="${root.id}">+ ${hiddenSettled} settled subagents</div>`;
+      }
+    }
+  }
+  html += `</div>`;
+  return html;
+}
+
+function renderTableRow(s, childCount, isFolded, { showState, showModel, compactStateCol }) {
+  const isSelected = state.selectedId === s.id;
+  const isAttn = !!s.approval;
+  const indentPx = s.depth * 18;
+  const dotCls = isAttn ? 'warn' : (s.state === 'running' ? 'accent' : (s.state === 'done' ? 'pos' : 'muted'));
+
+  let guides = '';
+  for (let d = 0; d < s.depth; d++) {
+    guides += `<span class="guide-line" style="left:${18 + d * 18}px"></span>`;
+  }
+
+  const foldHtml = (s.depth === 0 && childCount > 0)
+    ? `<button class="fold-btn" data-fold="${s.id}" title="${isFolded ? 'Expand' : 'Collapse'} subagents">${isFolded ? '▸' : '▾'}</button>`
+    : '';
+  const wtHtml = s.worktree ? `<span class="wt-tag mono">worktree</span>` : '';
+  const countHtml = (s.depth === 0 && childCount > 0) ? `<span class="sub-meta mono">${childCount} sub</span>` : '';
+
+  const ctxHtml = (!showState && isAttn)
+    ? `<button class="prim-btn" data-review="${s.id}" style="height:22px;padding:0 9px;">Review…</button>`
+    : renderCtxCell(s);
+
+  const attnSub = isAttn
+    ? `<div class="t-attn-sub" style="padding-left:${indentPx + 14}px;">
+         <span class="t-attn-reason">Reason: ${s.approval.reason}</span>
+         <span class="t-attn-redact">Secrets redacted</span>
+       </div>`
+    : '';
+
+  return `
+    <div class="t-row ${s.depth > 0 ? 'child' : ''} ${isSelected ? 'selected' : ''} ${isAttn ? 'attn' : ''}" data-row="${s.id}">
+      ${guides}
+      <div class="t-main">
+        <div class="col-session" style="padding-left:${indentPx}px;">
+          ${foldHtml}
+          <span class="dot ${dotCls}"></span>
+          <span class="row-name">${s.name}</span>
+          ${wtHtml}
+          ${countHtml}
+        </div>
+        ${showState ? `<div class="col-state ${compactStateCol ? 'compact' : ''}">${renderStateCell(s, compactStateCol)}</div>` : ''}
+        ${showModel ? `<div class="col-model mono">${s.model}</div>` : ''}
+        <div class="col-ctx">${ctxHtml}</div>
+        <div class="col-age mono num">${s.updated}</div>
+      </div>
+      ${attnSub}
+    </div>
+  `;
+}
+
+function renderInspector(s) {
+  if (!s) return '';
+  const trail = lineageTrail(s.id);
+  const crumb = trail.length
+    ? trail.map(p => p.name).join(' / ') + ' / ' + s.name
+    : 'Root session';
+  const children = s.depth === 0 ? getChildren(s.id) : [];
+
+  let approvalBlock = '';
+  if (s.approval) {
+    approvalBlock = `
+      <div class="det-sec">
+        <div class="det-sec-title">Pending host approval</div>
+        <div class="det-approval">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong class="mono" style="color:var(--warn);">${s.approval.tool}</strong>
+            <span class="sub-meta">Secrets redacted · Exact call only</span>
+          </div>
+          <div style="font-size:12px;color:var(--fg);">${s.approval.reason}</div>
+          <pre class="det-code mono">$ ${s.approval.command}\ncwd: ${s.approval.cwd}</pre>
+          <div class="det-caveat">No OS sandbox is active; approving runs this exact command once (no session-wide grant).</div>
+          <div class="det-actions">
+            <button class="prim-btn" data-allow="${s.id}">Allow once</button>
+            <button class="danger-btn" data-deny="${s.id}">× Deny</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  let diffBlock = '';
+  if (s.diff) {
+    diffBlock = `
+      <div class="det-sec">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span class="det-sec-title">Changed files (${s.diff.files})</span>
+          <span class="diff-stat mono num"><span class="diff-add">+${s.diff.add}</span> <span class="diff-del">-${s.diff.del}</span></span>
+        </div>
+        <div>
+          ${s.diff.paths.map(p => `<div class="det-file mono"><span>${p}</span></div>`).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  let childBlock = '';
+  if (children.length) {
+    const running = children.filter(c => c.state === 'running').length;
+    const attn = children.filter(c => c.state === 'approval').length;
+    const done = children.filter(c => c.state === 'done').length;
+    childBlock = `
+      <div class="det-sec">
+        <div class="det-sec-title">Subagent tree (${children.length})</div>
+        <div style="display:flex;gap:8px;font-size:12px;color:var(--fg-sec);">
+          ${attn ? `<span style="color:var(--warn);">${attn} approval</span>` : ''}
+          ${running ? `<span style="color:var(--accent);">${running} running</span>` : ''}
+          <span>${done} completed</span>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="det-hdr">
+      <div class="det-crumb mono">${crumb}</div>
+      <div class="det-title-row">
+        <div class="det-title">${s.name}</div>
+        <span class="state-chip ${s.state === 'running' ? 'running' : (s.state === 'approval' ? 'warn' : (s.state === 'done' ? 'done' : ''))}">${s.stateLabel}</span>
+      </div>
+    </div>
+    <div class="det-meta-grid">
+      <div class="det-kv"><span class="det-k">Model</span><span class="det-v mono">${s.model}</span></div>
+      <div class="det-kv"><span class="det-k">Context</span><span class="det-v mono num">${s.ctx ? s.ctx.tokens : '—'}</span></div>
+      <div class="det-kv"><span class="det-k">Workspace</span><span class="det-v mono">${s.worktree || 'inherit'}</span></div>
+    </div>
+    ${approvalBlock}
+    <div class="det-sec">
+      <div class="det-sec-title">Latest activity</div>
+      <div class="det-msg">${s.summary}</div>
+    </div>
+    ${diffBlock}
+    ${childBlock}
+    <div class="det-footer">
+      <span class="sub-meta mono">Updated ${s.updated}</span>
+      <button class="prim-btn" data-open="${s.id}" style="height:28px;padding:0 12px;">Open session ↵</button>
+    </div>
+  `;
+}
+
+function renderCompactList() {
+  const roots = SESSIONS.filter(s => s.depth === 0);
+  const groups = [
+    { key: 'attention', label: 'Needs attention', cls: 'warn' },
+    { key: 'active', label: 'Active', cls: 'accent' },
+    { key: 'recent', label: 'Recent', cls: 'muted' }
+  ];
+  let html = `<div class="compact-list">`;
+  for (const g of groups) {
+    const gRoots = roots.filter(r => r.group === g.key && (matchesFilter(r) || getChildren(r.id).some(matchesFilter)));
+    if (!gRoots.length) continue;
+    html += `<div class="group-hdr ${g.cls}">${g.label}</div>`;
+    for (const r of gRoots) {
+      const children = getChildren(r.id);
+      const hasChildAttn = children.some(c => !!c.approval);
+      const isSelected = state.openSessionId === r.id;
+      const dotCls = hasChildAttn || r.approval ? 'warn' : (r.state === 'running' ? 'accent' : 'muted');
+      html += `
+        <div class="c-row ${isSelected ? 'selected' : ''} ${(hasChildAttn || r.approval) ? 'attn' : ''}" data-open="${r.id}">
+          <div class="c-row-top">
+            <span class="dot ${dotCls}"></span>
+            <span class="c-row-title">${r.name}</span>
+          </div>
+          <div class="c-row-meta">
+            <span>${hasChildAttn ? 'Approval' : (r.state === 'running' ? 'Running' : 'Idle')}</span>
+            <span class="mono num">${r.updated}</span>
+          </div>
+        </div>
+      `;
+      const isFolded = !state.filter && !!state.folded[r.id];
+      let hidden = 0;
+      for (const ch of children) {
+        if (state.filter && !matchesFilter(ch)) continue;
+        if (isFolded && ch.state !== 'running' && !ch.approval && state.openSessionId !== ch.id) { hidden++; continue; }
+        const cDot = ch.approval ? 'warn' : (ch.state === 'running' ? 'accent' : 'muted');
+        let guides = '';
+        for (let d = 0; d < ch.depth; d++) {
+          guides += `<span class="guide-line" style="left:${6 + d * 12}px"></span>`;
+        }
+        html += `
+          <div class="c-sub ${state.openSessionId === ch.id ? 'selected' : ''} ${ch.approval ? 'attn' : ''}" style="margin-left:${ch.depth * 12}px" data-open="${ch.id}">
+            ${guides}
+            <span class="dot ${cDot}"></span>
+            <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${ch.name}</span>
+            ${ch.worktree ? `<span class="wt-tag mono">worktree</span>` : ''}
+          </div>
+        `;
+      }
+      if (hidden > 0) {
+        html += `<div class="folded-row" style="padding:3px 8px 3px 20px;border:none;" data-unfold="${r.id}">+ ${hidden} settled subagents</div>`;
+      }
+    }
+  }
+  html += `</div>`;
+  return html;
+}
+
+function renderStage() {
+  const cur = getById(state.openSessionId) || SESSIONS[0];
+  const trail = lineageTrail(cur.id);
+  elTopBarLeft.innerHTML = `
+    <span class="ws-pill mono">harutal</span>
+    <span class="dot ${cur.approval ? 'warn' : (cur.state === 'running' ? 'accent' : 'muted')}"></span>
+    ${trail.map(p => `<button class="crumb-btn" data-open="${p.id}">${p.name}</button><span style="color:var(--fg-muted)">/</span>`).join('')}
+    <strong>${cur.name}</strong>
+  `;
+  elStageBody.innerHTML = `
+    <div class="user-bubble">Implement RLM subagents in a worktree and review it.</div>
+    <div class="rlm-card">
+      <div class="rlm-card-top">
+        <div><strong>Subagent impl-1</strong> <span class="state-chip done">Completed</span> <span class="sub-meta mono">harutal/0190/impl-1</span></div>
+        <button class="quiet-btn" data-open="impl-1">Open session</button>
+      </div>
+      <div class="rlm-card-meta mono num">
+        <span>deepseek-v4-flash</span><span>14.0s</span><span>8420 in / 1310 out</span>
+        <span class="diff-stat"><span class="diff-add">+42</span> <span class="diff-del">-7</span> (3 files)</span>
+        <span>data dict (2 keys: files, passed)</span>
+      </div>
+    </div>
+    <div class="rlm-card">
+      <div class="rlm-card-top">
+        <div><strong>Subagent reviewer</strong> <span class="state-chip running">Running</span></div>
+        <button class="quiet-btn" data-open="reviewer">Open session</button>
+      </div>
+      <div class="rlm-card-meta mono"><span>deepseek-v4-flash</span></div>
+    </div>
+    <div class="assistant-text">${cur.summary}</div>
+  `;
+}
+
+function render() {
+  const isExpanded = state.expanded;
+  const effW = isExpanded ? (elApp.clientWidth || 1280) : Math.min(Math.max(state.width, MIN_W), maxSideBySide());
+  const isTable = isExpanded || effW >= MEDIUM_W;
+  const useMasterDetail = isExpanded && state.option === 'B' && effW >= 900;
+
+  elSidebar.classList.toggle('expanded', isExpanded);
+  elSidebar.style.width = isExpanded ? '100%' : `${Math.round(effW)}px`;
+  elSplitter.style.display = isExpanded ? 'none' : 'flex';
+  elStage.classList.toggle('hidden', isExpanded);
+  elSnapBtn.textContent = isExpanded ? '← Collapse' : '→';
+  elWidthReadout.textContent = isExpanded ? `Expanded (${Math.round(effW)}px)` : `${Math.round(effW)}px`;
+
+  // Sync prototype bar state pills
+  document.querySelectorAll('#optionSeg button').forEach(b => b.classList.toggle('active', b.dataset.opt === state.option));
+  document.querySelectorAll('#stateSeg button').forEach(b => {
+    const k = b.dataset.state;
+    const on = (k === 'expanded' && isExpanded)
+      || (k === 'compact' && !isExpanded && effW < MEDIUM_W)
+      || (k === 'medium' && !isExpanded && effW >= MEDIUM_W);
+    b.classList.toggle('active', on);
+  });
+
+  elCompactControls.style.display = isTable ? 'none' : 'flex';
+  elCompactFilter.value = state.filter;
+
+  if (!isTable) {
+    elOverviewMount.innerHTML = '';
+    elSbBody.innerHTML = `<div class="sb-scroll">${renderCompactList()}</div>`;
+  } else {
+    const attnCount = SESSIONS.filter(s => !!s.approval).length;
+    const runCount = SESSIONS.filter(s => s.state === 'running').length;
+    const overviewHtml = `
+      <div class="overview-bar ${isExpanded && state.option === 'A' ? 'centered-wrap' : ''}">
+        <div class="ov-left">
+          <span class="ov-title">Sessions</span>
+          <div class="ov-counts">
+            ${attnCount ? `<span class="ov-pill warn">${attnCount} approval</span>` : ''}
+            ${runCount ? `<span class="ov-pill accent">${runCount} active</span>` : ''}
+          </div>
+        </div>
+        <div class="ov-right">
+          <input class="filter-input" id="ovFilter" placeholder="Filter sessions…" value="${state.filter.replace(/"/g, '&quot;')}" />
+          <button class="sec-btn">+ New session</button>
+        </div>
+      </div>
+    `;
+    elOverviewMount.innerHTML = overviewHtml;
+    const ovFilter = document.getElementById('ovFilter');
+    if (ovFilter) {
+      ovFilter.addEventListener('input', e => { state.filter = e.target.value; render(); });
+    }
+
+    if (useMasterDetail) {
+      const sel = getById(state.selectedId) || SESSIONS[0];
+      elSbBody.innerHTML = `
+        <div class="opt-b-split">
+          <div class="opt-b-list">
+            <div class="sb-scroll">
+              ${renderTreeTable({ showState: true, showModel: false, compactStateCol: true })}
+            </div>
+          </div>
+          <div class="opt-b-detail">${renderInspector(sel)}</div>
+        </div>
+      `;
+    } else if (isExpanded) {
+      elSbBody.innerHTML = `
+        <div class="sb-scroll">
+          <div class="opt-a-container">
+            ${renderTreeTable({ showState: true, showModel: true, compactStateCol: false })}
+          </div>
+        </div>
+      `;
+    } else {
+      // Medium side-by-side (420..maxSideBySide)
+      elSbBody.innerHTML = `
+        <div class="sb-scroll">
+          ${renderTreeTable({ showState: effW >= WIDE_W, showModel: false, compactStateCol: true })}
+        </div>
+      `;
+    }
+  }
+
+  renderStage();
+  bindEvents();
+}
+
+function bindEvents() {
+  elSbBody.querySelectorAll('[data-fold]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const id = btn.dataset.fold;
+      state.folded[id] = !state.folded[id];
+      render();
+    });
+  });
+  elSbBody.querySelectorAll('[data-unfold]').forEach(el => {
+    el.addEventListener('click', e => {
+      e.stopPropagation();
+      state.folded[el.dataset.unfold] = false;
+      render();
+    });
+  });
+  elSbBody.querySelectorAll('[data-row]').forEach(row => {
+    row.addEventListener('click', e => {
+      if (e.target.closest('button')) return;
+      const id = row.dataset.row;
+      if (state.expanded && state.option === 'B') {
+        state.selectedId = id;
+        render();
+      } else {
+        state.openSessionId = id;
+        state.selectedId = id;
+        state.expanded = false;
+        state.width = state.savedWidth;
+        render();
+      }
+    });
+    row.addEventListener('dblclick', () => {
+      const id = row.dataset.row;
+      state.openSessionId = id;
+      state.selectedId = id;
+      state.expanded = false;
+      state.width = state.savedWidth;
+      render();
+    });
+  });
+  document.querySelectorAll('[data-open]').forEach(el => {
+    el.addEventListener('click', e => {
+      e.stopPropagation();
+      const id = el.dataset.open;
+      state.openSessionId = id;
+      state.selectedId = id;
+      state.expanded = false;
+      state.width = state.savedWidth;
+      render();
+    });
+  });
+  document.querySelectorAll('[data-review]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      state.selectedId = btn.dataset.review;
+      if (state.option === 'B' && !state.expanded) {
+        state.savedWidth = Math.min(state.width, 560);
+        state.expanded = true;
+      }
+      render();
+    });
+  });
+}
+
+// Prototype bar wiring
+document.querySelectorAll('#optionSeg button').forEach(b => {
+  b.addEventListener('click', () => { state.option = b.dataset.opt; render(); });
+});
+document.querySelectorAll('#stateSeg button').forEach(b => {
+  b.addEventListener('click', () => {
+    const k = b.dataset.state;
+    if (k === 'compact') { state.expanded = false; state.width = 248; state.savedWidth = 248; }
+    if (k === 'medium') { state.expanded = false; state.width = 520; state.savedWidth = 520; }
+    if (k === 'expanded') { state.savedWidth = Math.min(state.width, 560); state.expanded = true; }
+    render();
+  });
+});
+document.getElementById('themeSelect').addEventListener('change', e => {
+  elApp.dataset.theme = e.target.value;
+});
+elSnapBtn.addEventListener('click', () => {
+  if (state.expanded) {
+    state.expanded = false;
+    state.width = state.savedWidth;
+  } else {
+    state.savedWidth = Math.min(state.width, 560);
+    state.expanded = true;
+  }
+  render();
+});
+elCompactFilter.addEventListener('input', e => { state.filter = e.target.value; render(); });
+
+// Draggable splitter with readability-floor snap guardrail
+let dragging = false;
+elSplitter.addEventListener('mousedown', e => {
+  dragging = true;
+  elSplitter.classList.add('dragging');
+  state.savedWidth = Math.min(state.width, 560);
+  e.preventDefault();
+});
+elSplitter.addEventListener('dblclick', () => {
+  state.width = 248; state.savedWidth = 248; state.expanded = false; render();
+});
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  const maxW = maxSideBySide();
+  if (e.clientX > maxW + 24) {
+    dragging = false;
+    elSplitter.classList.remove('dragging');
+    state.expanded = true;
+    render();
+    return;
+  }
+  state.width = Math.max(MIN_W, Math.min(maxW, e.clientX));
+  state.savedWidth = Math.min(state.width, 560);
+  render();
+});
+window.addEventListener('mouseup', () => {
+  if (dragging) { dragging = false; elSplitter.classList.remove('dragging'); }
+});
+window.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === '0') {
+    e.preventDefault();
+    elSnapBtn.click();
+  } else if (e.key === 'Escape' && state.expanded) {
+    state.expanded = false;
+    state.width = state.savedWidth;
+    render();
+  } else if (state.expanded && state.option === 'B' && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    e.preventDefault();
+    const visible = [...elSbBody.querySelectorAll('[data-row]')].map(r => r.dataset.row);
+    const idx = visible.indexOf(state.selectedId);
+    const next = e.key === 'ArrowDown' ? Math.min(visible.length - 1, idx + 1) : Math.max(0, idx - 1);
+    if (visible[next]) { state.selectedId = visible[next]; render(); }
+  }
+});
+window.addEventListener('resize', render);
+
+render();
+</script>
+</body>
+</html>

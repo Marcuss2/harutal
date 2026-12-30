@@ -1,20 +1,28 @@
-//! Zoomable Mission Control grid (`Pillar B`, `Ctrl+0`).
+//! Option B flat high-density session & subagent tree-table, right-hand Live Triage Inspector,
+//! and bound approval review (`Ctrl+0`).
 //!
-//! Displays every real session in the active workspace as a tile with status dot, elapsed time,
-//! live summary, compact mini context strip, and a `Review request…` action that opens a bound
-//! full approval review.
+//! Progressive disclosure inside the slide-out left sidebar:
+//! - Medium (`420..879 px` or unexpanded wide): flat hairline tree-table with fixed right-side
+//!   columns (`Context` + `Updated`, plus `Activity` when `>= 620 px`).
+//! - Expanded Master-Detail (`expanded && >= 880 px`): flat hairline tree-table on the left
+//!   paired with a live right-hand Triage Inspector showing lineage, model/context/workspace
+//!   metadata, pending approval details (opening the bound focus-trapped review modal),
+//!   latest activity, worktree diff / changed files, and quick child navigation.
+
+use std::time::Duration;
 
 use egui::{
-    CornerRadius, EventFilter, FocusDirection, Id, Key, Margin, Modifiers, RichText, ScrollArea,
-    Sense, Stroke, Ui,
+    Color32, CornerRadius, EventFilter, FocusDirection, Id, Key, Margin, Modifiers, RichText, Role,
+    ScrollArea, Sense, Stroke, Ui, WidgetInfo,
 };
 use egui_phosphor::regular as icon;
 use harutal_core::ids::{ApprovalId, SessionId};
 use harutal_core::policy::ApprovalDecision;
+use harutal_core::subagent::{DataPayloadRef, SubagentStatus, WorktreeDiffSummary};
+use harutal_store::projection::UiTimelineItem;
 
 use crate::approval_card::{
-    ApprovalCardData, no_sandbox_caveat, paint_kbd_hint, reason_text,
-    show_approval_header_and_arguments,
+    ApprovalCardData, no_sandbox_caveat, paint_kbd_hint, show_approval_header_and_arguments,
 };
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, mix_color};
 use crate::sidebar::{format_updated_at, sanitize_untrusted_text, workspace_display_name};
@@ -193,7 +201,197 @@ impl MissionApprovalReviewState {
     }
 }
 
-/// Renders the full-width Mission Control overview for the open workspace.
+/// Width breakpoint at which the slide-out sidebar reveals side-by-side table columns.
+pub const SIDEBAR_MEDIUM_WIDTH: f32 = 420.0;
+
+/// Width breakpoint at which the tree-table reveals the dedicated `Activity` column.
+pub const SIDEBAR_ACTIVITY_WIDTH: f32 = 620.0;
+
+/// Width breakpoint at which the expanded slide-out sidebar opens the right-hand Triage Inspector.
+pub const SIDEBAR_MASTER_DETAIL_WIDTH: f32 = 880.0;
+
+/// Maximum subagents expanded automatically under a root before auto-folding settled children.
+pub const AUTO_EXPAND_SUBAGENT_LIMIT: usize = 4;
+
+/// Persistent per-root fold override (`Some(true)` = expanded, `Some(false)` = collapsed).
+type SubagentFoldMap = std::collections::BTreeMap<SessionId, bool>;
+
+/// Borrowed spawn/settle metadata for a child subagent read from its parent session's timeline.
+struct SubagentTimelineMeta<'a> {
+    model: &'a str,
+    status: Option<SubagentStatus>,
+    diff_summary: Option<&'a WorktreeDiffSummary>,
+    data_ref: Option<&'a DataPayloadRef>,
+    duration: Option<Duration>,
+}
+
+fn subagent_timeline_meta<'a>(
+    app: &'a AppViewModel,
+    item: &SessionListItem,
+) -> Option<SubagentTimelineMeta<'a>> {
+    let lineage = item.lineage.as_ref()?;
+    let parent = app.session(lineage.parent_session_id)?;
+    parent.timeline().iter().rev().find_map(|entry| {
+        if let UiTimelineItem::Subagent {
+            child_session_id,
+            model,
+            status,
+            diff_summary,
+            data_ref,
+            duration,
+            ..
+        } = entry
+            && *child_session_id == item.session_id
+        {
+            Some(SubagentTimelineMeta {
+                model: model.as_ref(),
+                status: *status,
+                diff_summary: diff_summary.as_ref(),
+                data_ref: data_ref.as_ref(),
+                duration: *duration,
+            })
+        } else {
+            None
+        }
+    })
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 10_000 {
+        format!("{:.0}k", tokens as f64 / 1_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_compact_duration(duration: Duration) -> String {
+    let secs = duration.as_secs_f64();
+    if secs >= 60.0 {
+        let mins = (secs / 60.0).floor() as u64;
+        let rem = (secs % 60.0).round() as u64;
+        format!("{mins}m {rem}s")
+    } else if secs >= 10.0 {
+        format!("{secs:.0}s")
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
+fn session_row_title(item: &SessionListItem) -> String {
+    if let Some(lineage) = &item.lineage {
+        lineage.name.to_string()
+    } else {
+        item.title
+            .as_deref()
+            .map(|s| sanitize_untrusted_text(s, 72))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.preview
+                    .as_deref()
+                    .map(|s| crate::sidebar::clean_session_title(s, 72))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "Untitled session".to_owned())
+    }
+}
+
+fn session_lineage_crumb(app: &AppViewModel, item: &SessionListItem) -> String {
+    let Some(mut lineage) = item.lineage.as_ref() else {
+        return "Root session".to_owned();
+    };
+    let mut parts = vec![lineage.name.to_string()];
+    let mut guard = 0usize;
+    while guard < 16 {
+        guard += 1;
+        let parent_id = lineage.parent_session_id;
+        let Some(parent_item) = app.sessions.iter().find(|s| s.session_id == parent_id) else {
+            break;
+        };
+        if let Some(parent_lineage) = parent_item.lineage.as_ref() {
+            parts.push(parent_lineage.name.to_string());
+            lineage = parent_lineage;
+        } else {
+            parts.push(session_row_title(parent_item));
+            break;
+        }
+    }
+    parts.reverse();
+    parts.join(" / ")
+}
+
+fn normalize_for_dedup(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn status_badge_spec(
+    is_active: bool,
+    pending_approval: bool,
+    sub_meta: Option<&SubagentTimelineMeta<'_>>,
+    theme: &HarutalTheme,
+) -> (&'static str, Color32, Color32) {
+    if pending_approval {
+        return ("Approval", theme.warn, theme.warn_soft);
+    }
+    if is_active {
+        return ("Running", theme.accent, theme.accent_soft);
+    }
+    if let Some(status) = sub_meta.and_then(|meta| meta.status) {
+        return match status {
+            SubagentStatus::Completed => ("Completed", theme.pos, theme.pos_soft),
+            SubagentStatus::TimedOut => ("Timed out", theme.warn, theme.warn_soft),
+            SubagentStatus::Cancelled => ("Cancelled", theme.fg_muted, theme.btn_bg),
+            SubagentStatus::Failed | SubagentStatus::BudgetExhausted => {
+                ("Failed", theme.danger, theme.danger_soft)
+            }
+            SubagentStatus::MaxStepsReached => ("Max steps", theme.warn, theme.warn_soft),
+        };
+    }
+    ("Idle", theme.fg_muted, theme.btn_bg)
+}
+
+fn derive_non_duplicate_activity(
+    app: &AppViewModel,
+    item: &SessionListItem,
+    row_title: &str,
+    sub_meta: Option<&SubagentTimelineMeta<'_>>,
+) -> Option<String> {
+    let norm_title = normalize_for_dedup(row_title);
+    let loaded = app.session(item.session_id);
+    let candidate = loaded
+        .and_then(|s| s.block_summaries.values().last().map(|b| b.preview.clone()))
+        .or_else(|| item.preview.clone())
+        .map(|s| sanitize_untrusted_text(&s, 72))
+        .filter(|s| !s.is_empty());
+
+    if let Some(text) = candidate
+        && normalize_for_dedup(&text) != norm_title
+    {
+        return Some(text);
+    }
+    if let Some(meta) = sub_meta {
+        if let Some(data_ref) = meta.data_ref {
+            return Some(data_ref.shape().describe());
+        }
+        return Some(meta.model.to_owned());
+    }
+    let blocks = loaded.map_or(0, |s| s.block_summaries.len());
+    if blocks > 0 {
+        return Some(format!(
+            "{blocks} {}",
+            if blocks == 1 { "block" } else { "blocks" }
+        ));
+    }
+    None
+}
+
+/// Renders the standalone full-width session overview (used by standalone callers and tests).
 pub fn show_mission_control(
     ui: &mut Ui,
     app: &AppViewModel,
@@ -201,293 +399,1251 @@ pub fn show_mission_control(
     review: &mut MissionApprovalReviewState,
 ) -> Vec<MissionAction> {
     let mut actions = Vec::new();
-    let now = jiff::Timestamp::now();
-
-    ScrollArea::vertical()
-        .id_salt("harutal_mission_scroll")
-        .auto_shrink([false, false])
+    let header_x = ui.max_rect().x_range();
+    let header_resp = egui::Frame::new()
+        .fill(theme.win_alt)
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            crate::os_theme::centered_column(ui, 1080.0, 24.0, |ui| {
-                ui.add_space(16.0);
-                ui.spacing_mut().item_spacing.y = 12.0;
-
-                // Header strip.
-                egui::Sides::new().spacing(12.0).shrink_left().show(
-                    ui,
-                    |ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.set_min_width(ui.available_width());
+            egui::Sides::new().spacing(12.0).shrink_left().show(
+                ui,
+                |ui| {
+                    if let Some(ws) = &app.workspace {
+                        let proj_name = workspace_display_name(ws);
+                        let path_str = ws.display().to_string();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
                             ui.label(
-                                RichText::new("Mission Control")
-                                    .size(16.0)
+                                RichText::new(&proj_name)
+                                    .size(14.0)
                                     .strong()
                                     .color(theme.fg),
                             );
-                            ui.label(
-                                RichText::new(
-                                    "Click any session to zoom in, or review pending approvals before allowing.",
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&path_str)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg_muted),
                                 )
-                                .small()
-                                .color(theme.fg_muted),
+                                .truncate(),
                             );
                         });
-                    },
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if ui
-                                .add(
-                                    theme
-                                        .primary_button("New session")
-                                        .with_icon(icon::PLUS),
-                                )
-                                .clicked()
-                            {
-                                actions.push(MissionAction::NewSession);
-                            }
-                            if ui
-                                .add(
-                                    theme
-                                        .secondary_button("Open workspace…")
-                                        .with_icon(icon::FOLDER),
-                                )
-                                .clicked()
-                            {
-                                actions.push(MissionAction::OpenWorkspace);
-                            }
-                        });
-                    },
-                );
-
-                // Active project section header.
-                if let Some(ws) = &app.workspace {
-                    let proj_name = workspace_display_name(ws);
-                    let path_str = ws.display().to_string();
-                    let head_x = ui.available_rect_before_wrap().x_range();
-                    let head_resp = ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                    } else {
                         ui.label(
-                            RichText::new(&proj_name)
-                                .size(14.5)
+                            RichText::new("Sessions")
+                                .size(14.0)
                                 .strong()
                                 .color(theme.fg),
                         );
-                        ui.label(
-                            RichText::new(&path_str)
-                                .monospace()
-                                .small()
-                                .color(theme.fg_muted),
-                        );
-                    });
-                    ui.painter().hline(
-                        head_x,
-                        head_resp.response.rect.bottom() + 2.0,
-                        Stroke::new(1.0, theme.hairline),
-                    );
-                }
-
-                if app.sessions.is_empty() {
-                    ui.add_space(18.0);
-                    ui.label(
-                        RichText::new("No sessions in this workspace yet.")
-                            .color(theme.fg_muted),
-                    );
-                    return;
-                }
-
-                // Responsive card grid (min ~300 px per tile). Rows are laid out top-aligned
-                // explicitly so tiles sit tight under the header instead of being vertically
-                // centered inside a tall `egui::Grid` cell.
-                ui.spacing_mut().item_spacing.y = 8.0;
-                let avail_w = ui.available_width().max(260.0);
-                let gap = 12.0;
-                let cols = ((avail_w + gap) / 320.0).floor().clamp(1.0, 3.0) as usize;
-                let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(220.0);
-
-                // Group child subagents under their root session tiles when the root is present.
-                let listed_ids: std::collections::BTreeSet<SessionId> =
-                    app.sessions.iter().map(|item| item.session_id).collect();
-                let top_level_sessions: Vec<&SessionListItem> = app
-                    .sessions
-                    .iter()
-                    .filter(|item| {
-                        !item
-                            .lineage
-                            .as_ref()
-                            .is_some_and(|lineage| listed_ids.contains(&lineage.root_session_id))
-                    })
-                    .collect();
-
-                for row in top_level_sessions.chunks(cols) {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for item in row {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(tile_w, 0.0),
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    ui.set_width(tile_w);
-                                    ui.set_max_width(tile_w);
-                                    render_session_tile(
-                                        ui,
-                                        app,
-                                        item,
-                                        theme,
-                                        now,
-                                        tile_w,
-                                        review,
-                                        &mut actions,
-                                    );
-                                },
-                            );
+                    }
+                },
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add(theme.primary_button("New session").with_icon(icon::PLUS))
+                            .clicked()
+                        {
+                            actions.push(MissionAction::NewSession);
+                        }
+                        if ui
+                            .add(
+                                theme
+                                    .secondary_button("Open workspace…")
+                                    .with_icon(icon::FOLDER),
+                            )
+                            .clicked()
+                        {
+                            actions.push(MissionAction::OpenWorkspace);
                         }
                     });
-                    ui.add_space(gap);
-                }
-
-                ui.add_space(24.0);
-            });
+                },
+            );
         });
+    ui.painter().hline(
+        header_x,
+        header_resp.response.rect.bottom() - 0.5,
+        Stroke::new(1.0, theme.hairline),
+    );
 
+    show_sessions_overview(ui, app, theme, "", true, review, &mut actions);
     show_mission_approval_review(ui.ctx(), app, theme, review, &mut actions);
     actions
 }
 
+struct OverviewRow<'a> {
+    item: &'a SessionListItem,
+    depth: u32,
+    child_count: usize,
+    expanded: bool,
+}
+
+struct OverviewSection<'a> {
+    label: &'static str,
+    color: Color32,
+    rows: Vec<OverviewRow<'a>>,
+    hidden_settled_by_root: std::collections::BTreeMap<SessionId, usize>,
+}
+
+/// Renders the Option B progressive-disclosure sessions overview inside the slide-out sidebar:
+/// - Flat hairline tree-table on the left (`Session`, optional `Activity`, `Context`, `Updated`).
+/// - Live right-hand Triage Inspector when `expanded && avail_w >= SIDEBAR_MASTER_DETAIL_WIDTH`.
+pub fn show_sessions_overview(
+    ui: &mut Ui,
+    app: &AppViewModel,
+    theme: &HarutalTheme,
+    filter_q: &str,
+    expanded: bool,
+    review: &mut MissionApprovalReviewState,
+    actions: &mut Vec<MissionAction>,
+) {
+    let now = jiff::Timestamp::now();
+    if app.sessions.is_empty() {
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(12, 12))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("No sessions in this workspace yet.")
+                        .small()
+                        .color(theme.fg_muted),
+                );
+            });
+        return;
+    }
+
+    let total_avail_w = ui.available_width().max(240.0);
+    let show_inspector = expanded && total_avail_w >= SIDEBAR_MASTER_DETAIL_WIDTH;
+
+    let listed_ids: std::collections::BTreeSet<SessionId> =
+        app.sessions.iter().map(|item| item.session_id).collect();
+    let fold_id = Id::unique("harutal_subagent_tree_fold");
+    let mut fold_map = ui
+        .ctx()
+        .data(|data| data.get_temp::<SubagentFoldMap>(fold_id))
+        .unwrap_or_default();
+    let mut fold_changed = false;
+
+    let matches_item = |item: &SessionListItem| -> bool {
+        if filter_q.is_empty() {
+            return true;
+        }
+        let hay_title = item.title.as_deref().unwrap_or("");
+        let hay_prev = item.preview.as_deref().unwrap_or("");
+        let hay_name = item
+            .lineage
+            .as_ref()
+            .map_or("", |lineage| lineage.name.as_ref());
+        hay_title.to_ascii_lowercase().contains(filter_q)
+            || hay_prev.to_ascii_lowercase().contains(filter_q)
+            || hay_name.to_ascii_lowercase().contains(filter_q)
+    };
+
+    let error_session = app.session_load_error.as_ref().and_then(|e| e.session_id);
+    let mut attention: Vec<&SessionListItem> = Vec::new();
+    let mut active: Vec<&SessionListItem> = Vec::new();
+    let mut recent: Vec<&SessionListItem> = Vec::new();
+
+    for item in &app.sessions {
+        if item
+            .lineage
+            .as_ref()
+            .is_some_and(|lineage| listed_ids.contains(&lineage.root_session_id))
+        {
+            continue;
+        }
+        let children = app.child_sessions(item.session_id);
+        let matches = matches_item(item) || children.iter().any(|child| matches_item(child));
+        if !matches {
+            continue;
+        }
+        let is_selected = app.active_session_id == Some(item.session_id);
+        let root_approval = app
+            .session(item.session_id)
+            .and_then(|s| s.pending_approval())
+            .is_some()
+            || (is_selected && app.top_bar.status == SessionUiStatus::AwaitingApproval);
+        let child_approval = children.iter().any(|child| {
+            app.session(child.session_id)
+                .and_then(|s| s.pending_approval())
+                .is_some()
+        });
+        let child_running = children.iter().any(|child| child.running);
+        let is_active = item.running
+            || child_running
+            || app
+                .session(item.session_id)
+                .is_some_and(|s| s.status != SessionUiStatus::Idle);
+        if error_session == Some(item.session_id) || root_approval || child_approval {
+            attention.push(item);
+        } else if is_active {
+            active.push(item);
+        } else {
+            recent.push(item);
+        }
+    }
+
+    let raw_sections: [(&'static str, Color32, Vec<&SessionListItem>); 3] = [
+        ("Needs attention", theme.warn, attention),
+        ("Active", theme.accent, active),
+        ("Recent", theme.fg_muted, recent),
+    ];
+
+    let mut sections: Vec<OverviewSection<'_>> = Vec::new();
+    let mut visible_ids: Vec<SessionId> = Vec::new();
+    for (label, color, roots) in raw_sections {
+        if roots.is_empty() {
+            continue;
+        }
+        let mut rows = Vec::new();
+        let mut hidden_settled_by_root = std::collections::BTreeMap::new();
+        for root in roots {
+            let children = app.child_sessions(root.session_id);
+            let total_children = children.len();
+            let auto_expanded =
+                !filter_q.is_empty() || total_children <= AUTO_EXPAND_SUBAGENT_LIMIT;
+            let is_expanded = fold_map
+                .get(&root.session_id)
+                .copied()
+                .unwrap_or(auto_expanded);
+            visible_ids.push(root.session_id);
+            rows.push(OverviewRow {
+                item: root,
+                depth: 0,
+                child_count: total_children,
+                expanded: is_expanded,
+            });
+            if total_children > 0 {
+                let mut hidden_settled = 0usize;
+                for child in &children {
+                    if !filter_q.is_empty() && !matches_item(child) {
+                        continue;
+                    }
+                    let child_urgent = child.running
+                        || app
+                            .session(child.session_id)
+                            .and_then(|s| s.pending_approval())
+                            .is_some();
+                    if !is_expanded && !child_urgent {
+                        hidden_settled += 1;
+                        continue;
+                    }
+                    let depth = child
+                        .lineage
+                        .as_ref()
+                        .map_or(1, |lineage| lineage.depth.get())
+                        .min(3);
+                    visible_ids.push(child.session_id);
+                    rows.push(OverviewRow {
+                        item: child,
+                        depth,
+                        child_count: 0,
+                        expanded: false,
+                    });
+                }
+                if hidden_settled > 0 {
+                    hidden_settled_by_root.insert(root.session_id, hidden_settled);
+                }
+            }
+        }
+        sections.push(OverviewSection {
+            label,
+            color,
+            rows,
+            hidden_settled_by_root,
+        });
+    }
+
+    // Persistent selection for Option B Master-Detail Triage Inspector.
+    let sel_id = Id::unique("harutal_overview_selected_session");
+    let stored_sel = ui.ctx().data(|data| data.get_temp::<SessionId>(sel_id));
+    let mut selected_id = stored_sel
+        .filter(|id| visible_ids.contains(id))
+        .or_else(|| app.active_session_id.filter(|id| visible_ids.contains(id)))
+        .or_else(|| visible_ids.first().copied());
+
+    // Keyboard navigation (↑ / ↓ / Enter) inside Option B Master-Detail when no modal or input owns focus.
+    if show_inspector
+        && !review.is_open()
+        && !ui.ctx().egui_wants_keyboard_input()
+        && !visible_ids.is_empty()
+    {
+        let move_down = ui
+            .ctx()
+            .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+        let move_up = ui
+            .ctx()
+            .input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+        let activate = ui
+            .ctx()
+            .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        if (move_down || move_up)
+            && let Some(cur) = selected_id
+            && let Some(idx) = visible_ids.iter().position(|id| *id == cur)
+        {
+            let next_idx = if move_down {
+                (idx + 1).min(visible_ids.len() - 1)
+            } else {
+                idx.saturating_sub(1)
+            };
+            selected_id = visible_ids.get(next_idx).copied();
+        }
+        if activate && let Some(cur) = selected_id {
+            actions.push(MissionAction::OpenSession(cur));
+        }
+    }
+
+    let mut next_selected = selected_id;
+
+    // Right-hand Option B Live Triage Inspector when expanded and wide enough.
+    if show_inspector {
+        let inspector_w = (total_avail_w * 0.36).clamp(320.0, 440.0);
+        egui::Panel::right("harutal_triage_inspector")
+            .exact_size(inspector_w)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.win_bg)
+                    .inner_margin(Margin::ZERO),
+            )
+            .show(ui, |ui| {
+                let panel_rect = ui.max_rect();
+                ui.painter().vline(
+                    panel_rect.left() + 0.5,
+                    panel_rect.y_range(),
+                    Stroke::new(1.0, theme.hairline),
+                );
+                if let Some(inspected_id) = selected_id
+                    && let Some(inspected_item) =
+                        app.sessions.iter().find(|s| s.session_id == inspected_id)
+                {
+                    let elapsed = format_updated_at(inspected_item.updated_at, now);
+                    egui::Panel::bottom("harutal_triage_inspector_footer")
+                        .min_size(44.0)
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(theme.win_alt)
+                                .inner_margin(Margin::ZERO),
+                        )
+                        .show(ui, |ui| {
+                            let frect = ui.max_rect();
+                            ui.painter().hline(
+                                frect.x_range(),
+                                frect.top() + 0.5,
+                                Stroke::new(1.0, theme.hairline),
+                            );
+                            egui::Frame::new()
+                                .inner_margin(Margin::symmetric(14, 8))
+                                .show(ui, |ui| {
+                                    egui::Sides::new().spacing(10.0).shrink_left().show(
+                                        ui,
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("Updated {elapsed}"))
+                                                    .monospace()
+                                                    .small()
+                                                    .color(theme.fg_muted),
+                                            );
+                                        },
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    theme
+                                                        .primary_button("Open session")
+                                                        .with_icon(icon::ARROW_RIGHT)
+                                                        .min_size(egui::vec2(118.0, 28.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions
+                                                    .push(MissionAction::OpenSession(inspected_id));
+                                            }
+                                        },
+                                    );
+                                });
+                        });
+
+                    ScrollArea::vertical()
+                        .id_salt("harutal_triage_inspector_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            render_triage_inspector(
+                                ui,
+                                app,
+                                inspected_item,
+                                theme,
+                                review,
+                                &mut next_selected,
+                                actions,
+                            );
+                        });
+                } else {
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(16, 16))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Select a session to inspect.")
+                                    .small()
+                                    .color(theme.fg_muted),
+                            );
+                        });
+                }
+            });
+    }
+
+    // Left (or full-width) flat hairline tree-table with independent vertical scroll.
+    let list_w = ui.available_width().max(240.0);
+    let show_activity_col = list_w >= SIDEBAR_ACTIVITY_WIDTH;
+    let activity_col_w = if show_activity_col {
+        if list_w >= 840.0 { 292.0 } else { 236.0 }
+    } else {
+        0.0
+    };
+    let ctx_col_w = 104.0;
+    let age_col_w = 56.0;
+    let col_gap = 10.0;
+    let pad_x = 12.0;
+    let inner_w = (list_w - pad_x * 2.0).max(200.0);
+    let fixed_right = activity_col_w
+        + ctx_col_w
+        + age_col_w
+        + col_gap * if show_activity_col { 3.0 } else { 2.0 };
+    let session_col_w = (inner_w - fixed_right).max(110.0);
+
+    // Sticky column header strip.
+    let header_x = ui.available_rect_before_wrap().x_range();
+    let header_resp = egui::Frame::new()
+        .fill(theme.win_alt)
+        .inner_margin(Margin::symmetric(12, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = col_gap;
+                fixed_table_cell(
+                    ui,
+                    session_col_w,
+                    18.0,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("Session").size(11.0).color(theme.fg_muted));
+                    },
+                );
+                if show_activity_col {
+                    fixed_table_cell(
+                        ui,
+                        activity_col_w,
+                        18.0,
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("Activity").size(11.0).color(theme.fg_muted));
+                        },
+                    );
+                }
+                fixed_table_cell(
+                    ui,
+                    ctx_col_w,
+                    18.0,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("Context").size(11.0).color(theme.fg_muted));
+                    },
+                );
+                fixed_table_cell(
+                    ui,
+                    age_col_w,
+                    18.0,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new("Updated").size(11.0).color(theme.fg_muted));
+                    },
+                );
+            });
+        });
+    ui.painter().hline(
+        header_x,
+        header_resp.response.rect.bottom() - 0.5,
+        Stroke::new(1.0, theme.hairline),
+    );
+
+    ScrollArea::vertical()
+        .id_salt(("harutal_overview_list_scroll", expanded, show_inspector))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (sec_idx, section) in sections.iter().enumerate() {
+                if sec_idx > 0 {
+                    ui.add_space(6.0);
+                }
+                let sec_x = ui.available_rect_before_wrap().x_range();
+                let sec_resp = egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 7,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(inner_w);
+                        ui.label(
+                            RichText::new(section.label)
+                                .size(11.0)
+                                .strong()
+                                .color(section.color),
+                        );
+                    });
+                ui.painter().hline(
+                    sec_x,
+                    sec_resp.response.rect.bottom() - 0.5,
+                    Stroke::new(1.0, theme.hairline),
+                );
+
+                for row in &section.rows {
+                    let is_highlighted = if show_inspector {
+                        selected_id == Some(row.item.session_id)
+                    } else {
+                        app.active_session_id == Some(row.item.session_id)
+                    };
+                    let outcome = render_tree_table_row(
+                        ui,
+                        app,
+                        row,
+                        is_highlighted,
+                        show_inspector,
+                        inner_w,
+                        session_col_w,
+                        show_activity_col,
+                        activity_col_w,
+                        ctx_col_w,
+                        age_col_w,
+                        col_gap,
+                        theme,
+                        now,
+                        review,
+                        actions,
+                    );
+                    if outcome.toggled_fold {
+                        fold_map.insert(row.item.session_id, !row.expanded);
+                        fold_changed = true;
+                    }
+                    if outcome.selected {
+                        next_selected = Some(row.item.session_id);
+                    }
+                    if let Some(&hidden) = section.hidden_settled_by_root.get(&row.item.session_id)
+                    {
+                        let fold_x = ui.available_rect_before_wrap().x_range();
+                        let fold_resp = egui::Frame::new()
+                            .inner_margin(Margin {
+                                left: 34,
+                                right: 12,
+                                top: 3,
+                                bottom: 3,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_min_width((inner_w - 22.0).max(120.0));
+                                if ui
+                                    .add(
+                                        theme
+                                            .quiet_button(
+                                                format!("+{hidden} settled subagents"),
+                                                false,
+                                            )
+                                            .min_size(egui::vec2(0.0, 20.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    fold_map.insert(row.item.session_id, true);
+                                    fold_changed = true;
+                                }
+                            });
+                        ui.painter().hline(
+                            fold_x,
+                            fold_resp.response.rect.bottom() - 0.5,
+                            Stroke::new(1.0, theme.hairline),
+                        );
+                    }
+                }
+            }
+            ui.add_space(12.0);
+        });
+
+    if let Some(sel) = next_selected {
+        ui.ctx().data_mut(|data| data.insert_temp(sel_id, sel));
+    }
+    if fold_changed {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(fold_id, fold_map));
+    }
+}
+
+struct RowInteractionOutcome {
+    toggled_fold: bool,
+    selected: bool,
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "tile rendering needs session metadata, theme, review state, and action sink"
+    reason = "flat hairline tree-table row renders fixed columns, vertical tree guides, fold controls, and bound approval triage"
 )]
-fn render_session_tile(
+fn render_tree_table_row(
+    ui: &mut Ui,
+    app: &AppViewModel,
+    row: &OverviewRow<'_>,
+    is_highlighted: bool,
+    master_detail: bool,
+    inner_w: f32,
+    session_col_w: f32,
+    show_activity_col: bool,
+    activity_col_w: f32,
+    ctx_col_w: f32,
+    age_col_w: f32,
+    col_gap: f32,
+    theme: &HarutalTheme,
+    now: jiff::Timestamp,
+    review: &mut MissionApprovalReviewState,
+    actions: &mut Vec<MissionAction>,
+) -> RowInteractionOutcome {
+    let item = row.item;
+    let depth = row.depth;
+    let loaded = app.session(item.session_id);
+    let pending_approval = loaded.and_then(|s| s.pending_approval());
+    let needs_attn = pending_approval.is_some();
+    let is_active_ui = loaded.is_some_and(|s| s.status != SessionUiStatus::Idle) || item.running;
+    let sub_meta = subagent_timeline_meta(app, item);
+
+    let dot_color = if needs_attn {
+        theme.warn
+    } else if is_active_ui {
+        theme.accent
+    } else if matches!(
+        sub_meta.as_ref().and_then(|m| m.status),
+        Some(SubagentStatus::Completed)
+    ) {
+        theme.pos
+    } else {
+        mix_color(theme.fg_muted, theme.win_bg, 0.35)
+    };
+
+    let base_fill = if needs_attn {
+        theme.warn_soft
+    } else if is_highlighted {
+        mix_color(theme.accent, theme.win_alt, 0.86)
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    let row_title = session_row_title(item);
+    let branch_badge = item
+        .lineage
+        .as_ref()
+        .and_then(|lineage| lineage.workspace.branch())
+        .map(|branch| match branch.as_ref().rsplit('/').next() {
+            Some(tail) if tail == row_title => "worktree".to_owned(),
+            Some(tail) => tail.to_owned(),
+            None => "worktree".to_owned(),
+        });
+    let elapsed = format_updated_at(item.updated_at, now);
+
+    let row_id = ui
+        .scope_id()
+        .with(("harutal_tree_table_row", item.session_id));
+    let mut control_used = false;
+    let mut toggled_fold = false;
+
+    let button_pad = egui::vec2(8.0, 3.0);
+    let btn_h = (theme.body_px() + button_pad.y * 2.0 + 4.0).max(24.0);
+    let row_line_h = if needs_attn {
+        (btn_h + 2.0).max(26.0)
+    } else {
+        (theme.body_px() + 10.0).max(24.0)
+    };
+
+    let mut prepared = egui::Frame::new()
+        .fill(base_fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::symmetric(12, if depth == 0 { 6 } else { 5 }))
+        .begin(ui);
+    {
+        let content_ui = &mut prepared.content_ui;
+        content_ui.set_min_width(inner_w);
+        content_ui.set_max_width(inner_w);
+        content_ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().button_padding = button_pad;
+            ui.spacing_mut().interact_size.y = btn_h;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = col_gap;
+
+                // Column 1 (flex): indent + fold caret + status square + title + worktree/sub tags.
+                fixed_table_cell(
+                    ui,
+                    session_col_w,
+                    row_line_h,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if depth > 0 {
+                            ui.add_space(16.0 * depth as f32);
+                        }
+                        if depth == 0 && row.child_count > 0 {
+                            let caret = if row.expanded {
+                                icon::CARET_DOWN
+                            } else {
+                                icon::CARET_RIGHT
+                            };
+                            let fold_btn = ui
+                                .add(
+                                    theme
+                                        .quiet_button(caret, false)
+                                        .icon_only(caret)
+                                        .with_accessible_label(if row.expanded {
+                                            "Collapse subagents"
+                                        } else {
+                                            "Expand subagents"
+                                        })
+                                        .min_size(egui::vec2(16.0, 16.0)),
+                                )
+                                .on_hover_text(if row.expanded {
+                                    "Collapse subagents"
+                                } else {
+                                    "Expand subagents"
+                                });
+                            if fold_btn.clicked() {
+                                toggled_fold = true;
+                                control_used = true;
+                            }
+                        }
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(6.0, 6.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(dot_rect, CornerRadius::same(1), dot_color);
+                        let title_text = if depth == 0 {
+                            RichText::new(&row_title).strong().color(theme.fg)
+                        } else {
+                            RichText::new(&row_title).small().strong().color(theme.fg)
+                        };
+                        ui.add(egui::Label::new(title_text).truncate());
+                        if let Some(badge) = &branch_badge {
+                            theme.paint_pill(
+                                ui,
+                                badge,
+                                theme.fg_sec,
+                                theme.btn_bg,
+                                theme.hairline,
+                            );
+                        }
+                        if depth == 0 && row.child_count > 0 {
+                            ui.label(
+                                RichText::new(format!("{} sub", row.child_count))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(theme.fg_muted),
+                            );
+                        }
+                    },
+                );
+
+                // Column 2 (when >= 620 px): inline approval triage or non-duplicate activity summary.
+                if show_activity_col {
+                    fixed_table_cell(
+                        ui,
+                        activity_col_w,
+                        row_line_h,
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if let Some(approval) = pending_approval {
+                                if let Some(data) = ApprovalCardData::from_pending(approval) {
+                                    if ui
+                                        .add(
+                                            theme
+                                                .primary_button("Review request…")
+                                                .min_size(egui::vec2(0.0, btn_h)),
+                                        )
+                                        .clicked()
+                                    {
+                                        review.open(
+                                            MissionApprovalTarget {
+                                                session_id: item.session_id,
+                                                approval_id: data.approval_id,
+                                            },
+                                            ui.ctx(),
+                                        );
+                                        control_used = true;
+                                    }
+                                    if activity_col_w >= 270.0
+                                        && ui
+                                            .add(
+                                                theme
+                                                    .danger_outline_button("Deny")
+                                                    .with_icon(icon::X)
+                                                    .min_size(egui::vec2(0.0, btn_h)),
+                                            )
+                                            .clicked()
+                                    {
+                                        actions.push(MissionAction::DecideApproval {
+                                            session_id: item.session_id,
+                                            approval_id: data.approval_id,
+                                            decision: ApprovalDecision::Deny,
+                                        });
+                                        control_used = true;
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(approval.tool.as_ref())
+                                                .monospace()
+                                                .small()
+                                                .color(theme.warn),
+                                        )
+                                        .truncate(),
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Waiting for host approval details before a decision is possible.",
+                                            )
+                                            .small()
+                                            .color(theme.warn),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            } else {
+                                let (badge_label, badge_fg, badge_bg) = status_badge_spec(
+                                    is_active_ui,
+                                    false,
+                                    sub_meta.as_ref(),
+                                    theme,
+                                );
+                                if badge_label != "Idle" {
+                                    theme.paint_pill(
+                                        ui,
+                                        badge_label,
+                                        badge_fg,
+                                        badge_bg,
+                                        Color32::TRANSPARENT,
+                                    );
+                                }
+                                if let Some(diff) = sub_meta
+                                    .as_ref()
+                                    .and_then(|m| m.diff_summary)
+                                    .filter(|d| d.files_changed > 0)
+                                {
+                                    ui.label(
+                                        RichText::new(format!("+{}", diff.insertions))
+                                            .monospace()
+                                            .small()
+                                            .color(theme.pos),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("-{}", diff.deletions))
+                                            .monospace()
+                                            .small()
+                                            .color(theme.danger),
+                                    );
+                                }
+                                if let Some(activity) = derive_non_duplicate_activity(
+                                    app,
+                                    item,
+                                    &row_title,
+                                    sub_meta.as_ref(),
+                                ) {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(activity)
+                                                .small()
+                                                .color(theme.fg_sec),
+                                        )
+                                        .truncate(),
+                                    );
+                                } else if badge_label == "Idle" {
+                                    ui.label(
+                                        RichText::new("Idle").small().color(theme.fg_muted),
+                                    );
+                                }
+                            }
+                        },
+                    );
+                }
+
+                // Column 3: exact context bar + % when known, quiet `—` when unknown, or medium `Review…` CTA.
+                fixed_table_cell(
+                    ui,
+                    ctx_col_w,
+                    row_line_h,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if !show_activity_col
+                            && let Some(approval) = pending_approval
+                            && let Some(data) = ApprovalCardData::from_pending(approval)
+                        {
+                            if ui
+                                .add(
+                                    theme
+                                        .primary_button("Review…")
+                                        .with_accessible_label("Review request…")
+                                        .min_size(egui::vec2(0.0, btn_h)),
+                                )
+                                .on_hover_text("Review pending approval request")
+                                .clicked()
+                            {
+                                review.open(
+                                    MissionApprovalTarget {
+                                        session_id: item.session_id,
+                                        approval_id: data.approval_id,
+                                    },
+                                    ui.ctx(),
+                                );
+                                control_used = true;
+                            }
+                        } else if let Some(session) = loaded
+                            && let Some(used) = session.projection.context.last_input_tokens
+                        {
+                            let window = app.top_bar.context_window.max(1);
+                            let bar_w = (ctx_col_w - 38.0).max(36.0);
+                            let (strip_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(bar_w, 5.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                strip_rect,
+                                CornerRadius::same(2),
+                                theme.code_bg,
+                            );
+                            let frac = (used as f32 / window as f32).clamp(0.03, 1.0);
+                            let cached_frac = session
+                                .projection
+                                .context
+                                .last_cached_input_tokens
+                                .map_or(0.0, |c| (c as f32 / used.max(1) as f32).clamp(0.0, 1.0));
+                            let total_w = strip_rect.width() * frac;
+                            let cached_w = total_w * cached_frac;
+                            let cached_col = mix_color(theme.accent, theme.win_bg, 0.30);
+                            let uncached_col = mix_color(theme.warn, theme.win_bg, 0.44);
+                            if cached_w > 0.5 {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        strip_rect.left_top(),
+                                        egui::vec2(cached_w, strip_rect.height()),
+                                    ),
+                                    CornerRadius::same(2),
+                                    cached_col,
+                                );
+                            }
+                            if total_w - cached_w > 0.5 {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        egui::pos2(strip_rect.left() + cached_w, strip_rect.top()),
+                                        egui::vec2(total_w - cached_w, strip_rect.height()),
+                                    ),
+                                    CornerRadius::same(2),
+                                    uncached_col,
+                                );
+                            }
+                            let pct = (used as f64 / window as f64 * 100.0).min(100.0);
+                            ui.label(
+                                RichText::new(format!("{pct:.0}%"))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(theme.fg_muted),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("—")
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_muted),
+                            );
+                        }
+                    },
+                );
+
+                // Column 4 (fixed right): tabular relative timestamp.
+                fixed_table_cell(
+                    ui,
+                    age_col_w,
+                    row_line_h,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(&elapsed)
+                                .monospace()
+                                .small()
+                                .color(theme.fg_muted),
+                        );
+                    },
+                );
+            });
+
+            // Unclipped approval sub-line: `Reason:` truncates cleanly on the left; `Secrets redacted` stays pinned right.
+            if let Some(approval) = pending_approval {
+                let reason = approval
+                    .reason
+                    .as_deref()
+                    .map(|raw| sanitize_untrusted_text(raw, 120))
+                    .filter(|s| !s.is_empty());
+                let sub_indent = 12.0 + 16.0 * depth as f32;
+                egui::Sides::new().spacing(8.0).shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.add_space(sub_indent);
+                        if let Some(reason_text) = reason {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Reason: {reason_text}"))
+                                        .small()
+                                        .color(theme.fg_sec),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    },
+                    |ui| {
+                        ui.label(
+                            RichText::new("Secrets redacted")
+                                .small()
+                                .color(theme.fg_muted),
+                        );
+                    },
+                );
+            }
+        });
+    }
+
+    let row_rect = prepared.allocate_space(ui).rect;
+    let click_resp = ui
+        .interact(row_rect, row_id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if click_resp.hovered() && !needs_attn && !is_highlighted {
+        prepared.frame.fill = theme.hover_surface;
+    }
+    prepared.paint(ui);
+
+    // Subtle flush hairlines + 2 px left accent rail (no heavy box borders).
+    let painter = ui.painter();
+    if needs_attn {
+        painter.hline(
+            row_rect.x_range(),
+            row_rect.top() + 0.5,
+            Stroke::new(1.0, theme.warn_border),
+        );
+        painter.hline(
+            row_rect.x_range(),
+            row_rect.bottom() - 0.5,
+            Stroke::new(1.0, theme.warn_border),
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(row_rect.left_top(), egui::vec2(2.0, row_rect.height())),
+            CornerRadius::ZERO,
+            theme.warn,
+        );
+    } else {
+        painter.hline(
+            row_rect.x_range(),
+            row_rect.bottom() - 0.5,
+            Stroke::new(1.0, theme.hairline),
+        );
+        if is_highlighted {
+            painter.rect_filled(
+                egui::Rect::from_min_size(row_rect.left_top(), egui::vec2(2.0, row_rect.height())),
+                CornerRadius::ZERO,
+                theme.accent,
+            );
+        }
+    }
+
+    // Multi-level tree hairline guides inside the Session column indent gutter.
+    if depth > 0 {
+        for level in 0..depth {
+            let guide_x = row_rect.left() + 18.0 + 16.0 * level as f32;
+            painter.vline(
+                guide_x,
+                row_rect.y_range(),
+                Stroke::new(1.0, theme.hairline),
+            );
+        }
+    }
+
+    let mut selected = false;
+    if !control_used {
+        if master_detail {
+            if click_resp.double_clicked() {
+                actions.push(MissionAction::OpenSession(item.session_id));
+            } else if click_resp.clicked() {
+                selected = true;
+            }
+        } else if click_resp.clicked() {
+            actions.push(MissionAction::OpenSession(item.session_id));
+        }
+    }
+    RowInteractionOutcome {
+        toggled_fold,
+        selected,
+    }
+}
+
+/// Renders the Option B right-hand Live Triage Inspector for the currently selected row.
+fn render_triage_inspector(
     ui: &mut Ui,
     app: &AppViewModel,
     item: &SessionListItem,
     theme: &HarutalTheme,
-    now: jiff::Timestamp,
-    tile_w: f32,
     review: &mut MissionApprovalReviewState,
+    next_selected: &mut Option<SessionId>,
     actions: &mut Vec<MissionAction>,
 ) {
     let loaded = app.session(item.session_id);
     let pending_approval = loaded.and_then(|s| s.pending_approval());
     let is_active_ui = loaded.is_some_and(|s| s.status != SessionUiStatus::Idle) || item.running;
-    let needs_attn = pending_approval.is_some();
+    let sub_meta = subagent_timeline_meta(app, item);
+    let title = session_row_title(item);
+    let crumb = session_lineage_crumb(app, item);
 
-    let border = if needs_attn {
-        Stroke::new(2.0, theme.warn)
-    } else if app.active_session_id == Some(item.session_id) {
-        Stroke::new(1.0, theme.accent)
-    } else {
-        Stroke::new(1.0, theme.border)
-    };
-
-    let tile_title = item
-        .title
-        .as_deref()
-        .or(item.preview.as_deref())
-        .map(|s| sanitize_untrusted_text(s, 72))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Untitled session".to_owned());
-
-    let elapsed = format_updated_at(item.updated_at, now);
-    let dot_color = if needs_attn {
-        theme.warn
-    } else if is_active_ui {
-        theme.accent
-    } else {
-        mix_color(theme.fg_muted, theme.win_bg, 0.35)
-    };
-
-    let card_id = ui
-        .scope_id()
-        .with(("harutal_mission_tile", item.session_id));
-    let mut control_used = false;
-    let prepared = egui::Frame::new()
-        .fill(theme.view_bg)
-        .stroke(border)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(14, 12))
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
-            ui.set_width((tile_w - 28.0).max(160.0));
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 12.0;
 
-            // Header row: status dot + title + elapsed time.
-            egui::Sides::new().spacing(8.0).shrink_left().show(
-                ui,
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(7.0, 7.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(dot_rect, CornerRadius::same(1), dot_color);
-                        ui.add(
-                            egui::Label::new(RichText::new(&tile_title).strong().color(theme.fg))
-                                .truncate(),
-                        );
-                    });
-                },
-                |ui| {
-                    ui.label(
-                        RichText::new(&elapsed)
-                            .monospace()
-                            .small()
-                            .color(theme.fg_muted),
+            // 1. Lineage breadcrumb + disambiguated bold title + semantic status badge.
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add(
+                    egui::Label::new(RichText::new(&crumb).monospace().size(11.0).color(theme.fg_muted))
+                        .truncate(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    paint_inspector_heading(ui, &title, theme.fg);
+                    let (badge_label, badge_fg, badge_bg) = status_badge_spec(
+                        is_active_ui,
+                        pending_approval.is_some(),
+                        sub_meta.as_ref(),
+                        theme,
                     );
-                },
-            );
+                    theme.paint_pill(
+                        ui,
+                        badge_label,
+                        badge_fg,
+                        badge_bg,
+                        if pending_approval.is_some() {
+                            theme.warn_border
+                        } else {
+                            Color32::TRANSPARENT
+                        },
+                    );
+                });
+            });
 
-            // Inline approval box or live summary.
+            // 2. 3-column metadata strip: Model | Context usage | Workspace.
+            let model_text = sub_meta
+                .as_ref()
+                .map(|m| m.model.to_owned())
+                .or_else(|| {
+                    app.top_bar
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "—".to_owned());
+            let ctx_text = loaded
+                .and_then(|s| s.projection.context.last_input_tokens)
+                .map_or_else(
+                    || "—".to_owned(),
+                    |used| {
+                        let window = app.top_bar.context_window.max(1);
+                        let pct = (used as f64 / window as f64 * 100.0).min(100.0);
+                        format!(
+                            "{} / {} ({pct:.0}%)",
+                            format_compact_tokens(used),
+                            format_compact_tokens(window)
+                        )
+                    },
+                );
+            let ws_text = if let Some(lineage) = &item.lineage {
+                lineage
+                    .workspace
+                    .branch()
+                    .map_or_else(|| "Inherited".to_owned(), ToString::to_string)
+            } else {
+                workspace_display_name(&item.workspace)
+            };
+
+            egui::Frame::new()
+                .fill(theme.win_alt)
+                .stroke(Stroke::new(1.0, theme.hairline))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    render_meta_kv(ui, "Model", &model_text, true, theme);
+                    render_meta_kv(ui, "Context usage", &ctx_text, true, theme);
+                    render_meta_kv(ui, "Workspace", &ws_text, true, theme);
+                });
+
+            // 3. Pending host approval triage callout (opens bound review modal; never one-click Allow once).
             if let Some(approval) = pending_approval {
-                let review_data = ApprovalCardData::from_pending(approval);
                 egui::Frame::new()
                     .fill(theme.warn_soft)
                     .stroke(Stroke::new(1.0, theme.warn_border))
                     .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                    .inner_margin(Margin::symmetric(9, 7))
+                    .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        egui::Sides::new().spacing(6.0).shrink_left().show(
-                            ui,
-                            |ui| {
-                                ui.label(
-                                    RichText::new(format!("Approval required {}", approval.tool))
-                                        .small()
-                                        .strong()
-                                        .color(theme.warn),
-                                );
-                            },
-                            |ui| {
-                                ui.label(
-                                    RichText::new("Secrets redacted")
-                                        .small()
-                                        .color(theme.fg_muted),
-                                );
-                            },
-                        );
-                        if let Some(data) = &review_data {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new("Pending host approval")
+                                    .strong()
+                                    .color(theme.warn),
+                            );
+                            ui.label(
+                                RichText::new(approval.tool.as_ref())
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg),
+                            );
+                        });
+                        if let Some(reason) = approval
+                            .reason
+                            .as_deref()
+                            .map(|raw| sanitize_untrusted_text(raw, 180))
+                            .filter(|s| !s.is_empty())
+                        {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("Reason: {}", reason_text(data)))
+                                    RichText::new(format!("Reason: {reason}"))
                                         .small()
                                         .color(theme.fg_sec),
                                 )
                                 .wrap(),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "Review the complete command and working directory before allowing.",
-                                    )
-                                    .small()
-                                    .color(theme.fg_muted),
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Inspect the complete redacted arguments before allowing this exact call.",
                                 )
-                                .wrap(),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
+                                .small()
+                                .color(theme.fg_muted),
+                            )
+                            .wrap(),
+                        );
+                        if let Some(data) = ApprovalCardData::from_pending(approval) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 if ui
-                                    .add(theme.primary_button("Review request…"))
+                                    .add(
+                                        theme
+                                            .primary_button("Open full review…")
+                                            .min_size(egui::vec2(0.0, 26.0)),
+                                    )
                                     .clicked()
                                 {
                                     review.open(
@@ -497,10 +1653,14 @@ fn render_session_tile(
                                         },
                                         ui.ctx(),
                                     );
-                                    control_used = true;
                                 }
                                 if ui
-                                    .add(theme.danger_outline_button("Deny").with_icon(icon::X))
+                                    .add(
+                                        theme
+                                            .danger_outline_button("Deny")
+                                            .with_icon(icon::X)
+                                            .min_size(egui::vec2(0.0, 26.0)),
+                                    )
                                     .clicked()
                                 {
                                     actions.push(MissionAction::DecideApproval {
@@ -508,257 +1668,284 @@ fn render_session_tile(
                                         approval_id: data.approval_id,
                                         decision: ApprovalDecision::Deny,
                                     });
-                                    control_used = true;
                                 }
                             });
-                        } else {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "Waiting for host approval details before a decision is possible.",
-                                    )
-                                    .small()
-                                    .color(theme.fg_muted),
-                                )
-                                .wrap(),
-                            );
                         }
                     });
-            } else {
-                let live_line = loaded
-                    .and_then(|s| s.block_summaries.values().last().map(|b| b.preview.clone()))
-                    .or_else(|| item.preview.clone())
-                    .map(|s| sanitize_untrusted_text(&s, 96))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Ready for prompt".to_owned());
-                ui.add(
-                    egui::Label::new(RichText::new(live_line).small().color(theme.fg_sec))
-                        .truncate(),
-                );
             }
 
-            // Mini context tape strip (6 px).
-            let (strip_rect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), Sense::hover());
-            ui.painter()
-                .rect_filled(strip_rect, CornerRadius::same(2), theme.code_bg);
-            if let Some(session) = loaded {
-                let ctx = &session.projection.context;
-                let window = app.top_bar.context_window.max(1);
-                if let Some(used) = ctx.last_input_tokens {
-                    let frac = (used as f32 / window as f32).clamp(0.02, 1.0);
-                    let cached_frac = ctx
-                        .last_cached_input_tokens
-                        .map_or(0.0, |c| (c as f32 / used.max(1) as f32).clamp(0.0, 1.0));
-                    let total_w = strip_rect.width() * frac;
-                    let cached_w = total_w * cached_frac;
-                    let cached_col = mix_color(theme.accent, theme.win_bg, 0.30);
-                    let uncached_col = mix_color(theme.warn, theme.win_bg, 0.44);
-                    if cached_w > 0.5 {
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(
-                                strip_rect.left_top(),
-                                egui::vec2(cached_w, strip_rect.height()),
-                            ),
-                            CornerRadius::same(2),
-                            cached_col,
-                        );
-                    }
-                    if total_w - cached_w > 0.5 {
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(
-                                egui::pos2(strip_rect.left() + cached_w, strip_rect.top()),
-                                egui::vec2(total_w - cached_w, strip_rect.height()),
-                            ),
-                            CornerRadius::same(2),
-                            uncached_col,
-                        );
-                    }
-                }
-            }
-
-            // Child subagents grouped under this root tile (ADR 0049).
-            let children = app.child_sessions(item.session_id);
-            if !children.is_empty() {
-                ui.add_space(2.0);
-                let line_x = ui.available_rect_before_wrap().x_range();
-                let line_y = ui.cursor().top();
-                ui.painter()
-                    .hline(line_x, line_y, Stroke::new(1.0, theme.hairline));
-                ui.add_space(4.0);
+            // 4. Latest activity & RLM return metadata.
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
                 ui.label(
-                    RichText::new(format!("Subagents ({})", children.len()))
-                        .small()
+                    RichText::new("Latest activity")
+                        .size(11.0)
+                        .strong()
                         .color(theme.fg_muted),
                 );
-                for child in children {
-                    let child_loaded = app.session(child.session_id);
-                    let child_needs_approval = child_loaded
-                        .and_then(|s| s.pending_approval())
-                        .is_some();
-                    let child_dot = if child_needs_approval {
-                        theme.warn
-                    } else if child.running {
-                        theme.accent
-                    } else {
-                        mix_color(theme.fg_muted, theme.win_bg, 0.35)
-                    };
-                    let depth = child
-                        .lineage
-                        .as_ref()
-                        .map_or(1, |lineage| lineage.depth.get())
-                        .min(3);
-                    let name = child
-                        .lineage
-                        .as_ref()
-                        .map(|lineage| lineage.name.to_string())
-                        .or_else(|| child.title.clone())
-                        .unwrap_or_else(|| "subagent".to_owned());
-                    let branch = child
-                        .lineage
-                        .as_ref()
-                        .and_then(|lineage| lineage.workspace.branch())
-                        .map(|branch| branch.as_ref().to_owned());
-                    let row_id = ui
-                        .scope_id()
-                        .with(("mission_subagent_row", child.session_id));
-                    let mut row_frame = egui::Frame::new()
-                        .fill(if child_needs_approval {
-                            theme.warn_soft
-                        } else {
-                            theme.win_alt
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if child_needs_approval {
-                                theme.warn_border
+                let summary_text =
+                    derive_non_duplicate_activity(app, item, &title, sub_meta.as_ref())
+                        .unwrap_or_else(|| {
+                            if pending_approval.is_some() {
+                                "Awaiting host approval decision.".to_owned()
+                            } else if is_active_ui {
+                                "Working…".to_owned()
                             } else {
-                                theme.hairline
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .begin(ui);
-                    {
-                        let content_ui = &mut row_frame.content_ui;
-                        content_ui.set_min_width(content_ui.available_width());
-                        content_ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if depth > 1 {
-                                ui.add_space(8.0 * (depth - 1) as f32);
-                            }
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(6.0, 6.0), Sense::hover());
-                            ui.painter()
-                                .rect_filled(dot_rect, CornerRadius::same(1), child_dot);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&name).small().strong().color(theme.fg),
-                                )
-                                .truncate(),
-                            );
-                            if let Some(branch_name) = &branch {
-                                let badge = match branch_name.rsplit('/').next() {
-                                    Some(tail) if tail == name => "worktree",
-                                    Some(tail) => tail,
-                                    None => "worktree",
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(badge)
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(theme.fg_muted),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                            if child_needs_approval {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new("Approval")
-                                                .small()
-                                                .strong()
-                                                .color(theme.warn),
-                                        );
-                                    },
-                                );
+                                "Ready for instructions.".to_owned()
                             }
                         });
-                    }
-                    let row_rect = row_frame.allocate_space(ui).rect;
-                    let row_resp = ui
-                        .interact(row_rect, row_id, Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if row_resp.hovered() && !child_needs_approval {
-                        row_frame.frame.fill = theme.hover_surface;
-                    }
-                    row_frame.paint(ui);
-                    if row_resp.clicked() {
-                        actions.push(MissionAction::OpenSession(child.session_id));
-                        control_used = true;
-                    }
-                }
-            }
-
-            // Footer meta row.
-            let blocks = loaded.map_or(0, |s| s.block_summaries.len());
-            let pct_label = loaded
-                .and_then(|s| s.projection.context.last_input_tokens)
-                .map_or_else(String::new, |used| {
-                    let w = app.top_bar.context_window.max(1);
-                    format!("{:.1}%", (used as f64 / w as f64) * 100.0)
-                });
-            egui::Sides::new().spacing(8.0).shrink_left().show(
-                ui,
-                |ui| {
-                    ui.label(
-                        RichText::new(if blocks == 1 {
-                            "1 block".to_owned()
-                        } else {
-                            format!("{blocks} blocks")
-                        })
-                        .monospace()
-                        .small()
-                        .color(theme.fg_muted),
-                    );
-                },
-                |ui| {
-                    if !pct_label.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(summary_text).small().color(theme.fg_sec))
+                        .wrap(),
+                );
+                if let Some(meta) = &sub_meta {
+                    if let Some(duration) = meta.duration {
                         ui.label(
-                            RichText::new(pct_label)
+                            RichText::new(format!("Duration: {}", format_compact_duration(duration)))
                                 .monospace()
                                 .small()
                                 .color(theme.fg_muted),
                         );
                     }
-                },
-            );
+                    if let Some(data_ref) = meta.data_ref {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Returned: {}",
+                                    data_ref.prompt_metadata_summary()
+                                ))
+                                .monospace()
+                                .small()
+                                .color(theme.fg_muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            });
+
+            // 5. Worktree diff / changed files (computed for the single selected row only).
+            let worktree_diff = sub_meta
+                .as_ref()
+                .and_then(|m| m.diff_summary)
+                .filter(|d| d.files_changed > 0);
+            let session_changes = if worktree_diff.is_none() {
+                loaded
+                    .map(|s| {
+                        crate::inspector::collect_session_file_changes_for_workspace(
+                            s,
+                            app.workspace.as_deref(),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if worktree_diff.is_some() || !session_changes.is_empty() {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new("Changes")
+                                .size(11.0)
+                                .strong()
+                                .color(theme.fg_muted),
+                        );
+                        if let Some(diff) = worktree_diff {
+                            ui.label(
+                                RichText::new(format!("+{}", diff.insertions))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.pos),
+                            );
+                            ui.label(
+                                RichText::new(format!("-{}", diff.deletions))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.danger),
+                            );
+                        } else {
+                            let add: u32 = session_changes.iter().map(|c| c.added).sum();
+                            let del: u32 = session_changes.iter().map(|c| c.removed).sum();
+                            ui.label(
+                                RichText::new(format!("+{add}"))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.pos),
+                            );
+                            ui.label(
+                                RichText::new(format!("-{del}"))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.danger),
+                            );
+                        }
+                    });
+                    if let Some(diff) = worktree_diff {
+                        for path in diff.paths.iter().take(8) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(path.display().to_string())
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg_sec),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    } else {
+                        for change in session_changes.iter().take(8) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&change.path)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.fg_sec),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    }
+                });
+            }
+
+            // 6. Direct subagent children (click to jump inspector focus right inside Option B).
+            let direct_children: Vec<&SessionListItem> = app
+                .sessions
+                .iter()
+                .filter(|s| {
+                    s.lineage
+                        .as_ref()
+                        .is_some_and(|l| l.parent_session_id == item.session_id)
+                })
+                .collect();
+            if !direct_children.is_empty() {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(
+                        RichText::new(format!("Subagents ({})", direct_children.len()))
+                            .size(11.0)
+                            .strong()
+                            .color(theme.fg_muted),
+                    );
+                    for child in direct_children {
+                        let child_name = session_row_title(child);
+                        let child_loaded = app.session(child.session_id);
+                        let child_attn = child_loaded
+                            .and_then(|s| s.pending_approval())
+                            .is_some();
+                        let child_active = child.running
+                            || child_loaded.is_some_and(|s| s.status != SessionUiStatus::Idle);
+                        let child_meta = subagent_timeline_meta(app, child);
+                        let (badge_label, badge_fg, badge_bg) =
+                            status_badge_spec(child_active, child_attn, child_meta.as_ref(), theme);
+                        let child_dot = if child_attn {
+                            theme.warn
+                        } else if child_active {
+                            theme.accent
+                        } else {
+                            theme.pos
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(6.0, 6.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(1), child_dot);
+                            if ui
+                                .add(
+                                    theme
+                                        .quiet_button(&child_name, false)
+                                        .with_accessible_label(format!("Inspect {child_name}"))
+                                        .min_size(egui::vec2(0.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                *next_selected = Some(child.session_id);
+                            }
+                            if badge_label != "Idle" {
+                                theme.paint_pill(
+                                    ui,
+                                    badge_label,
+                                    badge_fg,
+                                    badge_bg,
+                                    if child_attn {
+                                        theme.warn_border
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    },
+                                );
+                            }
+                            if let Some(diff) = child_meta
+                                .as_ref()
+                                .and_then(|m| m.diff_summary)
+                                .filter(|d| d.files_changed > 0)
+                            {
+                                ui.label(
+                                    RichText::new(format!("+{}", diff.insertions))
+                                        .monospace()
+                                        .small()
+                                        .color(theme.pos),
+                                );
+                                ui.label(
+                                    RichText::new(format!("-{}", diff.deletions))
+                                        .monospace()
+                                        .small()
+                                        .color(theme.danger),
+                                );
+                            }
+                        });
+                    }
+                });
+            }
         });
-
-    if control_used {
-        return;
-    }
-
-    let click_resp = ui
-        .interact(prepared.response.rect, card_id, Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if click_resp.hovered() && !needs_attn {
-        ui.painter().rect_stroke(
-            prepared.response.rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0, theme.border_strong),
-            egui::StrokeKind::Inside,
-        );
-    }
-    if click_resp.clicked() {
-        actions.push(MissionAction::OpenSession(item.session_id));
-    }
 }
 
-fn show_mission_approval_review(
+fn paint_inspector_heading(ui: &mut Ui, title: &str, color: Color32) {
+    let font = egui::FontId::proportional(15.0);
+    let galley = ui.painter().layout_no_wrap(title.to_owned(), font, color);
+    let size = galley.size();
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("Inspecting {title}")));
+    ui.painter().galley(rect.min, galley, color);
+}
+
+fn render_meta_kv(ui: &mut Ui, key: &str, value: &str, mono: bool, theme: &HarutalTheme) {
+    egui::Sides::new().spacing(10.0).shrink_right().show(
+        ui,
+        |ui| {
+            ui.label(RichText::new(key).size(11.0).color(theme.fg_muted));
+        },
+        |ui| {
+            let mut rt = RichText::new(value).small().color(theme.fg);
+            if mono {
+                rt = rt.monospace();
+            }
+            ui.add(egui::Label::new(rt).truncate());
+        },
+    );
+}
+
+/// Allocates a fixed-width table column cell so right-side columns stay vertically aligned across
+/// the header, root rows, and indented descendant rows without shrinking to content width.
+fn fixed_table_cell(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    layout: egui::Layout,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(1.0), height), Sense::hover());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    // Clip strictly to the column's horizontal bounds while allowing 1 px vertical stroke leeway
+    // so inline buttons never have their top or bottom border shaved off by subpixel rounding.
+    child.set_clip_rect(rect.expand2(egui::vec2(0.0, 1.0)).intersect(ui.clip_rect()));
+    add_contents(&mut child);
+}
+
+/// Renders the bound, focus-trapped full approval review modal when active.
+pub fn show_mission_approval_review(
     ctx: &egui::Context,
     app: &AppViewModel,
     theme: &HarutalTheme,
@@ -1235,12 +2422,37 @@ mod tests {
             );
             assert!(harness.query_by_label(fixture.alpha_cwd.as_str()).is_none());
             assert!(harness.query_by_label(fixture.beta_cwd.as_str()).is_none());
-            for node in harness.query_all_by_label("Review request…") {
-                assert!(
-                    node.rect().right() <= width - 1.0,
-                    "review button {:?} clipped at {width}px",
-                    node.rect()
-                );
+            let shapes = harness.output().shapes.clone();
+            for label in ["Review request…", "Deny"] {
+                for node in harness.query_all_by_label(label) {
+                    let r = node.rect();
+                    assert!(
+                        r.right() <= width - 1.0,
+                        "{label} button {r:?} horizontally clipped at {width}px"
+                    );
+                    let mut matched_shape = false;
+                    for clipped in &shapes {
+                        if let egui::epaint::Shape::Rect(rect_shape) = &clipped.shape
+                            && (rect_shape.rect.left() - r.left()).abs() <= 2.0
+                            && (rect_shape.rect.top() - r.top()).abs() <= 2.0
+                            && (rect_shape.rect.width() - r.width()).abs() <= 2.0
+                            && (rect_shape.rect.height() - r.height()).abs() <= 2.0
+                        {
+                            matched_shape = true;
+                            assert!(
+                                clipped.clip_rect.top() <= rect_shape.rect.top() - 0.5
+                                    && clipped.clip_rect.bottom() >= rect_shape.rect.bottom() + 0.5,
+                                "{label} button rect {:?} vertically clipped by {:?}",
+                                rect_shape.rect,
+                                clipped.clip_rect
+                            );
+                        }
+                    }
+                    assert!(
+                        matched_shape,
+                        "expected painted rect shape for {label} button {r:?} at {width}px"
+                    );
+                }
             }
         }
     }
@@ -1542,5 +2754,51 @@ mod tests {
             })
             .expect("decision action");
         assert_eq!(decision, (another_id, ApprovalDecision::Once));
+    }
+
+    #[test]
+    fn master_detail_keyboard_navigation_and_open_session_work_without_direct_allow() {
+        let fixture = two_session_app();
+        let beta_id = fixture
+            .app
+            .sessions
+            .iter()
+            .find(|s| s.title.as_deref() == Some("Beta session"))
+            .expect("beta session")
+            .session_id;
+        let mut harness = mission_harness(fixture.app, 1440.0, 900.0);
+        harness.step();
+        harness.step();
+
+        assert!(
+            harness.query_by_label("Inspecting Alpha session").is_some(),
+            "Triage Inspector defaults to the active session"
+        );
+        assert!(
+            harness.query_by_label("Open full review…").is_some(),
+            "Triage Inspector offers Open full review… without exposing Allow once directly"
+        );
+        assert!(harness.query_by_label("Allow once").is_none());
+
+        // ArrowDown moves the Triage Inspector selection to Beta without opening the session yet.
+        harness.key_press(Key::ArrowDown);
+        harness.step();
+        harness.step();
+        assert!(
+            harness.query_by_label("Inspecting Beta session").is_some(),
+            "ArrowDown updates the Triage Inspector to the next visible row"
+        );
+        assert!(
+            harness.state().actions.is_empty(),
+            "moving selection in Master-Detail does not immediately leave the overview"
+        );
+
+        // Clicking Open session emits OpenSession for the inspected row.
+        harness.get_by_label("Open session").click_accesskit();
+        harness.step();
+        assert_eq!(
+            harness.state().actions,
+            vec![MissionAction::OpenSession(beta_id)]
+        );
     }
 }

@@ -1763,27 +1763,62 @@ impl AppViewModel {
         self.set_workspace(Some(workspace));
     }
 
-    /// Returns the child subagent sessions belonging to `root_session_id`, sorted by depth
-    /// then creation time (ADR 0049).
+    /// Returns the child subagent sessions belonging to `root_session_id` in DFS pre-order
+    /// tree order (each parent's children directly underneath it, ordered by creation time)
+    /// so 2+ level recursion renders under its actual parent (ADR 0049).
     #[must_use]
     pub fn child_sessions(&self, root_session_id: SessionId) -> Vec<&SessionListItem> {
-        let mut children: Vec<&SessionListItem> = self
-            .sessions
-            .iter()
-            .filter(|item| {
-                item.lineage
-                    .as_ref()
-                    .is_some_and(|lineage| lineage.root_session_id == root_session_id)
-            })
-            .collect();
-        children.sort_by_key(|item| {
+        let mut by_parent: BTreeMap<SessionId, Vec<&SessionListItem>> = BTreeMap::new();
+        let mut all_children: Vec<&SessionListItem> = Vec::new();
+        for item in &self.sessions {
+            if let Some(lineage) = &item.lineage
+                && lineage.root_session_id == root_session_id
+            {
+                by_parent
+                    .entry(lineage.parent_session_id)
+                    .or_default()
+                    .push(item);
+                all_children.push(item);
+            }
+        }
+        for siblings in by_parent.values_mut() {
+            siblings.sort_by_key(|item| (item.created_at, item.session_id));
+        }
+
+        fn visit<'a>(
+            parent_id: SessionId,
+            by_parent: &BTreeMap<SessionId, Vec<&'a SessionListItem>>,
+            visited: &mut BTreeSet<SessionId>,
+            out: &mut Vec<&'a SessionListItem>,
+        ) {
+            let Some(children) = by_parent.get(&parent_id) else {
+                return;
+            };
+            for child in children {
+                if visited.insert(child.session_id) {
+                    out.push(child);
+                    visit(child.session_id, by_parent, visited, out);
+                }
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(all_children.len());
+        let mut visited = BTreeSet::new();
+        visit(root_session_id, &by_parent, &mut visited, &mut ordered);
+        // Append any child whose intermediate parent was deleted so nothing is hidden.
+        all_children.sort_by_key(|item| {
             let depth = item
                 .lineage
                 .as_ref()
                 .map_or(0, |lineage| lineage.depth.get());
-            (depth, item.created_at)
+            (depth, item.created_at, item.session_id)
         });
-        children
+        for child in all_children {
+            if visited.insert(child.session_id) {
+                ordered.push(child);
+            }
+        }
+        ordered
     }
 
     /// Replaces the sidebar session list, sorted by most recently updated first.

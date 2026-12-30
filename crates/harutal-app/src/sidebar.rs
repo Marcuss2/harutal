@@ -17,9 +17,13 @@ use egui_extras::{Size, StripBuilder};
 use egui_phosphor::regular as icon;
 use harutal_core::compaction::CONTEXT_WINDOW_BASELINE;
 use harutal_core::events::ReminderTier;
-use harutal_core::ids::SessionId;
-use harutal_core::policy::PermissionMode;
+use harutal_core::ids::{ApprovalId, SessionId};
+use harutal_core::policy::{ApprovalDecision, PermissionMode};
 
+use crate::mission::{
+    AUTO_EXPAND_SUBAGENT_LIMIT, MissionAction, MissionApprovalReviewState, SIDEBAR_MEDIUM_WIDTH,
+    show_sessions_overview,
+};
 use crate::os_theme::{
     CORNER_RADIUS_PX, HarutalTheme, TOP_BAR_HEIGHT, mix_color, paint_brand_wordmark,
     paint_pinch_h_logo, phosphor_family,
@@ -35,8 +39,6 @@ pub enum WorkspaceMode {
     Session,
     /// Full-width Diff Review flip with inline line comments.
     Review,
-    /// Zoomable Mission Control grid across workspace sessions.
-    Mission,
 }
 
 /// User actions emitted by the sidebar.
@@ -52,12 +54,36 @@ pub enum SidebarAction {
     RenameSession(SessionId, String),
     /// The user held the row's delete button until it filled; delete the session.
     DeleteSession(SessionId),
-    /// The user asked to toggle the Mission Control grid (`Ctrl+0`).
-    ToggleMission,
+    /// The user toggled the full-width expanded sessions overview (`→`/`←` or `Ctrl+0`).
+    ToggleExpand,
+    /// The user decided a pending approval directly from the expanded tree-table.
+    DecideApproval {
+        /// Session owning the pending approval.
+        session_id: SessionId,
+        /// Exact approval identifier shown in the review or inline control.
+        approval_id: ApprovalId,
+        /// Allow once or deny.
+        decision: ApprovalDecision,
+    },
     /// The user asked to toggle the Settings panel.
     ToggleSettings,
     /// The user asked to close the narrow overlay sidebar drawer.
     CloseDrawer,
+}
+
+/// Options controlling sidebar presentation and interactive overlays.
+#[derive(Default)]
+pub struct SidebarOptions<'a> {
+    /// Whether the sidebar is shown as a narrow overlay drawer with a close button.
+    pub show_close_button: bool,
+    /// Whether the sidebar is snapped to full-width expanded overview mode.
+    pub expanded: bool,
+    /// Whether widening the sidebar past `SIDEBAR_MEDIUM_WIDTH` switches to the tree-table.
+    pub progressive_disclosure: bool,
+    /// Optional Paradox tooltip state for workspace hover registration.
+    pub tooltips: Option<&'a mut ParadoxTooltipState>,
+    /// Optional bound approval review state for the progressive-disclosure tree-table.
+    pub review: Option<&'a mut MissionApprovalReviewState>,
 }
 
 /// User actions emitted by the contextual top bar.
@@ -67,6 +93,8 @@ pub enum TopBarAction {
     ToggleSidebarDrawer,
     /// Switch the central stage between `Session` and `Review`.
     SetWorkspaceMode(WorkspaceMode),
+    /// Jump to an ancestor session from the subagent lineage breadcrumb.
+    SelectSession(SessionId),
     /// Return from Settings/recovery view to the active session.
     BackToSession,
     /// Open Settings (for example from an unconfigured-provider alert).
@@ -77,7 +105,7 @@ pub enum TopBarAction {
 
 /// Configuration for the contextual session top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionTopBarOptions {
+pub struct SessionTopBarOptions<'a> {
     /// Whether the sidebar is collapsed into an overlay drawer (`width < 880 px`).
     pub narrow_sidebar: bool,
     /// Number of edited/created files in the active session (shown on the Inspector toggle).
@@ -88,6 +116,8 @@ pub struct SessionTopBarOptions {
     pub diff_added: u32,
     /// Total removed lines across edited files (shown in the `Review` segment).
     pub diff_removed: u32,
+    /// Clickable ancestor lineage trail (`root -> parent`) when viewing a child subagent.
+    pub lineage_trail: &'a [(SessionId, String)],
 }
 
 /// Maximum characters kept in one-line session previews and untrusted captions.
@@ -168,7 +198,7 @@ pub fn sanitize_untrusted_text(text: &str, max_chars: usize) -> String {
 ///
 /// Markdown heading markers, backticks, and emphasis asterisks are stripped; control,
 /// bidi, and zero-width characters collapse through [`sanitize_untrusted_text`].
-fn clean_session_title(raw: &str, max_chars: usize) -> String {
+pub(crate) fn clean_session_title(raw: &str, max_chars: usize) -> String {
     let mut parts = Vec::new();
     for word in raw.split_whitespace() {
         if word.chars().all(|ch| ch == '#') {
@@ -210,19 +240,29 @@ pub fn format_updated_at(updated_at: jiff::Timestamp, now: jiff::Timestamp) -> S
 /// Renders the full-height sidebar with brand header, `+ New session`, triage session list,
 /// and bottom-pinned workspace switcher + Settings control.
 pub fn show_sidebar(ui: &mut Ui, app: &AppViewModel, settings_open: bool) -> Vec<SidebarAction> {
-    show_sidebar_with_options(ui, app, settings_open, false, None)
+    show_sidebar_with_options(ui, app, settings_open, SidebarOptions::default())
 }
 
-/// Renders the sidebar with optional drawer close button and Paradox tooltip registration.
+/// Renders the slide-out sidebar with progressive disclosure across compact, medium, and
+/// full-width expanded layouts.
 pub fn show_sidebar_with_options(
     ui: &mut Ui,
     app: &AppViewModel,
     settings_open: bool,
-    show_close_button: bool,
-    tooltips: Option<&mut ParadoxTooltipState>,
+    options: SidebarOptions<'_>,
 ) -> Vec<SidebarAction> {
+    let SidebarOptions {
+        show_close_button,
+        expanded,
+        progressive_disclosure,
+        tooltips,
+        review,
+    } = options;
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut actions = Vec::new();
+    let sidebar_width = ui.available_width();
+    let show_tree_table = !show_close_button
+        && (expanded || (progressive_disclosure && sidebar_width >= SIDEBAR_MEDIUM_WIDTH));
 
     // 44 px Brand header: enlarged 28×28 symmetrical Pinch H logo + bundled bold "HARUTAL" wordmark.
     let header_x = ui.max_rect().x_range();
@@ -266,17 +306,32 @@ pub fn show_sidebar_with_options(
                         {
                             actions.push(SidebarAction::CloseDrawer);
                         }
-                        if ui
+                        if expanded {
+                            if ui
+                                .add(
+                                    theme
+                                        .quiet_button("Collapse", false)
+                                        .with_icon(icon::ARROW_LEFT)
+                                        .with_accessible_label("Collapse sessions")
+                                        .min_size(egui::vec2(0.0, 24.0)),
+                                )
+                                .on_hover_text("Collapse back to sidebar (Ctrl+0)")
+                                .clicked()
+                            {
+                                actions.push(SidebarAction::ToggleExpand);
+                            }
+                        } else if ui
                             .add(
                                 theme
-                                    .quiet_button("Grid", false)
-                                    .with_icon(icon::SQUARES_FOUR)
-                                    .min_size(egui::vec2(0.0, 24.0)),
+                                    .quiet_button("→", false)
+                                    .icon_only(icon::ARROW_RIGHT)
+                                    .with_accessible_label("Expand sessions")
+                                    .min_size(egui::vec2(26.0, 24.0)),
                             )
-                            .on_hover_text("Mission Control overview (Ctrl+0)")
+                            .on_hover_text("Expand sessions overview (Ctrl+0)")
                             .clicked()
                         {
-                            actions.push(SidebarAction::ToggleMission);
+                            actions.push(SidebarAction::ToggleExpand);
                         }
                     });
                 },
@@ -294,32 +349,131 @@ pub fn show_sidebar_with_options(
         .ctx()
         .data(|data| data.get_temp::<String>(filter_id).unwrap_or_default());
 
-    egui::Frame::new()
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            let can_create = app.workspace.is_some();
-            let new_btn = ui
-                .add_enabled(
-                    can_create,
-                    theme
-                        .secondary_button("New session")
-                        .with_icon(icon::PLUS)
-                        .with_accessible_label("+ New session")
-                        .min_size(egui::vec2(ui.available_width(), 28.0)),
-                )
-                .on_disabled_hover_text("Open a workspace before creating a session");
-            if new_btn.clicked() {
-                actions.push(SidebarAction::NewSession);
-            }
-            if app.sessions.len() > 1 || !filter_text.is_empty() {
-                ui.add(
-                    egui::TextEdit::singleline(&mut filter_text)
-                        .hint_text("Filter sessions…")
-                        .desired_width(ui.available_width()),
+    let can_create = app.workspace.is_some();
+    if show_tree_table {
+        // Integrated Option B overview header: Sessions + live triage pills on left; Filter + New session on right.
+        let attn_count = app
+            .sessions
+            .iter()
+            .filter(|s| {
+                app.session(s.session_id)
+                    .and_then(|vm| vm.pending_approval())
+                    .is_some()
+            })
+            .count();
+        let active_count = app
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.running
+                    || app
+                        .session(s.session_id)
+                        .is_some_and(|vm| vm.status != SessionUiStatus::Idle)
+            })
+            .count();
+        let bar_x = ui.max_rect().x_range();
+        let show_filter = app.sessions.len() > 1 || !filter_text.is_empty();
+        let stack_filter_row = show_filter && sidebar_width < 600.0;
+        let bar_resp = egui::Frame::new()
+            .fill(theme.win_alt)
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                egui::Sides::new().spacing(10.0).shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new("Sessions")
+                                .size(13.5)
+                                .strong()
+                                .color(theme.fg),
+                        );
+                        if attn_count > 0 {
+                            theme.paint_pill(
+                                ui,
+                                &format!("{attn_count} approval"),
+                                theme.warn,
+                                theme.warn_soft,
+                                theme.warn_border,
+                            );
+                        }
+                        if active_count > 0 {
+                            theme.paint_pill(
+                                ui,
+                                &format!("{active_count} active"),
+                                theme.accent,
+                                theme.accent_soft,
+                                Color32::TRANSPARENT,
+                            );
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let new_btn = ui
+                            .add_enabled(
+                                can_create,
+                                theme
+                                    .secondary_button("New session")
+                                    .with_icon(icon::PLUS)
+                                    .with_accessible_label("+ New session")
+                                    .min_size(egui::vec2(116.0, 26.0)),
+                            )
+                            .on_disabled_hover_text("Open a workspace before creating a session");
+                        if new_btn.clicked() {
+                            actions.push(SidebarAction::NewSession);
+                        }
+                        if show_filter && !stack_filter_row {
+                            let filter_w = if sidebar_width >= 840.0 { 210.0 } else { 148.0 };
+                            ui.add(
+                                egui::TextEdit::singleline(&mut filter_text)
+                                    .hint_text("Filter sessions…")
+                                    .desired_width(filter_w),
+                            );
+                        }
+                    },
                 );
-            }
-        });
+                if stack_filter_row {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut filter_text)
+                            .hint_text("Filter sessions…")
+                            .desired_width(ui.available_width()),
+                    );
+                }
+            });
+        ui.painter().hline(
+            bar_x,
+            bar_resp.response.rect.bottom() - 0.5,
+            Stroke::new(1.0, theme.hairline),
+        );
+    } else {
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let new_btn = ui
+                    .add_enabled(
+                        can_create,
+                        theme
+                            .secondary_button("New session")
+                            .with_icon(icon::PLUS)
+                            .with_accessible_label("+ New session")
+                            .min_size(egui::vec2(ui.available_width(), 28.0)),
+                    )
+                    .on_disabled_hover_text("Open a workspace before creating a session");
+                if new_btn.clicked() {
+                    actions.push(SidebarAction::NewSession);
+                }
+                if app.sessions.len() > 1 || !filter_text.is_empty() {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut filter_text)
+                            .hint_text("Filter sessions…")
+                            .desired_width(ui.available_width()),
+                    );
+                }
+            });
+    }
     ui.ctx()
         .data_mut(|data| data.insert_temp(filter_id, filter_text.clone()));
     let filter_q = filter_text.trim().to_ascii_lowercase();
@@ -481,110 +635,219 @@ pub fn show_sidebar_with_options(
                 });
         });
 
-    // Triage session list filling all remaining middle height above the auto-sized bottom footer.
-    ScrollArea::vertical()
-        .id_salt(("harutal_session_list", show_close_button))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(8, 2))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    if app.sessions.is_empty() || app.workspace.is_none() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("No sessions yet")
-                                .small()
-                                .color(theme.fg_muted),
-                        );
-                    } else {
-                        let now = jiff::Timestamp::now();
-                        let matches_item = |item: &SessionListItem| -> bool {
-                            if filter_q.is_empty() {
-                                return true;
-                            }
-                            let hay_title = item.title.as_deref().unwrap_or("");
-                            let hay_prev = item.preview.as_deref().unwrap_or("");
-                            let hay_name = item
-                                .lineage
-                                .as_ref()
-                                .map_or("", |lineage| lineage.name.as_ref());
-                            hay_title.to_ascii_lowercase().contains(&filter_q)
-                                || hay_prev.to_ascii_lowercase().contains(&filter_q)
-                                || hay_name.to_ascii_lowercase().contains(&filter_q)
-                        };
-                        let matches_filter = |item: &SessionListItem| -> bool {
-                            matches_item(item)
-                                || app
-                                    .child_sessions(item.session_id)
-                                    .into_iter()
-                                    .any(&matches_item)
-                        };
-                        let (attention, active_items, recent) = triage_sessions(app);
-                        let attention: Vec<_> = attention
-                            .into_iter()
-                            .filter(|(item, _)| matches_filter(item))
-                            .collect();
-                        let active_items: Vec<_> = active_items
-                            .into_iter()
-                            .filter(|item| matches_filter(item))
-                            .collect();
-                        let recent: Vec<_> = recent
-                            .into_iter()
-                            .filter(|item| matches_filter(item))
-                            .collect();
-                        let show_workspace_for = |item: &SessionListItem| {
-                            app.workspace.as_deref() != Some(item.workspace.as_path())
-                        };
-                        let mut render_with_children =
-                            |ui: &mut Ui, item: &SessionListItem, row_status: RowStatus| {
-                                render_session_row(
-                                    ui,
-                                    &theme,
-                                    item,
-                                    app.active_session_id == Some(item.session_id),
-                                    row_status,
-                                    now,
-                                    show_workspace_for(item),
-                                    &mut actions,
-                                );
-                                for child in app.child_sessions(item.session_id) {
-                                    if !filter_q.is_empty() && !matches_item(child) {
-                                        continue;
-                                    }
-                                    render_subagent_sidebar_row(
+    // Triage session list / Option B Master-Detail filling all remaining middle height above footer.
+    if show_tree_table {
+        let mut fallback_review = MissionApprovalReviewState::default();
+        let active_review = review.unwrap_or(&mut fallback_review);
+        let mut table_actions = Vec::new();
+        show_sessions_overview(
+            ui,
+            app,
+            &theme,
+            &filter_q,
+            expanded,
+            active_review,
+            &mut table_actions,
+        );
+        for act in table_actions {
+            match act {
+                MissionAction::OpenSession(id) => {
+                    actions.push(SidebarAction::SelectSession(id));
+                }
+                MissionAction::NewSession => actions.push(SidebarAction::NewSession),
+                MissionAction::OpenWorkspace => actions.push(SidebarAction::OpenWorkspace),
+                MissionAction::DecideApproval {
+                    session_id,
+                    approval_id,
+                    decision,
+                } => actions.push(SidebarAction::DecideApproval {
+                    session_id,
+                    approval_id,
+                    decision,
+                }),
+            }
+        }
+    } else {
+        ScrollArea::vertical()
+            .id_salt(("harutal_session_list", show_close_button, expanded))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if app.sessions.is_empty() || app.workspace.is_none() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("No sessions yet")
+                                    .small()
+                                    .color(theme.fg_muted),
+                            );
+                        } else {
+                            let now = jiff::Timestamp::now();
+                            let fold_id = egui::Id::unique("harutal_subagent_tree_fold");
+                            let mut fold_map = ui
+                                .ctx()
+                                .data(|data| {
+                                    data.get_temp::<std::collections::BTreeMap<SessionId, bool>>(
+                                        fold_id,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let mut fold_changed = false;
+                            let matches_item = |item: &SessionListItem| -> bool {
+                                if filter_q.is_empty() {
+                                    return true;
+                                }
+                                let hay_title = item.title.as_deref().unwrap_or("");
+                                let hay_prev = item.preview.as_deref().unwrap_or("");
+                                let hay_name = item
+                                    .lineage
+                                    .as_ref()
+                                    .map_or("", |lineage| lineage.name.as_ref());
+                                hay_title.to_ascii_lowercase().contains(&filter_q)
+                                    || hay_prev.to_ascii_lowercase().contains(&filter_q)
+                                    || hay_name.to_ascii_lowercase().contains(&filter_q)
+                            };
+                            let matches_filter = |item: &SessionListItem| -> bool {
+                                matches_item(item)
+                                    || app
+                                        .child_sessions(item.session_id)
+                                        .into_iter()
+                                        .any(&matches_item)
+                            };
+                            let (attention, active_items, recent) = triage_sessions(app);
+                            let attention: Vec<_> = attention
+                                .into_iter()
+                                .filter(|(item, _)| matches_filter(item))
+                                .collect();
+                            let active_items: Vec<_> = active_items
+                                .into_iter()
+                                .filter(|item| matches_filter(item))
+                                .collect();
+                            let recent: Vec<_> = recent
+                                .into_iter()
+                                .filter(|item| matches_filter(item))
+                                .collect();
+                            let show_workspace_for = |item: &SessionListItem| {
+                                app.workspace.as_deref() != Some(item.workspace.as_path())
+                            };
+                            let mut render_with_children =
+                                |ui: &mut Ui, item: &SessionListItem, row_status: RowStatus| {
+                                    render_session_row(
                                         ui,
                                         &theme,
-                                        app,
-                                        child,
-                                        app.active_session_id == Some(child.session_id),
+                                        item,
+                                        app.active_session_id == Some(item.session_id),
+                                        row_status,
+                                        now,
+                                        show_workspace_for(item),
                                         &mut actions,
                                     );
+                                    let children = app.child_sessions(item.session_id);
+                                    if children.is_empty() {
+                                        return;
+                                    }
+                                    let auto_expanded =
+                                        children.len() <= AUTO_EXPAND_SUBAGENT_LIMIT;
+                                    let tree_expanded = !filter_q.is_empty()
+                                        || *fold_map
+                                            .get(&item.session_id)
+                                            .unwrap_or(&auto_expanded);
+                                    let mut hidden_settled = 0usize;
+                                    for child in &children {
+                                        if !filter_q.is_empty() && !matches_item(child) {
+                                            continue;
+                                        }
+                                        let child_has_approval = app
+                                            .session(child.session_id)
+                                            .and_then(|session| session.pending_approval())
+                                            .is_some();
+                                        let child_selected =
+                                            app.active_session_id == Some(child.session_id);
+                                        if !tree_expanded
+                                            && !child.running
+                                            && !child_has_approval
+                                            && !child_selected
+                                        {
+                                            hidden_settled += 1;
+                                            continue;
+                                        }
+                                        render_subagent_sidebar_row(
+                                            ui,
+                                            &theme,
+                                            app,
+                                            child,
+                                            child_selected,
+                                            &mut actions,
+                                        );
+                                    }
+                                    if hidden_settled > 0 {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(16.0);
+                                            if ui
+                                                .add(
+                                                    theme
+                                                        .quiet_button(
+                                                            format!(
+                                                                "+{hidden_settled} settled subagents"
+                                                            ),
+                                                            false,
+                                                        )
+                                                        .min_size(egui::vec2(0.0, 20.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                fold_map.insert(item.session_id, true);
+                                                fold_changed = true;
+                                            }
+                                        });
+                                    } else if children.len() > AUTO_EXPAND_SUBAGENT_LIMIT
+                                        && filter_q.is_empty()
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(16.0);
+                                            if ui
+                                                .add(
+                                                    theme
+                                                        .quiet_button("Collapse settled", false)
+                                                        .min_size(egui::vec2(0.0, 20.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                fold_map.insert(item.session_id, false);
+                                                fold_changed = true;
+                                            }
+                                        });
+                                    }
+                                };
+                            if !attention.is_empty() {
+                                render_triage_group_header(ui, "Needs attention", theme.warn);
+                                for (item, row_status) in attention {
+                                    render_with_children(ui, item, row_status);
                                 }
-                            };
-                        if !attention.is_empty() {
-                            render_triage_group_header(ui, "Needs attention", theme.warn);
-                            for (item, row_status) in attention {
-                                render_with_children(ui, item, row_status);
+                                ui.add_space(6.0);
                             }
-                            ui.add_space(6.0);
-                        }
-                        if !active_items.is_empty() {
-                            render_triage_group_header(ui, "Active", theme.accent);
-                            for item in active_items {
-                                render_with_children(ui, item, RowStatus::Active);
+                            if !active_items.is_empty() {
+                                render_triage_group_header(ui, "Active", theme.accent);
+                                for item in active_items {
+                                    render_with_children(ui, item, RowStatus::Active);
+                                }
+                                ui.add_space(6.0);
                             }
-                            ui.add_space(6.0);
-                        }
-                        if !recent.is_empty() {
-                            render_triage_group_header(ui, "Recent", theme.fg_muted);
-                            for item in recent {
-                                render_with_children(ui, item, RowStatus::Idle);
+                            if !recent.is_empty() {
+                                render_triage_group_header(ui, "Recent", theme.fg_muted);
+                                for item in recent {
+                                    render_with_children(ui, item, RowStatus::Idle);
+                                }
+                            }
+                            if fold_changed {
+                                ui.ctx().data_mut(|data| data.insert_temp(fold_id, fold_map));
                             }
                         }
-                    }
-                });
-        });
+                    });
+            });
+    }
 
     actions
 }
@@ -734,9 +997,11 @@ fn render_subagent_sidebar_row(
             });
         }
         let rect = prepared.allocate_space(ui).rect;
-        let guide_x = rect.left() - 6.0;
-        ui.painter()
-            .vline(guide_x, rect.y_range(), Stroke::new(1.0, theme.hairline));
+        for level in 0..depth {
+            let guide_x = rect.left() - 6.0 - 12.0 * level as f32;
+            ui.painter()
+                .vline(guide_x, rect.y_range(), Stroke::new(1.0, theme.hairline));
+        }
         let resp = ui
             .interact(rect, row_id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1121,7 +1386,7 @@ pub fn show_session_top_bar(
     ui: &mut Ui,
     top_bar: &TopBarView,
     session_title: &str,
-    options: SessionTopBarOptions,
+    options: SessionTopBarOptions<'_>,
 ) -> Vec<TopBarAction> {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
     let mut actions = Vec::new();
@@ -1140,11 +1405,11 @@ pub fn show_session_top_bar(
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
                     ui.spacing_mut().interact_size.y = 24.0;
-                    let (left_action, right_actions) =
+                    let (left_actions, right_actions) =
                         egui::Sides::new().spacing(8.0).shrink_left().show(
                             ui,
                             |ui| {
-                                let mut left_act = None;
+                                let mut left_acts = Vec::new();
                                 ui.spacing_mut().item_spacing.x = 7.0;
                                 if ui
                                     .add(
@@ -1161,7 +1426,7 @@ pub fn show_session_top_bar(
                                     .on_hover_text("Toggle sessions sidebar (Ctrl+B)")
                                     .clicked()
                                 {
-                                    left_act = Some(TopBarAction::ToggleSidebarDrawer);
+                                    left_acts.push(TopBarAction::ToggleSidebarDrawer);
                                 }
 
                                 if let Some(ws) = &top_bar.workspace {
@@ -1181,6 +1446,19 @@ pub fn show_session_top_bar(
                                 }
 
                                 paint_status_square(ui, 7.0, dot_color);
+                                for (ancestor_id, ancestor_label) in options.lineage_trail {
+                                    let crumb = ui
+                                        .add(
+                                            theme
+                                                .quiet_button(ancestor_label, false)
+                                                .min_size(egui::vec2(0.0, 22.0)),
+                                        )
+                                        .on_hover_text("Jump to parent session");
+                                    if crumb.clicked() {
+                                        left_acts.push(TopBarAction::SelectSession(*ancestor_id));
+                                    }
+                                    ui.label(RichText::new("/").color(theme.fg_muted));
+                                }
                                 if top_bar.status != SessionUiStatus::Idle {
                                     let status_bg = match top_bar.status {
                                         SessionUiStatus::AwaitingApproval
@@ -1213,7 +1491,7 @@ pub fn show_session_top_bar(
                                         .truncate(),
                                     );
                                 }
-                                left_act
+                                left_acts
                             },
                             |ui| {
                                 let mut right_acts = Vec::new();
@@ -1428,9 +1706,7 @@ pub fn show_session_top_bar(
                                 right_acts
                             },
                         );
-                    if let Some(act) = left_action {
-                        actions.push(act);
-                    }
+                    actions.extend(left_actions);
                     actions.extend(right_actions);
                 },
             );
