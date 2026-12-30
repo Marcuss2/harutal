@@ -14,7 +14,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Accepted | Deferred |
 | [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Accepted (amended by ADR 0024, ADR 0025) | V1 compaction subset + ADR 0024/0025; rest deferred |
 | [0008](0008-security-and-sandboxing.md) | Security, permissions, and sandboxing | Accepted | Basic permission subset in ADR 0017; sandbox/most security deferred |
-| [0009](0009-no-headless-mode.md) | Headless mode dropped in favor of `pi` | Accepted | Core boundary |
+| [0009](0009-no-headless-mode.md) | Headless mode dropped in favor of `pi` | Superseded by ADR-0051 | Core boundary (historical) |
 | [0011](0011-builtin-memory-server.md) | Built-in local-first memory tools | Accepted (storage engine amended by ADR 0012; native tool surface amended by ADR 0022) | Deferred |
 | [0012](0012-memory-storage-engine.md) | Memory storage engine: Turso with the native crate | Accepted | Deferred |
 | [0013](0013-skill-suggestions-and-browser.md) | Agent-suggested skills, authoring subagents, and skill browser | Accepted (amended by ADR 0023) | Deferred |
@@ -54,6 +54,8 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0047](0047-tagged-releases-and-changelog.md) | Tagged releases and harness-only changelog | Accepted | Release process |
 | [0048](0048-shell-process-priority.md) | Low-priority `shell.exec` execution (`limits.shell_priority`) | Accepted | Core (`shell.exec` scheduling) |
 | [0049](0049-rlm-subagents-and-swarm.md) | RLM subagents, worktrees, structured data passing, and hybrid swarm board | Accepted (amends ADR 0007) | Post-v1 Phase 1 (`tools.agents.*`, worktrees, data blobs) |
+| [0050](0050-mvu-gui-and-host-seam.md) | MVU GUI architecture and `HostClient` seam | Accepted | Post-v1 (`harutal-host-proto`, `harutal-host`, `harutal-app`) |
+| [0051](0051-local-harutald-daemon.md) | Opt-in local `harutald` daemon over NDJSON JSON-RPC 2.0 | Accepted (supersedes ADR 0009) | Post-v1 (default off; local Unix socket only) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

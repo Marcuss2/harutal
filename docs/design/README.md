@@ -23,6 +23,7 @@ Concrete behavior and schemas. If a behavior is not specified here (or in an acc
 | [mcp.md](mcp.md) | MCP transports, lifecycle, tool projection, security, OAuth (deferred) |
 | [memory.md](memory.md) | Built-in memory tools: storage, scopes, native code-mode tool surface, injection, compaction, security |
 | [workspace-delta.md](workspace-delta.md) | Post-v1 read-only workspace delta vs historical actions: references, baselines, capture limits/retention, attribution, non-Git and missing-baseline behavior |
+| [host.md](host.md) | Post-v1 `HostClient` seam (`harutal-host-proto`/`harutal-host`), bounded NDJSON JSON-RPC 2.0, chunked blobs, paginated snapshots, multi-client CAS, opt-in local `harutald` daemon, and 4-wave MVU migration plan |
 
 ## Test instructions, diagrams, and glossary
 

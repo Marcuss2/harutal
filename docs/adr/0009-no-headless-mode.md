@@ -1,9 +1,11 @@
 # ADR-0009: Headless mode dropped in favor of `pi`
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0051](0051-local-harutald-daemon.md)
 - **Date:** 2026-12-21
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
+
+> Superseded by [ADR 0051](0051-local-harutald-daemon.md), which introduces an opt-in local `harutald` daemon (default off) over a Unix domain socket using bounded NDJSON JSON-RPC 2.0. Remote servers, CLI runners, and ACP endpoints remain out of scope unless added by a future ADR.
 
 ## Context
 

@@ -1,5 +1,5 @@
 @startuml gui-mvu-and-host-architecture
-title Harutal Target Architecture — egui-Idiomatic MVU GUI + harutal-host / Local harutald (NDJSON JSON-RPC 2.0)
+title Harutal Target Architecture — egui-Idiomatic MVU GUI + harutal-host-proto / harutal-host / Local harutald
 
 top to bottom direction
 skinparam shadowing false
@@ -7,174 +7,189 @@ skinparam roundCorner 6
 skinparam defaultFontName "SansSerif"
 skinparam classAttributeIconSize 0
 skinparam packageStyle rectangle
-skinparam nodesep 20
-skinparam ranksep 24
+skinparam nodesep 18
+skinparam ranksep 22
 
-package "1. harutal-app — Pure MVU Model (Zero I/O, Zero Tokio, Zero egui::Context)" as P_MODEL #EFF6FF {
-  class AppState <<pure domain + UI model>> {
+package "1. harutal-app — DomainState & Client-Local DraftsState (Zero Host I/O, Zero Tokio)" as P_MODEL #EFF6FF {
+  class DomainState <<read-only in view()>> {
     {field} +connection: HostConnectionState
     {field} +workspace: Option<WorkspaceInfo>
-    {field} +config: EffectiveConfigView
-    {field} +sessions: BTreeMap<SessionId, SessionModel>
+    {field} +config: LoadedConfigView  [single source of truth]
+    {field} +sessions: BTreeMap<SessionId, SessionEntry>
     {field} +session_order: Vec<SessionId>
     {field} +nav: NavigationState
     {field} +active_modal: Option<ModalState>
-    {field} +composers: BTreeMap<SessionId, ComposerModel>
     {field} +settings: SettingsModel
     {field} +review: ReviewModel | +context_tape: ContextTapeModel
     {field} +notices: Vec<Notice> | +data_generation: u64
   }
 
-  class NavigationState <<replaces flags + ctx.data()>> {
-    {field} +active_session: Option<SessionId>
-    {field} +workspace_mode: WorkspaceMode
-    {field} +settings_open: bool
-    {field} +sidebar_open / expanded / drawer_open: bool
-    {field} +sidebar_width_px / saved_width_px: f32
-    {field} +filter_query: String
+  class DraftsState <<&mut in view() · strictly client-local>> {
+    {field} +composers: BTreeMap<SessionId, ComposerDraft>
+    {field} +settings_fields: BTreeMap<SettingPath, String>
+    {field} +sidebar_filter: String
+    {field} +credential_input: SecretDraft  [zeroized TextBuffer]
+    {field} +new_provider_api_key: SecretDraft  [zeroized TextBuffer]
+  }
+
+  enum SessionEntry <<no impossible states>> {
+    Summary(SessionListItem)
+    Loaded(Box<LoadedSession>)
+    LoadError(SessionLoadError)
+  }
+
+  class LoadedSession <<orthogonal axes>> {
+    {field} +summary: SessionListItem
+    {field} +projection: UiProjection
+    {field} +activity: SessionActivity
+    {field} +compaction: Option<CompactionState>
+    {field} +pending_approvals: Vec<PendingApproval>  [host ApprovalId]
+    {field} +block_summaries: BTreeMap<BlockId, BlockSummary>
+    {field} +last_seq: Option<Seq> | +revision: u64
+  }
+
+  enum SessionActivity <<orthogonal to compaction & approvals>> {
+    Idle { last_turn_end: Option<TurnEndReason>, interrupted: bool }
+    Running(TurnPhase)
+    Closed
+  }
+
+  enum TurnPhase {
+    Preparing
+    Streaming(ActiveStream)
+    ExecutingTool
+    Retrying(RetryView)
+  }
+
+  class NavigationState <<Eq · u16 pixel widths>> {
+    {field} +stage: MainStage  [Welcome | Session | Review | Settings]
+    {field} +sidebar: SidebarLayout  [Collapsed | Docked(u16) | Expanded(u16) | Drawer]
     {field} +overview_selected: Option<SessionId>
     {field} +subagent_folds: BTreeMap<SessionId, bool>
   }
 
-  enum ModalState <<mutually exclusive · at most 1>> {
+  enum ModalState <<mutually exclusive · incl. inline Confirm>> {
     ApprovalReview(MissionApprovalTarget)
     Lightbox(LightboxModel)
-    SourceViewer(SourceViewerModel)
-  }
-
-  class SessionModel <<algebraic lifecycle · no dup draft>> {
-    {field} +summary: SessionListItem
-    {field} +projection: UiProjection
-    {field} +route: Option<SessionRouteState>
-    {field} +lifecycle: SessionLifecycle
-    {field} +pending_approvals: Vec<PendingApproval>
-    {field} +block_summaries: BTreeMap<BlockId, BlockSummary>
-    {field} +notices: Vec<Notice>
-    {field} +last_seq: Option<Seq> | +revision: u64
-  }
-
-  enum SessionLifecycle <<replaces 8 status/stream fields>> {
-    Idle { last_turn_end: Option<TurnEndReason>, interrupted: bool }
-    Running { stream: Option<ActiveStream>, retry: Option<RetryView> }
-    AwaitingApproval { approval_id: ApprovalId }
-    Compacting { trigger: CompactionTrigger }
-    LoadError(SessionLoadError)
-  }
-
-  class EffectiveConfigView <<strong harutal-core IDs · Eq>> {
-    {field} +provider: Option<ProviderId>
-    {field} +model: Option<ModelId>
-    {field} +reasoning: Option<ReasoningLevel>
-    {field} +permission_mode: PermissionMode
-    {field} +stateful_responses / image_input: bool
-    {field} +context_window / output_limit_tokens: NonZeroU64
-    {field} +compaction_policy: CompactionPolicy
-  }
-
-  class SettingsModel <<no ConfigStore / CredentialStore>> {
-    {field} +config: ConfigV1 | +read_only: bool
-    {field} +diagnostics: Vec<ConfigDiagnostic>
-    {field} +tab: SettingsTab
-    {field} +selected_provider: Option<ProviderId>
-    {field} +selected_model: Option<ModelId>
-    {field} +drafts / field_errors: BTreeMap<SettingPath, String>
-    {field} +credential_input: SecretString
-    {field} +detected_states: BTreeMap<(ProviderId, ModelId), DetectedResponseState>
-    {field} +discovered: BTreeMap<ProviderId, Vec<DiscoveredModel>>
-    {field} +dialog: Option<SettingsDialog> | +refresh: RefreshState
-  }
-
-  enum SettingsDialog <<replaces 4 flags>> {
-    AddProvider(NewProviderDraft)
-    AddModel { provider: ProviderId, draft: String }
-    ModelPicker(ModelPicker)
+    SourceViewer(SourcePageState)
     Confirm(PendingConfirmation)
   }
 
-  class ComposerModel <<single source of truth>> {
-    {field} +draft: String
-    {field} +attachments: Vec<PendingImage>
-    {field} +staged_refs: Vec<StagedRef>
-    {field} +error: Option<ComposerError>
+  enum SourcePageState <<4-state>> {
+    Loading
+    Ready(ContextSourceOutput)
+    Unavailable(String)
+    Error(String)
   }
 
-  enum HostConnectionState {
-    Embedded
-    DaemonConnected { socket: PathBuf, pid: u32, proto_ver: u32 }
-    Reconnecting { attempt: u32, last_error: Option<String> }
+  class SettingsModel <<no ConfigStore / CredentialStore>> {
+    {field} +tab: SettingsTab
+    {field} +selected_provider: Option<ProviderId>
+    {field} +selected_model: Option<ModelId>
+    {field} +field_errors: BTreeMap<SettingPath, FieldError>
+    {field} +discovered: BTreeMap<ProviderId, Vec<DiscoveredModel>>
+    {field} +dialog: Option<SettingsDialog>
+    {field} +refresh: RefreshState  [correlated by generation: u64]
   }
 }
 
-package "2. harutal-app — MVU Core (Pure update + Read-Only view + Thin Shell)" as P_MVU #F0FDF4 {
-  class HarutalShell <<eframe::App · ~250 LOC>> {
-    {field} -state: AppState
+package "2. harutal-app — MVU Shell, Pure update() & View Tree" as P_MVU #F0FDF4 {
+  class HarutalShell <<eframe::App · thin shell>> {
+    {field} -state: DomainState
+    {field} -drafts: DraftsState
     {field} -ephemeral: UiEphemeral
     {field} -host: Arc<dyn HostClient>
     {field} -platform: PlatformAdapter
     {field} -inbox_rx: UnboundedReceiver<Msg>
     +ui(&mut self, ui: &mut Ui, frame: &mut Frame)
+    +pump_until_idle()  [#[cfg(test)] kittest helper]
   }
 
-  class UiEphemeral <<frame-rate widget + render caches>> {
+  class UiEphemeral <<frame caches + widget controllers>> {
     {field} +theme: HarutalTheme
     {field} +tooltips: ParadoxTooltipState
-    {field} +timeline_scroll: BTreeMap<SessionId, TimelineScrollCache>
-    {field} +file_changes_cache: Option<DerivedCache<Vec<SessionFileChange>>>
-    {field} +review_sources_cache: Option<DerivedCache<ReviewSourcesMap>>
-    {field} +image_textures: BTreeMap<Sha256Digest, egui::TextureHandle>
     {field} +approval_focus: ApprovalFocusState
+    {field} +timeline_scroll: BTreeMap<SessionId, TimelineScrollCache>
+    {field} +derived_caches: FileChanges & ReviewSources
+    {field} +image_textures: BTreeMap<Sha256Digest, egui::TextureHandle>
   }
 
-  class "Reducer (update.rs)" as Reducer <<pure functions>> {
-    +{static} update(state: &mut AppState, msg: Msg): Vec<Effect>
+  class "Reducer (update.rs)" as Reducer <<pure · testable w/o egui>> {
+    +{static} update(s: &mut DomainState, d: &mut DraftsState, ctx: &UpdateCtx, msg: Msg): Vec<Effect>
   }
 
-  class "View Tree (view/*)" as View <<pure render · &AppState only>> {
-    +{static} render(state: &AppState, eph: &mut UiEphemeral, ui: &mut Ui): Vec<UiMsg>
+  class UpdateCtx <<inputs for pure Escape & layout>> {
+    {field} +now: Instant
+    {field} +viewport_width: u16
+    {field} +approval_card_focused: bool
+    {field} +tooltip_depth: u8
+  }
+
+  class "View Tree (view/*)" as View <<&DomainState · &mut DraftsState · &mut UiEphemeral>> {
+    +{static} render(s: &DomainState, d: &mut DraftsState, eph: &mut UiEphemeral, ui: &mut Ui): Vec<UiMsg>
   }
 
   enum Msg <<single ingress>> {
-    Ui(UiMsg)
+    Ui(UiMsg)  [unifies 9 *Action + ComposerOutput]
     Host(HostEvent)
     Platform(PlatformEvent)
   }
 
-  enum UiMsg <<unifies 9 *Action enums + ComposerOutput>> {
-    Sidebar(SidebarMsg) | TopBar(TopBarMsg)
-    Mission(MissionMsg) | Timeline(TimelineMsg)
-    Composer(ComposerMsg) | Approval(ApprovalMsg)
-    Review(ReviewMsg) | ContextTape(ContextTapeMsg)
-    Settings(SettingsMsg) | Modal(ModalMsg) | Shortcut(ShortcutMsg)
-  }
-
   enum Effect <<explicit side effects>> {
-    Host(HostRequest)
-    Platform(PlatformEffect)
+    Host(HostRequest)  [SecretDraft moved, never cloned]
+    Platform(PlatformEffect)  [rfd, clipboard, open logs, OS theme]
+    Ui(UiEffect)  [PopTooltipLayer, RestoreFocus, FocusComposer]
   }
 }
 
-package "3. harutal-host — Shared Host Service & Local Daemon Seam" as P_HOST #FFFBEB {
-  interface HostClient <<Send + Sync · async>> {
-    +handshake(): HostCapabilities
-    +open_workspace(path: PathBuf): Vec<SessionListItem>
-    +create_session(workspace: PathBuf): SessionListItem
-    +delete_session / rename_session / repair_session
-    +subscribe_session(id: SessionId, since: Option<Seq>): SessionSnapshot
-    +send_command(id: SessionId, cmd: SessionCommand)
-    +fetch_blob(id: SessionId, sha256: Sha256Digest): Vec<u8>
-    +fetch_source_page(id: SessionId, seq: Seq, offset: u64, limit: u64)
-    +get_settings / save_config / save_credential / delete_credential
-    +refresh_models(provider: ProviderId)
+package "3. harutal-host-proto — Protocol DTOs, Dyn Trait & Codec (Zero egui/agent/llm/runtime/store/toml_edit)" as P_PROTO #FFFBEB {
+  interface HostClient <<Send + Sync · BoxFuture · dyn-compatible>> {
+    +handshake(req): BoxFuture<Result<HostCapabilities, HostError>>
+    +open_workspace(path): BoxFuture<Result<Vec<SessionListItem>, HostError>>
+    +create_session / delete_session / rename_session / repair_session
+    +subscribe_session(id, since_seq, gen): BoxFuture<Result<SubscribeAck, HostError>>
+    +unsubscribe_session(id): BoxFuture<Result<(), HostError>>
+    +send_message(id, expected_last_seq, text, Vec<StagedBlobRef>)
+    +stop_session(id)  [OUT-OF-BAND PRIORITY]
+    +decide_approval(id, approval_id, decision)  [first-wins CAS]
+    +full_compaction(id)  [host self-driven]
+    +put_blob_chunk / get_blob_chunk  [≤1-2 MiB b64 · SHA-256]
+    +fetch_source_page(id, seq, offset, limit)
+    +get_config() / apply_config_edit(ConfigEditRequest)
+    +save_credential(provider, Zeroizing<String>) / delete_credential
+    +refresh_models(provider, gen) / cancel_model_refresh(provider, gen)  [OUT-OF-BAND]
+    +about_info(workspace): BoxFuture<Result<AboutInfo, HostError>>
   }
 
-  class HostService <<owns all host I/O + SessionActors>> {
-    {field} -xdg: XdgRoots
-    {field} -config_store: ConfigStore
-    {field} -credentials: CredentialStore
-    {field} -resolver: Arc<HostProviderResolver>
-    {field} -llm: Arc<HttpLlmClient>
+  class BoundedNdjsonJsonRpc <<AsyncRead + AsyncWrite>> {
+    {field} -max_frame_bytes: u64  [default 4 MiB · max 16 MiB]
+    +read_frame(): take(cap + 1) pre-alloc cap
+    +write_frame(): serde_json::to_string + LF
+  }
+
+  class "DTOs & Typed Errors" as ProtoDTOs {
+    {field} EventEnvelope { seq: Seq, ts: Timestamp, event: SessionEvent }
+    {field} SnapshotChunk (≤4 MiB) | StagedBlobRef | AboutInfo
+    {field} ConfigEditRequest { base_revision: ConfigRevision, ops, confirmed }
+    {field} ConfigCommitOutcome: Applied | ConfirmationRequired | Rejected | StaleRevision
+    {field} HostEvent: EventAppended | ResyncRequired | StreamDelta | ConfigUpdated | ...
+    {field} HostError: StaleSession | ApprovalAlreadyResolved | SessionOwnedElsewhere | ...
+  }
+}
+
+package "4. harutal-host — HostService, InProcessHost & Local Daemon (bin: harutald)" as P_HOST #F3E8FF {
+  class HostService <<owns all host I/O + actors>> {
+    {field} -xdg: XdgRoots | -config_store: ConfigStore (toml_edit)
+    {field} -credentials: CredentialStore | -response_state: ResponseStateCache
+    {field} -resolver: Arc<HostProviderResolver> | -llm: Arc<HttpLlmClient>
     {field} -actors: BTreeMap<SessionId, ManagedSession>
-    {field} -event_bus: broadcast::Sender<HostEvent>
+    {field} -child_observer: ChildSessionObserver  [fixes dropped _ui_rx]
+    {field} -subscribers: per-subscriber bounded mpsc  [no broadcast!]
+    -- Guarantees --
+    {method} +coalesce StreamDelta per (session, turn, step, channel)
+    {method} +emit ResyncRequired on slow-subscriber overflow
+    {method} +self-drive FullCompaction inside SessionActor
+    {method} +evict idle unsubscribed actors after TTL
   }
 
   class InProcessHost <<default · daemon OFF>> {
@@ -183,63 +198,80 @@ package "3. harutal-host — Shared Host Service & Local Daemon Seam" as P_HOST 
 
   class UnixSocketHostClient <<opt-in local daemon>> {
     {field} -socket_path: PathBuf  [daemon.sock · 0600]
-    {field} -codec: BoundedNdjsonJsonRpc  [JSON-RPC 2.0 + LF · 16 MiB cap]
+    {field} -codec: BoundedNdjsonJsonRpc
+    {field} -priority_tx: out-of-band stop / cancel_refresh
   }
 
-  class HarutaldServer <<bin: harutald>> {
-    {field} -listener: UnixListener  [mode 0600]
+  class HarutaldServer <<bin: harutald · default OFF>> {
+    {field} -dir: 0700 O_NOFOLLOW uid-verified
+    {field} -lock: flock(daemon.lock) before stale unlink
+    {field} -listener: UnixListener [0600 · sun_path ≤104B]
+    {field} -peer_auth: SO_PEERCRED via rustix [zero unsafe]
     {field} -service: Arc<HostService>
     +serve_connection(stream: UnixStream)
   }
 }
 
-AppState *-- NavigationState
-AppState *-- SessionModel : "0..*"
-AppState *-- SettingsModel
-AppState o-- ModalState
-AppState *-- EffectiveConfigView
-AppState *-- ComposerModel : "0..*"
-AppState *-- HostConnectionState
+DomainState *-- NavigationState
+DomainState *-- SessionEntry : "0..*"
+DomainState *-- SettingsModel
+DomainState o-- ModalState
+SessionEntry *-- LoadedSession
+LoadedSession *-- SessionActivity
+SessionActivity *-- TurnPhase
+ModalState *-- SourcePageState
 
-NavigationState -[hidden]down-> ModalState
-ModalState -[hidden]down-> HostConnectionState
-SessionModel *-- SessionLifecycle
-SettingsModel *-- SettingsDialog
-EffectiveConfigView -[hidden]down-> ComposerModel
+NavigationState -[hidden]down-> SessionActivity
+SettingsModel -[hidden]down-> SessionActivity
+ModalState -[hidden]down-> SourcePageState
+DraftsState -[hidden]down-> NavigationState
 
-SessionLifecycle -[hidden]down-> HarutalShell
-SettingsDialog -[hidden]down-> Reducer
-ComposerModel -[hidden]down-> View
+NavigationState -[hidden]down-> HarutalShell
+SessionEntry -[hidden]down-> Reducer
+SettingsModel -[hidden]down-> View
+DraftsState -[hidden]down-> UiEphemeral
 
+HarutalShell *-- DomainState
+HarutalShell *-- DraftsState
 HarutalShell *-- UiEphemeral
-HarutalShell ..> AppState : "owns"
-HarutalShell ..> Reducer : "update(&mut state, msg)"
-HarutalShell ..> View : "render(&state, &mut eph, ui)"
-View ..> UiMsg : "emits"
+HarutalShell ..> Reducer : "update(&mut s, &mut d, &ctx, msg)"
+HarutalShell ..> View : "render(&s, &mut d, &mut eph, ui)"
+Reducer ..> UpdateCtx : "reads"
 Reducer ..> Msg : "consumes"
 Reducer ..> Effect : "returns"
+View ..> Msg : "emits UiMsg"
 
-UiEphemeral -[hidden]down-> HostClient
-Effect -[hidden]down-> InProcessHost
-Msg -[hidden]down-> UnixSocketHostClient
+Msg -[hidden]down-> HostClient
+Effect -[hidden]down-> BoundedNdjsonJsonRpc
+UpdateCtx -[hidden]down-> ProtoDTOs
 
-HarutalShell --> HostClient : "dispatches Effect::Host"
+HarutalShell --> HostClient : "Arc<dyn HostClient>"
+HostClient ..> ProtoDTOs : "uses"
+HostClient -[hidden]right-> BoundedNdjsonJsonRpc
+BoundedNdjsonJsonRpc -[hidden]down-> ProtoDTOs
+
+ProtoDTOs -[hidden]down-> HostService
+HostClient -[hidden]down-> InProcessHost
+BoundedNdjsonJsonRpc -[hidden]down-> UnixSocketHostClient
+InProcessHost -[hidden]right-> UnixSocketHostClient
+UnixSocketHostClient -[hidden]right-> HarutaldServer
+
 InProcessHost ..|> HostClient
 UnixSocketHostClient ..|> HostClient
+UnixSocketHostClient *-- BoundedNdjsonJsonRpc
 InProcessHost --> HostService : "direct async"
-UnixSocketHostClient ..> HarutaldServer : "NDJSON JSON-RPC 2.0\n(local Unix socket 0600)"
+UnixSocketHostClient ..> HarutaldServer : "NDJSON JSON-RPC 2.0\nUnix socket 0600 (SO_PEERCRED)"
 HarutaldServer --> HostService
 
 note right of HostService
-  **Key Architectural Guarantees:**
-  • `view()` takes immutable `&AppState`: cannot mutate
-    domain state, write config/keychain, or read disk.
-  • `update()` is pure: unit-testable in microseconds
-    without spinning up `egui`.
-  • Default mode uses `InProcessHost` (no daemon/socket).
-  • Opt-in local daemon swaps `InProcessHost` -> `UnixSocketHostClient`
-    with **zero changes** to `AppState`, `update()`, or `view()`.
-  • Bounded NDJSON JSON-RPC 2.0 over `AsyncRead + AsyncWrite`
-    is transport-agnostic for future secure remote or ACP adapters.
+  **Multi-Client Concurrency (No CRDTs / No Locks):**
+  • Drafts strictly client-local (DraftsState).
+  • Subscribe-before-snapshot + dedup seq <= last_seq.
+  • SendMessage: expected_last_seq CAS -> StaleSession.
+  • DecideApproval: ApprovalId first-wins -> ApprovalAlreadyResolved.
+  • Stop: out-of-band idempotent CancelToken::cancel().
+  • apply_config_edit: ConfigRevision CAS -> StaleRevision.
+  • open_workspace: client-scoped filter only.
+  • No get_credential RPC; zeroized buffers; no raw frame logs.
 end note
 @enduml

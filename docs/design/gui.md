@@ -131,3 +131,12 @@ Skill browser/suggestions, memory browser, MCP/plugin settings, audio/video and 
 - **Lineage breadcrumb:** Viewing any child subagent renders a clickable `Root / parent / child` lineage breadcrumb in the session top bar so the user can jump directly to any ancestor session without reopening the sidebar.
 - **Timeline cards:** `UiTimelineItem::AgentQuery` and `UiTimelineItem::Subagent` render compact cards showing model, status badge, exact token usage, wall-clock duration, worktree branch and `+insertions -deletions` diff stat, structured `data` shape summary, and an `Open session` button.
 - **Schema-driven settings:** `agent.subagents_enabled`, optional `agent.subagent_provider` / `agent.subagent_model` / `agent.subagent_reasoning` (Agent section), per-model `rlm_enabled` toggle (Models section), and `limits.subagent_*` + `limits.worktree_cargo_target` (Limits section) are schema-driven controls with provenance badges.
+
+## GUI architecture (post-v1 MVU + `HostClient`)
+
+The post-v1 refactor moves `harutal-app` to an egui-idiomatic MVU shell over a split `HostClient` seam ([ADR 0050](../adr/0050-mvu-gui-and-host-seam.md), [host.md](host.md)):
+
+- **State split:** read-only `DomainState` + client-local mutable `DraftsState` (preserving native `egui::TextEdit`/IME and zeroized `SecretDraft` credential buffers) + `UiEphemeral` (scroll, derived caches, bounded `egui::TextureHandle` caches).
+- **Pure reducer & Escape hierarchy:** `update(&mut DomainState, &mut DraftsState, &UpdateCtx, Msg) -> Vec<Effect>` unifies the 9 `*Action` enums and `ComposerOutput` and drives the 9-level `Escape` stack cleanly via `UpdateCtx` and `UiEffect`.
+- **No host I/O on the UI thread:** `HostService` owns `ConfigStore`, `toml_edit`, `CredentialStore`, `SessionActor`s, `MontyRuntime` lifecycle, chunked image blobs, source pages, and `AboutInfo`.
+- **Backend swap:** `InProcessHost` remains the default (zero daemon/sockets); the opt-in local `harutald` daemon ([ADR 0051](../adr/0051-local-harutald-daemon.md)) swaps in `UnixSocketHostClient` with zero changes to `DomainState`, `DraftsState`, `update()`, or `view()`.

@@ -1,5 +1,5 @@
 @startuml gui-current-audit
-title Harutal Current GUI (harutal-app) — Class Diagram & Rust-Idiomatic Audit
+title Harutal Current GUI (harutal-app @ 736d465) — Class Diagram & Remaining Pre-MVU Audit
 
 top to bottom direction
 skinparam shadowing false
@@ -10,8 +10,8 @@ skinparam packageStyle rectangle
 skinparam nodesep 20
 skinparam ranksep 24
 
-package "1. God-Object Shell — Mixes 5 Layers (app/mod.rs)" as P_APP #FEF2F2 {
-  class HarutalApp <<eframe::App · 43 fields>> {
+package "1. God-Object Shell — Still Mixes 5 Layers (app/mod.rs)" as P_APP #FEF2F2 {
+  class HarutalApp <<eframe::App · post-736d465>> {
     -- Host / Backend (belongs in harutal-host) --
     {field} -xdg: XdgRoots
     {field} -runtime / owned_runtime: Tokio Handle + Runtime
@@ -20,16 +20,17 @@ package "1. God-Object Shell — Mixes 5 Layers (app/mod.rs)" as P_APP #FEF2F2 {
     {field} -llm: Arc<HttpLlmClient>
     {field} -bridges: BTreeMap<SessionId, SessionBridge>
     {field} -session_runtimes: BTreeMap<SessionId, Arc<MontyRuntime>>
+    {field} -full_compaction: BTreeMap<SessionId, FullCompactionTracking>  [client ping-pong!]
     -- Direct Disk I/O & Polling (UI-thread lag risk) --
     {field} -session_cursors: BTreeMap<SessionId, LogCursor>
-    {field} -session_summaries: HashMap<SessionId, CachedSessionSummary>
+    {field} -session_summaries: BTreeMap<SessionId, CachedSessionSummary>  [BTreeMap ✓]
     {field} -pending_reloads: BTreeMap<SessionId, bool>
     {field} -last_reload_at / last_reload_cost
-    -- Overlapping Modal / Nav Flags (impossible states) --
+    -- Nav / Modal State (partly collapsed) --
     {field} -settings_open / sidebar_open / sidebar_expanded / sidebar_drawer_open: bool
     {field} -workspace_mode: WorkspaceMode
-    {field} -lightbox_image: Option<LightboxPreview>
-    {field} -source_viewer: Option<SourceViewer>
+    {field} -sidebar_nav: SidebarNavState  [typed ✓]
+    {field} -active_modal: Option<ActiveModal>  [collapsed ✓]
     {field} -mission_review: MissionApprovalReviewState
     -- Sub-States & Frame Caches --
     {field} -view: AppViewModel
@@ -41,6 +42,10 @@ package "1. God-Object Shell — Mixes 5 Layers (app/mod.rs)" as P_APP #FEF2F2 {
     {field} -ctx: egui::Context | -theme: HarutalTheme | -tooltips: ParadoxTooltipState
     {field} -composer_services: ComposerServices | -approval_state: ApprovalCardState
     {field} -model_refresh_rx / portal_theme_rx / open_logs: Box<dyn FnMut(&Path)>
+    -- Hot UI-thread Bugs --
+    {method} -ensure_bridge() / close_session()  [calls runtime.block_on!]
+    {method} -render_image_lightbox()  [uncached fs::read + decode every frame!]
+    {method} -Escape handler (render.rs:682-716)  [9-level interleaved stack]
   }
 
   class SessionBridge <<async channel>> {
@@ -50,22 +55,21 @@ package "1. God-Object Shell — Mixes 5 Layers (app/mod.rs)" as P_APP #FEF2F2 {
     {field} -task: JoinHandle<()>
     {field} -cancel: Arc<Mutex<CancelToken>>
     {field} -latest_cancel: Mutex<Option<CancelToken>>
+    {method} +stop()  [cancels outside serialized queue]
   }
 
-  class SourceViewer <<modal state>> {
-    {field} -session_id: SessionId | -seq: Seq
-    {field} -offset / limit: u64
-    {field} -output: Option<ContextSourceOutput>
-    {field} -unavailable / error: Option<String>
+  enum ActiveModal <<collapsed in 736d465 ✓>> {
+    Lightbox(LightboxPreview)
+    SourceViewer(SourceViewer)
   }
 
-  class LightboxPreview <<modal state>> {
-    {field} -image: ImageRef
-    {field} -inline_bytes: Option<Vec<u8>>
+  class FullCompactionTracking <<client ping-pong!>> {
+    {field} +state: FullCompactionState
+    {field} +drive_sent: bool  [app/mod.rs:1898-1907]
   }
 }
 
-package "2. View Models — Stringly Downgrades & Duplicated State (view_model.rs)" as P_VM #FFFBEB {
+package "2. View Models — Hardened Types, O(n²) Reload (view_model.rs)" as P_VM #FFFBEB {
   class AppViewModel {
     {field} +workspace: Option<PathBuf>
     {field} +sessions: Vec<SessionListItem>
@@ -77,37 +81,36 @@ package "2. View Models — Stringly Downgrades & Duplicated State (view_model.r
     {field} -views: BTreeMap<SessionId, SessionViewModel>
   }
 
-  class SessionViewModel <<8 status/stream fields + dup draft>> {
+  class SessionViewModel <<ActiveStream grouped ✓ · dup draft removed ✓>> {
     {field} +session_id: SessionId | +workspace: PathBuf
     {field} +projection: UiProjection
     {field} +status: SessionUiStatus
-    {field} +streaming_text / streaming_reasoning: String
-    {field} +draft: String  [DUP of ComposerState]
+    {field} +active_stream: Option<ActiveStream>  [grouped ✓]
     {field} +interrupted: bool | +last_turn_end: Option<TurnEndReason>
     {field} +pending_approvals: Vec<PendingApproval>
     {field} +block_summaries: BTreeMap<BlockId, BlockSummary>
     {field} +retry: Option<RetryView> | +raw_events: Vec<EventEnvelope>
     {field} -live_status: Option<SessionStatus> | -live_compaction: Option<bool>
-    {field} -stream_turn_id: Option<TurnId> | -stream_step_id: Option<StepId>
-    {field} -durable_revision: RevisionCounter  [PartialEq = always true!]
+    {field} -durable_revision: RevisionCounter  [honest PartialEq ✓]
+    {method} +apply_appended_events()  [O(n²) full derive_ui_state!]
   }
 
-  class ConfigSummary <<stringly IDs>> {
-    {field} +provider: Option<String>  [was ProviderId]
-    {field} +model: Option<String>  [was ModelId]
-    {field} +reasoning: Option<String>  [was ReasoningLevel]
+  class ConfigSummary <<strong IDs ✓>> {
+    {field} +provider: Option<ProviderId>
+    {field} +model: Option<ModelId>
+    {field} +reasoning: Option<ReasoningLevel>
     {field} +permission_mode: PermissionMode
     {field} +context_window: NonZeroU64
     {field} +output_limit_tokens: NonZeroU64
     {field} +compaction_policy: CompactionPolicy
   }
 
-  class TopBarView <<duplicated + bare u64/f32>> {
-    {field} +provider / model / reasoning: Option<String>
-    {field} +context_window: u64  [lost NonZeroU64]
-    {field} +output_limit_tokens: u64  [lost NonZeroU64]
-    {field} +context_percent: Option<f32>  [breaks Eq]
+  class TopBarView <<strong IDs + NonZeroU64 + Eq ✓>> {
+    {field} +provider: Option<ProviderId> | +model: Option<ModelId>
+    {field} +reasoning: Option<ReasoningLevel>
+    {field} +context_window: NonZeroU64 | +output_limit_tokens: NonZeroU64
     {field} +status: SessionUiStatus
+    {method} +context_percent(): Option<f32>  [computed ✓]
   }
 }
 
@@ -117,11 +120,16 @@ package "3. Mutable Widget Sub-States With Embedded I/O" as P_SUB #EFF6FF {
     {field} ~credentials: CredentialStore  [direct keychain I/O]
     {field} ~tab: SettingsTab | ~loaded: Option<LoadedConfig>
     {field} ~drafts / field_errors: BTreeMap<String, String>
-    {field} ~credential_input: String  [not SecretString!]
-    {field} ~detected_response_states: BTreeMap<(ProviderId, ModelId), String>
-    {field} ~add_provider_open / add_model_open: bool  [dialog soup]
-    {field} ~model_picker: Option<ModelPicker> | ~pending: Option<PendingConfirmation>
+    {field} ~credential_input: SecretDraft  [zeroized ✓]
+    {field} ~detected_response_states: BTreeMap<(ProviderId, ModelId), DetectedResponseState>  [✓]
+    {field} ~dialog: Option<SettingsDialog>  [collapsed ✓]
     {field} ~applied_configs: Vec<ConfigV1> | ~actions: Vec<SettingsAction>
+    {method} ~count_sessions*()  [sync walk settings/types.rs:743-773!]
+  }
+
+  class NewProviderDraft <<secret gap!>> {
+    {field} +id / display_name / base_url / api: String
+    {field} +api_key: String  [unzeroized! settings/types.rs:273]
   }
 
   class ComposerState <<mutated in render>> {
@@ -136,39 +144,36 @@ package "3. Mutable Widget Sub-States With Embedded I/O" as P_SUB #EFF6FF {
     {field} -pending_pastes: Vec<PendingPaste>
   }
 
-  class ComposerOutput <<struct of bools + Option<String>>> {
+  class ComposerOutput <<strong IDs ✓ · dup draft_changed removed ✓>> {
     {field} +send: Option<SendRequest>
     {field} +stop / open_settings / open_models_settings / open_budget_settings: bool
     {field} +permission_change: Option<PermissionMode>
-    {field} +model_change: Option<(String, String)>  [stringly!]
-    {field} +reasoning_change: Option<Option<String>>  [stringly!]
+    {field} +model_change: Option<(ProviderId, ModelId)>
+    {field} +reasoning_change: Option<Option<ReasoningLevel>>
     {field} +preview_attachment: Option<PendingImage>
-    {field} +draft_changed: bool  [manual sync glue]
   }
 }
 
-package "4. Hidden ctx.data() Scratchpad & 10 Fragmented Action Types" as P_CTX #F3E8FF {
-  class "ctx.data() Temp Keys" as CtxData <<untyped global mutable state>> {
-    {field} harutal_sidebar_filter: String
-    {field} harutal_overview_selected_session: SessionId
-    {field} harutal_subagent_tree_fold: BTreeMap<SessionId, bool>
-    {field} harutal_block_jump: BlockId | harutal_summary_jump: Seq
-    {field} harutal_compaction_open: bool
-    {field} TimelineState.reasoning_seed: Option<((u64, usize), bool)>
-    {field} TimelineState.last_reasoning_key: Option<(u64, usize)>
+package "4. Remaining Cross-Layer Gaps & 10 Fragmented Action Types" as P_CTX #F3E8FF {
+  class "Remaining Temp/Media & Agent Gaps" as Gaps <<outside MVU seam>> {
+    {field} timeline/media.rs: sync blob reads during view()
+    {field} harutal-agent/protocol.rs:129: UiEvent::EventAppended(SessionEvent) [no Seq/Timestamp]
+    {field} harutal-agent/tools/agents.rs:1528: SubagentOrchestrator drops _ui_rx
+    {field} egui_kittest / visual_parity_tests: need pump_until_idle()
+    {field} Remaining ctx.data() keys: block_jump / summary_jump / compaction_open
   }
 
   enum "9 *Action Enums + ComposerOutput" as Actions <<dispatched inline in render.rs>> {
     SidebarAction | TopBarAction | MissionAction
-    TimelineAction::OpenFileInInspector(String)
+    TimelineAction::OpenFileInInspector(PathBuf)  [✓]
     ReviewAction | ContextTapeAction | TooltipAction
     SettingsAction | ApprovalCardAction
   }
 }
 
 HarutalApp *-- SessionBridge : "0..*"
-HarutalApp o-- SourceViewer
-HarutalApp o-- LightboxPreview
+HarutalApp o-- ActiveModal
+HarutalApp *-- FullCompactionTracking : "0..*"
 
 HarutalApp *-- AppViewModel
 AppViewModel *-- SessionViewModel : "0..*"
@@ -176,35 +181,36 @@ AppViewModel *-- ConfigSummary
 AppViewModel *-- TopBarView
 
 SessionBridge -[hidden]down-> SettingsState
-SourceViewer -[hidden]down-> ComposerState
-LightboxPreview -[hidden]down-> ComposerServices
+ActiveModal -[hidden]down-> NewProviderDraft
+FullCompactionTracking -[hidden]down-> ComposerState
 
 HarutalApp *-- SettingsState
+SettingsState o-- NewProviderDraft
 HarutalApp *-- ComposerState : "0..*"
 HarutalApp *-- ComposerServices
 ComposerState ..> ComposerOutput : "returns"
 
-SessionViewModel -[hidden]down-> CtxData
+SessionViewModel -[hidden]down-> Gaps
 ConfigSummary -[hidden]down-> Actions
 SettingsState ..> Actions : "internal Vec"
-HarutalApp ..> CtxData : "hidden reads/writes"
+HarutalApp ..> Gaps : "coupled"
 
 note right of HarutalApp
-  **Remaining Pre-MVU Structural Gaps (Waves 1–4):**
-  1. **God-object layering:** `HarutalApp` still owns Tokio runtime,
-     disk cursors, LLM client, bridges, caches, and rendering.
-  2. **I/O inside UI widgets:** `SettingsState` still writes TOML &
-     keychain; `ComposerServices` calls `rfd` & spawns threads.
-  3. **10 fragmented action/output types:** 9 `*Action` enums +
-     `ComposerOutput` dispatched inline in `render.rs`.
-  4. **Mutable render paths:** several views mutate `&mut State`
-     during rendering instead of read-only `view(&AppState)`.
-
-  **Fixed in Type-Hygiene Cleanup:**
+  **Completed in 736d465 (Type-Hygiene Cleanup):**
   • Strong `ProviderId`/`ModelId`/`ReasoningLevel`/`NonZeroU64`/`PathBuf`
   • `ActiveModal`, `SettingsDialog`, `ActiveStream`, `DetectedResponseState`
-  • Zeroized `SecretDraft` for `credential_input`; `BTreeMap` summaries
-  • Typed `SidebarNavState` & `ReasoningPartKey`; honest `PartialEq`
-  • Removed duplicate `SessionViewModel::draft` & `TopBarView.context_percent`
+  • `SecretDraft` on `SettingsState.credential_input`; `BTreeMap` summaries
+  • `SidebarNavState` & `ReasoningPartKey`; honest `PartialEq`
+  • Removed duplicate `SessionViewModel::draft`, `draft_changed`, `context_percent`
+
+  **Remaining Audit Gaps (fixed by ADR 0050 / 0051 Waves 0–3):**
+  1. `runtime.block_on` in `ensure_bridge()` / `close_session()` (`app/mod.rs:893-925, 1092-1115`)
+  2. Per-frame `fs::read` + decode in `render_image_lightbox()` (`render.rs:921`) + `timeline/media.rs`
+  3. Unzeroized `NewProviderDraft.api_key: String` (`settings/types.rs:273`)
+  4. O(n²) `apply_appended_events()` full `derive_ui_state` (`view_model.rs:753-766`)
+  5. Sync `count_sessions*()` disk walk (`settings/types.rs:743-773`)
+  6. Client ping-pong `FullCompactionTracking.drive_sent` (`app/mod.rs:1898-1907`)
+  7. Bare `SessionEvent` in `UiEvent` + dropped child `_ui_rx` (`agents.rs:1528`)
+  8. 9 `*Action` enums + `ComposerOutput` + direct `ConfigStore`/`CredentialStore`/`rfd` I/O
 end note
 @enduml

@@ -25,7 +25,7 @@ This document describes the **v1** architecture of Harutal. Scope is fixed by [A
   XDG roots (config/data/state/cache)    workspace AGENTS.md + files
 ```
 
-Harutal is one desktop process; it exposes no server or automation endpoint. The only required child process in v1 is the Monty runtime worker. `shell.exec` runs a short-lived process tree under user-visible approval.
+Harutal defaults to a single desktop process with `InProcessHost` (no daemon, no sockets). An opt-in local single-user daemon (`harutald`, default off) over a Unix domain socket using bounded NDJSON JSON-RPC 2.0 is specified in [ADR 0051](adr/0051-local-harutald-daemon.md) and [design/host.md](design/host.md); no internet-facing server or ACP endpoint exists. The only required child process in v1 is the Monty runtime worker. `shell.exec` runs a short-lived process tree under user-visible approval.
 
 ## Design rules
 
@@ -166,7 +166,7 @@ Config values and session IDs are source-of-truth data; caches are rebuildable. 
 
 ## Post-v1 architecture
 
-These components/specs remain in the repository as target architecture and are not v1 builds: MCP servers and code-mode projection ([design/mcp.md](design/mcp.md), ADR 0006); named agents, RLM, teammates, task board, and advanced compaction ([design/agent-runtime.md](design/agent-runtime.md) history, ADR 0007); OS sandbox and full security hardening ([design/security.md](design/security.md), ADR 0008); memory tools ([design/memory.md](design/memory.md), ADRs 0011/0012/0022); skills/authoring ([design/skills-and-config.md](design/skills-and-config.md), ADR 0013); Agent Plugins/hooks ([design/plugins.md](design/plugins.md), ADR 0014); audio/video media (ADR 0015); web search/fetch (ADR 0016).
+These components/specs remain in the repository as target architecture and are not v1 builds: MVU GUI + `HostClient` seam via `harutal-host-proto` and `harutal-host` ([design/host.md](design/host.md), [ADR 0050](adr/0050-mvu-gui-and-host-seam.md)); opt-in local `harutald` daemon over bounded NDJSON JSON-RPC 2.0 Unix socket, default off ([design/host.md](design/host.md), [ADR 0051](adr/0051-local-harutald-daemon.md)); MCP servers and code-mode projection ([design/mcp.md](design/mcp.md), ADR 0006); named agents, RLM, teammates, task board, and advanced compaction ([design/agent-runtime.md](design/agent-runtime.md) history, ADR 0007, ADR 0049); OS sandbox and full security hardening ([design/security.md](design/security.md), ADR 0008); memory tools ([design/memory.md](design/memory.md), ADRs 0011/0012/0022); skills/authoring ([design/skills-and-config.md](design/skills-and-config.md), ADR 0013); Agent Plugins/hooks ([design/plugins.md](design/plugins.md), ADR 0014); audio/video media (ADR 0015); web search/fetch (ADR 0016).
 
 ## Related documents
 
