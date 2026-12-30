@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
+use harutal_config::schema::ShellPriority;
 use harutal_core::error::ToolError;
 use harutal_core::traits::CancelToken;
 use nix::sys::signal::{Signal, killpg};
@@ -16,7 +17,7 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use crate::redactor::SecretRedactor;
-use crate::tools::shell::{KILL_GRACE, ShellEnvironment};
+use crate::tools::shell::{KILL_GRACE, ShellEnvironment, apply_low_cpu_priority, wrap_with_ionice};
 
 /// Hard cap on retained stderr bytes (stderr is still drained to EOF past this cap).
 pub(super) const STDERR_CAP_BYTES: usize = 65_536;
@@ -48,8 +49,10 @@ pub(super) fn git_command(
     workspace_root: &Path,
     sub: &str,
     args: &[OsString],
+    priority: ShellPriority,
+    ionice: Option<&Path>,
 ) -> Command {
-    let mut command = Command::new(program);
+    let mut command = wrap_with_ionice(program, priority, ionice);
     command
         .current_dir(workspace_root)
         .stdin(Stdio::null())
@@ -67,6 +70,13 @@ pub(super) fn git_command(
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("LC_ALL", "C");
+    // ADR 0054 (H1 Option A): stop repository discovery at workspace_root so subdirectory
+    // workspaces and non-git directories inside an enclosing repo never leak parent history.
+    if let Some(parent) = workspace_root.parent()
+        && parent != workspace_root
+    {
+        command.env("GIT_CEILING_DIRECTORIES", parent);
+    }
 
     for arg in [
         "--no-pager",
@@ -77,9 +87,27 @@ pub(super) fn git_command(
         "-c",
         "core.pager=cat",
         "-c",
+        "core.quotePath=true",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
         "color.ui=false",
         "-c",
         "status.relativePaths=false",
+        "-c",
+        "status.submoduleSummary=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "diff.relative=false",
+        "-c",
+        "diff.submodule=short",
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "log.follow=false",
+        "-c",
+        "gpg.program=/bin/false",
     ] {
         command.arg(arg);
     }
@@ -88,27 +116,43 @@ pub(super) fn git_command(
     command
 }
 
-/// Runs one child to completion, selecting on cancellation, timeout, exit, and stream drains.
+/// Runs one child to completion, selecting on cancellation, deadline, exit, and stream drains.
 ///
 /// # Errors
 ///
 /// Returns [`ToolError::Cancelled`] on cancellation, [`ToolError::Io`] on timeout, spawn, wait, or
 /// stream failure, and kills the whole process group in every non-clean-completion case (as well as
 /// in `Drop` of the future via the armed guard).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "subprocess runner explicitly passes deadline, timeout label, cap, priority, redactor, and cancel token"
+)]
 pub(super) async fn run_command(
     command: &mut Command,
     label: &str,
-    timeout: Duration,
+    deadline: Instant,
+    total_timeout: Duration,
     keep_cap: usize,
+    priority: ShellPriority,
     redactor: &SecretRedactor,
     cancel: &CancelToken,
 ) -> Result<GitCommandOutput, ToolError> {
     if cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
+    if Instant::now() >= deadline {
+        return Err(io_error(
+            redactor,
+            &format!(
+                "git {label} timed out after {} ms",
+                total_timeout.as_millis()
+            ),
+        ));
+    }
     let mut child = spawn_child(command, label, redactor, cancel).await?;
     let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
     let mut guard = GroupKillGuard::new(pgid);
+    apply_low_cpu_priority(priority, pgid);
     let stdout = child.stdout.take().ok_or_else(|| {
         io_error(
             redactor,
@@ -131,7 +175,6 @@ pub(super) async fn run_command(
         exit_status: None,
         wait_error: None,
     };
-    let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let mut cancelled = false;
     {
@@ -178,7 +221,10 @@ pub(super) async fn run_command(
         }
         return Err(io_error(
             redactor,
-            &format!("git {label} timed out after {} ms", timeout.as_millis()),
+            &format!(
+                "git {label} timed out after {} ms",
+                total_timeout.as_millis()
+            ),
         ));
     }
 
@@ -222,6 +268,12 @@ impl TaskState {
     fn abort_tasks(&self) {
         self.stdout_task.abort();
         self.stderr_task.abort();
+    }
+}
+
+impl Drop for TaskState {
+    fn drop(&mut self) {
+        self.abort_tasks();
     }
 }
 
@@ -377,11 +429,17 @@ async fn terminate_process_group(child: &mut Child, pgid: Option<i32>, state: &m
         }
     }
 
-    if let Some(pgid) = pgid {
-        signal_group(pgid, Signal::SIGKILL);
+    if state.all_done() {
+        return;
     }
-    if let Err(error) = child.start_kill() {
-        state.wait_error.get_or_insert_with(|| error.to_string());
+
+    if !state.wait_done {
+        if let Some(pgid) = pgid {
+            signal_group(pgid, Signal::SIGKILL);
+        }
+        if let Err(error) = child.start_kill() {
+            state.wait_error.get_or_insert_with(|| error.to_string());
+        }
     }
 
     let kill_deadline = Instant::now() + KILL_WAIT_TIMEOUT;

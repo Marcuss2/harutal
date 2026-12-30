@@ -326,8 +326,15 @@ impl<'a> GrepLineScanner<'a> {
             self.line_buffer.clear();
             return;
         };
+        let is_match = self.regex.is_match(line);
+        let needs_after = self.after_context > 0 && !self.pending_after.is_empty();
+        if !is_match && self.before_context == 0 && !needs_after {
+            self.line_active = false;
+            self.line_buffer.clear();
+            return;
+        }
         let capped = capped_match_text(line);
-        if self.after_context > 0 && !self.pending_after.is_empty() {
+        if needs_after {
             let mut still_pending = Vec::with_capacity(self.pending_after.len());
             for (staged_idx, remaining) in self.pending_after.drain(..) {
                 if let Some(after) = self.staged[staged_idx].after.as_mut() {
@@ -339,7 +346,7 @@ impl<'a> GrepLineScanner<'a> {
             }
             self.pending_after = still_pending;
         }
-        if self.regex.is_match(line) {
+        if is_match {
             if self.staged.len() < self.capacity {
                 let before = if self.before_context > 0 {
                     Some(self.before_ring.iter().cloned().collect())
@@ -505,7 +512,8 @@ pub(super) fn fs_grep(
     let grep_tool = tool_name("fs.grep");
     let (candidates, inside, base) = if let Some(paths) = &args.paths {
         let root = policy.workspace_root().to_path_buf();
-        let mut canonical_set = BTreeSet::new();
+        let mut requested: std::collections::BTreeMap<PathBuf, bool> =
+            std::collections::BTreeMap::new();
         for raw in paths {
             let canonical = policy.resolve_confined_path(&grep_tool, raw)?;
             let metadata = fs::metadata(&canonical)
@@ -523,6 +531,22 @@ pub(super) fn fs_grep(
                     tool: grep_tool.clone(),
                     reason: CREDENTIALS_DENIED_REASON.to_owned(),
                 });
+            }
+            requested
+                .entry(canonical)
+                .or_insert_with(|| metadata.is_dir());
+        }
+        let dir_roots: Vec<PathBuf> = requested
+            .iter()
+            .filter_map(|(path, is_dir)| is_dir.then_some(path.clone()))
+            .collect();
+        let mut canonical_set = BTreeSet::new();
+        for (canonical, _) in requested {
+            let covered_by_ancestor = dir_roots
+                .iter()
+                .any(|dir| *dir != canonical && canonical.starts_with(dir));
+            if covered_by_ancestor {
+                continue;
             }
             let walked = collect_walk_files(
                 policy,

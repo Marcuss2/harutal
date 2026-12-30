@@ -357,16 +357,35 @@ fn parser_log_and_meta_fields_and_errors() {
 fn parser_patch_truncation_respects_utf8_and_max_bytes() {
     let text = "é🦀abcé🦀abcé🦀abc".as_bytes();
     for max_bytes in 1..=text.len() {
-        let patch = bounded_lossy_patch(text, max_bytes);
+        let (patch, truncated) = bounded_lossy_patch(text, max_bytes);
         assert!(
             patch.len() <= max_bytes,
             "len {} > {max_bytes}",
             patch.len()
         );
+        assert_eq!(truncated, max_bytes < text.len(), "max_bytes={max_bytes}");
+        assert!(
+            !patch.contains('\u{FFFD}'),
+            "valid UTF-8 split produced U+FFFD at max_bytes={max_bytes}: {patch:?}"
+        );
     }
     let invalid = b"ab\xff\xfe\xe2\x82acdef";
-    let patch = bounded_lossy_patch(invalid, 6);
+    let (patch, truncated) = bounded_lossy_patch(invalid, 6);
     assert!(patch.len() <= 6);
+    assert!(truncated);
+
+    // M2: 7 ASCII + 4-byte emoji (11 bytes) cut at max_bytes = 10 trims the split emoji cleanly.
+    let emoji = "aaaaaaa😀".as_bytes();
+    let (patch, truncated) = bounded_lossy_patch(emoji, 10);
+    assert_eq!(patch, "aaaaaaa");
+    assert!(truncated);
+    assert!(!patch.contains('\u{FFFD}'));
+
+    // M2: 10 Latin-1 bytes (raw len <= max_bytes) expand to 30 bytes and report truncated=true.
+    let latin1 = vec![0xE9_u8; 10];
+    let (patch, truncated) = bounded_lossy_patch(&latin1, 10);
+    assert!(patch.len() <= 10);
+    assert!(truncated);
 }
 
 #[test]
@@ -374,12 +393,13 @@ fn parser_patch_truncation_dense_invalid_utf8_is_single_pass_bounded() {
     // Dense 3-byte UTF-8 replacement expansion would make byte-by-byte re-decoding O(n^2).
     let dense_invalid = vec![0xE9_u8; 1_048_576];
     for max_bytes in [1_usize, 2, 3, 4, 65_535, 65_536, 262_144, 1_048_576] {
-        let patch = bounded_lossy_patch(&dense_invalid, max_bytes);
+        let (patch, truncated) = bounded_lossy_patch(&dense_invalid, max_bytes);
         assert!(
             patch.len() <= max_bytes,
             "len {} > {max_bytes}",
             patch.len()
         );
+        assert!(truncated);
         if max_bytes >= 3 {
             assert!(!patch.is_empty());
         }
@@ -394,8 +414,9 @@ fn parser_patch_truncation_dense_invalid_utf8_is_single_pass_bounded() {
         )
         .collect();
     for max_bytes in [10_000, 59_999, 60_000, 60_001, 200_100] {
-        let patch = bounded_lossy_patch(&mixed, max_bytes);
+        let (patch, truncated) = bounded_lossy_patch(&mixed, max_bytes);
         assert!(patch.len() <= max_bytes);
+        assert!(truncated);
     }
 }
 
@@ -1703,6 +1724,7 @@ async fn fake_script_receives_hardening_env_and_argv() {
     let body = format!(
         "printf 'LOCKS=%s\\n' \"${{GIT_OPTIONAL_LOCKS-unset}}\" >> {}\n\
          printf 'NO_LAZY=%s NO_SYS=%s NO_ATTR=%s LC_ALL=%s\\n' \"${{GIT_NO_LAZY_FETCH-unset}}\" \"${{GIT_CONFIG_NOSYSTEM-unset}}\" \"${{GIT_ATTR_NOSYSTEM-unset}}\" \"${{LC_ALL-unset}}\" >> {}\n\
+         printf 'CEILING=%s\\n' \"${{GIT_CEILING_DIRECTORIES-unset}}\" >> {}\n\
          printf 'BEGIN\\n' >> {}\n\
          for a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\n\
          sub=''\n\
@@ -1717,6 +1739,7 @@ async fn fake_script_receives_hardening_env_and_argv() {
          exit 2",
         quote_sh(&env_file),
         quote_sh(&env_file),
+        quote_sh(&env_file),
         quote_sh(&argv_file),
         quote_sh(&argv_file),
     );
@@ -1728,8 +1751,18 @@ async fn fake_script_receives_hardening_env_and_argv() {
     assert_eq!(out.head_oid, None);
 
     let env_log = std::fs::read_to_string(&env_file).unwrap();
+    let expected_parent = std::fs::canonicalize(repo.path())
+        .unwrap()
+        .parent()
+        .unwrap()
+        .display()
+        .to_string();
     assert!(env_log.contains("LOCKS=0"), "env log: {env_log}");
     assert!(env_log.contains("NO_LAZY=1 NO_SYS=1 NO_ATTR=1 LC_ALL=C"));
+    assert!(
+        env_log.contains(&format!("CEILING={expected_parent}")),
+        "env log missing GIT_CEILING_DIRECTORIES={expected_parent}: {env_log}"
+    );
 
     let argv_log = std::fs::read_to_string(&argv_file).unwrap();
     for expected in [
@@ -1737,8 +1770,17 @@ async fn fake_script_receives_hardening_env_and_argv() {
         "core.hooksPath=/dev/null",
         "core.fsmonitor=false",
         "core.pager=cat",
+        "core.quotePath=true",
+        "core.attributesFile=/dev/null",
         "color.ui=false",
         "status.relativePaths=false",
+        "status.submoduleSummary=false",
+        "diff.external=",
+        "diff.relative=false",
+        "diff.submodule=short",
+        "log.showSignature=false",
+        "log.follow=false",
+        "gpg.program=/bin/false",
         "--porcelain=v2",
         "--branch",
         "-z",
@@ -1822,4 +1864,145 @@ async fn fake_script_metadata_overflow_fails_closed_without_pipe_deadlock() {
         }
         other => panic!("expected Io metadata overflow error, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn h1_subdirectory_workspace_is_confined_by_ceiling_directories() {
+    let outer = init_repo();
+    write_file(outer.path(), "secret-outside.txt", "top-secret\n");
+    write_file(outer.path(), "sub/inside.txt", "hello\n");
+    commit_all(outer.path(), "initial");
+    let sub_ws = outer.path().join("sub");
+    let ex = executor_for(&sub_ws);
+
+    for call in [
+        HostToolCall::GitStatus(GitStatusArgs::default()),
+        HostToolCall::GitDiff(GitDiffArgs::default()),
+        HostToolCall::GitLog(GitLogArgs::default()),
+        HostToolCall::GitShow(GitShowArgs::default()),
+    ] {
+        let err = call_err(&ex, call).await;
+        match err {
+            ToolError::Validation { message } => {
+                assert!(
+                    message.contains("not inside a git repository"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected Validation non-repo error, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn h2_repo_config_gpg_relative_and_quotepath_do_not_run_or_corrupt() {
+    let repo = init_repo();
+    write_file(repo.path(), "a.txt", "line1\n");
+    commit_all(repo.path(), "first");
+    write_file(repo.path(), "a.txt", "line2\n");
+    run_git(repo.path(), &["config", "log.showSignature", "true"]);
+    run_git(repo.path(), &["config", "gpg.program", "/nonexistent/gpg"]);
+    run_git(repo.path(), &["config", "diff.relative", "true"]);
+    run_git(repo.path(), &["config", "core.quotePath", "false"]);
+    let ex = executor_for(repo.path());
+
+    let log = call_log(
+        &ex,
+        GitLogArgs {
+            stat: Some(true),
+            ..GitLogArgs::default()
+        },
+    )
+    .await;
+    assert_eq!(log.commits.len(), 1);
+    let show = call_show(&ex, GitShowArgs::default()).await;
+    assert_eq!(show.subject, "first");
+    let diff = call_diff(&ex, GitDiffArgs::default()).await;
+    assert_eq!(diff.files.len(), 1);
+}
+
+#[tokio::test]
+async fn h3_show_untouched_or_missing_path_returns_commit_metadata_and_empty_diff() {
+    let repo = init_repo();
+    write_file(repo.path(), "untouched.txt", "base\n");
+    commit_all(repo.path(), "base commit");
+    write_file(repo.path(), "changed.txt", "new\n");
+    commit_all(repo.path(), "touch changed only");
+    let ex = executor_for(repo.path());
+
+    for path in ["untouched.txt", "does-not-exist.txt"] {
+        let out = call_show(
+            &ex,
+            GitShowArgs {
+                rev: Some("HEAD".to_owned()),
+                path: Some(path.to_owned()),
+                stat_only: Some(false),
+                max_bytes: None,
+            },
+        )
+        .await;
+        assert_eq!(out.subject, "touch changed only");
+        assert!(out.files.is_empty(), "path={path} files={:?}", out.files);
+        assert_eq!(out.patch.as_deref(), Some(""));
+        assert_eq!(out.total_bytes, 0);
+        assert!(!out.truncated);
+    }
+}
+
+#[tokio::test]
+async fn m1_show_rejects_revision_ranges_and_empty_ranges() {
+    let repo = init_repo();
+    write_file(repo.path(), "a.txt", "1\n");
+    commit_all(repo.path(), "c1");
+    write_file(repo.path(), "a.txt", "2\n");
+    commit_all(repo.path(), "c2");
+    let ex = executor_for(repo.path());
+
+    for bad_rev in ["HEAD~1..HEAD", "HEAD..HEAD", "HEAD~1...HEAD", "HEAD^@"] {
+        let err = call_err(
+            &ex,
+            HostToolCall::GitShow(GitShowArgs {
+                rev: Some(bad_rev.to_owned()),
+                ..GitShowArgs::default()
+            }),
+        )
+        .await;
+        assert!(
+            matches!(err, ToolError::Validation { .. }),
+            "rev={bad_rev} expected Validation, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m4_single_per_call_deadline_bounds_multi_subprocess_diff() {
+    let repo = init_repo();
+    commit_all(repo.path(), "init");
+    let script_dir = tempfile::tempdir().unwrap();
+    // Each call sleeps 180 ms; with timeout = 300 ms, a per-subprocess timeout would allow
+    // rev-parse + 3 diff calls (~720 ms), whereas a single per-call deadline times out <= ~1 s.
+    let body = "sleep 0.18\n\
+        for a in \"$@\"; do\n\
+          case \"$a\" in\n\
+            rev-parse) printf 'true\\n'; exit 0 ;;\n\
+            diff) exit 0 ;;\n\
+          esac\n\
+        done\n\
+        exit 0";
+    let script = write_executable(script_dir.path(), "fake-git-slow.sh", body);
+    let ex = executor_for(repo.path())
+        .with_git_program(script)
+        .with_timeout(Duration::from_millis(300));
+
+    let started = tokio::time::Instant::now();
+    let err = call_err(&ex, HostToolCall::GitDiff(GitDiffArgs::default())).await;
+    assert!(
+        matches!(&err, ToolError::Io { message } if message.contains("timed out")),
+        "expected timeout Io error, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "per-call deadline did not fire promptly: {:?}",
+        started.elapsed()
+    );
 }

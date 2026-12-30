@@ -353,7 +353,7 @@ pub(super) fn parse_log(
             ));
         }
         let oid = parse_oid(fields[0], redactor)?;
-        let short_oid = String::from_utf8_lossy(fields[1]).into_owned();
+        let short_oid = redactor.redact(&String::from_utf8_lossy(fields[1]));
         let author = redactor.redact(&String::from_utf8_lossy(fields[2]));
         let timestamp = parse_timestamp(fields[3], redactor)?;
         let subject = redactor.redact(&String::from_utf8_lossy(fields[4]));
@@ -434,19 +434,47 @@ pub(super) fn parse_commit_meta(
 
 /// Converts raw patch bytes into lossy UTF-8 whose byte length is at most `max_bytes`.
 ///
-/// Decodes at most `max_bytes` raw bytes once and truncates the resulting valid UTF-8 `String`
-/// on a character boundary, running in O(n) time even on dense invalid-UTF-8 content.
-pub(super) fn bounded_lossy_patch(bytes: &[u8], max_bytes: usize) -> String {
+/// Returns `(text, truncated)` where `truncated` is `true` if either input bytes past `max_bytes`
+/// were dropped or lossy replacement expansion forced truncation to stay within `max_bytes`.
+/// If `bytes.len() > max_bytes` and byte `max_bytes` falls inside a valid multi-byte UTF-8
+/// sequence, that split trailing sequence is trimmed before decoding so no spurious `U+FFFD` is
+/// emitted. Runs in O(n) time even on dense invalid-UTF-8 content.
+pub(super) fn bounded_lossy_patch(bytes: &[u8], max_bytes: usize) -> (String, bool) {
     if bytes.is_empty() || max_bytes == 0 {
-        return String::new();
+        return (String::new(), !bytes.is_empty());
     }
-    let raw = &bytes[..bytes.len().min(max_bytes)];
-    let mut text = String::from_utf8_lossy(raw).into_owned();
+    let mut cut = bytes.len().min(max_bytes);
+    if bytes.len() > max_bytes && (bytes[max_bytes] & 0xC0) == 0x80 {
+        let mut lead = max_bytes;
+        let floor = max_bytes.saturating_sub(3);
+        while lead > floor && (bytes[lead] & 0xC0) == 0x80 {
+            lead -= 1;
+        }
+        let width = utf8_char_width(bytes[lead]);
+        if width > 1 && lead + width > max_bytes {
+            let end = (lead + width).min(bytes.len());
+            if std::str::from_utf8(&bytes[lead..end]).is_ok() {
+                cut = lead;
+            }
+        }
+    }
+    let mut truncated = cut < bytes.len();
+    let mut text = String::from_utf8_lossy(&bytes[..cut]).into_owned();
     if text.len() > max_bytes {
         let end = text.floor_char_boundary(max_bytes);
         text.truncate(end);
+        truncated = true;
     }
-    text
+    (text, truncated)
+}
+
+fn utf8_char_width(lead: u8) -> usize {
+    match lead {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    }
 }
 
 /// Truncates a UTF-8 string to at most `max_bytes` on a character boundary.

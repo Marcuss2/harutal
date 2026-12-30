@@ -1239,6 +1239,43 @@ mod tests {
                 }),
                 "context.source",
             ),
+            (
+                HostToolCall::GitStatus(GitStatusArgs {
+                    include_untracked: Some(true),
+                    limit: Some(50),
+                }),
+                "git.status",
+            ),
+            (
+                HostToolCall::GitDiff(GitDiffArgs {
+                    base: Some("HEAD~1".to_owned()),
+                    target: Some("HEAD".to_owned()),
+                    staged: Some(false),
+                    paths: Some(vec!["src/lib.rs".to_owned()]),
+                    stat_only: Some(false),
+                    context_lines: Some(3),
+                    max_bytes: Some(4096),
+                }),
+                "git.diff",
+            ),
+            (
+                HostToolCall::GitLog(GitLogArgs {
+                    limit: Some(10),
+                    rev: Some("HEAD".to_owned()),
+                    path: Some("src/lib.rs".to_owned()),
+                    stat: Some(true),
+                }),
+                "git.log",
+            ),
+            (
+                HostToolCall::GitShow(GitShowArgs {
+                    rev: Some("HEAD".to_owned()),
+                    path: Some("src/lib.rs".to_owned()),
+                    stat_only: Some(false),
+                    max_bytes: Some(4096),
+                }),
+                "git.show",
+            ),
         ];
 
         for (call, name) in calls {
@@ -1359,6 +1396,79 @@ mod tests {
                     redacted: false,
                 }),
                 "context.source",
+            ),
+            (
+                HostToolOutput::GitStatus(GitStatusOutput {
+                    branch: Some("main".to_owned()),
+                    head_oid: Some(
+                        crate::subagent::GitCommitOid::from_hex(&"a".repeat(40)).unwrap(),
+                    ),
+                    detached: false,
+                    ahead: Some(1),
+                    behind: Some(0),
+                    staged: vec![GitStatusEntry {
+                        path: "src/lib.rs".to_owned(),
+                        status: "M".to_owned(),
+                    }],
+                    unstaged: vec![],
+                    untracked: vec!["new.rs".to_owned()],
+                    truncated: false,
+                }),
+                "git.status",
+            ),
+            (
+                HostToolOutput::GitDiff(GitDiffOutput {
+                    files: vec![GitDiffFile {
+                        path: "src/lib.rs".to_owned(),
+                        status: "M".to_owned(),
+                        insertions: 2,
+                        deletions: 1,
+                    }],
+                    patch: Some("diff --git a/src/lib.rs b/src/lib.rs\n".to_owned()),
+                    truncated: false,
+                    total_bytes: 36,
+                }),
+                "git.diff",
+            ),
+            (
+                HostToolOutput::GitLog(GitLogOutput {
+                    commits: vec![GitLogCommit {
+                        oid: crate::subagent::GitCommitOid::from_hex(&"b".repeat(40)).unwrap(),
+                        short_oid: "bbbbbbb".to_owned(),
+                        author: "Ada <ada@example.com>".to_owned(),
+                        timestamp: crate::ids::MillisTimestamp::new(
+                            "2026-01-01T00:00:00.000Z".parse().unwrap(),
+                        ),
+                        subject: "init".to_owned(),
+                        files_changed: Some(1),
+                        insertions: Some(2),
+                        deletions: Some(0),
+                    }],
+                    truncated: false,
+                }),
+                "git.log",
+            ),
+            (
+                HostToolOutput::GitShow(GitShowOutput {
+                    oid: crate::subagent::GitCommitOid::from_hex(&"c".repeat(40)).unwrap(),
+                    short_oid: "ccccccc".to_owned(),
+                    author: "Ada <ada@example.com>".to_owned(),
+                    timestamp: crate::ids::MillisTimestamp::new(
+                        "2026-01-01T00:00:00.000Z".parse().unwrap(),
+                    ),
+                    subject: "init".to_owned(),
+                    body: "details\n".to_owned(),
+                    files: vec![GitDiffFile {
+                        path: "src/lib.rs".to_owned(),
+                        status: "A".to_owned(),
+                        insertions: 2,
+                        deletions: 0,
+                    }],
+                    patch: Some("diff --git a/src/lib.rs b/src/lib.rs\n".to_owned()),
+                    truncated: false,
+                    total_bytes: 36,
+                }),
+                "git.show",
             ),
         ];
 

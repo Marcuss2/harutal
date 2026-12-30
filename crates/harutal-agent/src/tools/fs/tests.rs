@@ -2528,3 +2528,21 @@ fn grep_line_scanner_matches_across_arbitrary_splits() {
         );
     }
 }
+
+#[test]
+fn grep_paths_deduplicates_duplicate_and_overlapping_roots() {
+    let (dir, executor) = workspace();
+    write_text(dir.path(), "src/a.rs", "needle one\n");
+    write_text(dir.path(), "src/sub/b.rs", "needle two\n");
+    write_text(dir.path(), "root.rs", "needle root\n");
+
+    let output = grep_ok(run(
+        &executor,
+        HostToolCall::FsGrep(grep_args_paths(
+            "needle",
+            Some(strings(&["src", "src", "src/a.rs", ".", "src/sub"])),
+        )),
+    ));
+    let paths: Vec<&str> = output.matches.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(paths, vec!["root.rs", "src/a.rs", "src/sub/b.rs"]);
+}

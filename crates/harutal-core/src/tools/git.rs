@@ -1,5 +1,7 @@
 //! Typed contracts for the read-only `git.*` host tools (ADR 0054).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::MillisTimestamp;
@@ -21,8 +23,8 @@ pub const GIT_MAX_BYTES: u64 = 1_048_576;
 pub const GIT_DEFAULT_CONTEXT_LINES: u64 = 3;
 /// Maximum `context_lines` for `git.diff`.
 pub const GIT_MAX_CONTEXT_LINES: u64 = 20;
-/// Default wall-clock timeout for one `git` child invocation (30 s).
-pub const GIT_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// Default wall-clock timeout for one `git.*` tool call (30 s).
+pub const GIT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Arguments for `git.status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -357,7 +357,8 @@ impl ToolPipeline {
         let context =
             ContextTools::new(config.sessions_root, config.redactor.clone(), config.budget)
                 .with_pending(Arc::clone(&pending_compaction));
-        let git = GitExecutor::new(config.policy.clone(), config.redactor.clone());
+        let git = GitExecutor::new(config.policy.clone(), config.redactor.clone())
+            .with_priority(config.shell_priority);
         Self {
             session_id: config.session_id,
             policy: config.policy,

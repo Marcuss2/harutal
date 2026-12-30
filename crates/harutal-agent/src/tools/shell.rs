@@ -512,7 +512,7 @@ fn signal_group(pgid: i32, signal: Signal) -> bool {
 }
 
 /// Resolves the Linux `ionice` helper from the fixed candidate paths, then the child `PATH`.
-fn resolve_ionice(environment: &ShellEnvironment) -> Option<PathBuf> {
+pub(crate) fn resolve_ionice(environment: &ShellEnvironment) -> Option<PathBuf> {
     IONICE_CANDIDATES
         .iter()
         .map(PathBuf::from)
@@ -538,8 +538,34 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Wraps a subprocess executable with Linux `ionice -c 2 -n 7 -t` under [`ShellPriority::Low`].
+pub(crate) fn wrap_with_ionice(
+    program: &Path,
+    priority: ShellPriority,
+    ionice: Option<&Path>,
+) -> Command {
+    if cfg!(target_os = "linux")
+        && priority.is_low()
+        && let Some(ionice) = ionice
+    {
+        // `ionice -c 2 -n 7 -t` sets best-effort I/O priority 7 and `exec`s the program in place,
+        // so the child pid stays the process-group id (ADR 0048).
+        let mut command = Command::new(ionice);
+        command
+            .arg("-c")
+            .arg(LOW_PRIORITY_IO_CLASS)
+            .arg("-n")
+            .arg(LOW_PRIORITY_IO_LEVEL)
+            .arg("-t")
+            .arg(program);
+        command
+    } else {
+        Command::new(program)
+    }
+}
+
 /// Applies the configured scheduling priority to a freshly spawned child process group.
-fn apply_low_cpu_priority(priority: ShellPriority, pgid: Option<i32>) {
+pub(crate) fn apply_low_cpu_priority(priority: ShellPriority, pgid: Option<i32>) {
     if !priority.is_low() {
         return;
     }

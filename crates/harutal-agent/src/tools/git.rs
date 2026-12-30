@@ -8,19 +8,22 @@ mod tests;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use harutal_config::schema::ShellPriority;
 use harutal_core::error::ToolError;
 use harutal_core::ids::ToolName;
+use harutal_core::subagent::GitCommitOid;
 use harutal_core::tools::{
-    FieldSpec, GIT_DEFAULT_CONTEXT_LINES, GIT_DEFAULT_MAX_BYTES, GIT_LOG_DEFAULT_LIMIT,
-    GIT_STATUS_DEFAULT_LIMIT, GitDiffArgs, GitDiffOutput, GitLogArgs, GitLogOutput, GitShowArgs,
-    GitShowOutput, GitStatusArgs, GitStatusOutput, HostToolCall, HostToolOutput, ParamSpec,
-    ToolAnnotations, ToolDescriptor, ValueType,
+    FieldSpec, GIT_DEFAULT_CONTEXT_LINES, GIT_DEFAULT_MAX_BYTES, GIT_DEFAULT_TIMEOUT,
+    GIT_LOG_DEFAULT_LIMIT, GIT_STATUS_DEFAULT_LIMIT, GitDiffArgs, GitDiffOutput, GitLogArgs,
+    GitLogOutput, GitShowArgs, GitShowOutput, GitStatusArgs, GitStatusOutput, HostToolCall,
+    HostToolOutput, ParamSpec, ToolAnnotations, ToolDescriptor, ValueType,
 };
 use harutal_core::traits::CancelToken;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 
 use crate::policy::PolicyEngine;
 use crate::redactor::SecretRedactor;
+use crate::tools::shell::{ShellEnvironment, resolve_ionice};
 
 use self::parse::{
     bounded_lossy_patch, bounded_redacted_bytes, bounded_str, combine_diff_files,
@@ -28,8 +31,8 @@ use self::parse::{
 };
 use self::process::{GitCommandOutput, METADATA_CAP_BYTES, git_command, run_command};
 
-/// Default timeout applied to `git` subprocess invocations.
-pub const GIT_EXECUTOR_DEFAULT_TIMEOUT: Duration = Duration::from_millis(30_000);
+/// Default timeout applied to `git.*` tool calls (ADR 0054).
+pub const GIT_EXECUTOR_DEFAULT_TIMEOUT: Duration = GIT_DEFAULT_TIMEOUT;
 
 #[expect(
     clippy::expect_used,
@@ -600,21 +603,33 @@ pub struct GitExecutor {
     redactor: SecretRedactor,
     timeout: Duration,
     git_program: PathBuf,
+    priority: ShellPriority,
+    ionice: Option<PathBuf>,
 }
 
 impl GitExecutor {
     /// Creates an executor resolving git from `policy.workspace_root()` and redacting with `redactor`.
     #[must_use]
     pub fn new(policy: PolicyEngine, redactor: SecretRedactor) -> Self {
+        let ionice = resolve_ionice(&ShellEnvironment::from_host());
         Self {
             policy,
             redactor,
             timeout: GIT_EXECUTOR_DEFAULT_TIMEOUT,
             git_program: PathBuf::from("git"),
+            priority: ShellPriority::default(),
+            ionice,
         }
     }
 
-    /// Overrides the per-command timeout (used by deterministic tests).
+    /// Overrides the scheduling priority applied to `git` child process groups (ADR 0048).
+    #[must_use]
+    pub fn with_priority(mut self, priority: ShellPriority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Overrides the per-call wall-clock timeout (used by deterministic tests).
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -651,19 +666,25 @@ impl GitExecutor {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        self.ensure_repo(cancel).await?;
+        let deadline = Instant::now() + self.timeout;
+        self.ensure_repo(deadline, cancel).await?;
         match call {
             HostToolCall::GitStatus(args) => self
-                .status(args, cancel)
+                .status(args, deadline, cancel)
                 .await
                 .map(HostToolOutput::GitStatus),
-            HostToolCall::GitDiff(args) => {
-                self.diff(args, cancel).await.map(HostToolOutput::GitDiff)
-            }
-            HostToolCall::GitLog(args) => self.log(args, cancel).await.map(HostToolOutput::GitLog),
-            HostToolCall::GitShow(args) => {
-                self.show(args, cancel).await.map(HostToolOutput::GitShow)
-            }
+            HostToolCall::GitDiff(args) => self
+                .diff(args, deadline, cancel)
+                .await
+                .map(HostToolOutput::GitDiff),
+            HostToolCall::GitLog(args) => self
+                .log(args, deadline, cancel)
+                .await
+                .map(HostToolOutput::GitLog),
+            HostToolCall::GitShow(args) => self
+                .show(args, deadline, cancel)
+                .await
+                .map(HostToolOutput::GitShow),
             _ => Err(ToolError::Validation {
                 message: "GitExecutor received a non-git tool call".to_owned(),
             }),
@@ -686,14 +707,24 @@ impl GitExecutor {
         sub: &str,
         args: Vec<OsString>,
         keep_cap: usize,
+        deadline: Instant,
         cancel: &CancelToken,
     ) -> Result<GitCommandOutput, ToolError> {
-        let mut command = git_command(&self.git_program, self.policy.workspace_root(), sub, &args);
+        let mut command = git_command(
+            &self.git_program,
+            self.policy.workspace_root(),
+            sub,
+            &args,
+            self.priority,
+            self.ionice.as_deref(),
+        );
         run_command(
             &mut command,
             sub,
+            deadline,
             self.timeout,
             keep_cap,
+            self.priority,
             &self.redactor,
             cancel,
         )
@@ -704,9 +735,12 @@ impl GitExecutor {
         &self,
         sub: &str,
         args: Vec<OsString>,
+        deadline: Instant,
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, ToolError> {
-        let out = self.run_raw(sub, args, METADATA_CAP_BYTES, cancel).await?;
+        let out = self
+            .run_raw(sub, args, METADATA_CAP_BYTES, deadline, cancel)
+            .await?;
         check_success(sub, &out, &self.redactor)?;
         if out.stdout.overflowed {
             return Err(ToolError::Io {
@@ -723,16 +757,22 @@ impl GitExecutor {
         sub: &str,
         args: Vec<OsString>,
         max_bytes: usize,
+        deadline: Instant,
         cancel: &CancelToken,
     ) -> Result<(Vec<u8>, u64), ToolError> {
-        let out = self.run_raw(sub, args, max_bytes, cancel).await?;
+        // Retain up to 3 extra bytes so `bounded_lossy_patch` can distinguish a split valid UTF-8
+        // sequence crossing `max_bytes` from an invalid byte sequence.
+        let keep_cap = max_bytes.saturating_add(3);
+        let out = self.run_raw(sub, args, keep_cap, deadline, cancel).await?;
         check_success(sub, &out, &self.redactor)?;
         Ok((out.stdout.bytes, out.stdout.total_bytes))
     }
 
-    async fn ensure_repo(&self, cancel: &CancelToken) -> Result<(), ToolError> {
+    async fn ensure_repo(&self, deadline: Instant, cancel: &CancelToken) -> Result<(), ToolError> {
         let args = vec![OsString::from("--is-inside-work-tree")];
-        let out = self.run_raw("rev-parse", args, 64 * 1024, cancel).await?;
+        let out = self
+            .run_raw("rev-parse", args, 64 * 1024, deadline, cancel)
+            .await?;
         let stdout_text = String::from_utf8_lossy(&out.stdout.bytes);
         let inside = out.status.success() && !out.stdout.overflowed && stdout_text.trim() == "true";
         if inside {
@@ -748,9 +788,36 @@ impl GitExecutor {
         Err(ToolError::Validation { message })
     }
 
+    async fn resolve_commit_oid(
+        &self,
+        rev: &str,
+        deadline: Instant,
+        cancel: &CancelToken,
+    ) -> Result<GitCommitOid, ToolError> {
+        let peeled = format!("{rev}^{{commit}}");
+        let argv = vec![
+            OsString::from("--verify"),
+            OsString::from("--end-of-options"),
+            OsString::from(peeled),
+        ];
+        let out = self
+            .run_raw("rev-parse", argv, 64 * 1024, deadline, cancel)
+            .await?;
+        check_success("rev-parse", &out, &self.redactor)?;
+        let raw = String::from_utf8_lossy(&out.stdout.bytes);
+        let trimmed = raw.trim();
+        GitCommitOid::from_hex(trimmed).map_err(|_error| ToolError::Validation {
+            message: format!(
+                "git.show `rev` did not resolve to a single commit OID: {}",
+                self.redactor.redact(&bounded_str(trimmed, 128))
+            ),
+        })
+    }
+
     async fn status(
         &self,
         args: GitStatusArgs,
+        deadline: Instant,
         cancel: &CancelToken,
     ) -> Result<GitStatusOutput, ToolError> {
         let include_untracked = args.include_untracked.unwrap_or(true);
@@ -766,7 +833,7 @@ impl GitExecutor {
             OsString::from("-z"),
             OsString::from(untracked_flag),
         ];
-        let bytes = self.run_metadata("status", argv, cancel).await?;
+        let bytes = self.run_metadata("status", argv, deadline, cancel).await?;
         parse_status(
             &bytes,
             usize::try_from(limit).unwrap_or(usize::MAX),
@@ -777,6 +844,7 @@ impl GitExecutor {
     async fn diff(
         &self,
         args: GitDiffArgs,
+        deadline: Instant,
         cancel: &CancelToken,
     ) -> Result<GitDiffOutput, ToolError> {
         let staged = args.staged.unwrap_or(false);
@@ -822,13 +890,17 @@ impl GitExecutor {
         name_argv.push(OsString::from("--name-status"));
         name_argv.push(OsString::from("-z"));
         name_argv.extend_from_slice(&tail);
-        let name_bytes = self.run_metadata("diff", name_argv, cancel).await?;
+        let name_bytes = self
+            .run_metadata("diff", name_argv, deadline, cancel)
+            .await?;
 
         let mut num_argv = common_opts;
         num_argv.push(OsString::from("--numstat"));
         num_argv.push(OsString::from("-z"));
         num_argv.extend_from_slice(&tail);
-        let num_bytes = self.run_metadata("diff", num_argv, cancel).await?;
+        let num_bytes = self
+            .run_metadata("diff", num_argv, deadline, cancel)
+            .await?;
 
         let files = combine_diff_files(&name_bytes, &num_bytes, &self.redactor);
         if stat_only {
@@ -852,12 +924,11 @@ impl GitExecutor {
         }
         patch_opts.extend_from_slice(&tail);
         let (raw_patch, total_bytes) = self
-            .run_patch("diff", patch_opts, max_bytes, cancel)
+            .run_patch("diff", patch_opts, max_bytes, deadline, cancel)
             .await?;
-        let truncated = total_bytes > max_bytes_u64;
-        let patch = self
-            .redactor
-            .redact(&bounded_lossy_patch(&raw_patch, max_bytes));
+        let (patch_text, lossy_truncated) = bounded_lossy_patch(&raw_patch, max_bytes);
+        let truncated = total_bytes > max_bytes_u64 || lossy_truncated;
+        let patch = self.redactor.redact(&patch_text);
         Ok(GitDiffOutput {
             files,
             patch: Some(patch),
@@ -866,10 +937,16 @@ impl GitExecutor {
         })
     }
 
-    async fn log(&self, args: GitLogArgs, cancel: &CancelToken) -> Result<GitLogOutput, ToolError> {
+    async fn log(
+        &self,
+        args: GitLogArgs,
+        deadline: Instant,
+        cancel: &CancelToken,
+    ) -> Result<GitLogOutput, ToolError> {
         let limit = args.limit.unwrap_or(GIT_LOG_DEFAULT_LIMIT);
         let stat = args.stat.unwrap_or(false);
         let mut argv = vec![
+            OsString::from("--no-show-signature"),
             OsString::from("--format=%x1e%H%x00%h%x00%an <%ae>%x00%aI%x00%s%x00"),
             OsString::from("--encoding=UTF-8"),
             OsString::from("-n"),
@@ -893,7 +970,7 @@ impl GitExecutor {
         }
 
         let out = self
-            .run_raw("log", argv, METADATA_CAP_BYTES, cancel)
+            .run_raw("log", argv, METADATA_CAP_BYTES, deadline, cancel)
             .await?;
         if !out.status.success()
             && String::from_utf8_lossy(&out.stderr.bytes).contains("does not have any commits yet")
@@ -918,32 +995,40 @@ impl GitExecutor {
     async fn show(
         &self,
         args: GitShowArgs,
+        deadline: Instant,
         cancel: &CancelToken,
     ) -> Result<GitShowOutput, ToolError> {
         let rev = args.rev.as_deref().unwrap_or("HEAD");
-        let peeled = format!("{rev}^{{commit}}");
+        let oid = self.resolve_commit_oid(rev, deadline, cancel).await?;
+        let oid_str = oid.to_hex();
         let stat_only = args.stat_only.unwrap_or(false);
         let max_bytes_u64 = args.max_bytes.unwrap_or(GIT_DEFAULT_MAX_BYTES);
         let max_bytes = usize::try_from(max_bytes_u64).unwrap_or(usize::MAX);
 
-        let mut tail = vec![
+        let meta_tail = [
             OsString::from("--end-of-options"),
-            OsString::from(peeled),
+            OsString::from(&oid_str),
             OsString::from("--"),
         ];
+        let mut path_tail = meta_tail.to_vec();
         if let Some(path) = args.path.as_deref() {
             let path_args = self.pathspecs("git.show", &[path])?;
-            tail.extend(path_args);
+            path_tail.extend(path_args);
         }
 
+        // ADR 0054 (H3): omit pathspecs from metadata so commits that did not touch `path` still
+        // return valid commit metadata with empty `files` and `patch`.
         let mut meta_argv = vec![
             OsString::from("--no-color"),
+            OsString::from("--no-show-signature"),
             OsString::from("--format=%H%x00%h%x00%an <%ae>%x00%aI%x00%s%x00%b%x00"),
             OsString::from("--no-patch"),
             OsString::from("--encoding=UTF-8"),
         ];
-        meta_argv.extend_from_slice(&tail);
-        let meta_bytes = self.run_metadata("show", meta_argv, cancel).await?;
+        meta_argv.extend_from_slice(&meta_tail);
+        let meta_bytes = self
+            .run_metadata("show", meta_argv, deadline, cancel)
+            .await?;
         let meta = parse_commit_meta(&meta_bytes, &self.redactor)?;
 
         let mut name_argv = vec![
@@ -954,8 +1039,10 @@ impl GitExecutor {
             OsString::from("--name-status"),
             OsString::from("-z"),
         ];
-        name_argv.extend_from_slice(&tail);
-        let name_bytes = self.run_metadata("show", name_argv, cancel).await?;
+        name_argv.extend_from_slice(&path_tail);
+        let name_bytes = self
+            .run_metadata("show", name_argv, deadline, cancel)
+            .await?;
 
         let mut num_argv = vec![
             OsString::from("--no-color"),
@@ -965,8 +1052,10 @@ impl GitExecutor {
             OsString::from("--numstat"),
             OsString::from("-z"),
         ];
-        num_argv.extend_from_slice(&tail);
-        let num_bytes = self.run_metadata("show", num_argv, cancel).await?;
+        num_argv.extend_from_slice(&path_tail);
+        let num_bytes = self
+            .run_metadata("show", num_argv, deadline, cancel)
+            .await?;
         let files = combine_diff_files(&name_bytes, &num_bytes, &self.redactor);
 
         let (patch, truncated, total_bytes) = if stat_only {
@@ -980,14 +1069,13 @@ impl GitExecutor {
                 OsString::from("--no-textconv"),
                 OsString::from("--unified=3"),
             ];
-            patch_argv.extend_from_slice(&tail);
+            patch_argv.extend_from_slice(&path_tail);
             let (raw_patch, total_bytes) = self
-                .run_patch("show", patch_argv, max_bytes, cancel)
+                .run_patch("show", patch_argv, max_bytes, deadline, cancel)
                 .await?;
-            let truncated = total_bytes > max_bytes_u64;
-            let text = self
-                .redactor
-                .redact(&bounded_lossy_patch(&raw_patch, max_bytes));
+            let (patch_text, lossy_truncated) = bounded_lossy_patch(&raw_patch, max_bytes);
+            let truncated = total_bytes > max_bytes_u64 || lossy_truncated;
+            let text = self.redactor.redact(&patch_text);
             (Some(text), truncated, total_bytes)
         };
 
