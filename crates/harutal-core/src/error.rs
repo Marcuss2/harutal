@@ -65,6 +65,18 @@ pub enum CoreError {
         /// Why the record was rejected.
         reason: String,
     },
+    /// A positive duration was zero or overflowed milliseconds.
+    #[error("invalid positive duration: {reason}")]
+    InvalidDuration {
+        /// Why the duration was rejected.
+        reason: String,
+    },
+    /// A structured data payload or subagent depth violated its domain invariant.
+    #[error("invalid subagent payload: {reason}")]
+    InvalidSubagentPayload {
+        /// Why the payload was rejected.
+        reason: String,
+    },
 }
 
 /// Why `fs.read` rejected a file as non-text.

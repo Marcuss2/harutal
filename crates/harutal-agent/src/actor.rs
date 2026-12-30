@@ -162,6 +162,14 @@ pub(crate) struct ForwardedApprovals {
     pub(crate) child_name: SubagentName,
 }
 
+/// Explicit actor role distinguishing a root session from a spawned child subagent.
+pub(crate) enum SessionRole {
+    /// Top-level user session owning a fresh root [`SubagentTreeState`].
+    Root,
+    /// Recursive child subagent sharing its root tree and forwarding approvals.
+    Child(Box<ChildSessionOptions>),
+}
+
 /// Optional child-session wiring passed by [`SubagentOrchestrator`].
 pub(crate) struct ChildSessionOptions {
     pub(crate) lineage: SubagentLineage,
@@ -240,10 +248,7 @@ impl RuntimeDeps {
         let sink: Arc<dyn EventSink> = sink_ref;
         let approvals_ref: Arc<ActorApprovals> = Arc::clone(&self.approvals);
         let approvals: Arc<dyn ApprovalChannel> = approvals_ref;
-        let depth = self
-            .lineage
-            .as_ref()
-            .map_or(0, |lineage| lineage.depth.get());
+        let depth = self.lineage.as_ref().map(|lineage| lineage.depth);
         let agents_handler: Arc<dyn AgentToolsHandler> =
             Arc::new(SubagentOrchestrator::new(SubagentOrchestratorConfig {
                 session_id: self.session_id,
@@ -279,7 +284,7 @@ impl RuntimeDeps {
         })
         .with_clock(Arc::clone(&self.clock))
         .with_blobs(Arc::clone(&blobs))
-        .with_max_data_bytes(config.limits.subagent_max_data_bytes.get())
+        .with_max_data_bytes(config.limits.subagent_max_data_bytes)
         .with_cargo_target_dir(self.cargo_target_dir.clone())
         .with_subagents_enabled(config.agent.subagents_enabled)
         .with_agents_handler(agents_handler);
@@ -402,12 +407,12 @@ impl SessionActor {
     /// Returns a typed error when configuration validation fails, the session lock is held, or
     /// the session log cannot be opened or recovered.
     pub fn new(config: SessionActorConfig) -> Result<Self, AgentError> {
-        Self::new_with_child_options(config, None)
+        Self::new_with_role(config, SessionRole::Root)
     }
 
-    pub(crate) fn new_with_child_options(
+    pub(crate) fn new_with_role(
         config: SessionActorConfig,
-        child: Option<ChildSessionOptions>,
+        role: SessionRole,
     ) -> Result<Self, AgentError> {
         let SessionActorConfig {
             session_id,
@@ -431,8 +436,8 @@ impl SessionActor {
             .map_err(|error| ConfigError::validation("workspace", error.to_string()))?;
         let workspace = policy.workspace_root().to_path_buf();
         let (lineage, tree, forwarded_approvals, subagent_context, result_slot, cargo_target_dir) =
-            match child {
-                Some(options) => (
+            match role {
+                SessionRole::Child(options) => (
                     Some(options.lineage),
                     options.tree,
                     Some(options.forwarded_approvals),
@@ -440,7 +445,7 @@ impl SessionActor {
                     options.result_slot,
                     options.cargo_target_dir,
                 ),
-                None => (
+                SessionRole::Root => (
                     None,
                     Arc::new(SubagentTreeState::new(
                         session_id,

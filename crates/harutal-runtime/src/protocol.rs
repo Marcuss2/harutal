@@ -10,8 +10,11 @@ use std::collections::BTreeMap;
 
 use harutal_core::content::ProgramValue;
 use harutal_core::error::{ToolError, ToolErrorRecord};
+use harutal_core::ids::SessionId;
 use harutal_core::ids::Sha256Digest;
-use harutal_core::subagent::{BoardParticipation, DataPayloadRef, DataShape};
+use harutal_core::subagent::{
+    BoardParticipation, DataPayloadRef, InlineDataPayload, SpawnSeedRequest,
+};
 use harutal_core::tools::{HostToolCall, HostToolOutput, ToolDescriptor};
 use monty_types::{CallArgs, ExcType, MontyException, MontyObject, ObjectRef};
 use serde_json::{Map, Value};
@@ -664,16 +667,10 @@ pub fn decode_tool_call(
 }
 
 fn wrap_inline_payload(value: Value) -> Result<Value, ToolError> {
-    let encoded = serde_json::to_vec(&value).map_err(|error| ToolError::Validation {
+    let inline = InlineDataPayload::from_value(value).map_err(|error| ToolError::Validation {
         message: format!("failed to encode structured Python payload: {error}"),
     })?;
-    let bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
-    let shape = DataShape::from_value(&value);
-    let payload = DataPayloadRef::Inline {
-        value,
-        bytes,
-        shape,
-    };
+    let payload = DataPayloadRef::Inline(inline);
     serde_json::to_value(payload).map_err(|error| ToolError::Validation {
         message: format!("failed to wrap structured payload: {error}"),
     })
@@ -704,6 +701,40 @@ fn normalize_subagent_kwargs(
                         message: format!("invalid board participation flag: {error}"),
                     })?;
                 args.insert("board".to_owned(), serialized);
+            }
+            let fork = args
+                .remove("fork")
+                .and_then(|val| val.as_bool())
+                .unwrap_or(false);
+            let resume_raw = args.remove("resume").filter(|val| !val.is_null());
+            let seed = match (fork, resume_raw) {
+                (true, Some(_)) => {
+                    return Err(ToolError::Validation {
+                        message: "`fork=True` and `resume` are mutually exclusive".to_owned(),
+                    });
+                }
+                (true, None) => SpawnSeedRequest::Fork,
+                (false, None) => SpawnSeedRequest::Fresh,
+                (false, Some(raw_id)) => {
+                    let child_session_id: SessionId =
+                        serde_json::from_value(raw_id).map_err(|error| ToolError::Validation {
+                            message: format!("invalid `resume` session id: {error}"),
+                        })?;
+                    SpawnSeedRequest::Resume { child_session_id }
+                }
+            };
+            let serialized_seed =
+                serde_json::to_value(seed).map_err(|error| ToolError::Validation {
+                    message: format!("failed to encode subagent seed: {error}"),
+                })?;
+            args.insert("seed".to_owned(), serialized_seed);
+            if let Some(timeout_val) = args.get("timeout_ms")
+                && let Some(raw_ms) = timeout_val.as_i64()
+                && raw_ms <= 0
+            {
+                return Err(ToolError::Validation {
+                    message: "agents.spawn_rlm `timeout_ms` must be positive".to_owned(),
+                });
             }
         }
         "agents.set_result" => {
@@ -760,7 +791,7 @@ where
     {
         let hydrated = match &spawn_out.data {
             None => Value::Null,
-            Some(DataPayloadRef::Inline { value, .. }) => value.clone(),
+            Some(DataPayloadRef::Inline(inline)) => inline.value().clone(),
             Some(DataPayloadRef::Blob { digest, .. }) => resolve_blob(digest)
                 .map_err(|error| ConversionError::InvalidValue(error.to_string()))?,
         };

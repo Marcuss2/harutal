@@ -1,0 +1,80 @@
+@startuml rlm-subagents-modules
+title Harutal Post-v1 — RLM Subagents (ADR 0049) Crate & Component Architecture
+
+top to bottom direction
+skinparam shadowing false
+skinparam roundCorner 8
+skinparam defaultFontName "SansSerif"
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+
+skinparam package {
+  BorderColor #4A5568
+  FontStyle bold
+}
+
+package "Layer 3 — Desktop GUI" as L3 #FFFFFF {
+  package "harutal-app" as app #EDF2F7 {
+    component "view_model.rs\n(DFS pre-order child_sessions,\nUiTimelineItem::AgentQuery & Subagent)" as app_vm
+    component "sidebar.rs + mission.rs\n(Slide-out tree-table, auto-fold,\ntop-bar lineage breadcrumb)" as app_nav
+    component "timeline.rs\n(Leaf query & subagent cards,\nOpen session jump)" as app_tl
+  }
+}
+
+package "Layer 2 — Orchestration, Policy & Worktrees" as L2 #FFFFFF {
+  package "harutal-agent" as agent #EBF8FF {
+    component "actor.rs\n(SessionActor, ChildSessionOptions,\nForwardedApprovals, SessionRole)" as ag_actor
+    component "tools/pipeline.rs\n(ToolPipeline: policy, approvals,\nredaction, blob offloading)" as ag_pipe
+    component "tools/agents.rs\n(SubagentOrchestrator, SubagentTreeState,\nActiveChildGuard, git worktree)" as ag_orch
+    component "redact.rs\n(redact_data_payload_ref,\nredact_event)" as ag_red
+  }
+  node "git worktree + shared CARGO_TARGET_DIR\n(XDG worktrees/<root>/<child>)" as ext_git #F7FAFC
+  ag_orch .right.> ext_git
+}
+
+package "Layer 1 — Runtime, Store & Config" as L1 #FFFFFF {
+  package "harutal-runtime" as rt #FAF5FF {
+    component "sdk.rs\n(deterministic tools.agents.*\nasync Python bindings)" as rt_sdk
+    component "worker.rs\n(top-level `context` injection,\nasyncio.gather concurrency)" as rt_worker
+    component "binding.rs\n(resolve_data_blob hydration\ninto native Python values)" as rt_bind
+  }
+
+  package "harutal-store" as store #F0FFF4 {
+    component "jsonl.rs\n(root & child events.jsonl)" as st_jsonl
+    component "blobs.rs\n(BlobStore: store_data_payload,\nread_data_value)" as st_blobs
+    component "projection.rs\n(SessionSummary.lineage,\nAgentQuery & Subagent items)" as st_proj
+  }
+
+  package "harutal-config" as cfg #F0FFF4 {
+    component "schema.rs\n(agent.subagents_enabled,\nlimits.subagent_*,\nlimits.worktree_cargo_target)" as cfg_schema
+  }
+}
+
+package "Layer 0 — Domain & Wire Contracts" as L0 #FFFFFF {
+  package "harutal-core" as core #FFFBEB {
+    component "subagent.rs\n(SubagentLineage, SubagentDepth,\nSubagentName, SubagentWorkspace,\nDataPayloadRef, DataShape,\nWorktreeDiffSummary)" as c_sub
+    component "tools.rs\n(HostToolCall / HostToolOutput,\nAgentsQuery / SpawnRlm / SetResult)" as c_tools
+    component "events/session_event.rs\n(SessionHeader.lineage,\nAgentQuery, SubagentSpawned,\nSubagentSettled)" as c_ev
+    component "memory.rs\n(MemoryRunInput.subagent_context)" as c_mem
+  }
+}
+
+app --> agent
+app --> store
+app --> cfg
+app --> core
+
+agent --> rt
+agent --> store
+agent --> cfg
+agent --> core
+
+rt --> core
+store --> core
+cfg --> core
+
+L3 -[hidden]down-> L2
+L2 -[hidden]down-> L1
+L1 -[hidden]down-> L0
+
+@enduml

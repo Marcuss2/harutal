@@ -782,5 +782,71 @@ pub mod timestamp_millis {
     }
 }
 
+/// Strictly positive duration serialized as integer milliseconds (`>= 1 ms`).
+///
+/// Rejects `0` at construction and deserialization so timeouts cannot silently expire immediately.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PositiveDuration(std::num::NonZeroU64);
+
+impl PositiveDuration {
+    /// Creates a positive duration from a non-zero millisecond count.
+    #[must_use]
+    pub const fn from_millis(millis: std::num::NonZeroU64) -> Self {
+        Self(millis)
+    }
+
+    /// Creates a positive duration from a raw millisecond count, rejecting `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidDuration`] when `millis == 0`.
+    pub fn try_from_millis(millis: u64) -> Result<Self, CoreError> {
+        std::num::NonZeroU64::new(millis)
+            .map(Self)
+            .ok_or_else(|| CoreError::InvalidDuration {
+                reason: "duration must be at least 1 ms".to_owned(),
+            })
+    }
+
+    /// Converts a [`std::time::Duration`] into a [`PositiveDuration`], rejecting zero or overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidDuration`] when the millisecond length is `0` or exceeds `u64::MAX`.
+    pub fn try_from_duration(duration: std::time::Duration) -> Result<Self, CoreError> {
+        let millis = u64::try_from(duration.as_millis()).map_err(|_overflow| {
+            CoreError::InvalidDuration {
+                reason: "duration exceeds u64 milliseconds".to_owned(),
+            }
+        })?;
+        Self::try_from_millis(millis)
+    }
+
+    /// Returns the non-zero millisecond count.
+    #[must_use]
+    pub const fn as_millis(self) -> std::num::NonZeroU64 {
+        self.0
+    }
+
+    /// Converts back into a [`std::time::Duration`].
+    #[must_use]
+    pub const fn as_duration(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.0.get())
+    }
+}
+
+impl fmt::Display for PositiveDuration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}ms", self.0)
+    }
+}
+
+impl From<PositiveDuration> for std::time::Duration {
+    fn from(value: PositiveDuration) -> Self {
+        value.as_duration()
+    }
+}
+
 #[cfg(test)]
 mod tests;

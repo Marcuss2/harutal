@@ -440,16 +440,8 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
 
 pub(crate) fn redact_data_payload_ref(redactor: &SecretRedactor, payload: &mut DataPayloadRef) {
     match payload {
-        DataPayloadRef::Inline {
-            value,
-            bytes,
-            shape,
-        } => {
-            redact_memory_value(redactor, value);
-            if let Ok(encoded) = serde_json::to_vec(value) {
-                *bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
-            }
-            *shape = DataShape::from_value(value);
+        DataPayloadRef::Inline(inline) => {
+            inline.map_value(|value| redact_memory_value(redactor, value));
         }
         DataPayloadRef::Blob { shape, .. } => {
             if let DataShape::Dict { sample_keys, .. } = shape {
@@ -490,7 +482,7 @@ fn redact_memory_key(redactor: &SecretRedactor, key: &mut MemoryKey) {
     }
 }
 
-fn redact_memory_value(redactor: &SecretRedactor, value: &mut serde_json::Value) {
+pub(crate) fn redact_memory_value(redactor: &SecretRedactor, value: &mut serde_json::Value) {
     match value {
         serde_json::Value::String(text) => redact_str(redactor, text),
         serde_json::Value::Array(items) => {

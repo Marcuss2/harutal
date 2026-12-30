@@ -1,0 +1,68 @@
+@startuml rlm-execution-and-data-sequence
+title Harutal Post-v1 — RLM Subagent Execution, Data Passing, Forwarded Approval & Cascading Stop
+
+skinparam shadowing false
+skinparam roundCorner 6
+skinparam defaultFontName "SansSerif"
+skinparam sequenceMessageAlign center
+
+participant "Parent Monty\nWorker (Python)" as Py
+participant "Parent ToolPipeline\n(harutal-agent)" as Pipe
+participant "Parent BlobStore\n(harutal-store)" as Blob
+participant "SubagentOrchestrator\n(harutal-agent)" as Orch
+participant "Child SessionActor\n(harutal-agent)" as Child
+participant "Child Monty\nWorker (Python)" as ChildPy
+participant "Root Approvals\n& GUI (harutal-app)" as UI
+
+Py -> Pipe : asyncio.gather(\n  tools.agents.query(prompt, context=chunk),\n  tools.agents.spawn_rlm(prompt, context=big_dict, workspace="worktree")\n)
+
+Pipe -> Blob : store_data_payload(big_dict, max_data_bytes)
+alt encoded <= 64 KiB
+  Blob --> Pipe : DataPayloadRef::Inline { value, bytes, shape }
+else encoded > 64 KiB
+  Blob --> Pipe : DataPayloadRef::Blob { digest, bytes, shape }
+end
+
+Pipe -> Orch : spawn_rlm(AgentsSpawnRlmArgs, cancel)
+Orch -> Orch : validate depth <= max_depth\nacquire ActiveChildGuard (subagent_max_active)
+Orch -> Orch : git worktree add + branch\nset CARGO_TARGET_DIR (shared|isolated)
+Orch -> Child : create SessionDir + SessionHeader(lineage)\ncopy blob context into child BlobStore
+Orch -> Pipe : append SessionEvent::SubagentSpawned to parent log
+Orch -> Child : SendMessage("[RLM context metadata]\\n\\n" + prompt)
+
+loop Child turn steps
+  Child -> ChildPy : RunSpec(memory.subagent_context = hydrated Value)
+  note over ChildPy
+    Top-level variable `context` injected on EVERY run
+    (survives child worker restart/timeout).
+  end note
+
+  opt Child calls gated host tool (e.g. shell.exec)
+    Child -> UI : ForwardedApprovals -> root queue\nreason prefixed "[subagent:<name>]"
+    note over Child, ChildPy
+      ProgramClockPause freezes timeout while waiting.
+    end note
+    UI --> Child : ApprovalDecision::Once | Deny
+  end
+
+  opt Child stores structured Python result
+    ChildPy -> Child : await tools.agents.set_result(result_dict)
+    Child -> Orch : store DataPayloadRef in child_result_slot
+  end
+end
+
+alt Parent Stop pressed mid-flight
+  UI -> Pipe : cancel.cancel()
+  Pipe -> Orch : child_cancel cascades immediately
+  Orch -> Child : abort LLM stream + kill child Monty/shell process group
+end
+
+Child --> Orch : turn finished (TurnEndReason)
+Orch -> Child : child_actor.close() + drop(ActiveChildGuard)
+Orch -> Blob : copy child result blob -> parent BlobStore + redact_data_payload_ref
+Orch -> Orch : git diff --numstat base_commit -> WorktreeDiffSummary
+Orch -> Pipe : append SessionEvent::SubagentSettled to parent log
+Orch --> Pipe : AgentsSpawnRlmOutput(agent_id, name, status, text, data, branch, diff_summary, usage)
+Pipe --> Py : hydrate DataPayloadRef::Blob via resolve_data_blob -> native Python dict/list
+
+@enduml

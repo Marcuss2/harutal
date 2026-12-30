@@ -12,7 +12,9 @@ use std::num::{NonZeroU32, NonZeroU64};
 use harutal_core::content::{ImageMediaType, ImageRef};
 use harutal_core::error::ImageError;
 use harutal_core::ids::Sha256Digest;
-use harutal_core::subagent::{DataPayloadRef, DataShape, INLINE_DATA_LIMIT_BYTES};
+use harutal_core::subagent::{
+    DataPayloadRef, DataShape, INLINE_DATA_LIMIT_BYTES, InlineDataPayload,
+};
 use harutal_core::traits::BlobReader;
 use serde_json::Value;
 
@@ -297,7 +299,7 @@ impl BlobStore {
     pub fn store_data_payload(
         &self,
         value: Value,
-        max_bytes: u64,
+        max_bytes: NonZeroU64,
     ) -> Result<DataPayloadRef, StoreError> {
         let encoded = serde_json::to_vec(&value).map_err(|error| StoreError::Io {
             path: self.dir.blobs_dir(),
@@ -307,7 +309,7 @@ impl BlobStore {
             ),
         })?;
         let byte_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
-        if byte_len > max_bytes {
+        if byte_len > max_bytes.get() {
             return Err(StoreError::Io {
                 path: self.dir.blobs_dir(),
                 source: std::io::Error::new(
@@ -316,14 +318,14 @@ impl BlobStore {
                 ),
             });
         }
-        let shape = DataShape::from_value(&value);
         if byte_len <= INLINE_DATA_LIMIT_BYTES {
-            Ok(DataPayloadRef::Inline {
-                value,
-                bytes: byte_len,
-                shape,
-            })
+            let inline = InlineDataPayload::new_bounded(value).map_err(|error| StoreError::Io {
+                path: self.dir.blobs_dir(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()),
+            })?;
+            Ok(DataPayloadRef::Inline(inline))
         } else {
+            let shape = DataShape::from_value(&value);
             let (digest, bytes) = self.put_data_bytes(&encoded)?;
             Ok(DataPayloadRef::Blob {
                 digest,
@@ -341,7 +343,7 @@ impl BlobStore {
     /// Returns [`StoreError::Io`] when a blob-backed payload cannot be read or fails verification.
     pub fn load_data_payload(&self, payload: &DataPayloadRef) -> Result<Value, StoreError> {
         match payload {
-            DataPayloadRef::Inline { value, .. } => Ok(value.clone()),
+            DataPayloadRef::Inline(inline) => Ok(inline.value().clone()),
             DataPayloadRef::Blob { digest, .. } => self.read_data_value(digest),
         }
     }

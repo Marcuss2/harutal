@@ -15,15 +15,17 @@ use harutal_config::xdg::XdgRoots;
 use harutal_core::content::{AssistantPart, OriginIdentity, UserContentPart};
 use harutal_core::error::ToolError;
 use harutal_core::events::{EventEnvelope, SessionEvent, SessionHeader, TurnEndReason};
-use harutal_core::ids::{ModelId, ProviderId, QueryId, ReasoningLevel, Seq, SessionId, ToolName};
+use harutal_core::ids::{
+    ModelId, PositiveDuration, ProviderId, QueryId, ReasoningLevel, Seq, SessionId, ToolName,
+};
 use harutal_core::llm::{
     FinishReason, GenerateRequest, HistoryItem, RequestProtocol, ResponsesRequestState,
     StreamEvent, UsageStats, WireToolMode,
 };
 use harutal_core::policy::ToolContext;
 use harutal_core::subagent::{
-    DataPayloadRef, GitBranchName, GitCommitOid, MAX_WORKTREE_DIFF_PATHS, SubagentDepth,
-    SubagentLineage, SubagentName, SubagentSeed, SubagentStatus, SubagentWorkspace,
+    DataPayloadRef, GitBranchName, GitCommitOid, MAX_WORKTREE_DIFF_PATHS, SpawnSeedRequest,
+    SubagentDepth, SubagentLineage, SubagentName, SubagentSeed, SubagentStatus, SubagentWorkspace,
     WorkspaceRequest, WorktreeCargoTarget, WorktreeDiffSummary,
 };
 use harutal_core::tools::{
@@ -43,10 +45,10 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::actor::{
     ActorApprovals, ChildSessionOptions, ForwardedApprovals, SessionActor, SessionActorConfig,
-    SessionEventSink, SessionResetSink,
+    SessionEventSink, SessionResetSink, SessionRole,
 };
 use crate::protocol::{SessionCommand, SessionCommandHandler as _, UiEvent};
-use crate::redact::{SharedRedactor, redact_data_payload_ref};
+use crate::redact::{SharedRedactor, redact_data_payload_ref, redact_memory_value};
 use crate::tools::pipeline::{EventSink, ProgramClockPause};
 use crate::turn_loop::lock;
 
@@ -343,7 +345,7 @@ impl Drop for ChildInUseGuard {
 /// Construction inputs for [`SubagentOrchestrator`].
 pub(crate) struct SubagentOrchestratorConfig {
     pub(crate) session_id: SessionId,
-    pub(crate) depth: u32,
+    pub(crate) depth: Option<SubagentDepth>,
     pub(crate) workspace: PathBuf,
     pub(crate) cargo_target_dir: Option<PathBuf>,
     pub(crate) xdg: XdgRoots,
@@ -365,7 +367,7 @@ pub(crate) struct SubagentOrchestratorConfig {
 /// Concrete [`AgentToolsHandler`] executing leaf queries and recursive child `SessionActor`s.
 pub(crate) struct SubagentOrchestrator {
     session_id: SessionId,
-    depth: u32,
+    depth: Option<SubagentDepth>,
     workspace: PathBuf,
     cargo_target_dir: Option<PathBuf>,
     xdg: XdgRoots,
@@ -453,7 +455,7 @@ impl SubagentOrchestrator {
         let reasoning_cap = &capabilities.reasoning.value;
         let reasoning = match reasoning_override {
             Some(level) => {
-                if !reasoning_cap.levels().is_empty() && !reasoning_cap.levels().contains(level) {
+                if !reasoning_cap.supports(level) {
                     return Err(ToolError::Validation {
                         message: format!(
                             "reasoning level `{level}` is not supported by model `{model_id}`"
@@ -477,7 +479,7 @@ impl SubagentOrchestrator {
 
     fn hydrate_payload(&self, payload: &DataPayloadRef) -> Result<Value, ToolError> {
         match payload {
-            DataPayloadRef::Inline { value, .. } => Ok(value.clone()),
+            DataPayloadRef::Inline(inline) => Ok(inline.value().clone()),
             DataPayloadRef::Blob { digest, .. } => {
                 self.blobs
                     .read_data_value(digest)
@@ -654,22 +656,26 @@ impl SubagentOrchestrator {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        if args.fork && args.resume.is_some() {
-            return Err(ToolError::Validation {
-                message: "`fork=True` and `resume` are mutually exclusive".to_owned(),
-            });
-        }
-        if args.resume.is_none() {
-            let next_depth = self.depth.saturating_add(1);
-            let max_depth = self.config.limits.subagent_max_depth.get();
-            if next_depth > max_depth {
-                return Err(ToolError::Validation {
-                    message: format!(
-                        "subagent depth limit reached (depth {next_depth} exceeds max depth {max_depth})"
-                    ),
-                });
+        let next_depth = match args.seed {
+            SpawnSeedRequest::Resume { .. } => None,
+            SpawnSeedRequest::Fresh | SpawnSeedRequest::Fork => {
+                let candidate = SubagentDepth::next_from(self.depth).map_err(|error| {
+                    ToolError::Validation {
+                        message: error.to_string(),
+                    }
+                })?;
+                let max_depth = self.config.limits.subagent_max_depth.get();
+                if candidate.get() > max_depth {
+                    return Err(ToolError::Validation {
+                        message: format!(
+                            "subagent depth limit reached (depth {} exceeds max depth {max_depth})",
+                            candidate.get()
+                        ),
+                    });
+                }
+                Some(candidate)
             }
-        }
+        };
         let (provider_id, model_id, reasoning) =
             self.resolve_model_route(args.model.as_ref(), args.reasoning.as_ref())?;
         let active_guard = self
@@ -678,7 +684,12 @@ impl SubagentOrchestrator {
 
         let started = Instant::now();
         let hydrated_context = match &args.context {
-            Some(payload) => Some(self.hydrate_payload(payload)?),
+            Some(payload) => {
+                let mut value = self.hydrate_payload(payload)?;
+                let redactor = lock(&self.redactor);
+                redact_memory_value(&redactor, &mut value);
+                Some(value)
+            }
             None => None,
         };
 
@@ -690,121 +701,117 @@ impl SubagentOrchestrator {
             seed,
             fork_events,
             _in_use_guard,
-        ) = if let Some(resume_id) = args.resume {
-            let mut known = lock(&self.tree.known_children);
-            let Some(record) = known.get_mut(&resume_id) else {
-                return Err(ToolError::Validation {
-                    message: format!(
-                        "cannot resume `{resume_id}`: unknown child session in this session tree"
-                    ),
-                });
-            };
-            if record.in_use {
-                return Err(ToolError::Validation {
-                    message: format!(
-                        "cannot resume `{resume_id}`: child session is currently active"
-                    ),
-                });
-            }
-            record.in_use = true;
-            let lineage = record.lineage.clone();
-            let workspace_path = record.workspace_path.clone();
-            let cargo_target_dir = record.cargo_target_dir.clone();
-            drop(known);
-            let guard = ChildInUseGuard {
-                tree: Arc::clone(&self.tree),
-                child_id: resume_id,
-            };
-            (
-                resume_id,
-                lineage,
-                workspace_path,
-                cargo_target_dir,
-                SubagentSeed::Resume {
-                    child_session_id: resume_id,
-                },
-                Vec::new(),
-                guard,
-            )
-        } else {
-            let next_depth = self.depth.saturating_add(1);
-            let max_depth = self.config.limits.subagent_max_depth.get();
-            if next_depth > max_depth {
-                return Err(ToolError::Validation {
-                    message: format!(
-                        "subagent depth limit reached (depth {next_depth} exceeds max depth {max_depth})"
-                    ),
-                });
-            }
-            let depth = SubagentDepth::new(NonZeroU32::new(next_depth).unwrap_or(NonZeroU32::MIN));
-            let name = self.tree.allocate_name(args.name.clone())?;
-            let child_session_id = next_session_id();
-            let workspace_setup = match args.workspace {
-                WorkspaceRequest::Inherit => Ok((
-                    SubagentWorkspace::Inherit,
-                    self.workspace.clone(),
-                    self.cargo_target_dir.clone(),
-                )),
-                WorkspaceRequest::Worktree => {
-                    create_git_worktree(
-                        &self.tree.root_workspace,
-                        &self.xdg,
-                        self.tree.root_session_id,
-                        child_session_id,
-                        &name,
-                        self.config.limits.worktree_cargo_target,
-                    )
-                    .await
+        ) = match args.seed {
+            SpawnSeedRequest::Resume {
+                child_session_id: resume_id,
+            } => {
+                let mut known = lock(&self.tree.known_children);
+                let Some(record) = known.get_mut(&resume_id) else {
+                    return Err(ToolError::Validation {
+                        message: format!(
+                            "cannot resume `{resume_id}`: unknown child session in this session tree"
+                        ),
+                    });
+                };
+                if record.in_use {
+                    return Err(ToolError::Validation {
+                        message: format!(
+                            "cannot resume `{resume_id}`: child session is currently active"
+                        ),
+                    });
                 }
-            };
-            let (subagent_workspace, workspace_path, cargo_target_dir) = match workspace_setup {
-                Ok(setup) => setup,
-                Err(error) => {
-                    self.tree.release_name(&name);
-                    return Err(error);
-                }
-            };
-            let (seed, fork_events) = if args.fork {
-                match self.collect_fork_prefix() {
-                    Ok((parent_seq, events)) => (SubagentSeed::Fork { parent_seq }, events),
+                record.in_use = true;
+                let lineage = record.lineage.clone();
+                let workspace_path = record.workspace_path.clone();
+                let cargo_target_dir = record.cargo_target_dir.clone();
+                drop(known);
+                let guard = ChildInUseGuard {
+                    tree: Arc::clone(&self.tree),
+                    child_id: resume_id,
+                };
+                (
+                    resume_id,
+                    lineage,
+                    workspace_path,
+                    cargo_target_dir,
+                    SubagentSeed::Resume {
+                        child_session_id: resume_id,
+                    },
+                    Vec::new(),
+                    guard,
+                )
+            }
+            SpawnSeedRequest::Fresh | SpawnSeedRequest::Fork => {
+                let depth = next_depth.unwrap_or(SubagentDepth::new(NonZeroU32::MIN));
+                // Collect forked parent prefix BEFORE creating any git worktree so a log read
+                // error never leaves an orphan worktree or branch on disk.
+                let (seed, fork_events) = match args.seed {
+                    SpawnSeedRequest::Fork => {
+                        let (parent_seq, events) = self.collect_fork_prefix()?;
+                        (SubagentSeed::Fork { parent_seq }, events)
+                    }
+                    SpawnSeedRequest::Fresh | SpawnSeedRequest::Resume { .. } => {
+                        (SubagentSeed::Fresh, Vec::new())
+                    }
+                };
+                let name = self.tree.allocate_name(args.name.clone())?;
+                let child_session_id = next_session_id();
+                let workspace_setup = match args.workspace {
+                    WorkspaceRequest::Inherit => Ok((
+                        SubagentWorkspace::Inherit,
+                        self.workspace.clone(),
+                        self.cargo_target_dir.clone(),
+                    )),
+                    WorkspaceRequest::Worktree => {
+                        create_git_worktree(
+                            &self.tree.root_workspace,
+                            &self.xdg,
+                            self.tree.root_session_id,
+                            child_session_id,
+                            &name,
+                            self.config.limits.worktree_cargo_target,
+                        )
+                        .await
+                    }
+                };
+                let (subagent_workspace, workspace_path, cargo_target_dir) = match workspace_setup {
+                    Ok(setup) => setup,
                     Err(error) => {
                         self.tree.release_name(&name);
                         return Err(error);
                     }
-                }
-            } else {
-                (SubagentSeed::Fresh, Vec::new())
-            };
-            let lineage = SubagentLineage {
-                root_session_id: self.tree.root_session_id,
-                parent_session_id: self.session_id,
-                depth,
-                name,
-                workspace: subagent_workspace,
-                board: args.board,
-            };
-            lock(&self.tree.known_children).insert(
-                child_session_id,
-                KnownChild {
-                    lineage: lineage.clone(),
-                    workspace_path: workspace_path.clone(),
-                    cargo_target_dir: cargo_target_dir.clone(),
-                    in_use: true,
-                },
-            );
-            let guard = ChildInUseGuard {
-                tree: Arc::clone(&self.tree),
-                child_id: child_session_id,
-            };
-            (
-                child_session_id,
-                lineage,
-                workspace_path,
-                cargo_target_dir,
-                seed,
-                fork_events,
-                guard,
-            )
+                };
+                let lineage = SubagentLineage {
+                    root_session_id: self.tree.root_session_id,
+                    parent_session_id: self.session_id,
+                    depth,
+                    name,
+                    workspace: subagent_workspace,
+                    board: args.board,
+                };
+                lock(&self.tree.known_children).insert(
+                    child_session_id,
+                    KnownChild {
+                        lineage: lineage.clone(),
+                        workspace_path: workspace_path.clone(),
+                        cargo_target_dir: cargo_target_dir.clone(),
+                        in_use: true,
+                    },
+                );
+                let guard = ChildInUseGuard {
+                    tree: Arc::clone(&self.tree),
+                    child_id: child_session_id,
+                };
+                (
+                    child_session_id,
+                    lineage,
+                    workspace_path,
+                    cargo_target_dir,
+                    seed,
+                    fork_events,
+                    guard,
+                )
+            }
         };
 
         let mut child_config = self.config.clone();
@@ -851,10 +858,7 @@ impl SubagentOrchestrator {
                 },
             );
             let _stored = child_blobs
-                .store_data_payload(
-                    value.clone(),
-                    child_config.limits.subagent_max_data_bytes.get(),
-                )
+                .store_data_payload(value.clone(), child_config.limits.subagent_max_data_bytes)
                 .map_err(|error| ToolError::Io {
                     message: format!("failed to store child context payload: {error}"),
                 })?;
@@ -878,7 +882,7 @@ impl SubagentOrchestrator {
         let child_cancel = cancel.child();
         let child_result_slot: SubagentResultSlot = Arc::new(Mutex::new(None));
 
-        let mut child_actor = SessionActor::new_with_child_options(
+        let mut child_actor = SessionActor::new_with_role(
             SessionActorConfig {
                 session_id: child_session_id,
                 workspace: child_workspace_path.clone(),
@@ -893,7 +897,7 @@ impl SubagentOrchestrator {
                 cancel: Arc::new(Mutex::new(child_cancel.clone())),
                 reset_sink: child_reset_sink,
             },
-            Some(ChildSessionOptions {
+            SessionRole::Child(Box::new(ChildSessionOptions {
                 lineage: child_lineage.clone(),
                 tree: Arc::clone(&self.tree),
                 forwarded_approvals: ForwardedApprovals {
@@ -903,7 +907,7 @@ impl SubagentOrchestrator {
                 subagent_context: hydrated_context,
                 result_slot: Arc::clone(&child_result_slot),
                 cargo_target_dir: child_cargo_target_dir,
-            }),
+            })),
         )
         .map_err(|error| ToolError::Io {
             message: format!("failed to initialize child subagent actor: {error}"),
@@ -924,15 +928,18 @@ impl SubagentOrchestrator {
 
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let timeout_handle = args.timeout.map(|duration| {
-            let cancel_for_timeout = child_cancel.clone();
-            let flag = Arc::clone(&timed_out);
-            tokio::spawn(async move {
-                tokio::time::sleep(duration).await;
-                flag.store(true, Ordering::Release);
-                cancel_for_timeout.cancel();
-            })
-        });
+        let timeout_handle = args
+            .timeout
+            .map(PositiveDuration::as_duration)
+            .map(|duration| {
+                let cancel_for_timeout = child_cancel.clone();
+                let flag = Arc::clone(&timed_out);
+                tokio::spawn(async move {
+                    tokio::time::sleep(duration).await;
+                    flag.store(true, Ordering::Release);
+                    cancel_for_timeout.cancel();
+                })
+            });
 
         let turn_result = child_actor
             .handle_with_cancel(
@@ -991,8 +998,8 @@ impl SubagentOrchestrator {
             redactor.redact_in_place(&mut final_text);
         }
 
-        // Copy blob-backed structured result from child BlobStore into parent BlobStore so the
-        // parent's BindingHost::resolve_data_blob can hydrate it back into Python.
+        // Copy blob-backed structured result from child BlobStore into parent BlobStore,
+        // redacting secrets BEFORE persisting to disk so raw secrets never enter parent blobs.
         let mut data_ref = lock(&child_result_slot).take();
         if let Some(ref mut payload) = data_ref {
             if let DataPayloadRef::Blob { digest, .. } = payload {
@@ -1003,14 +1010,19 @@ impl SubagentOrchestrator {
                         max_pixels: BlobLimits::default().max_pixels,
                     },
                 );
-                let value = child_blobs
-                    .read_data_value(digest)
-                    .map_err(|error| ToolError::Io {
-                        message: format!("failed to read child result blob {digest}: {error}"),
-                    })?;
+                let mut value =
+                    child_blobs
+                        .read_data_value(digest)
+                        .map_err(|error| ToolError::Io {
+                            message: format!("failed to read child result blob {digest}: {error}"),
+                        })?;
+                {
+                    let redactor = lock(&self.redactor);
+                    redact_memory_value(&redactor, &mut value);
+                }
                 let stored = self
                     .blobs
-                    .store_data_payload(value, self.config.limits.subagent_max_data_bytes.get())
+                    .store_data_payload(value, self.config.limits.subagent_max_data_bytes)
                     .map_err(|error| ToolError::Io {
                         message: format!(
                             "failed to copy child result blob into parent store: {error}"

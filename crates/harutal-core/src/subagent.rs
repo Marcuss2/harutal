@@ -24,7 +24,7 @@ use crate::ids::{Seq, SessionId, Sha256Digest};
 pub const INLINE_DATA_LIMIT_BYTES: u64 = 65_536;
 
 /// Default hard cap for one parent-to-child `context` or child-to-parent `data` payload (8 MiB).
-pub const DEFAULT_MAX_DATA_BYTES: u64 = 8_388_608;
+pub const DEFAULT_MAX_DATA_BYTES: NonZeroU64 = NonZeroU64::new(8_388_608).unwrap();
 
 /// Maximum number of top-level dict keys sampled in [`DataShape::Dict`].
 pub const MAX_DATA_SAMPLE_KEYS: usize = 12;
@@ -230,6 +230,22 @@ impl SubagentDepth {
     pub const fn get(self) -> u32 {
         self.0.get()
     }
+
+    /// Computes the depth of a direct child spawned from `parent` (`None` = root session).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidSubagentPayload`] if depth would overflow `u32::MAX`.
+    pub fn next_from(parent: Option<Self>) -> Result<Self, CoreError> {
+        match parent {
+            None => Ok(Self(NonZeroU32::MIN)),
+            Some(current) => current.0.checked_add(1).map(Self).ok_or_else(|| {
+                CoreError::InvalidSubagentPayload {
+                    reason: "subagent depth overflowed u32::MAX".to_owned(),
+                }
+            }),
+        }
+    }
 }
 
 /// Whether a spawned child participates in the root session's shared Swarm Board (ADR 0049).
@@ -296,6 +312,25 @@ impl SubagentWorkspace {
             Self::Worktree { branch, .. } => Some(branch),
         }
     }
+}
+
+/// Caller-requested history seeding mode for `tools.agents.spawn_rlm`.
+///
+/// Mutually exclusive variants make invalid combinations (`fork=True` + `resume`) unrepresentable
+/// on both Rust call sites and logged `tool/call` wire events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SpawnSeedRequest {
+    /// Brand-new child conversation containing only the delegated prompt and optional `context`.
+    #[default]
+    Fresh,
+    /// Warm-prefix fork seeded from the caller's completed turns prior to the current step.
+    Fork,
+    /// Appends a follow-up prompt to an existing child session in the same root tree.
+    Resume {
+        /// Existing child session identifier being resumed.
+        child_session_id: SessionId,
+    },
 }
 
 /// How a child subagent's initial conversation history is seeded.
@@ -467,6 +502,126 @@ impl DataShape {
     }
 }
 
+/// Validated inline JSON-compatible Python payload whose `bytes` and `shape` stay synchronized
+/// with `value` by construction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InlineDataPayload {
+    value: Value,
+    bytes: u64,
+    shape: DataShape,
+}
+
+impl InlineDataPayload {
+    /// Wraps a JSON-compatible value and computes its exact UTF-8 JSON byte length and [`DataShape`].
+    ///
+    /// Note: callers transporting an un-offloaded payload from the runtime into `ToolPipeline` use
+    /// this constructor before `ToolPipeline` redacts and offloads payloads `> 64 KiB` into `BlobStore`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidSubagentPayload`] when JSON serialization fails.
+    pub fn from_value(value: Value) -> Result<Self, CoreError> {
+        let encoded =
+            serde_json::to_vec(&value).map_err(|error| CoreError::InvalidSubagentPayload {
+                reason: format!("failed to serialize inline data payload: {error}"),
+            })?;
+        let bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+        let shape = DataShape::from_value(&value);
+        Ok(Self {
+            value,
+            bytes,
+            shape,
+        })
+    }
+
+    /// Wraps a JSON-compatible value and enforces the [`INLINE_DATA_LIMIT_BYTES`] (`<= 64 KiB`) cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidSubagentPayload`] when serialization fails or the payload exceeds
+    /// [`INLINE_DATA_LIMIT_BYTES`].
+    pub fn new_bounded(value: Value) -> Result<Self, CoreError> {
+        let payload = Self::from_value(value)?;
+        if payload.bytes > INLINE_DATA_LIMIT_BYTES {
+            return Err(CoreError::InvalidSubagentPayload {
+                reason: format!(
+                    "inline data payload is {} bytes, exceeding the {INLINE_DATA_LIMIT_BYTES}-byte inline limit",
+                    payload.bytes
+                ),
+            });
+        }
+        Ok(payload)
+    }
+
+    /// Borrows the underlying JSON value.
+    #[must_use]
+    pub const fn value(&self) -> &Value {
+        &self.value
+    }
+
+    /// Consumes the inline payload and returns the underlying JSON value.
+    #[must_use]
+    pub fn into_value(self) -> Value {
+        self.value
+    }
+
+    /// Returns the exact UTF-8 JSON byte length of `value`.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Returns the synchronized structural [`DataShape`] of `value`.
+    #[must_use]
+    pub const fn shape(&self) -> &DataShape {
+        &self.shape
+    }
+
+    /// Mutates the underlying JSON value in place and immediately recomputes `bytes` and `shape`
+    /// so metadata can never drift out of sync.
+    pub fn map_value(&mut self, mutate: impl FnOnce(&mut Value)) {
+        mutate(&mut self.value);
+        if let Ok(encoded) = serde_json::to_vec(&self.value) {
+            self.bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+        }
+        self.shape = DataShape::from_value(&self.value);
+    }
+}
+
+impl<'de> Deserialize<'de> for InlineDataPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawInline {
+            value: Value,
+            #[serde(default)]
+            bytes: Option<u64>,
+            #[serde(default)]
+            shape: Option<DataShape>,
+        }
+        let raw = RawInline::deserialize(deserializer)?;
+        let built = Self::from_value(raw.value).map_err(de::Error::custom)?;
+        if let Some(declared_bytes) = raw.bytes
+            && declared_bytes != built.bytes
+        {
+            return Err(de::Error::custom(format!(
+                "inline payload declared {declared_bytes} bytes but serialized value is {} bytes",
+                built.bytes
+            )));
+        }
+        if let Some(declared_shape) = raw.shape
+            && declared_shape != built.shape
+        {
+            return Err(de::Error::custom(
+                "inline payload shape does not match serialized value",
+            ));
+        }
+        Ok(built)
+    }
+}
+
 /// Reference to an arbitrary JSON-compatible Python data payload passed between parent and child.
 ///
 /// Payloads `<= 64 KiB` serialize inline; larger payloads are stored once in the content-addressed
@@ -474,15 +629,8 @@ impl DataShape {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DataPayloadRef {
-    /// Small payload (`<= 64 KiB`) stored inline in the event log.
-    Inline {
-        /// Arbitrary JSON-compatible payload value.
-        value: Value,
-        /// Exact serialized UTF-8 JSON byte length.
-        bytes: u64,
-        /// Structural shape metadata.
-        shape: DataShape,
-    },
+    /// Small payload (`<= 64 KiB`) stored inline in the event log with synchronized metadata.
+    Inline(InlineDataPayload),
     /// Large payload (`> 64 KiB`) stored once in `BlobStore`.
     Blob {
         /// Content-addressed SHA-256 digest of the UTF-8 JSON bytes.
@@ -495,11 +643,20 @@ pub enum DataPayloadRef {
 }
 
 impl DataPayloadRef {
+    /// Returns the inline JSON value when stored inline, or `None` when blob-backed.
+    #[must_use]
+    pub const fn inline_value(&self) -> Option<&Value> {
+        match self {
+            Self::Inline(inline) => Some(inline.value()),
+            Self::Blob { .. } => None,
+        }
+    }
+
     /// Returns the exact serialized JSON byte length of the payload.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         match self {
-            Self::Inline { bytes, .. } => *bytes,
+            Self::Inline(inline) => inline.bytes(),
             Self::Blob { bytes, .. } => bytes.get(),
         }
     }
@@ -508,7 +665,8 @@ impl DataPayloadRef {
     #[must_use]
     pub const fn shape(&self) -> &DataShape {
         match self {
-            Self::Inline { shape, .. } | Self::Blob { shape, .. } => shape,
+            Self::Inline(inline) => inline.shape(),
+            Self::Blob { shape, .. } => shape,
         }
     }
 
@@ -522,7 +680,7 @@ impl DataPayloadRef {
     #[must_use]
     pub fn prompt_metadata_summary(&self) -> String {
         let storage = match self {
-            Self::Inline { .. } => "inline",
+            Self::Inline(_) => "inline",
             Self::Blob { .. } => "blob-backed",
         };
         format!(
@@ -611,15 +769,21 @@ mod tests {
                 sample_keys: vec!["a".to_owned(), "b".to_owned()],
             }
         );
-        let inline = DataPayloadRef::Inline {
-            value,
-            bytes: 22,
-            shape: shape.clone(),
-        };
+        let inline =
+            DataPayloadRef::Inline(InlineDataPayload::new_bounded(value).expect("valid inline"));
         let encoded = serde_json::to_value(&inline).expect("serialize inline ref");
         assert_eq!(encoded["kind"], "inline");
         let decoded: DataPayloadRef = serde_json::from_value(encoded).expect("deserialize inline");
         assert_eq!(decoded, inline);
+
+        // Tampering with declared byte count or shape must fail deserialization.
+        let bad = serde_json::json!({
+            "kind": "inline",
+            "value": {"a": 1},
+            "bytes": 999,
+            "shape": {"kind": "dict", "len": 1, "sample_keys": ["a"]}
+        });
+        assert!(serde_json::from_value::<DataPayloadRef>(bad).is_err());
 
         let blob = DataPayloadRef::Blob {
             digest: Sha256Digest::from_bytes(b"payload"),
@@ -631,5 +795,13 @@ mod tests {
         let decoded_blob: DataPayloadRef =
             serde_json::from_value(encoded_blob).expect("deserialize blob");
         assert_eq!(decoded_blob, blob);
+
+        assert_eq!(SubagentDepth::next_from(None).unwrap().get(), 1);
+        assert_eq!(
+            SubagentDepth::next_from(Some(SubagentDepth::next_from(None).unwrap()))
+                .unwrap()
+                .get(),
+            2
+        );
     }
 }

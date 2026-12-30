@@ -79,7 +79,7 @@ pub const DEFAULT_SUBAGENT_MAX_PARALLEL_QUERIES: u32 = 16;
 /// Hard ceiling for concurrent `tools.agents.query` leaf completions.
 pub const MAX_SUBAGENT_PARALLEL_QUERIES_CEILING: u32 = 64;
 /// Default maximum bytes for one subagent `context` or `data` payload (8 MiB, ADR 0049).
-pub const DEFAULT_SUBAGENT_MAX_DATA_BYTES: u64 = DEFAULT_MAX_DATA_BYTES;
+pub const DEFAULT_SUBAGENT_MAX_DATA_BYTES: u64 = DEFAULT_MAX_DATA_BYTES.get();
 /// Hard ceiling for one subagent `context` or `data` payload (64 MiB).
 pub const MAX_SUBAGENT_DATA_BYTES_CEILING: u64 = 67_108_864;
 /// Default step limit per `tools.agents.spawn_rlm` invocation (ADR 0049).

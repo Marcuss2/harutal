@@ -1,0 +1,90 @@
+@startuml rlm-child-lifecycle-state-machine
+title Harutal Post-v1 — RLM Child Subagent Lifecycle & Settlement State Machine (ADR 0049)
+
+skinparam shadowing false
+skinparam roundCorner 8
+skinparam defaultFontName "SansSerif"
+skinparam state {
+  BackgroundColor #F7FAFC
+  BorderColor #4A5568
+  ArrowColor #2D3748
+}
+
+[*] --> Validating : tools.agents.spawn_rlm(...)
+
+state Validating {
+  state "Check depth, model route,\nfork/resume exclusivity,\nActiveChildGuard slot" as ValChecks
+  [*] --> ValChecks
+}
+
+Validating --> Rejected : ToolError::Validation\n(max_depth / max_active / duplicate name /\nfork+resume / unknown or busy resume id)
+state Rejected #FFF5F5
+Rejected --> [*]
+
+Validating --> ProvisioningFresh : seed = Fresh
+Validating --> ProvisioningFork : seed = Fork(parent_seq)
+Validating --> ResumingChild : seed = Resume(child_session_id)
+
+state ProvisioningFresh {
+  state "Allocate SubagentName + SessionId\nOptional git worktree add\nWrite SessionHeader(lineage)" as FreshOps
+  [*] --> FreshOps
+}
+
+state ProvisioningFork {
+  state "Allocate SubagentName + SessionId\nCollect settled parent prefix\nOptional git worktree add\nAppend forked prefix events" as ForkOps
+  [*] --> ForkOps
+}
+
+state ResumingChild {
+  state "Verify known_children[id]\n!in_use -> acquire ChildInUseGuard" as ResumeOps
+  [*] --> ResumeOps
+}
+
+ProvisioningFresh --> Running : append SubagentSpawned
+ProvisioningFork --> Running : append SubagentSpawned
+ResumingChild --> Running : append SubagentSpawned
+
+state Running #EBF8FF {
+  [*] --> StreamingLlm
+  StreamingLlm --> ExecutingCode : run_code tool call\n(top-level `context` injected)
+  ExecutingCode --> AwaitingApproval : policy requires approval\n(forwarded to root queue)
+  AwaitingApproval --> ExecutingCode : ApprovalDecision::Once | Deny\n(ProgramClockPause resumed)
+  ExecutingCode --> StreamingLlm : program/end + tool/result\n(optional agents.set_result)
+  StreamingLlm --> [*] : final assistant text
+}
+
+state Completed #F0FFF4
+state MaxStepsReached #FFFAF0
+state TimedOut #FFFAF0
+state Cancelled #EDF2F7
+state Failed #FFF5F5
+
+Running --> Completed : TurnEndReason::Complete
+Running --> MaxStepsReached : TurnEndReason::Limit
+Running --> TimedOut : timeout_ms elapsed\n(cancels child_cancel)
+Running --> Cancelled : parent Stop or\nTurnEndReason::Cancelled
+Running --> Failed : provider / runtime / IO error
+
+Completed --> Settling
+MaxStepsReached --> Settling
+TimedOut --> Settling
+Cancelled --> Settling
+Failed --> Settling
+
+state Settling {
+  state "1. Close child SessionActor + Monty worker" as S1
+  state "2. Release ActiveChildGuard & ChildInUseGuard" as S2
+  state "3. Copy result blob -> parent BlobStore + redact" as S3
+  state "4. Compute WorktreeDiffSummary (if worktree)" as S4
+  state "5. Append SessionEvent::SubagentSettled" as S5
+  [*] --> S1
+  S1 --> S2
+  S2 --> S3
+  S3 --> S4
+  S4 --> S5
+  S5 --> [*]
+}
+
+Settling --> [*] : return AgentsSpawnRlmOutput\n(or ToolError::Cancelled if parent cancelled)
+
+@enduml

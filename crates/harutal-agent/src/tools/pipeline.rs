@@ -312,7 +312,7 @@ pub struct ToolPipeline {
     agents: Option<Arc<dyn AgentToolsHandler>>,
     blobs: Option<Arc<BlobStore>>,
     subagents_enabled: bool,
-    max_data_bytes: u64,
+    max_data_bytes: std::num::NonZeroU64,
     pending_compaction: crate::compaction::pending::PendingCompaction,
     descriptors: Vec<ToolDescriptor>,
 }
@@ -414,7 +414,7 @@ impl ToolPipeline {
 
     /// Sets the maximum serialized byte cap for structured RLM `context`/`data` payloads.
     #[must_use]
-    pub fn with_max_data_bytes(mut self, max_data_bytes: u64) -> Self {
+    pub fn with_max_data_bytes(mut self, max_data_bytes: std::num::NonZeroU64) -> Self {
         self.max_data_bytes = max_data_bytes;
         self
     }
@@ -619,16 +619,6 @@ impl ToolPipeline {
                         message: "agents.spawn_rlm `prompt` must not be empty".to_owned(),
                     });
                 }
-                if args.fork && args.resume.is_some() {
-                    return Err(ToolError::Validation {
-                        message: "`fork=True` and `resume` are mutually exclusive".to_owned(),
-                    });
-                }
-                if args.timeout.is_some_and(|duration| duration.is_zero()) {
-                    return Err(ToolError::Validation {
-                        message: "agents.spawn_rlm `timeout_ms` must be positive".to_owned(),
-                    });
-                }
                 if let Some(context) = args.context.take() {
                     args.context = Some(self.prepare_data_payload(context)?);
                 }
@@ -646,8 +636,9 @@ impl ToolPipeline {
         &self,
         mut payload: DataPayloadRef,
     ) -> Result<DataPayloadRef, ToolError> {
+        // Redact BEFORE checking size or persisting any >64 KiB blob so raw secrets never reach disk.
         redact_data_payload_ref(&self.redactor, &mut payload);
-        if payload.bytes() > self.max_data_bytes {
+        if payload.bytes() > self.max_data_bytes.get() {
             return Err(ToolError::Validation {
                 message: format!(
                     "structured data payload is {} bytes, exceeding the {}-byte limit",
@@ -656,15 +647,17 @@ impl ToolPipeline {
                 ),
             });
         }
-        if let DataPayloadRef::Inline { value, bytes, .. } = &payload
-            && *bytes > INLINE_DATA_LIMIT_BYTES
-            && let Some(blobs) = &self.blobs
-        {
-            return blobs
-                .store_data_payload(value.clone(), self.max_data_bytes)
-                .map_err(|error| ToolError::Io {
-                    message: format!("failed to store structured data blob: {error}"),
-                });
+        if let DataPayloadRef::Inline(inline) = payload {
+            if inline.bytes() > INLINE_DATA_LIMIT_BYTES
+                && let Some(blobs) = &self.blobs
+            {
+                return blobs
+                    .store_data_payload(inline.into_value(), self.max_data_bytes)
+                    .map_err(|error| ToolError::Io {
+                        message: format!("failed to store structured data blob: {error}"),
+                    });
+            }
+            return Ok(DataPayloadRef::Inline(inline));
         }
         Ok(payload)
     }

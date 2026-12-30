@@ -1,0 +1,300 @@
+@startuml rlm-types-and-events
+title Harutal Post-v1 — RLM Subagents (ADR 0049) Domain Types, Wire Payloads & Orchestrator Classes
+
+top to bottom direction
+skinparam shadowing false
+skinparam roundCorner 6
+skinparam defaultFontName "SansSerif"
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+
+package "Validated Lineage & Worktree Types (harutal_core::subagent)" as P_SUB #FFFBEB {
+  class SessionHeader <<record>> {
+    +session_id: SessionId
+    +created_at: Timestamp
+    +workspace: PathBuf
+    +lineage: Option<SubagentLineage>
+  }
+
+  class SubagentLineage <<value>> {
+    +root_session_id: SessionId
+    +parent_session_id: SessionId
+    +depth: SubagentDepth
+    +name: SubagentName
+    +workspace: SubagentWorkspace
+    +board: BoardParticipation
+  }
+
+  class SubagentDepth <<Copy · transparent>> {
+    +0: NonZeroU32  // >= 1 (root is None)
+    +new(v: NonZeroU32): Self
+    +next_from(parent: Option<Self>): Result<Self, CoreError>
+    +get(): u32
+  }
+
+  class PositiveDuration <<Copy · transparent>> {
+    -0: NonZeroU64  // >= 1 ms (rejects 0 on serde & construction)
+    +try_from_millis(ms: u64): Result<Self, CoreError>
+    +as_duration(): Duration
+  }
+
+  class SubagentName <<nutype String>> {
+    -0: String  // 1..=32 [a-z0-9-_], not "lead"/"all"
+  }
+
+  class GitBranchName <<nutype String>> {
+    -0: String  // safe git refname
+  }
+
+  class GitCommitOid <<Copy · 20 bytes>> {
+    -0: [u8; 20]  // 40 lowercase hex SHA-1
+    +from_hex(s: &str): Result<Self, CoreError>
+    +short_hex(): String
+  }
+
+  enum SubagentWorkspace <<tagged kind>> {
+    Inherit
+    Worktree { branch: GitBranchName, base_commit: GitCommitOid }
+  }
+
+  enum WorkspaceRequest <<unit enum>> {
+    Inherit
+    Worktree
+  }
+
+  enum BoardParticipation <<unit enum>> {
+    Joined
+    Isolated
+  }
+
+  enum SpawnSeedRequest <<tagged kind>> {
+    Fresh
+    Fork
+    Resume { child_session_id: SessionId }
+  }
+
+  enum SubagentSeed <<tagged kind>> {
+    Fresh
+    Fork { parent_seq: Seq }
+    Resume { child_session_id: SessionId }
+  }
+
+  enum SubagentStatus <<unit enum>> {
+    Completed
+    MaxStepsReached
+    TimedOut
+    Cancelled
+    Failed
+    BudgetExhausted
+  }
+
+  class WorktreeDiffSummary <<value>> {
+    +files_changed: u32
+    +insertions: u64
+    +deletions: u64
+    +paths: Vec<PathBuf>  // max 64
+  }
+}
+
+package "Structured Python Data Passing (harutal_core::subagent)" as P_DATA #F0FFF4 {
+  class InlineDataPayload <<validated>> {
+    -value: Value
+    -bytes: u64  // always exact UTF-8 JSON len
+    -shape: DataShape  // always synchronized
+    +from_value(v: Value): Result<Self, CoreError>
+    +new_bounded(v: Value): Result<Self, CoreError>
+    +map_value(f: impl FnOnce(&mut Value))
+  }
+
+  enum DataPayloadRef <<tagged kind>> {
+    Inline(InlineDataPayload)
+    Blob { digest: Sha256Digest, bytes: NonZeroU64, shape: DataShape }
+  }
+  note bottom of DataPayloadRef
+    Redacted BEFORE BlobStore::store_data_payload
+    (using NonZeroU64 max_bytes) so neither inline
+    events nor >64 KiB blobs store raw secrets.
+  end note
+
+  enum DataShape <<tagged kind>> {
+    Null
+    Bool
+    Int
+    Float
+    Str { chars: u64 }
+    List { len: u64 }
+    Dict { len: u64, sample_keys: Vec<String> }
+  }
+}
+
+package "Tool Wire Contracts & Events (harutal_core::tools / events)" as P_WIRE #EBF8FF {
+  class AgentsQueryArgs <<value>> {
+    +prompt: String
+    +context: Option<DataPayloadRef>
+    +model: Option<ModelId>
+    +reasoning: Option<ReasoningLevel>
+    +max_output_tokens: Option<NonZeroU64>
+  }
+
+  class AgentsQueryOutput <<value>> {
+    +query_id: QueryId
+    +text: String
+    +provider: ProviderId
+    +model: ModelId
+    +usage: Option<UsageStats>
+    +duration: Duration  // serde: duration_ms
+  }
+
+  class AgentsSpawnRlmArgs <<value>> {
+    +prompt: String
+    +name: Option<SubagentName>
+    +context: Option<DataPayloadRef>
+    +model: Option<ModelId>
+    +reasoning: Option<ReasoningLevel>
+    +workspace: WorkspaceRequest
+    +seed: SpawnSeedRequest
+    +board: BoardParticipation
+    +max_steps: Option<NonZeroU32>
+    +timeout: Option<PositiveDuration>  // serde: timeout_ms
+  }
+
+  class AgentsSpawnRlmOutput <<value>> {
+    +agent_id: SessionId
+    +name: SubagentName
+    +status: SubagentStatus
+    +text: String
+    +data: Option<DataPayloadRef>
+    +branch: Option<GitBranchName>
+    +diff_summary: Option<WorktreeDiffSummary>
+    +usage: UsageStats
+    +duration: Duration  // serde: duration_ms
+  }
+
+  class AgentsSetResultArgs <<value>> {
+    +value: DataPayloadRef
+  }
+
+  enum "SessionEvent (RLM variants)" as RlmEvents <<append-only>> {
+    **AgentQuery** ("agent/query")
+      query_id: QueryId
+      provider: ProviderId
+      model: ModelId
+      reasoning: Option<ReasoningLevel>
+      usage: Option<UsageStats>
+      duration: Duration  // serde: duration_ms
+      finish_reason: Option<FinishReason>
+      context_ref: Option<DataPayloadRef>
+    --
+    **SubagentSpawned** ("subagent/spawned")
+      child_session_id: SessionId
+      lineage: SubagentLineage
+      provider: ProviderId
+      model: ModelId
+      reasoning: Option<ReasoningLevel>
+      seed: SubagentSeed
+      context_ref: Option<DataPayloadRef>
+    --
+    **SubagentSettled** ("subagent/settled")
+      child_session_id: SessionId
+      name: SubagentName
+      status: SubagentStatus
+      usage: UsageStats
+      duration: Duration  // serde: duration_ms
+      diff_summary: Option<WorktreeDiffSummary>
+      data_ref: Option<DataPayloadRef>
+  }
+}
+
+package "Runtime Orchestration (harutal_agent::tools::agents / actor)" as P_ORCH #FAF5FF {
+  interface AgentToolsHandler <<Send + Sync>> {
+    +query(ctx: &ToolContext, args: AgentsQueryArgs, cancel: CancelToken): Future<Result<AgentsQueryOutput, ToolError>>
+    +spawn_rlm(ctx: &ToolContext, args: AgentsSpawnRlmArgs, cancel: CancelToken): Future<Result<AgentsSpawnRlmOutput, ToolError>>
+    +set_result(ctx: &ToolContext, args: AgentsSetResultArgs): Result<AgentsSetResultOutput, ToolError>
+  }
+
+  class SubagentTreeState <<shared per root>> {
+    -root_session_id: SessionId
+    -root_workspace: PathBuf
+    -query_semaphore: Arc<Semaphore>
+    -active_children: AtomicU32
+    -child_counter: AtomicU32
+    -known_children: Mutex<BTreeMap<SessionId, KnownChild>>
+    -used_names: Mutex<BTreeSet<SubagentName>>
+  }
+
+  class KnownChild <<private>> {
+    +lineage: SubagentLineage
+    +workspace_path: PathBuf
+    +cargo_target_dir: Option<PathBuf>
+    +in_use: bool
+  }
+
+  class SubagentOrchestrator <<impl AgentToolsHandler>> {
+    -session_id: SessionId
+    -depth: Option<SubagentDepth>
+    -workspace: PathBuf
+    -cargo_target_dir: Option<PathBuf>
+    -tree: Arc<SubagentTreeState>
+    -parent_approvals: Arc<ActorApprovals>
+    -result_slot: Arc<Mutex<Option<DataPayloadRef>>>
+  }
+
+  enum SessionRole <<actor startup>> {
+    Root
+    Child(Box<ChildSessionOptions>)
+  }
+
+  class ChildSessionOptions <<actor wiring>> {
+    +lineage: SubagentLineage
+    +tree: Arc<SubagentTreeState>
+    +forwarded_approvals: ForwardedApprovals
+    +subagent_context: Option<Value>
+    +result_slot: SubagentResultSlot
+    +cargo_target_dir: Option<PathBuf>
+  }
+
+  class ForwardedApprovals <<approval bridge>> {
+    +parent: Arc<ActorApprovals>
+    +child_name: SubagentName
+  }
+}
+
+SessionHeader "1" o-- "0..1" SubagentLineage : lineage
+SubagentLineage *-- SubagentDepth
+SubagentLineage *-- SubagentName
+SubagentLineage *-- SubagentWorkspace
+SubagentLineage *-- BoardParticipation
+SubagentWorkspace *-- GitBranchName
+SubagentWorkspace *-- GitCommitOid
+
+DataPayloadRef *-- InlineDataPayload
+DataPayloadRef *-- DataShape
+AgentsQueryArgs o-- DataPayloadRef : context
+AgentsSpawnRlmArgs o-- DataPayloadRef : context
+AgentsSpawnRlmArgs *-- WorkspaceRequest
+AgentsSpawnRlmArgs *-- SpawnSeedRequest
+AgentsSpawnRlmArgs *-- BoardParticipation
+AgentsSpawnRlmArgs o-- PositiveDuration : timeout
+AgentsSpawnRlmOutput *-- SubagentStatus
+AgentsSpawnRlmOutput o-- DataPayloadRef : data
+AgentsSpawnRlmOutput o-- WorktreeDiffSummary
+AgentsSetResultArgs *-- DataPayloadRef
+RlmEvents o-- SubagentLineage
+RlmEvents o-- SubagentSeed
+RlmEvents o-- SubagentStatus
+RlmEvents o-- DataPayloadRef
+RlmEvents o-- WorktreeDiffSummary
+
+AgentToolsHandler <|.. SubagentOrchestrator
+SubagentOrchestrator --> SubagentTreeState : shares
+SubagentTreeState *-- KnownChild
+SubagentOrchestrator ..> SessionRole : spawns Child
+SessionRole *-- ChildSessionOptions
+ChildSessionOptions *-- ForwardedApprovals
+
+P_WIRE -[hidden]down-> P_SUB
+P_WIRE -[hidden]down-> P_DATA
+P_SUB -[hidden]down-> P_ORCH
+P_DATA -[hidden]down-> P_ORCH
+
+@enduml

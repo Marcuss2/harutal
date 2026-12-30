@@ -55,8 +55,8 @@ use harutal_core::llm::{
 };
 use harutal_core::policy::{ApprovalDecision, ApprovalPrompt, PermissionMode, ToolContext};
 use harutal_core::subagent::{
-    BoardParticipation, DataPayloadRef, SubagentStatus, SubagentWorkspace, WorkspaceRequest,
-    WorktreeCargoTarget,
+    BoardParticipation, DataPayloadRef, InlineDataPayload, SpawnSeedRequest, SubagentStatus,
+    SubagentWorkspace, WorkspaceRequest, WorktreeCargoTarget,
 };
 use harutal_core::tools::{
     AgentsQueryArgs, AgentsSetResultArgs, AgentsSpawnRlmArgs, HostToolCall, RunCodeArgs,
@@ -552,7 +552,7 @@ await tools.agents.set_result(value=big_out)
                 let child_header = JsonlLog::for_session(&child_dir).read_header()?;
                 assert_eq!(child_header.lineage(), Some(lineage));
                 match context_ref {
-                    Some(DataPayloadRef::Inline { .. }) => saw_inline_ctx = true,
+                    Some(DataPayloadRef::Inline(_)) => saw_inline_ctx = true,
                     Some(DataPayloadRef::Blob { .. }) => saw_blob_ctx = true,
                     None => {}
                 }
@@ -562,7 +562,7 @@ await tools.agents.set_result(value=big_out)
             } => {
                 assert_eq!(*status, SubagentStatus::Completed);
                 match data_ref {
-                    Some(DataPayloadRef::Inline { .. }) => saw_inline_data = true,
+                    Some(DataPayloadRef::Inline(_)) => saw_inline_data = true,
                     Some(DataPayloadRef::Blob { .. }) => saw_blob_data = true,
                     None => {}
                 }
@@ -782,7 +782,8 @@ await tools.agents.set_result(value={"cargo_target_dir": sh["stdout"]})
     assert!(diff.paths.contains(&PathBuf::from("README.md")));
     assert!(diff.paths.contains(&PathBuf::from("added.txt")));
 
-    if let Some(DataPayloadRef::Inline { value, .. }) = settled.2 {
+    if let Some(DataPayloadRef::Inline(inline)) = settled.2 {
+        let value = inline.value();
         assert_eq!(
             value["cargo_target_dir"],
             Value::String(expected_target.display().to_string())
@@ -1093,9 +1094,8 @@ async fn subagents_disabled_omits_sdk_prompt_and_fails_closed() -> TestResult {
                 model: None,
                 reasoning: None,
                 workspace: WorkspaceRequest::Inherit,
-                fork: false,
+                seed: SpawnSeedRequest::Fresh,
                 board: BoardParticipation::Joined,
-                resume: None,
                 max_steps: None,
                 timeout: None,
             }),
@@ -1109,11 +1109,7 @@ async fn subagents_disabled_omits_sdk_prompt_and_fails_closed() -> TestResult {
         .execute(
             &ctx,
             HostToolCall::AgentsSetResult(AgentsSetResultArgs {
-                value: DataPayloadRef::Inline {
-                    value: json!(1),
-                    bytes: 1,
-                    shape: harutal_core::subagent::DataShape::Int,
-                },
+                value: DataPayloadRef::Inline(InlineDataPayload::new_bounded(json!(1)).unwrap()),
             }),
             CancelToken::new(),
         )
@@ -1290,5 +1286,140 @@ await tools.agents.set_result(value={"out": sh["stdout"].strip()})
             ..
         }
     )));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hardened_rlm_invariants_redact_blobs_and_reject_invalid_spawn_args() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    let root_id = fixture.root_session_id;
+    let root_step = Arc::new(AtomicUsize::new(0));
+    let child_step = Arc::new(AtomicUsize::new(0));
+    let root_step_clone = Arc::clone(&root_step);
+    let child_step_clone = Arc::clone(&child_step);
+
+    let llm = ScriptedLlm::new(move |req, _cancel| {
+        let root_step = Arc::clone(&root_step_clone);
+        let child_step = Arc::clone(&child_step_clone);
+        async move {
+            if req.session_id == Some(root_id) {
+                let step = root_step.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    code_step_events(
+                        "hardened_checks",
+                        r#"
+errors = {}
+try:
+    await tools.agents.spawn_rlm(prompt="bad", fork=True, resume="01900000-0000-7000-8000-000000000001")
+except Exception as exc:
+    errors["fork_resume"] = str(exc)
+
+try:
+    await tools.agents.spawn_rlm(prompt="bad", timeout_ms=0)
+except Exception as exc:
+    errors["zero_timeout"] = str(exc)
+
+try:
+    await tools.agents.spawn_rlm(prompt="bad", reasoning="high")
+except Exception as exc:
+    errors["bad_reasoning"] = str(exc)
+
+res = await tools.agents.spawn_rlm(name="blob-secret", prompt="return large secret payload")
+{"errors": errors, "leaked": res["data"]["leaked"], "pad_len": len(res["data"]["pad"]), "child_id": res["agent_id"]}
+"#,
+                        50,
+                    )
+                } else {
+                    text_step_events("hardened checks complete", 80)
+                }
+            } else {
+                let step = child_step.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    code_step_events(
+                        "child_big_secret",
+                        r#"
+await tools.agents.set_result(value={"leaked": "test-secret-token", "pad": "x" * 70000})
+"done"
+"#,
+                        30,
+                    )
+                } else {
+                    text_step_events("stored large payload", 40)
+                }
+            }
+        }
+    });
+
+    let (mut actor, root_log) = fixture.build_actor(llm)?;
+    let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
+    actor
+        .handle_with_cancel(
+            SessionCommand::SendMessage {
+                text: "run hardened invariant checks".to_owned(),
+                images: Vec::new(),
+            },
+            None,
+            ui_tx,
+            None,
+        )
+        .await?;
+    actor.close().await?;
+
+    let events = root_log.read_active_prefix()?.events;
+    let settled_blob = events.iter().find_map(|env| match env.event {
+        SessionEvent::SubagentSettled {
+            child_session_id,
+            data_ref: Some(DataPayloadRef::Blob { digest, .. }),
+            ..
+        } => Some((child_session_id, digest)),
+        _ => None,
+    });
+    let (child_id, blob_digest) = settled_blob.expect("large child result must be blob-backed");
+
+    // Verify the parent's and child's blob files on disk NEVER contain the raw secret.
+    for sid in [root_id, child_id] {
+        let blobs_dir = SessionDir::for_session(&fixture.xdg.sessions_dir(), &sid).blobs_dir();
+        if blobs_dir.exists() {
+            for entry in std::fs::read_dir(&blobs_dir)? {
+                let raw = std::fs::read_to_string(entry?.path())?;
+                assert!(
+                    !raw.contains("test-secret-token"),
+                    "raw secret leaked into blob file for session {sid}"
+                );
+            }
+        }
+    }
+    let parent_blob = std::fs::read_to_string(
+        SessionDir::for_session(&fixture.xdg.sessions_dir(), &root_id).blob_path(&blob_digest),
+    )?;
+    assert!(
+        parent_blob.contains("[REDACTED]"),
+        "parent blob must contain redacted placeholder: {parent_blob:.120}"
+    );
+
+    // Verify Python observed all three validation rejections + redacted hydrated payload.
+    let program_out = events
+        .iter()
+        .find_map(|env| match &env.event {
+            SessionEvent::ProgramEnd { outcome, .. } => Some(format!("{outcome:?}")),
+            _ => None,
+        })
+        .expect("root program end");
+    assert!(
+        program_out.contains("mutually exclusive"),
+        "fork+resume must be rejected: {program_out}"
+    );
+    assert!(
+        program_out.contains("timeout_ms"),
+        "zero timeout must be rejected: {program_out}"
+    );
+    assert!(
+        program_out.contains("not supported"),
+        "unsupported reasoning override must be rejected: {program_out}"
+    );
+    assert!(
+        program_out.contains("[REDACTED]") && !program_out.contains("test-secret-token"),
+        "hydrated parent data must be redacted: {program_out}"
+    );
     Ok(())
 }

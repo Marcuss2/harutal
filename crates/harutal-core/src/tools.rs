@@ -15,14 +15,14 @@ use serde_with::{DurationMilliSeconds, serde_as};
 use crate::compaction::{ContextStats, ImageDropCutoff};
 use crate::content::ProgramValue;
 use crate::ids::{
-    BlockId, BlockRange, CallId, ModelId, ProviderId, QueryId, ReasoningLevel, Seq, SessionId,
-    Sha256Digest, ToolName, UserMessageRef,
+    BlockId, BlockRange, CallId, ModelId, PositiveDuration, ProviderId, QueryId, ReasoningLevel,
+    Seq, SessionId, Sha256Digest, ToolName, UserMessageRef,
 };
 use crate::llm::UsageStats;
 use crate::source::SourceState;
 use crate::subagent::{
-    BoardParticipation, DataPayloadRef, GitBranchName, SubagentName, SubagentStatus,
-    WorkspaceRequest, WorktreeDiffSummary,
+    BoardParticipation, DataPayloadRef, GitBranchName, SpawnSeedRequest, SubagentName,
+    SubagentStatus, WorkspaceRequest, WorktreeDiffSummary,
 };
 
 /// Typed, Python-friendly schema IR for one tool descriptor.
@@ -565,7 +565,6 @@ pub struct AgentsQueryOutput {
 }
 
 /// Logged arguments for `agents.spawn_rlm` (ADR 0049).
-#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsSpawnRlmArgs {
     /// Task prompt delegated to the child.
@@ -585,26 +584,22 @@ pub struct AgentsSpawnRlmArgs {
     /// Workspace isolation mode (`inherit` or `worktree`).
     #[serde(default)]
     pub workspace: WorkspaceRequest,
-    /// Whether to fork the parent's completed-turn history prefix.
+    /// Mutually exclusive history seed (`Fresh`, `Fork`, or `Resume`).
     #[serde(default)]
-    pub fork: bool,
+    pub seed: SpawnSeedRequest,
     /// Whether this child participates in the root Swarm Board.
     #[serde(default)]
     pub board: BoardParticipation,
-    /// Existing child session identifier to resume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume: Option<SessionId>,
     /// Optional step limit override for this invocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<NonZeroU32>,
-    /// Optional wall-clock timeout serialized as `timeout_ms`.
-    #[serde_as(as = "Option<DurationMilliSeconds<u64>>")]
+    /// Optional strictly positive wall-clock timeout serialized as `timeout_ms` (`>= 1 ms`).
     #[serde(
         default,
         rename = "timeout_ms",
         skip_serializing_if = "Option::is_none"
     )]
-    pub timeout: Option<Duration>,
+    pub timeout: Option<PositiveDuration>,
 }
 
 /// Logged result for `agents.spawn_rlm` (ADR 0049).
