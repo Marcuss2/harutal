@@ -1,5 +1,7 @@
 //! `fs.glob` and `fs.grep` implementations.
 
+use std::collections::{BTreeSet, VecDeque};
+
 use super::*;
 
 pub(super) fn compile_glob(pattern: &str) -> Result<GlobMatcher, ToolError> {
@@ -165,8 +167,12 @@ pub(super) struct GrepLineScanner<'a> {
     regex: &'a Regex,
     display: &'a str,
     capacity: usize,
-    staged: Vec<FsGrepMatch>,
-    extra_match: bool,
+    before_context: u64,
+    after_context: u64,
+    before_ring: VecDeque<String>,
+    pending_after: Vec<(usize, u64)>,
+    pub(super) staged: Vec<FsGrepMatch>,
+    pub(super) extra_match: bool,
     line_no: u64,
     line_active: bool,
     pending_cr: bool,
@@ -175,11 +181,21 @@ pub(super) struct GrepLineScanner<'a> {
 }
 
 impl<'a> GrepLineScanner<'a> {
-    fn new(regex: &'a Regex, display: &'a str, capacity: usize) -> Self {
+    pub(super) fn new(
+        regex: &'a Regex,
+        display: &'a str,
+        capacity: usize,
+        before_context: u64,
+        after_context: u64,
+    ) -> Self {
         Self {
             regex,
             display,
             capacity,
+            before_context,
+            after_context,
+            before_ring: VecDeque::new(),
+            pending_after: Vec::new(),
             staged: Vec::new(),
             extra_match: false,
             line_no: 0,
@@ -194,7 +210,7 @@ impl<'a> GrepLineScanner<'a> {
         self.oversized_line.is_some()
     }
 
-    fn feed_text(&mut self, text: &str) {
+    pub(super) fn feed_text(&mut self, text: &str) {
         if self.is_stopped() {
             return;
         }
@@ -225,7 +241,7 @@ impl<'a> GrepLineScanner<'a> {
         }
     }
 
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         if self.is_stopped() {
             return;
         }
@@ -310,18 +326,50 @@ impl<'a> GrepLineScanner<'a> {
             self.line_buffer.clear();
             return;
         };
+        let capped = capped_match_text(line);
+        if self.after_context > 0 && !self.pending_after.is_empty() {
+            let mut still_pending = Vec::with_capacity(self.pending_after.len());
+            for (staged_idx, remaining) in self.pending_after.drain(..) {
+                if let Some(after) = self.staged[staged_idx].after.as_mut() {
+                    after.push(capped.clone());
+                }
+                if remaining > 1 {
+                    still_pending.push((staged_idx, remaining - 1));
+                }
+            }
+            self.pending_after = still_pending;
+        }
         if self.regex.is_match(line) {
-            let entry = FsGrepMatch {
-                before: None,
-                after: None,
-                path: self.display.to_owned(),
-                line: self.line_no,
-                text: capped_match_text(line),
-            };
             if self.staged.len() < self.capacity {
-                self.staged.push(entry);
+                let before = if self.before_context > 0 {
+                    Some(self.before_ring.iter().cloned().collect())
+                } else {
+                    None
+                };
+                let after = if self.after_context > 0 {
+                    Some(Vec::with_capacity(as_usize(self.after_context)))
+                } else {
+                    None
+                };
+                self.staged.push(FsGrepMatch {
+                    path: self.display.to_owned(),
+                    line: self.line_no,
+                    text: capped.clone(),
+                    before,
+                    after,
+                });
+                if self.after_context > 0 {
+                    self.pending_after
+                        .push((self.staged.len() - 1, self.after_context));
+                }
             } else {
                 self.extra_match = true;
+            }
+        }
+        if self.before_context > 0 {
+            self.before_ring.push_back(capped);
+            if self.before_ring.len() > as_usize(self.before_context) {
+                self.before_ring.pop_front();
             }
         }
         self.line_active = false;
@@ -348,11 +396,13 @@ pub(super) fn grep_file(
     regex: &Regex,
     display: &str,
     capacity: usize,
+    before_context: u64,
+    after_context: u64,
     cancel: &CancelToken,
 ) -> Result<GrepFileOutcome, ToolError> {
     #[cfg(test)]
     let scan_hook = super::test_hooks::enter(display);
-    let mut scanner = GrepLineScanner::new(regex, display, capacity);
+    let mut scanner = GrepLineScanner::new(regex, display, capacity, before_context, after_context);
     let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
     let mut combined = Vec::with_capacity(STREAM_CHUNK_BYTES + 4);
     let mut carry = Vec::new();
@@ -397,71 +447,136 @@ pub(super) fn grep_file(
     })
 }
 
-pub(super) fn fs_grep(
+fn collect_walk_files(
     policy: &PolicyEngine,
-    args: &FsGrepArgs,
+    root: &Path,
+    base: &Path,
+    restrict_to_base: bool,
+    include_ignored: bool,
+    glob_filter: Option<&GrepGlobFilter>,
     cancel: &CancelToken,
-) -> Result<FsGrepOutput, ToolError> {
-    check_cancel(cancel)?;
-    let regex = Regex::new(&args.pattern).map_err(|error| ToolError::Validation {
-        message: format!("invalid regular expression: {error}"),
-    })?;
-    let requested_limit = args.limit.unwrap_or(FS_GREP_DEFAULT_LIMIT);
-    if requested_limit == 0 {
-        return Err(ToolError::Validation {
-            message: "limit must be at least 1".to_owned(),
-        });
-    }
-    let limit = requested_limit.min(FS_GREP_MAX_MATCHES);
-    let glob_filter = match args.glob.as_deref() {
-        Some(pattern) => Some(GrepGlobFilter::compile(pattern)?),
-        None => None,
-    };
-    let raw = args.path.as_deref().unwrap_or(".");
-    let resolved = resolve_path(policy, raw)?;
-    ensure_readable_target(policy, tool_name("fs.grep"), &resolved)?;
-    let base = resolved.canonical().to_path_buf();
-    let metadata = fs::metadata(&base).map_err(|error| io_error(&base, "cannot stat", &error))?;
-    if !metadata.is_file() && !metadata.is_dir() {
-        return Err(ToolError::Io {
-            message: format!(
-                "cannot grep {}: not a regular file or directory",
-                base.display()
-            ),
-        });
-    }
-    let include_ignored = args.include_ignored.unwrap_or(false);
-    let inside = base.starts_with(policy.workspace_root());
-    let root = if inside {
-        policy.workspace_root().to_path_buf()
-    } else {
-        base.clone()
-    };
-    let walker = build_walker(policy, &root, &base, inside, include_ignored);
-    let mut candidates: Vec<PathBuf> = Vec::new();
+) -> Result<Vec<PathBuf>, ToolError> {
+    let walker = build_walker(policy, root, base, restrict_to_base, include_ignored);
+    let mut files: Vec<PathBuf> = Vec::new();
     for entry in walker {
         check_cancel(cancel)?;
         let Ok(entry) = entry else {
             continue;
         };
         let path = entry.path();
-        if path == base.as_path() && metadata.is_dir() {
-            continue;
-        }
         let Some(file_type) = entry.file_type() else {
             continue;
         };
         if !file_type.is_file() {
             continue;
         }
-        if let Some(filter) = &glob_filter
+        if let Some(filter) = glob_filter
             && !filter.matches(policy, path)
         {
             continue;
         }
-        candidates.push(path.to_path_buf());
+        if path_display(policy, path).is_none() {
+            continue;
+        }
+        files.push(path.to_path_buf());
     }
-    candidates.sort();
+    Ok(files)
+}
+
+pub(super) fn fs_grep(
+    policy: &PolicyEngine,
+    args: &FsGrepArgs,
+    cancel: &CancelToken,
+) -> Result<FsGrepOutput, ToolError> {
+    check_cancel(cancel)?;
+    validate_grep_args(args)?;
+    let regex = Regex::new(&args.pattern).map_err(|error| ToolError::Validation {
+        message: format!("invalid regular expression: {error}"),
+    })?;
+    let requested_limit = args.limit.unwrap_or(FS_GREP_DEFAULT_LIMIT);
+    let limit = requested_limit.min(FS_GREP_MAX_MATCHES);
+    let before_context = args.before_context.unwrap_or(0);
+    let after_context = args.after_context.unwrap_or(0);
+    let glob_filter = match args.glob.as_deref() {
+        Some(pattern) => Some(GrepGlobFilter::compile(pattern)?),
+        None => None,
+    };
+    let include_ignored = args.include_ignored.unwrap_or(false);
+    let grep_tool = tool_name("fs.grep");
+    let (candidates, inside, base) = if let Some(paths) = &args.paths {
+        let root = policy.workspace_root().to_path_buf();
+        let mut canonical_set = BTreeSet::new();
+        for raw in paths {
+            let canonical = policy.resolve_confined_path(&grep_tool, raw)?;
+            let metadata = fs::metadata(&canonical)
+                .map_err(|error| io_error(&canonical, "cannot stat", &error))?;
+            if !metadata.is_file() && !metadata.is_dir() {
+                return Err(ToolError::Io {
+                    message: format!(
+                        "cannot grep {}: not a regular file or directory",
+                        canonical.display()
+                    ),
+                });
+            }
+            if policy.is_protected_path(&canonical) {
+                return Err(ToolError::PermissionDenied {
+                    tool: grep_tool.clone(),
+                    reason: CREDENTIALS_DENIED_REASON.to_owned(),
+                });
+            }
+            let walked = collect_walk_files(
+                policy,
+                &root,
+                &canonical,
+                true,
+                include_ignored,
+                glob_filter.as_ref(),
+                cancel,
+            )?;
+            for path in walked {
+                let Ok(canonical_path) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canonical_path.starts_with(&root) || policy.is_protected_path(&canonical_path) {
+                    continue;
+                }
+                canonical_set.insert(canonical_path);
+            }
+        }
+        (canonical_set.into_iter().collect(), true, root)
+    } else {
+        let raw = args.path.as_deref().unwrap_or(".");
+        let resolved = resolve_path(policy, raw)?;
+        ensure_readable_target(policy, grep_tool, &resolved)?;
+        let base = resolved.canonical().to_path_buf();
+        let metadata =
+            fs::metadata(&base).map_err(|error| io_error(&base, "cannot stat", &error))?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(ToolError::Io {
+                message: format!(
+                    "cannot grep {}: not a regular file or directory",
+                    base.display()
+                ),
+            });
+        }
+        let inside = base.starts_with(policy.workspace_root());
+        let root = if inside {
+            policy.workspace_root().to_path_buf()
+        } else {
+            base.clone()
+        };
+        let mut candidates = collect_walk_files(
+            policy,
+            &root,
+            &base,
+            inside,
+            include_ignored,
+            glob_filter.as_ref(),
+            cancel,
+        )?;
+        candidates.sort();
+        (candidates, inside, base)
+    };
     let mut matches: Vec<FsGrepMatch> = Vec::new();
     let mut truncated = false;
     'files: for path in &candidates {
@@ -486,7 +601,15 @@ pub(super) fn fs_grep(
             continue;
         };
         let remaining = as_usize(limit.saturating_sub(as_u64(matches.len())));
-        match grep_file(&mut file, &regex, &display, remaining, cancel)? {
+        match grep_file(
+            &mut file,
+            &regex,
+            &display,
+            remaining,
+            before_context,
+            after_context,
+            cancel,
+        )? {
             GrepFileOutcome::Skip => {}
             GrepFileOutcome::Matches {
                 matches: staged,

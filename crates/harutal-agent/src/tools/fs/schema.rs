@@ -93,7 +93,13 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
                     "limit",
                     ValueType::Int,
                     false,
-                    "Optional maximum number of lines (default 2000).",
+                    "Optional maximum number of lines (default 2000). Mutually exclusive with `end_line`.",
+                ),
+                param(
+                    "end_line",
+                    ValueType::Int,
+                    false,
+                    "Optional 1-based inclusive ending line. Mutually exclusive with `limit`.",
                 ),
             ],
             object(
@@ -232,7 +238,13 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
                     "path",
                     ValueType::Str,
                     false,
-                    "Optional file or directory path.",
+                    "Optional file or directory path. Mutually exclusive with `paths`.",
+                ),
+                param(
+                    "paths",
+                    list(ValueType::Str),
+                    false,
+                    "Optional list of 1-64 workspace-confined files/directories. Mutually exclusive with `path`.",
                 ),
                 param("glob", ValueType::Str, false, "Optional glob filter."),
                 param(
@@ -246,6 +258,18 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
                     ValueType::Bool,
                     false,
                     "Whether to include `.gitignore`d paths (still pruning `.git/`).",
+                ),
+                param(
+                    "before_context",
+                    ValueType::Int,
+                    false,
+                    "Number of preceding context lines to attach to each match (0..=20, default 0).",
+                ),
+                param(
+                    "after_context",
+                    ValueType::Int,
+                    false,
+                    "Number of following context lines to attach to each match (0..=20, default 0).",
                 ),
             ],
             object(
@@ -264,6 +288,18 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
                                 ),
                                 field("line", ValueType::Int, true, "1-based line number."),
                                 field("text", ValueType::Str, true, "Matching line text."),
+                                field(
+                                    "before",
+                                    list(ValueType::Str),
+                                    false,
+                                    "Up to before_context preceding lines, present when before_context > 0.",
+                                ),
+                                field(
+                                    "after",
+                                    list(ValueType::Str),
+                                    false,
+                                    "Up to after_context following lines, present when after_context > 0.",
+                                ),
                             ],
                         )),
                         true,

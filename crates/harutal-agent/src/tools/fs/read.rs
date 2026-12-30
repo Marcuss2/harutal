@@ -156,18 +156,12 @@ pub(super) fn fs_read(
     cancel: &CancelToken,
 ) -> Result<FsReadOutput, ToolError> {
     check_cancel(cancel)?;
+    validate_read_args(args)?;
     let offset = args.offset.unwrap_or(1);
-    if offset == 0 {
-        return Err(ToolError::Validation {
-            message: "offset must be at least 1 (1-based line number)".to_owned(),
-        });
-    }
-    let limit = args.limit.unwrap_or(FS_READ_DEFAULT_LIMIT);
-    if limit == 0 {
-        return Err(ToolError::Validation {
-            message: "limit must be at least 1".to_owned(),
-        });
-    }
+    let limit = match args.end_line {
+        Some(end_line) => end_line.saturating_sub(offset).saturating_add(1),
+        None => args.limit.unwrap_or(FS_READ_DEFAULT_LIMIT),
+    };
     let resolved = resolve_path(policy, &args.path)?;
     ensure_readable_target(policy, tool_name("fs.read"), &resolved)?;
     let canonical = resolved.canonical();

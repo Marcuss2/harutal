@@ -276,7 +276,37 @@ fn descriptors_cover_all_six_fs_tools_in_canonical_order() {
         .iter()
         .map(|param| param.name.as_str())
         .collect();
-    assert_eq!(read_params, ["path", "offset", "limit"]);
+    assert_eq!(read_params, ["path", "offset", "limit", "end_line"]);
+    let grep_params: Vec<&str> = list[3]
+        .params
+        .iter()
+        .map(|param| param.name.as_str())
+        .collect();
+    assert_eq!(
+        grep_params,
+        [
+            "pattern",
+            "path",
+            "paths",
+            "glob",
+            "limit",
+            "include_ignored",
+            "before_context",
+            "after_context"
+        ]
+    );
+    let ValueType::Object { fields, .. } = &list[3].returns else {
+        panic!("fs.grep must return an object");
+    };
+    let Some(ValueType::List(inner)) = fields.first().map(|field| &field.ty) else {
+        panic!("fs.grep matches must be a list");
+    };
+    let ValueType::Object { name, fields } = inner.as_ref() else {
+        panic!("fs.grep match must be an object");
+    };
+    assert_eq!(name, "FsGrepMatch");
+    let match_fields: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+    assert_eq!(match_fields, ["path", "line", "text", "before", "after"]);
     let ValueType::Object { name, fields } = &list[5].returns else {
         panic!("fs.edit must return an object");
     };
@@ -1495,13 +1525,13 @@ fn descriptors_generate_deterministic_sdk_source() {
     let sdk = harutal_runtime::sdk::generate_sdk(&list);
     for expected in [
         "# tools.fs.read\n",
-        "async def read(*, path: str, offset: int | None = None, limit: int | None = None) -> FsReadResult: ...",
+        "async def read(*, path: str, offset: int | None = None, limit: int | None = None, end_line: int | None = None) -> FsReadResult: ...",
         "# tools.fs.list\n",
         "async def list(*, path: str | None = None) -> FsListResult: ...",
         "# tools.fs.glob\n",
         "async def glob(*, pattern: str, path: str | None = None, include_ignored: bool | None = None) -> FsGlobResult: ...",
         "# tools.fs.grep\n",
-        "async def grep(*, pattern: str, path: str | None = None, glob: str | None = None, limit: int | None = None, include_ignored: bool | None = None) -> FsGrepResult: ...",
+        "async def grep(*, pattern: str, path: str | None = None, paths: list[str] | None = None, glob: str | None = None, limit: int | None = None, include_ignored: bool | None = None, before_context: int | None = None, after_context: int | None = None) -> FsGrepResult: ...",
         "# tools.fs.write\n",
         "async def write(*, path: str, content: str, expected_sha256: str | None = None) -> FsWriteResult: ...",
         "# tools.fs.edit\n",
@@ -1512,6 +1542,8 @@ fn descriptors_generate_deterministic_sdk_source() {
         "class FsGlobResult(TypedDict):",
         "class FsGrepResult(TypedDict):",
         "class FsGrepMatch(TypedDict):",
+        "before: NotRequired[list[str] | None]",
+        "after: NotRequired[list[str] | None]",
         "class FsWriteResult(TypedDict):",
         "class FsEditResult(TypedDict):",
         "class FsEditHunk(TypedDict):",
@@ -1736,4 +1768,763 @@ fn unified_diff_is_bounded_for_write_and_edit() {
     let expected = format!("{}{}", new_lines[..200].concat(), old_lines[200..].concat());
     assert_eq!(read_text(dir.path(), "edit-big.txt"), expected);
     no_temp_files_in(dir.path());
+}
+fn read_args_range(
+    path: &str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    end_line: Option<u64>,
+) -> FsReadArgs {
+    FsReadArgs {
+        path: path.to_owned(),
+        offset,
+        limit,
+        end_line,
+    }
+}
+
+fn grep_args_paths(pattern: &str, paths: Option<Vec<String>>) -> FsGrepArgs {
+    FsGrepArgs {
+        pattern: pattern.to_owned(),
+        path: None,
+        paths,
+        glob: None,
+        limit: None,
+        include_ignored: None,
+        before_context: None,
+        after_context: None,
+    }
+}
+
+fn opt_lines(lines: &Option<Vec<String>>) -> Option<Vec<&str>> {
+    lines
+        .as_ref()
+        .map(|items| items.iter().map(String::as_str).collect())
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+fn is_validation(result: &Result<HostToolOutput, ToolError>) -> bool {
+    matches!(result, Err(ToolError::Validation { .. }))
+}
+
+fn is_escape_or_validation(result: &Result<HostToolOutput, ToolError>) -> bool {
+    matches!(
+        result,
+        Err(ToolError::PathEscape { .. } | ToolError::Validation { .. })
+    )
+}
+
+#[test]
+fn read_end_line_selects_inclusive_ranges() {
+    let (dir, executor) = workspace();
+    let fixture = "l1\nl2\nl3\nl4\nl5\nl6\n";
+    write_text(dir.path(), "six.txt", fixture);
+    let digest = Sha256Digest::from_bytes(fixture.as_bytes());
+
+    let output = read_ok(run(
+        &executor,
+        HostToolCall::FsRead(read_args_range("six.txt", Some(2), None, Some(4))),
+    ));
+    assert_eq!(output.content, "l2\nl3\nl4\n");
+    assert_eq!(output.start_line, 2);
+    assert_eq!(output.end_line, 4);
+    assert_eq!(output.total_lines, 6);
+    assert!(!output.truncated);
+    assert_eq!(output.sha256, digest);
+
+    let output = read_ok(run(
+        &executor,
+        HostToolCall::FsRead(read_args_range("six.txt", None, None, Some(3))),
+    ));
+    assert_eq!(output.content, "l1\nl2\nl3\n");
+    assert_eq!(output.start_line, 1);
+    assert_eq!(output.end_line, 3);
+    assert_eq!(output.total_lines, 6);
+    assert!(!output.truncated);
+
+    let output = read_ok(run(
+        &executor,
+        HostToolCall::FsRead(read_args_range("six.txt", Some(2), None, Some(2))),
+    ));
+    assert_eq!(output.content, "l2\n");
+    assert_eq!(output.start_line, 2);
+    assert_eq!(output.end_line, 2);
+    assert_eq!(output.total_lines, 6);
+    assert!(!output.truncated);
+
+    let output = read_ok(run(
+        &executor,
+        HostToolCall::FsRead(read_args_range("six.txt", Some(2), None, Some(u64::MAX))),
+    ));
+    assert_eq!(output.content, "l2\nl3\nl4\nl5\nl6\n");
+    assert_eq!(output.end_line, 6);
+    assert_eq!(output.total_lines, 6);
+    assert!(!output.truncated);
+}
+
+#[test]
+fn read_end_line_rejects_conflicts_zero_and_inverted_range() {
+    let (dir, executor) = workspace();
+    write_text(dir.path(), "six.txt", "l1\nl2\nl3\nl4\nl5\nl6\n");
+
+    for (offset, limit, end_line) in [
+        (None, Some(2), Some(3)),
+        (Some(1), Some(2), Some(3)),
+        (None, Some(1), Some(1)),
+        (None, None, Some(0)),
+        (Some(4), None, Some(3)),
+        (Some(0), None, Some(3)),
+        (None, Some(0), None),
+    ] {
+        let result = run(
+            &executor,
+            HostToolCall::FsRead(read_args_range("six.txt", offset, limit, end_line)),
+        );
+        assert!(
+            is_validation(&result),
+            "expected validation for {offset:?} {limit:?} {end_line:?}"
+        );
+    }
+
+    let call = HostToolCall::FsRead(read_args_range("six.txt", None, Some(2), Some(3)));
+    assert!(matches!(
+        validate_fs_tool_args(&call),
+        Err(ToolError::Validation { .. })
+    ));
+}
+
+#[test]
+fn read_end_line_clamps_at_eof_and_past_eof() {
+    let (dir, executor) = workspace();
+    write_text(dir.path(), "five.txt", "l1\nl2\nl3\nl4\nl5\n");
+
+    let output = read_ok(run(
+        &executor,
+        HostToolCall::FsRead(read_args_range("five.txt", Some(3), None, Some(999))),
+    ));
+    assert_eq!(output.content, "l3\nl4\nl5\n");
+    assert_eq!(output.start_line, 3);
+    assert_eq!(output.end_line, 5);
+    assert_eq!(output.total_lines, 5);
+    assert!(!output.truncated);
+
+    let output = read_ok(run(
+        &executor,
+        HostToolCall::FsRead(read_args_range("five.txt", Some(8), None, Some(20))),
+    ));
+    assert_eq!(output.content, "");
+    assert_eq!(output.start_line, 8);
+    assert_eq!(output.end_line, 7);
+    assert_eq!(output.total_lines, 5);
+    assert!(!output.truncated);
+
+    write_text(dir.path(), "no-nl.txt", "l1\nl2\nl3\nl4\nl5");
+    let output = read_ok(run(
+        &executor,
+        HostToolCall::FsRead(read_args_range("no-nl.txt", Some(3), None, Some(999))),
+    ));
+    assert_eq!(output.content, "l3\nl4\nl5");
+    assert_eq!(output.end_line, 5);
+    assert_eq!(output.total_lines, 5);
+    assert!(!output.truncated);
+}
+
+#[test]
+fn read_end_line_respects_one_mib_cap_and_hashes_whole_file() {
+    let (dir, executor) = workspace();
+    let one_line = format!("{}\n", "x".repeat(99_998));
+    let full = one_line.repeat(12);
+    write_text(dir.path(), "big.txt", &full);
+    let full_sha = Sha256Digest::from_bytes(full.as_bytes());
+
+    let output = read_ok(run(
+        &executor,
+        HostToolCall::FsRead(read_args_range("big.txt", None, None, Some(12))),
+    ));
+    assert!(output.truncated);
+    assert_eq!(output.content, one_line.repeat(10));
+    assert_eq!(output.start_line, 1);
+    assert_eq!(output.end_line, 10);
+    assert_eq!(output.total_lines, 12);
+    assert!(output.content.ends_with('\n'));
+    assert!(output.content.len() <= 1_048_576);
+    assert_eq!(output.sha256, full_sha);
+
+    let giant = "é".repeat(700_000);
+    write_text(dir.path(), "giant.txt", &giant);
+    let output = read_ok(run(
+        &executor,
+        HostToolCall::FsRead(read_args_range("giant.txt", Some(1), None, Some(1))),
+    ));
+    assert!(output.truncated);
+    assert_eq!(output.content.len(), 1_048_576);
+    assert!(output.content.chars().all(|ch| ch == 'é'));
+    assert_eq!(output.end_line, 1);
+    assert_eq!(output.total_lines, 1);
+    assert_eq!(output.sha256, Sha256Digest::from_bytes(giant.as_bytes()));
+}
+
+#[test]
+fn grep_paths_collects_files_and_directories_in_sorted_order() {
+    let (dir, executor) = workspace();
+    write_text(dir.path(), "z/last.rs", "needle z\n");
+    write_text(dir.path(), "a/one.rs", "needle one\nskip\nneedle again\n");
+    write_text(dir.path(), "a/two.txt", "needle two\n");
+    write_text(dir.path(), "m/mid.rs", "needle mid\n");
+
+    let paths = strings(&["z/last.rs", "a", "m/mid.rs"]);
+    let output = grep_ok(run(
+        &executor,
+        HostToolCall::FsGrep(grep_args_paths("needle", Some(paths))),
+    ));
+    assert!(!output.truncated);
+    let got: Vec<(&str, u64, &str)> = output
+        .matches
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.line, entry.text.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("a/one.rs", 1, "needle one"),
+            ("a/one.rs", 3, "needle again"),
+            ("a/two.txt", 1, "needle two"),
+            ("m/mid.rs", 1, "needle mid"),
+            ("z/last.rs", 1, "needle z"),
+        ]
+    );
+    assert!(
+        output
+            .matches
+            .iter()
+            .all(|entry| !entry.path.starts_with('/'))
+    );
+}
+
+#[test]
+fn grep_paths_deduplicates_overlapping_and_repeated_entries() {
+    let (dir, executor) = workspace();
+    write_text(dir.path(), "dir/a.rs", "needle 1\nneedle 2\n");
+    write_text(dir.path(), "dir/b.rs", "needle 3\n");
+    write_text(dir.path(), "other/c.rs", "needle 4\n");
+
+    let paths = strings(&["dir", "dir/a.rs", "dir", "other/c.rs", "other/c.rs"]);
+    let output = grep_ok(run(
+        &executor,
+        HostToolCall::FsGrep(grep_args_paths("needle", Some(paths))),
+    ));
+    let got: Vec<(&str, u64)> = output
+        .matches
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.line))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("dir/a.rs", 1),
+            ("dir/a.rs", 2),
+            ("dir/b.rs", 1),
+            ("other/c.rs", 1)
+        ]
+    );
+    assert!(!output.truncated);
+}
+
+#[test]
+fn grep_paths_default_omitted_and_validation_bounds() {
+    let (dir, executor) = workspace();
+    write_text(dir.path(), "root.txt", "needle root\n");
+    write_text(dir.path(), "sub/one.txt", "needle sub\n");
+
+    let mut default_args = grep_args_paths("needle", None);
+    default_args.path = None;
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(default_args)));
+    assert_eq!(output.matches.len(), 2);
+
+    let mut both = grep_args_paths("needle", Some(strings(&["root.txt"])));
+    both.path = Some("sub/one.txt".to_owned());
+    assert!(is_validation(&run(&executor, HostToolCall::FsGrep(both))));
+
+    assert!(is_validation(&run(
+        &executor,
+        HostToolCall::FsGrep(grep_args_paths("needle", Some(Vec::new()))),
+    )));
+
+    let max_paths = harutal_core::tools::FS_GREP_MAX_PATHS;
+    let too_many = vec!["root.txt".to_owned(); max_paths + 1];
+    assert!(is_validation(&run(
+        &executor,
+        HostToolCall::FsGrep(grep_args_paths("needle", Some(too_many))),
+    )));
+
+    for index in 0..max_paths {
+        write_text(
+            dir.path(),
+            &format!("many/f{index:02}.txt"),
+            &format!("needle {index}\n"),
+        );
+    }
+    let sixty_four_distinct: Vec<String> = (0..max_paths)
+        .map(|index| format!("many/f{index:02}.txt"))
+        .collect();
+    let output = grep_ok(run(
+        &executor,
+        HostToolCall::FsGrep(grep_args_paths("needle", Some(sixty_four_distinct))),
+    ));
+    assert_eq!(output.matches.len(), max_paths);
+    assert_eq!(output.matches[0].path, "many/f00.txt");
+    assert!(!output.truncated);
+
+    let repeated_same = vec!["many/f00.txt".to_owned(); max_paths];
+    let output = grep_ok(run(
+        &executor,
+        HostToolCall::FsGrep(grep_args_paths("needle", Some(repeated_same))),
+    ));
+    assert_eq!(output.matches.len(), 1);
+
+    assert!(is_validation(&run(
+        &executor,
+        HostToolCall::FsGrep(grep_args_paths("needle", Some(strings(&[""])))),
+    )));
+
+    let missing = run(
+        &executor,
+        HostToolCall::FsGrep(grep_args_paths(
+            "needle",
+            Some(strings(&["root.txt", "does-not-exist.txt"])),
+        )),
+    );
+    assert!(
+        matches!(missing, Err(ToolError::Io { .. })),
+        "got {missing:?}"
+    );
+}
+
+#[test]
+fn grep_paths_confined_in_all_modes_without_approval() {
+    let (dir, executor) = workspace();
+    write_text(dir.path(), "inside.txt", "needle inside\n");
+    let outside = tempfile::tempdir().unwrap();
+    write_text(outside.path(), "outside.txt", "needle outside\n");
+    let outside_abs = outside
+        .path()
+        .join("outside.txt")
+        .to_string_lossy()
+        .into_owned();
+    let outside_dir_name = outside
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let relative_escape = format!("../{outside_dir_name}/outside.txt");
+    symlink(
+        outside.path().join("outside.txt"),
+        dir.path().join("link-file"),
+    )
+    .unwrap();
+    symlink(outside.path(), dir.path().join("link-dir")).unwrap();
+
+    for bad in [
+        relative_escape.clone(),
+        outside_abs.clone(),
+        "link-file".to_owned(),
+        "link-dir".to_owned(),
+    ] {
+        let result = run(
+            &executor,
+            HostToolCall::FsGrep(grep_args_paths("needle", Some(vec![bad.clone()]))),
+        );
+        assert!(
+            is_escape_or_validation(&result),
+            "expected escape/validation for {bad}, got {result:?}"
+        );
+    }
+
+    let policy = executor.policy();
+    let grants = crate::policy::SessionGrantStore::new();
+    let modes = [
+        PermissionMode::ReadOnly,
+        PermissionMode::WorkspaceWrite,
+        PermissionMode::DangerFullAccess,
+    ];
+
+    let inside_call = HostToolCall::FsGrep(grep_args_paths(
+        "needle",
+        Some(strings(&["inside.txt", "."])),
+    ));
+    for mode in modes {
+        assert!(matches!(
+            policy.evaluate(&inside_call, mode, &grants),
+            Ok(harutal_core::policy::PolicyDecision::Allow)
+        ));
+        for bad in [relative_escape.as_str(), outside_abs.as_str(), "link-file"] {
+            let call = HostToolCall::FsGrep(grep_args_paths("needle", Some(vec![bad.to_owned()])));
+            let decision = policy.evaluate(&call, mode, &grants);
+            assert!(
+                !matches!(
+                    decision,
+                    Ok(harutal_core::policy::PolicyDecision::Ask { .. })
+                ),
+                "outside path must never ask for approval"
+            );
+            assert!(
+                decision.is_err()
+                    || matches!(
+                        decision,
+                        Ok(harutal_core::policy::PolicyDecision::Deny { .. })
+                    ),
+                "expected rejection for outside path, got {decision:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn grep_paths_respects_glob_and_gitignore() {
+    let (dir, executor) = workspace();
+    write_text(dir.path(), ".gitignore", "ignored.rs\n");
+    write_text(dir.path(), "src/a.rs", "needle a\n");
+    write_text(dir.path(), "src/b.txt", "needle b\n");
+    write_text(dir.path(), "src/sub/c.rs", "needle c\n");
+    write_text(dir.path(), "src/ignored.rs", "needle ignored\n");
+
+    let mut args = grep_args_paths("needle", Some(strings(&["src"])));
+    args.glob = Some("*.rs".to_owned());
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    let paths: Vec<&str> = output
+        .matches
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(paths, ["src/a.rs", "src/sub/c.rs"]);
+
+    let mut args = grep_args_paths("needle", Some(strings(&["src", "src/a.rs"])));
+    args.glob = Some("src/*.rs".to_owned());
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    let paths: Vec<&str> = output
+        .matches
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(paths, ["src/a.rs"]);
+
+    let mut args = grep_args_paths("needle", Some(strings(&["src/ignored.rs"])));
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args.clone())));
+    assert!(output.matches.is_empty());
+    args.include_ignored = Some(true);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(output.matches.len(), 1);
+}
+
+#[test]
+fn grep_context_attaches_exact_windows() {
+    let (dir, executor) = workspace();
+    let fixture: String = (1..=10).map(|n| format!("line{n}\n")).collect();
+    write_text(dir.path(), "ten.txt", &fixture);
+
+    let mut args = grep_args_paths("line4|line8", Some(strings(&["ten.txt"])));
+    args.before_context = Some(2);
+    args.after_context = Some(1);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(output.matches.len(), 2);
+    assert!(!output.truncated);
+    assert_eq!(output.matches[0].line, 4);
+    assert_eq!(output.matches[0].text, "line4");
+    assert_eq!(
+        opt_lines(&output.matches[0].before),
+        Some(vec!["line2", "line3"])
+    );
+    assert_eq!(opt_lines(&output.matches[0].after), Some(vec!["line5"]));
+    assert_eq!(output.matches[1].line, 8);
+    assert_eq!(
+        opt_lines(&output.matches[1].before),
+        Some(vec!["line6", "line7"])
+    );
+    assert_eq!(opt_lines(&output.matches[1].after), Some(vec!["line9"]));
+}
+
+#[test]
+fn grep_context_clips_at_bof_and_eof() {
+    let (dir, executor) = workspace();
+    let fixture: String = (1..=10).map(|n| format!("line{n}\n")).collect();
+    write_text(dir.path(), "ten.txt", &fixture);
+
+    let mut args = grep_args_paths("line1|line10", Some(strings(&["ten.txt"])));
+    args.before_context = Some(3);
+    args.after_context = Some(3);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(output.matches.len(), 2);
+    assert_eq!(opt_lines(&output.matches[0].before), Some(vec![]));
+    assert_eq!(
+        opt_lines(&output.matches[0].after),
+        Some(vec!["line2", "line3", "line4"])
+    );
+    assert_eq!(
+        opt_lines(&output.matches[1].before),
+        Some(vec!["line7", "line8", "line9"])
+    );
+    assert_eq!(opt_lines(&output.matches[1].after), Some(vec![]));
+
+    write_text(dir.path(), "abc.txt", "a\nb\nc");
+    let mut args = grep_args_paths("^b$|^c$", Some(strings(&["abc.txt"])));
+    args.before_context = Some(2);
+    args.after_context = Some(2);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(output.matches.len(), 2);
+    assert_eq!(opt_lines(&output.matches[0].before), Some(vec!["a"]));
+    assert_eq!(opt_lines(&output.matches[0].after), Some(vec!["c"]));
+    assert_eq!(opt_lines(&output.matches[1].before), Some(vec!["a", "b"]));
+    assert_eq!(opt_lines(&output.matches[1].after), Some(vec![]));
+}
+
+#[test]
+fn grep_context_adjacent_and_nearby_matches_are_exact_source_lines() {
+    let (dir, executor) = workspace();
+    let fixture: String = (1..=10).map(|n| format!("line{n}\n")).collect();
+    write_text(dir.path(), "ten.txt", &fixture);
+
+    let mut args = grep_args_paths("^line[45]$", Some(strings(&["ten.txt"])));
+    args.before_context = Some(1);
+    args.after_context = Some(1);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(output.matches.len(), 2);
+    assert_eq!(opt_lines(&output.matches[0].before), Some(vec!["line3"]));
+    assert_eq!(opt_lines(&output.matches[0].after), Some(vec!["line5"]));
+    assert_eq!(opt_lines(&output.matches[1].before), Some(vec!["line4"]));
+    assert_eq!(opt_lines(&output.matches[1].after), Some(vec!["line6"]));
+
+    let mut args = grep_args_paths("^line[35]$", Some(strings(&["ten.txt"])));
+    args.before_context = Some(2);
+    args.after_context = Some(2);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(output.matches.len(), 2);
+    assert_eq!(
+        opt_lines(&output.matches[0].before),
+        Some(vec!["line1", "line2"])
+    );
+    assert_eq!(
+        opt_lines(&output.matches[0].after),
+        Some(vec!["line4", "line5"])
+    );
+    assert_eq!(
+        opt_lines(&output.matches[1].before),
+        Some(vec!["line3", "line4"])
+    );
+    assert_eq!(
+        opt_lines(&output.matches[1].after),
+        Some(vec!["line6", "line7"])
+    );
+}
+
+#[test]
+fn grep_context_optional_fields_and_legacy_json_shape() {
+    let (dir, executor) = workspace();
+    write_text(dir.path(), "f.txt", "before\nneedle\nafter\n");
+
+    let mut args = grep_args_paths("needle", Some(strings(&["f.txt"])));
+    args.before_context = Some(1);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(opt_lines(&output.matches[0].before), Some(vec!["before"]));
+    assert_eq!(output.matches[0].after, None);
+    let value = serde_json::to_value(&output).unwrap();
+    assert_eq!(value["matches"][0]["before"], serde_json::json!(["before"]));
+    assert!(value["matches"][0].get("after").is_none());
+
+    let mut args = grep_args_paths("needle", Some(strings(&["f.txt"])));
+    args.after_context = Some(1);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(output.matches[0].before, None);
+    assert_eq!(opt_lines(&output.matches[0].after), Some(vec!["after"]));
+
+    for (before, after) in [
+        (None, None),
+        (Some(0), None),
+        (None, Some(0)),
+        (Some(0), Some(0)),
+    ] {
+        let mut args = grep_args_paths("needle", Some(strings(&["f.txt"])));
+        args.before_context = before;
+        args.after_context = after;
+        let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+        assert_eq!(output.matches[0].before, None);
+        assert_eq!(output.matches[0].after, None);
+        let value = serde_json::to_value(&output).unwrap();
+        let obj = value["matches"][0].as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert!(obj.get("before").is_none());
+        assert!(obj.get("after").is_none());
+        assert_eq!(obj.get("text").unwrap(), "needle");
+    }
+}
+
+#[test]
+fn grep_context_bounds_line_cap_and_file_cap() {
+    let (dir, executor) = workspace();
+    let fixture: String = (1..=50).map(|n| format!("line{n}\n")).collect();
+    write_text(dir.path(), "fifty.txt", &fixture);
+
+    let max_ctx = harutal_core::tools::FS_GREP_MAX_CONTEXT_LINES;
+    let mut too_many_before = grep_args_paths("line25", Some(strings(&["fifty.txt"])));
+    too_many_before.before_context = Some(max_ctx + 1);
+    assert!(is_validation(&run(
+        &executor,
+        HostToolCall::FsGrep(too_many_before)
+    )));
+
+    let mut too_many_after = grep_args_paths("line25", Some(strings(&["fifty.txt"])));
+    too_many_after.after_context = Some(max_ctx + 1);
+    assert!(is_validation(&run(
+        &executor,
+        HostToolCall::FsGrep(too_many_after)
+    )));
+
+    let mut max_args = grep_args_paths("line25", Some(strings(&["fifty.txt"])));
+    max_args.before_context = Some(max_ctx);
+    max_args.after_context = Some(max_ctx);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(max_args)));
+    assert_eq!(opt_lines(&output.matches[0].before).unwrap().len(), 20);
+    assert_eq!(opt_lines(&output.matches[0].after).unwrap().len(), 20);
+
+    let mut limit_args = grep_args_paths("^line", Some(strings(&["fifty.txt"])));
+    limit_args.limit = Some(2);
+    limit_args.before_context = Some(1);
+    limit_args.after_context = Some(3);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(limit_args)));
+    assert_eq!(output.matches.len(), 2);
+    assert!(output.truncated);
+    assert_eq!(opt_lines(&output.matches[0].before), Some(vec![]));
+    assert_eq!(
+        opt_lines(&output.matches[0].after),
+        Some(vec!["line2", "line3", "line4"])
+    );
+    assert_eq!(opt_lines(&output.matches[1].before), Some(vec!["line1"]));
+    assert_eq!(
+        opt_lines(&output.matches[1].after),
+        Some(vec!["line3", "line4", "line5"])
+    );
+
+    let long_b = format!("{}\n", "x".repeat(5_000));
+    let long_utf8 = format!("{}\n", "é".repeat(3_000));
+    let long_a = format!("{}\n", "€".repeat(2_000));
+    let big_fixture = format!("{long_b}{long_utf8}hit\n{long_a}");
+    write_text(dir.path(), "long-ctx.txt", &big_fixture);
+    let mut long_args = grep_args_paths("^hit$", Some(strings(&["long-ctx.txt"])));
+    long_args.before_context = Some(2);
+    long_args.after_context = Some(1);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(long_args)));
+    let before = output.matches[0].before.as_ref().unwrap();
+    assert_eq!(before[0], format!("{}…", "x".repeat(4_096)));
+    assert_eq!(before[1], capped_match_text(&"é".repeat(3_000)));
+    assert!(before[1].ends_with("é…"));
+    assert_eq!(before[1].len(), 4_096 + '…'.len_utf8());
+    let after = output.matches[0].after.as_ref().unwrap();
+    assert_eq!(after[0], capped_match_text(&"€".repeat(2_000)));
+    assert!(after[0].ends_with('…'));
+    assert!(after[0].len() <= FS_GREP_MATCH_TEXT_MAX_BYTES + '…'.len_utf8());
+
+    let mut oversized_fixture = String::from("hit\n");
+    oversized_fixture.push_str(&"a".repeat(FS_GREP_MAX_LINE_BYTES + 1));
+    oversized_fixture.push('\n');
+    write_text(dir.path(), "oversized-ctx.txt", &oversized_fixture);
+    let mut over_args = grep_args_paths("^hit$", Some(strings(&["oversized-ctx.txt"])));
+    over_args.after_context = Some(2);
+    let error = run(&executor, HostToolCall::FsGrep(over_args)).unwrap_err();
+    assert!(
+        matches!(error, ToolError::Validation { .. }),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn grep_context_crlf_and_chunk_split_line_endings() {
+    let (dir, executor) = workspace();
+    write_text(
+        dir.path(),
+        "crlf.txt",
+        "line1\r\nline2\r\nline3\r\nline4\r\nline5",
+    );
+    let mut args = grep_args_paths("line3|line5", Some(strings(&["crlf.txt"])));
+    args.before_context = Some(1);
+    args.after_context = Some(1);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(output.matches.len(), 2);
+    assert_eq!(output.matches[0].text, "line3");
+    assert_eq!(opt_lines(&output.matches[0].before), Some(vec!["line2"]));
+    assert_eq!(opt_lines(&output.matches[0].after), Some(vec!["line4"]));
+    assert_eq!(opt_lines(&output.matches[1].before), Some(vec!["line4"]));
+    assert_eq!(opt_lines(&output.matches[1].after), Some(vec![]));
+
+    let first_line = "a".repeat(STREAM_CHUNK_BYTES - 1);
+    let split_fixture = format!("{first_line}\r\nhit\r\nafter\r\n");
+    write_text(dir.path(), "split-crlf.txt", &split_fixture);
+    let mut args = grep_args_paths("^hit$", Some(strings(&["split-crlf.txt"])));
+    args.before_context = Some(1);
+    args.after_context = Some(1);
+    let output = grep_ok(run(&executor, HostToolCall::FsGrep(args)));
+    assert_eq!(output.matches.len(), 1);
+    assert_eq!(output.matches[0].line, 2);
+    let expected_before = capped_match_text(&first_line);
+    assert_eq!(
+        opt_lines(&output.matches[0].before),
+        Some(vec![expected_before.as_str()])
+    );
+    assert_eq!(opt_lines(&output.matches[0].after), Some(vec!["after"]));
+}
+
+#[test]
+fn grep_line_scanner_capacity_cutoff_keeps_pending_indices_valid() {
+    let regex = Regex::new("hit").unwrap();
+    let mut scanner = GrepLineScanner::new(&regex, "f.txt", 2, 1, 2);
+    scanner.feed_text("hit1\nctx-a\nhit3\nhit4\nctx-b\nctx-c\n");
+    scanner.finish();
+
+    assert_eq!(scanner.staged.len(), 2);
+    assert!(scanner.extra_match);
+    assert_eq!(scanner.staged[0].line, 1);
+    assert_eq!(opt_lines(&scanner.staged[0].before), Some(vec![]));
+    assert_eq!(
+        opt_lines(&scanner.staged[0].after),
+        Some(vec!["ctx-a", "hit3"])
+    );
+    assert_eq!(scanner.staged[1].line, 3);
+    assert_eq!(opt_lines(&scanner.staged[1].before), Some(vec!["ctx-a"]));
+    assert_eq!(
+        opt_lines(&scanner.staged[1].after),
+        Some(vec!["hit4", "ctx-b"])
+    );
+
+    let mut zero = GrepLineScanner::new(&regex, "f.txt", 0, 2, 2);
+    zero.feed_text("hit one\nnext\n");
+    zero.finish();
+    assert!(zero.staged.is_empty());
+    assert!(zero.extra_match);
+}
+
+#[test]
+fn grep_line_scanner_matches_across_arbitrary_splits() {
+    let regex = Regex::new("hit").unwrap();
+    let text = "top\r\nhit one\nmid\rhit two\nlast";
+    let mut whole = GrepLineScanner::new(&regex, "f.txt", 10, 2, 2);
+    whole.feed_text(text);
+    whole.finish();
+
+    for split in 0..=text.len() {
+        if !text.is_char_boundary(split) {
+            continue;
+        }
+        let mut split_scanner = GrepLineScanner::new(&regex, "f.txt", 10, 2, 2);
+        split_scanner.feed_text(&text[..split]);
+        split_scanner.feed_text(&text[split..]);
+        split_scanner.finish();
+        assert_eq!(split_scanner.staged, whole.staged, "split at {split}");
+        assert_eq!(
+            split_scanner.extra_match, whole.extra_match,
+            "split at {split}"
+        );
+    }
 }
