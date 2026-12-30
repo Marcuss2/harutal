@@ -2821,8 +2821,14 @@ fn consecutive_read_only_probe_steps_group_with_pagination_and_hide_null_result(
         .with_size(vec2(1000.0, 800.0))
         .allow_missing_glyphs()
         .build_ui(|ui| {
-            let _ =
-                show_timeline_with_options(ui, &app, None, &events, TimelineOptions::blueprint());
+            let _ = show_timeline_with_options(
+                ui,
+                &app,
+                None,
+                &events,
+                TimelineOptions::blueprint(),
+                None,
+            );
         });
     harness.run();
     let collapsed = collect_shape_text(&harness.output().shapes);
@@ -2985,8 +2991,14 @@ fn minimap_hover_shows_user_message_preview_beside_dot() {
         .with_size(vec2(1000.0, 800.0))
         .allow_missing_glyphs()
         .build_ui(|ui| {
-            let _ =
-                show_timeline_with_options(ui, &app, None, &events, TimelineOptions::blueprint());
+            let _ = show_timeline_with_options(
+                ui,
+                &app,
+                None,
+                &events,
+                TimelineOptions::blueprint(),
+                None,
+            );
         });
     harness.run();
     let rail = harness.get_by_label("Session minimap").rect();

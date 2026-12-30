@@ -19,7 +19,8 @@ use harutal_core::events::{
     ToolResultPayload, TurnEndReason,
 };
 use harutal_core::ids::{
-    ApprovalId, BlockId, CallId, RequestId, Seq, SessionId, Sha256Digest, StepId, ToolName, TurnId,
+    ApprovalId, BlockId, BlockRange, CallId, RequestId, Seq, SessionId, Sha256Digest, StepId,
+    ToolName, TurnId,
 };
 use harutal_core::policy::{PermissionMode, SessionGrantKey};
 use harutal_core::tools::{
@@ -2985,6 +2986,14 @@ fn visual_parity_source_viewer_reattach_and_unavailable_states() {
     harness.step();
     harness.step();
     scroll_timeline_to_top(&mut harness);
+    assert!(
+        harness.query_by_label("source live").is_none(),
+        "unshadowed live user messages must hide the source button"
+    );
+    let summarized_badge = harness
+        .query_by_label("source summarized")
+        .expect("summarized source badge renders on shadowed user messages")
+        .rect();
     let navigation = harness
         .render()
         .expect("wgpu render source navigation 1440");
@@ -2994,6 +3003,52 @@ fn visual_parity_source_viewer_reattach_and_unavailable_states() {
         "timeline source navigation control is visible"
     );
     save_if_requested("33-source-navigation-1440", &navigation);
+
+    harness.state_mut().tooltips.open_locked(
+        TipId::SourceSummarized(Some(
+            BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+        )),
+        summarized_badge,
+        0,
+    );
+    harness.step();
+    harness.step();
+    assert!(
+        harness
+            .query_all_by_label_contains("Summarized user source")
+            .next()
+            .is_some(),
+        "summarized badge renders a Paradox tooltip"
+    );
+    let summarized_tip = harness
+        .render()
+        .expect("wgpu render summarized source tooltip 1440");
+    assert_eq!(summarized_tip.dimensions(), (1440, 900));
+    save_if_requested("33b-source-summarized-tooltip-1440", &summarized_tip);
+    harness.state_mut().tooltips.close_all();
+    harness.step();
+
+    harness.state_mut().tooltips.open_locked(
+        TipId::SourceArchived,
+        summarized_badge,
+        0,
+    );
+    harness.step();
+    harness.step();
+    assert!(
+        harness
+            .query_all_by_label_contains("Archived user source")
+            .next()
+            .is_some(),
+        "archived badge renders a Paradox tooltip"
+    );
+    let archived_tip = harness
+        .render()
+        .expect("wgpu render archived source tooltip 1440");
+    assert_eq!(archived_tip.dimensions(), (1440, 900));
+    save_if_requested("33c-source-archived-tooltip-1440", &archived_tip);
+    harness.state_mut().tooltips.close_all();
+    harness.step();
 
     harness
         .get_all_by_label("Reattach")

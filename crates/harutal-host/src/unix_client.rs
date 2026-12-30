@@ -19,7 +19,7 @@ use harutal_host_proto::{
     HostCapabilities, HostClient, HostError, HostEvent, JsonRpcMessage, JsonRpcNotification,
     JsonRpcRequest, JsonRpcResponse, LoadedConfigView, RepairReportDto, SendAck,
     SendMessageRequest, SessionListItem, SourcePageOutput, SourcePageRequest, SubscribeAck,
-    SubscribeRequest,
+    SubscribeRequest, build_version,
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Serialize;
@@ -180,6 +180,13 @@ impl HostClient for UnixSocketHostClient {
         Box::pin(async move {
             let params = params_value(&req)?;
             let caps: HostCapabilities = self.call("host.handshake", Some(params), false).await?;
+            let client_version = build_version();
+            if caps.harutal_version != client_version {
+                return Err(HostError::VersionMismatch {
+                    client: client_version.to_owned(),
+                    server: caps.harutal_version,
+                });
+            }
             let _effective = self.inner.codec.set_max_frame_bytes(caps.max_frame_bytes);
             Ok(caps)
         })

@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-30
+- **Amended:** 2026-12-31 (added the 3-tier `build_version()` handshake check with `HostError::VersionMismatch` and the `harutald` Linux StatusNotifierItem tray icon via `ksni`, `--no-tray`, and schema-driven `daemon.tray_icon`)
 - **Deciders:** Harutal maintainers
 - **Supersedes:** [ADR-0009](0009-no-headless-mode.md)
 
@@ -59,13 +60,15 @@ Multiple local clients (e.g., two GUI windows) may attach to one `harutald` inst
 - **Directory and permissions:** Open/create the socket directory with mode `0700`, `O_NOFOLLOW`, and verify directory ownership matches the current UID before binding. Bind `daemon.sock` with mode `0600`.
 - **Single-instance lock & stale-socket cleanup:** Acquire an exclusive `flock` on `daemon.lock` in the same `0700` directory *before* unlinking any UID-owned stale `daemon.sock`.
 - **Peer authentication:** Verify connecting peers via `SO_PEERCRED` (using `rustix`, preserving `#![forbid/deny(unsafe_code)]` — zero `unsafe` in Harutal) and reject mismatched UIDs immediately.
-- **Handshake mismatch guard:** `host/handshake` exchanges `{ protocol_version, harutal_version, pid, xdg_data_dir, xdg_config_dir, max_frame_bytes }`. A client refuses to attach if `protocol_version`, `xdg_data_dir`, or `xdg_config_dir` mismatch.
+- **Handshake mismatch guard:** `host/handshake` exchanges `{ protocol_version, harutal_version, pid, xdg_data_dir, xdg_config_dir, max_frame_bytes }`. A client refuses to attach if `protocol_version`, `harutal_version`, `xdg_data_dir`, or `xdg_config_dir` mismatch. Exact `harutal_version` equality is enforced on both sides and returns `HostError::VersionMismatch { client, server }` (JSON-RPC code `-32012`) with an actionable `restart harutald` message.
+  - **3-tier `build_version()`:** `harutal-host-proto::build_version()` is computed at build time from `CARGO_PKG_VERSION`, `PROFILE`, git state, and `HARUTAL_RELEASE`. (1) A clean tagged release (`PROFILE = release`, clean tree, exact `v<CARGO_PKG_VERSION>` tag) or `HARUTAL_RELEASE=1` reports bare `CARGO_PKG_VERSION` (for example `0.1.0`). (2) A non-release `release` build (off-tag or dirty) reports `CARGO_PKG_VERSION+<short-sha>` (or `CARGO_PKG_VERSION+<short-sha>.dirty.<hash8>` when dirty). (3) A local `debug` build reports `CARGO_PKG_VERSION+dev.<short-sha>.<tree-hash8>`, where `<tree-hash8>` is the first 8 lowercase hex characters of SHA-256 over `git status --porcelain` plus `git diff HEAD` (or over `clean` when the tree is clean). When `git` or `.git` is unavailable, builds fall back to `+dev.unknown` (debug), `+unknown` (non-release release), or bare `CARGO_PKG_VERSION` (`HARUTAL_RELEASE=1`). The client also verifies the server's returned `harutal_version` matches its own build.
 - **Exclusive session ownership:** Running `InProcessHost` against a session already locked by `harutald` (or vice versa) returns typed `HostError::SessionOwnedElsewhere` rather than corrupting or deadlocking `session.lock`.
 - **Credentials and secrets:**
   - Zero `get_credential` RPC exists; credentials are write-only (`save_credential` / `delete_credential`).
   - Credential IPC buffers are zeroized on drop on both client and daemon sides; raw JSON-RPC frames containing credential RPCs are never logged or traced.
   - **`env:` credential caveat:** `env:<VAR>` references resolve inside `harutald`'s process environment, not the connecting GUI's environment. GUI/Settings surfaces this provenance note when daemon mode is active.
 - **Idle actor eviction:** `harutald` keeps running sessions, sessions awaiting approval, and recently viewed sessions live, and may evict idle unsubscribed `SessionActor`s (shutting down their Monty worker) after a configurable idle TTL; re-subscribing reloads cleanly from the append-only session log.
+- **Linux system tray (`ksni`):** `harutald` optionally exposes a Linux `StatusNotifierItem` (`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu`) tray icon via `ksni` (`zbus ^5`). It renders a procedural Harutal Pinch H ARGB32 pixmap (no runtime asset dependency), shows a live tooltip (`Harutal daemon v<build_version>` plus `Idle` or `N active sessions · M approvals pending`), and offers `Open Harutal` (detached `harutal-app`, passing `--daemon` only when that binary supports it), a read-only status line (active sessions / pending approvals / socket path), `Stop all sessions` (cascading Stop across active sessions), and `Quit daemon` (graceful shutdown that removes the icon). The tray is controlled by the schema-driven `daemon.tray_icon: bool` setting (default `true`) and the `harutald --no-tray` flag (which always disables it). When no D-Bus session bus or `StatusNotifierWatcher` is available (SSH, CI, tests), `harutald` prints one concise stderr info line and keeps running headless.
 
 ## Consequences
 

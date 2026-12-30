@@ -1565,7 +1565,20 @@ impl SessionViewModel {
             }
             Some(SessionStatus::WaitingForChildren { .. } | SessionStatus::Closed) | None => false,
         };
-        if agrees_with_projection {
+        // A transient live status that contradicts a settled durable idle projection is stale
+        // (for example a child session whose actor forwarded `RunningTurn` before the log
+        // recorded its `TurnEnd`). Drop it so reloading the log never leaves the session stuck
+        // blue. `WaitingForChildren` is deliberately preserved: it is live-only root state.
+        let stale_against_idle = matches!(self.projection.status, UiStatus::Idle)
+            && matches!(
+                self.live_status,
+                Some(
+                    SessionStatus::RunningTurn
+                        | SessionStatus::AwaitingApproval
+                        | SessionStatus::Compacting
+                )
+            );
+        if agrees_with_projection || stale_against_idle {
             self.live_status = None;
         }
     }
@@ -2065,15 +2078,25 @@ impl AppViewModel {
     /// Applies one live UI event to the session that owns it.
     pub fn apply_ui_event(&mut self, session_id: SessionId, event: &UiEvent) {
         let mut running_update = None;
+        let mut updated_at = None;
         if let Some(view) = self.views.get_mut(&session_id) {
             view.apply_ui_event(event);
-            if let UiEvent::EventAppended(envelope) = event {
-                if matches!(envelope.event, SessionEvent::TurnStart { .. }) {
-                    running_update = Some(true);
-                } else if matches!(envelope.event, SessionEvent::TurnEnd { .. }) {
-                    running_update = Some(false);
-                }
+        }
+        if let UiEvent::EventAppended(envelope) = event {
+            updated_at = Some(envelope.ts);
+            if matches!(envelope.event, SessionEvent::TurnStart { .. }) {
+                running_update = Some(true);
+            } else if matches!(envelope.event, SessionEvent::TurnEnd { .. }) {
+                running_update = Some(false);
             }
+        }
+        if let Some(ts) = updated_at
+            && let Some(item) = self
+                .sessions
+                .iter_mut()
+                .find(|entry| entry.session_id == session_id)
+        {
+            item.updated_at = ts;
         }
         if let Some(running) = running_update {
             self.set_session_running(session_id, running);

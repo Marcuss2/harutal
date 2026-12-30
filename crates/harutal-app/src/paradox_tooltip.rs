@@ -24,6 +24,7 @@ use egui::{
 };
 use egui_phosphor::regular as icon;
 use harutal_core::compaction::{CacheUsage, CompactionPolicy};
+use harutal_core::ids::BlockRange;
 
 use crate::context_meter::{
     FullCompactionState, cache_hit_percent_text, cache_usage_text, format_count,
@@ -118,6 +119,10 @@ pub enum TipId {
     TapeCached,
     /// Context Tape legend: newest uncached block segments.
     TapeRecent,
+    /// Timeline user-message card whose original wording was replaced by a compaction summary.
+    SourceSummarized(Option<BlockRange>),
+    /// Timeline user-message card stored only in an older sealed log segment.
+    SourceArchived,
 }
 
 /// Action emitted when the user clicks a button or deep-link inside a tooltip.
@@ -1712,6 +1717,57 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
                 plain_row("Jump", "Click a segment", None),
             ],
             note: "The newest blocks are not cached yet; they become part of the cached prefix on the next request."
+                .to_owned(),
+            settings_jump: None,
+            compaction: None,
+        },
+        TipId::SourceSummarized(block_range) => {
+            let range_text = block_range.map_or_else(
+                || "range unknown".to_owned(),
+                |range| {
+                    format!(
+                        "summary block {}–{}",
+                        range.from.as_u64(),
+                        range.to.as_u64()
+                    )
+                },
+            );
+            let range_clause = block_range.map_or_else(
+                || "the compacted blocks".to_owned(),
+                |range| {
+                    format!(
+                        "summary block {}–{}",
+                        range.from.as_u64(),
+                        range.to.as_u64()
+                    )
+                },
+            );
+            TipContent {
+                title: "Summarized user source".to_owned(),
+                value: Some(range_text.clone()),
+                context_hero: None,
+                rows: vec![
+                    plain_row("State", "summarized", None),
+                    plain_row("Summary range", range_text, None),
+                    plain_row("Model sees", "summary only", None),
+                ],
+                note: format!(
+                    "Compaction replaced this message with a summary of {range_clause}, so the model no longer sees the exact original wording. Click to inspect the verbatim redacted text or Stage reattach."
+                ),
+                settings_jump: None,
+                compaction: None,
+            }
+        }
+        TipId::SourceArchived => TipContent {
+            title: "Archived user source".to_owned(),
+            value: Some("sealed history".to_owned()),
+            context_hero: None,
+            rows: vec![
+                plain_row("State", "archived", None),
+                plain_row("Location", "older sealed log segment", None),
+                plain_row("Active checkpoint", "not included", None),
+            ],
+            note: "This message moved into an older sealed log segment outside the active checkpoint. Click to read the verbatim redacted text from sealed history or Stage reattach."
                 .to_owned(),
             settings_jump: None,
             compaction: None,

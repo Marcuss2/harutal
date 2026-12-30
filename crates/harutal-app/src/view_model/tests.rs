@@ -424,6 +424,7 @@ fn test_config(stateful: bool) -> ConfigV1 {
         compaction: CompactionConfig::default(),
         limits: LimitsConfig::default(),
         session_memory: Default::default(),
+        daemon: Default::default(),
         providers,
     }
 }

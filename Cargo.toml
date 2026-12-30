@@ -54,6 +54,7 @@ ignore = "0.4.25"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 keyring = { version = "3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+ksni = "0.3.0"
 monty-alloc = "=1.7.0"
 monty-pool = "=1.7.0"
 monty-proto = { version = "=1.7.0", features = ["worker"] }

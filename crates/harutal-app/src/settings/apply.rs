@@ -36,12 +36,34 @@ pub(super) fn apply_input(
         SettingSection::Compaction => apply_compaction_input(config, spec, input, edits),
         SettingSection::Limits => apply_limits_input(config, spec, input, edits),
         SettingSection::SessionMemory => apply_session_memory_input(config, spec, input, edits),
+        SettingSection::Daemon => apply_daemon_input(config, spec, segments, input, edits),
         SettingSection::Provider => {
             apply_provider_input(config, spec, segments, input, edits, refresh)
         }
         SettingSection::Model | SettingSection::ModelReasoning => {
             apply_model_input(config, spec, segments, input, edits, discovered)
         }
+    }
+}
+
+pub(super) fn apply_daemon_input(
+    config: &mut ConfigV1,
+    spec: &SettingSpec,
+    segments: &[String],
+    input: SettingInput,
+    edits: &mut Vec<DocEdit>,
+) -> Result<(), String> {
+    match spec.key {
+        "tray_icon" => {
+            let enabled = input_bool(input)?;
+            config.daemon.tray_icon = enabled;
+            edits.push(DocEdit::SetValue {
+                segments: segments.to_vec(),
+                value: Value::from(enabled),
+            });
+            Ok(())
+        }
+        _ => Err(format!("unsupported daemon setting `{}`", spec.path)),
     }
 }
 
@@ -1004,6 +1026,17 @@ pub(super) fn apply_reset(
                         spec.path
                     ));
                 }
+            }
+            edits.push(DocEdit::Remove {
+                segments: segments.to_vec(),
+            });
+            Ok(())
+        }
+        SettingSection::Daemon => {
+            let defaults = harutal_config::schema::DaemonConfig::default();
+            match spec.key {
+                "tray_icon" => config.daemon.tray_icon = defaults.tray_icon,
+                _ => return Err(format!("unsupported daemon setting `{}`", spec.path)),
             }
             edits.push(DocEdit::Remove {
                 segments: segments.to_vec(),

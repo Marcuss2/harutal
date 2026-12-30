@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Key, Margin, Modifiers, Order, Rect, RichText, Sense, Stroke};
 use egui_phosphor::regular as icon;
-use harutal_agent::protocol::{SessionCommand, SessionStatus, SourceReattachment, UiEvent};
+use harutal_agent::protocol::{
+    ChildSessionObserver, SessionCommand, SessionStatus, SourceReattachment, UiEvent,
+};
 use harutal_agent::tools::pipeline::{EventSink, ProgramClockPause};
 use harutal_agent::{
     ContextBudget, ContextTools, MontyRuntime, MontyRuntimeConfig, SecretRedactor, SessionActor,
@@ -134,6 +136,22 @@ pub enum AppInitError {
 
 type OpenLogsHandler = Box<dyn FnMut(&Path)>;
 type ModelRefreshResult = (u64, Result<Vec<DiscoveredModel>, ProviderError>);
+
+/// Forwards live UI events emitted by child subagent sessions into the GUI event loop.
+struct AppChildSessionObserver {
+    sender: mpsc::UnboundedSender<(SessionId, UiEvent)>,
+    ctx: egui::Context,
+}
+
+impl ChildSessionObserver for AppChildSessionObserver {
+    fn on_child_event(&self, child_session_id: SessionId, event: UiEvent) {
+        if self.sender.send((child_session_id, event)).is_err() {
+            // The GUI event loop is gone (shutdown); drop the event without panicking.
+            return;
+        }
+        self.ctx.request_repaint();
+    }
+}
 
 /// Resolves per-provider credentials and capabilities from live configuration.
 struct AppProviderResolver {
@@ -419,6 +437,9 @@ pub struct HarutalApp {
     llm: Arc<dyn LlmClient>,
     concurrency_gate: Arc<ModelConcurrencyGate>,
     open_logs: OpenLogsHandler,
+    child_observer: Arc<dyn ChildSessionObserver>,
+    child_observer_rx: mpsc::UnboundedReceiver<(SessionId, UiEvent)>,
+    pending_child_events: BTreeMap<SessionId, Vec<UiEvent>>,
     bridges: BTreeMap<SessionId, SessionBridge>,
     session_runtimes: BTreeMap<SessionId, Arc<MontyRuntime>>,
     in_memory_sessions: BTreeMap<SessionId, SessionListItem>,
@@ -515,6 +536,11 @@ impl HarutalApp {
             llm,
             Arc::clone(&concurrency_gate),
         ));
+        let (child_observer_tx, child_observer_rx) = mpsc::unbounded_channel();
+        let child_observer: Arc<dyn ChildSessionObserver> = Arc::new(AppChildSessionObserver {
+            sender: child_observer_tx,
+            ctx: ctx.clone(),
+        });
         let mut view = AppViewModel::new();
         let capabilities = resolver.agent_capabilities(&config);
         if let Err(error) = view.apply_config(&config, &capabilities) {
@@ -556,6 +582,9 @@ impl HarutalApp {
             llm,
             concurrency_gate,
             open_logs,
+            child_observer,
+            child_observer_rx,
+            pending_child_events: BTreeMap::new(),
             bridges: BTreeMap::new(),
             session_runtimes: BTreeMap::new(),
             in_memory_sessions: BTreeMap::new(),
@@ -742,6 +771,24 @@ impl HarutalApp {
         self.view.set_session_load_error(None);
         if self.view.session(session_id).is_none() {
             self.load_session_from_log(session_id);
+        } else if !self.bridges.contains_key(&session_id)
+            && self
+                .view
+                .sessions
+                .iter()
+                .find(|item| item.session_id == session_id)
+                .and_then(|item| item.lineage.as_ref())
+                .is_some()
+        {
+            // An unbridged child view may carry live `Running` state from forwarded events;
+            // force a full active-context re-read on selection so settled state always refreshes
+            // from the source of truth without creating an actor. In-memory-only child views
+            // (no log on disk yet) keep their cached state.
+            let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &session_id);
+            if dir.events_path().is_file() {
+                self.session_cursors.remove(&session_id);
+                self.reload_session(session_id);
+            }
         }
         let should_focus = self
             .view
@@ -953,7 +1000,7 @@ impl HarutalApp {
             sink: sink_trait,
             cancel: Arc::clone(&cancel),
             reset_sink,
-            child_observer: None,
+            child_observer: Some(Arc::clone(&self.child_observer)),
         };
         let actor = SessionActor::new(actor_config).map_err(|error| error.to_string())?;
         let bridge = SessionBridge::spawn(actor, &self.runtime, self.ctx.clone(), cancel);
@@ -1711,6 +1758,7 @@ impl HarutalApp {
 
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.drain_bridges(ctx);
+        self.drain_child_events(ctx);
         self.poll_model_refresh();
         self.poll_portal_theme(ctx);
         self.process_settings_effects(ctx);
@@ -1806,6 +1854,105 @@ impl HarutalApp {
         }
     }
 
+    /// Drains live UI events forwarded by child subagent actors into the same update path as
+    /// bridged root sessions, keeping child views and sidebar rows live without a child bridge.
+    fn drain_child_events(&mut self, ctx: &egui::Context) {
+        let mut batch: Vec<(SessionId, UiEvent)> = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match self.child_observer_rx.try_recv() {
+                Ok(event) => batch.push(event),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        let mut durable: BTreeMap<SessionId, bool> = BTreeMap::new();
+        let mut refresh_list = false;
+        let ready_children: Vec<SessionId> = self
+            .pending_child_events
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.view.session(*id).is_some()
+                    || self.view.sessions.iter().any(|item| item.session_id == *id)
+            })
+            .collect();
+        let mut ordered: Vec<(SessionId, UiEvent)> = Vec::new();
+        for child_id in ready_children {
+            if let Some(buffered) = self.pending_child_events.remove(&child_id) {
+                for event in buffered {
+                    ordered.push((child_id, event));
+                }
+            }
+        }
+        ordered.append(&mut batch);
+        let batch = ordered;
+        for (child_session_id, event) in batch {
+            // Events for a child whose view is cached still apply; otherwise create a minimal
+            // cached view so live context usage and status stay visible in Mission Control until
+            // the durable reload fills in history.
+            if self.view.session(child_session_id).is_none() {
+                let workspace = self
+                    .view
+                    .sessions
+                    .iter()
+                    .find(|item| item.session_id == child_session_id)
+                    .map(|item| item.workspace.clone());
+                let Some(workspace) = workspace else {
+                    // Child events can arrive before the root bridge's `SubagentSpawned` triggers
+                    // `refresh_session_list()`. Buffer them briefly (bounded) so early live state
+                    // is not dropped.
+                    const MAX_PENDING_CHILD_SESSIONS: usize = 64;
+                    const MAX_PENDING_CHILD_EVENTS: usize = 64;
+                    if !self.pending_child_events.contains_key(&child_session_id)
+                        && self.pending_child_events.len() >= MAX_PENDING_CHILD_SESSIONS
+                        && let Some(oldest) = self.pending_child_events.keys().next().copied()
+                    {
+                        self.pending_child_events.remove(&oldest);
+                    }
+                    let queue = self
+                        .pending_child_events
+                        .entry(child_session_id)
+                        .or_default();
+                    if queue.len() >= MAX_PENDING_CHILD_EVENTS {
+                        queue.remove(0);
+                    }
+                    queue.push(event);
+                    continue;
+                };
+                self.view.upsert_session(SessionViewModel::from_events(
+                    child_session_id,
+                    workspace,
+                    &[],
+                ));
+            }
+            self.handle_ui_event(child_session_id, &event, &mut durable, &mut refresh_list);
+        }
+        for (session_id, force) in durable {
+            self.pending_reloads
+                .entry(session_id)
+                .and_modify(|pending| *pending |= force)
+                .or_insert(force);
+        }
+        self.flush_pending_reloads(ctx);
+        if refresh_list {
+            self.refresh_session_list();
+        }
+        if disconnected {
+            // The sender was dropped (for example during teardown); do not spin on a closed
+            // channel. Recreate the observer channel so a later bridge can still forward events.
+            let (sender, receiver) = mpsc::unbounded_channel();
+            self.child_observer_rx = receiver;
+            self.child_observer = Arc::new(AppChildSessionObserver {
+                sender,
+                ctx: ctx.clone(),
+            });
+        }
+    }
+
     /// Reloads durable session state for the sessions that received appended events.
     ///
     /// Reloading re-derives the whole UI projection from the log, which is linear in the session
@@ -1863,6 +2010,18 @@ impl HarutalApp {
                         | SessionEvent::SubagentSettled { .. }
                 ) {
                     *refresh_list = true;
+                }
+                if let SessionEvent::SubagentSettled {
+                    child_session_id, ..
+                } = session_event
+                    && self.view.session(*child_session_id).is_some()
+                {
+                    // A settled child must never stay stuck blue/`Running` in Mission Control:
+                    // force an immediate durable reload of its cached view.
+                    durable
+                        .entry(*child_session_id)
+                        .and_modify(|force| *force = true)
+                        .or_insert(true);
                 }
                 let ends_turn = matches!(session_event, SessionEvent::TurnEnd { .. });
                 durable

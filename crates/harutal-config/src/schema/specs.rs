@@ -121,6 +121,8 @@ pub enum SettingSection {
     Limits,
     /// `[session_memory]`.
     SessionMemory,
+    /// `[daemon]`.
+    Daemon,
     /// `[providers.<name>]`.
     Provider,
     /// `[providers.<name>.models.<id>]`.
@@ -1193,6 +1195,18 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
             rules: &["must be one of reasoning.levels"],
         },
         restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
+        path: "daemon.tray_icon",
+        section: SettingSection::Daemon,
+        key: "tray_icon",
+        label: "System tray icon",
+        value_type: SettingType::Boolean,
+        default: SettingDefault::Bool(DEFAULT_DAEMON_TRAY_ICON),
+        help: "Show the harutald Linux StatusNotifierItem tray icon with daemon status, Stop all sessions, and Quit daemon. Applied when harutald starts; --no-tray always disables the tray.",
+        validation: SettingValidation::ANY,
+        restart: SettingRestart::RestartRequired,
         user_editable: true,
     },
 ];

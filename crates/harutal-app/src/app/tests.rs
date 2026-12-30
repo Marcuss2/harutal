@@ -3415,6 +3415,369 @@ fn top_bar_lineage_breadcrumb_navigates_to_parent_and_root_sessions() {
     harness.state_mut().shutdown();
 }
 
+fn child_lineage(
+    root_id: SessionId,
+    child_id_name: &str,
+) -> harutal_core::subagent::SubagentLineage {
+    harutal_core::subagent::SubagentLineage {
+        root_session_id: root_id,
+        parent_session_id: root_id,
+        depth: harutal_core::subagent::SubagentDepth::new(std::num::NonZeroU32::new(1).unwrap()),
+        name: harutal_core::subagent::SubagentName::try_new(child_id_name).unwrap(),
+        workspace: harutal_core::subagent::SubagentWorkspace::Inherit,
+        board: harutal_core::subagent::BoardParticipation::Isolated,
+    }
+}
+
+fn write_session_log_with_lineage(
+    env: &TestEnv,
+    session_id: SessionId,
+    lineage: Option<harutal_core::subagent::SubagentLineage>,
+    events: &[EventEnvelope],
+) -> JsonlLog {
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    let ts = jiff::Timestamp::from_second(1_800_100_000).unwrap();
+    log.create(
+        &SessionHeader::new(session_id, ts, env.workspace.clone(), "0.0.0").with_lineage(lineage),
+    )
+    .unwrap();
+    if !events.is_empty() {
+        log.append_batch(events).unwrap();
+    }
+    log
+}
+
+#[test]
+fn child_observer_forwarding_updates_child_view_live_state_and_refreshes_session_list() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let root_id = harness.state().view.active_session_id.unwrap();
+    let child_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1101, 0));
+    let lineage = child_lineage(root_id, "child-live");
+    let ts = jiff::Timestamp::from_second(1_800_100_010).unwrap();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1102, 0));
+    let child_log =
+        write_session_log_with_lineage(
+            &env,
+            child_id,
+            Some(lineage.clone()),
+            &[
+                EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id }),
+                EventEnvelope::new(
+                    Seq(1),
+                    ts,
+                    SessionEvent::Usage {
+                        request_id: harutal_core::ids::RequestId::new_v7(
+                            uuid::Timestamp::from_unix(uuid::NoContext, 1104, 0),
+                        ),
+                        attempt: std::num::NonZeroU32::new(1).unwrap(),
+                        input_tokens: 2_400,
+                        cached_input_tokens: Some(800),
+                        output_tokens: 30,
+                        reasoning_tokens: None,
+                    },
+                ),
+            ],
+        );
+    harness.state_mut().refresh_session_list();
+    assert!(
+        harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .any(|item| item.session_id == child_id),
+        "child session must appear in the refreshed session list"
+    );
+
+    // Forward live child events through the real observer channel, then pump the UI loop.
+    let observer = Arc::clone(&harness.state().child_observer);
+    observer.on_child_event(child_id, UiEvent::StatusChanged(SessionStatus::RunningTurn));
+    observer.on_child_event(
+        child_id,
+        UiEvent::EventAppended(EventEnvelope::new(
+            Seq(0),
+            ts,
+            SessionEvent::TurnStart { turn_id },
+        )),
+    );
+    observer.on_child_event(
+        child_id,
+        UiEvent::EventAppended(EventEnvelope::new(
+            Seq(1),
+            ts,
+            SessionEvent::Usage {
+                request_id: harutal_core::ids::RequestId::new_v7(uuid::Timestamp::from_unix(
+                    uuid::NoContext,
+                    1106,
+                    0,
+                )),
+                attempt: std::num::NonZeroU32::new(1).unwrap(),
+                input_tokens: 2_400,
+                cached_input_tokens: Some(800),
+                output_tokens: 40,
+                reasoning_tokens: None,
+            },
+        )),
+    );
+    harness.step();
+    harness.step();
+    let app = harness.state();
+    let child_view = app.view.session(child_id).expect("child view created");
+    assert_eq!(child_view.status, SessionUiStatus::Running);
+    assert_eq!(
+        child_view.projection.context.last_input_tokens,
+        Some(2_400),
+        "forwarded usage updates the child context readout live"
+    );
+    let child_item = app
+        .view
+        .sessions
+        .iter()
+        .find(|item| item.session_id == child_id)
+        .expect("child sidebar item");
+    assert!(
+        child_item.running,
+        "sidebar running marker follows TurnStart"
+    );
+    assert_eq!(
+        child_item.updated_at, ts,
+        "sidebar updated_at follows events"
+    );
+
+    // Appending TurnEnd on disk and forwarding it must refresh the session list (a brand new
+    // session log appears) and settle the child view back to Idle.
+    let other_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1107, 0));
+    let other_lineage = child_lineage(root_id, "child-new");
+    write_session_log_with_lineage(&env, other_id, Some(other_lineage), &[]);
+    child_log
+        .append_batch(&[EventEnvelope::new(
+            Seq(2),
+            ts,
+            SessionEvent::TurnEnd {
+                turn_id,
+                reason: TurnEndReason::Complete,
+            },
+        )])
+        .unwrap();
+    observer.on_child_event(
+        child_id,
+        UiEvent::EventAppended(EventEnvelope::new(
+            Seq(2),
+            ts,
+            SessionEvent::TurnEnd {
+                turn_id,
+                reason: TurnEndReason::Complete,
+            },
+        )),
+    );
+    harness.step();
+    harness.step();
+    let app = harness.state();
+    assert_eq!(
+        app.view.session(child_id).unwrap().status,
+        SessionUiStatus::Idle,
+        "forwarded TurnEnd + durable reload settles the child view"
+    );
+    assert!(
+        app.view
+            .sessions
+            .iter()
+            .any(|item| item.session_id == other_id),
+        "turn-end event triggers a session list refresh"
+    );
+    assert!(
+        !app.view
+            .sessions
+            .iter()
+            .find(|item| item.session_id == child_id)
+            .unwrap()
+            .running,
+        "settled child sidebar row is no longer running"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn cached_child_view_reloads_to_idle_on_settlement_and_reselection() {
+    let env = TestEnv::new();
+    let mut harness = env.harness(true);
+    harness.step();
+    harness.step();
+    let root_id = harness.state().view.active_session_id.unwrap();
+    let child_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1111, 0));
+    let lineage = child_lineage(root_id, "child-settle");
+    let ts = jiff::Timestamp::from_second(1_800_100_100).unwrap();
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 1112, 0));
+    write_session_log_with_lineage(
+        &env,
+        child_id,
+        Some(lineage.clone()),
+        &[
+            EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id }),
+            EventEnvelope::new(
+                Seq(1),
+                ts,
+                SessionEvent::TurnEnd {
+                    turn_id,
+                    reason: TurnEndReason::Complete,
+                },
+            ),
+        ],
+    );
+    harness.state_mut().refresh_session_list();
+    // Simulate a cached child view stuck in live `Running` state (for example after forwarded
+    // live events that predate the durable TurnEnd).
+    harness
+        .state_mut()
+        .view
+        .upsert_session(SessionViewModel::from_events(
+            child_id,
+            env.workspace.clone(),
+            &[],
+        ));
+    harness.state_mut().view.apply_ui_event(
+        child_id,
+        &UiEvent::StatusChanged(SessionStatus::RunningTurn),
+    );
+    harness.state_mut().view.set_session_running(child_id, true);
+    assert_eq!(
+        harness.state().view.session(child_id).unwrap().status,
+        SessionUiStatus::Running
+    );
+
+    // Root `SubagentSettled` must mark the cached child for an immediate durable reload.
+    let settled = UiEvent::EventAppended(EventEnvelope::new(
+        Seq(10),
+        ts,
+        SessionEvent::SubagentSettled {
+            child_session_id: child_id,
+            name: lineage.name.clone(),
+            status: harutal_core::subagent::SubagentStatus::Completed,
+            usage: harutal_core::llm::UsageStats::default(),
+            duration: Duration::from_secs(1),
+            diff_summary: None,
+            data_ref: None,
+        },
+    ));
+    let mut durable = BTreeMap::new();
+    let mut refresh_list = false;
+    harness
+        .state_mut()
+        .handle_ui_event(root_id, &settled, &mut durable, &mut refresh_list);
+    assert!(refresh_list, "settlement refreshes the session list");
+    assert_eq!(
+        durable.get(&child_id),
+        Some(&true),
+        "settled cached child must be force-reloaded"
+    );
+    for (session_id, force) in durable {
+        harness
+            .state_mut()
+            .pending_reloads
+            .entry(session_id)
+            .and_modify(|pending| *pending |= force)
+            .or_insert(force);
+    }
+    let ctx = harness.state().ctx.clone();
+    harness.state_mut().flush_pending_reloads(&ctx);
+    harness.state_mut().refresh_session_list();
+    assert_eq!(
+        harness.state().view.session(child_id).unwrap().status,
+        SessionUiStatus::Idle,
+        "settled child view transitions Running -> Idle after durable reload"
+    );
+    assert!(
+        !harness
+            .state()
+            .view
+            .sessions
+            .iter()
+            .find(|item| item.session_id == child_id)
+            .unwrap()
+            .running,
+        "settled child sidebar row is cleared"
+    );
+
+    // Re-selecting an unbridged cached child also reloads its log instead of trusting stale live
+    // status.
+    harness.state_mut().view.apply_ui_event(
+        child_id,
+        &UiEvent::StatusChanged(SessionStatus::RunningTurn),
+    );
+    assert_eq!(
+        harness.state().view.session(child_id).unwrap().status,
+        SessionUiStatus::Running
+    );
+    harness.state_mut().select_session(child_id);
+    assert_eq!(
+        harness.state().view.session(child_id).unwrap().status,
+        SessionUiStatus::Idle,
+        "selecting an unbridged cached child refreshes its settled state from the log"
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn source_badge_hides_live_and_renders_paradox_tooltips_for_shadowed_states() {
+    let env = TestEnv::new();
+    let (session_id, _seq) = write_source_viewer_session(&env, "Use CRLF for the export.");
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1440.0, 900.0));
+    harness.step();
+    harness.step();
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    harness.step();
+    harness.step();
+    scroll_timeline_to_top(&mut harness);
+
+    assert!(
+        harness.query_by_label("source live").is_none(),
+        "unshadowed live user messages hide the source button"
+    );
+    let summarized = harness
+        .query_by_label("source summarized")
+        .expect("shadowed user message keeps its source badge");
+    let anchor = summarized.rect();
+    assert!(
+        harness.query_by_label("source archived").is_none(),
+        "no archived badge in this fixture"
+    );
+
+    harness.state_mut().tooltips.open_locked(
+        crate::paradox_tooltip::TipId::SourceSummarized(Some(
+            BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+        )),
+        anchor,
+        0,
+    );
+    harness.step();
+    harness.step();
+    assert!(has_label_contains(&harness, "Summarized user source"));
+    assert!(has_label_contains(&harness, "summary block 0–0"));
+    assert!(has_label_contains(&harness, "Stage reattach"));
+    harness.state_mut().tooltips.close_all();
+    harness.step();
+
+    harness.state_mut().tooltips.open_locked(
+        crate::paradox_tooltip::TipId::SourceArchived,
+        anchor,
+        0,
+    );
+    harness.step();
+    harness.step();
+    assert!(has_label_contains(&harness, "Archived user source"));
+    assert!(has_label_contains(&harness, "older sealed log segment"));
+    assert!(has_label_contains(&harness, "Stage reattach"));
+    harness.state_mut().tooltips.close_all();
+    harness.state_mut().shutdown();
+}
+
 mod visual_parity {
     include!("../visual_parity_tests.rs");
 }

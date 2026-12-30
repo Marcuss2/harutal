@@ -26,3 +26,12 @@ pub use types::{
     SourcePageOutput, SourcePageRequest, SourceReattachmentDto, StagedBlobRef, StreamChannel,
     SubscribeAck, SubscribeRequest, TurnPhase,
 };
+
+/// Returns the build version string compiled into this binary.
+///
+/// Computed by `build.rs` from the crate version, build profile, git state, and
+/// `HARUTAL_RELEASE` (ADR 0051).
+#[must_use]
+pub fn build_version() -> &'static str {
+    env!("HARUTAL_BUILD_VERSION")
+}

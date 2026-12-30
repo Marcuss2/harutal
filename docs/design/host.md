@@ -32,7 +32,7 @@ All RPC methods return `Result<T, HostError>`. Every request carries a JSON-RPC 
 
 | Method | Priority / Queue | Key request fields | Response | Notes |
 |---|---|---|---|---|
-| `host.handshake` | Immediate | `protocol_version`, `harutal_version`, `xdg_data_dir`, `xdg_config_dir`, `max_frame_bytes` | `HostCapabilities { protocol_version, harutal_version, pid, xdg_data_dir, xdg_config_dir, max_frame_bytes, daemon_mode }` | Fails with `HostError::ProtocolMismatch` or `HostError::XdgMismatch` if paths/versions differ |
+| `host.handshake` | Immediate | `protocol_version`, `harutal_version`, `xdg_data_dir`, `xdg_config_dir`, `max_frame_bytes` | `HostCapabilities { protocol_version, harutal_version, pid, xdg_data_dir, xdg_config_dir, max_frame_bytes, daemon_mode }` | Fails with `HostError::ProtocolMismatch`, `HostError::VersionMismatch` (exact `harutal_version` equality, verified by both sides), or `HostError::XdgMismatch` if paths/versions differ |
 | `workspace.open` | Immediate | `path: PathBuf` | `Vec<SessionListItem>` | Client-scoped view filter; never closes another client's running actors |
 | `session.create` | Immediate | `workspace: PathBuf` | `SessionListItem` | Creates session directory and header |
 | `session.delete` | Immediate | `session_id: SessionId` | `()` | Fails if owned elsewhere or running unless stopped first |
@@ -90,6 +90,7 @@ There is **no `get_credential` RPC**. Credentials never leave the host process.
 | `Validation(Vec<FieldError>)` | `-32009` | Inline field errors |
 | `BlobIntegrity(String)` | `-32010` | Show corrupt/missing placeholder |
 | `Cancelled` | `-32011` | Expected on Stop/cancel; never auto-retry |
+| `VersionMismatch { client: String, server: String }` | `-32012` | Restart `harutald` so client and daemon share one build |
 | `Internal(String)` | `-32603` | Sanitized message; point to redacted logs |
 
 ## 4. Chunked blobs & paginated snapshots
@@ -146,6 +147,8 @@ No CRDTs and no pessimistic session locks are used. Conflict resolution relies e
 - **`env:` credential caveat:** `env:<VAR>` resolves from `harutald`'s environment, not the GUI's. Settings surfaces this explicitly when daemon mode is active.
 - **Idle actor eviction:** `harutald` retains running, approval-pending, and recently viewed actors; unsubscribed idle actors close their Monty worker after an idle TTL and reload cleanly from the append-only log on next subscribe.
 - **Session ownership exclusivity:** `session.lock` prevents `InProcessHost` and `harutald` from double-owning a session; attempts return `HostError::SessionOwnedElsewhere`.
+- **Build-version handshake (`build_version()`):** `harutal-host-proto::build_version()` is computed by `build.rs` and enforced with exact equality in `HostService::handshake()` and `UnixSocketHostClient::handshake()` (`HostError::VersionMismatch`). It has three tiers: clean tagged release or `HARUTAL_RELEASE=1` → `CARGO_PKG_VERSION`; non-release `release` build → `CARGO_PKG_VERSION+<short-sha>` (`.dirty.<hash8>` when dirty); local `debug` build → `CARGO_PKG_VERSION+dev.<short-sha>.<tree-hash8>` where `<tree-hash8>` is the first 8 lowercase hex chars of SHA-256 over `git status --porcelain` + `git diff HEAD` (or `clean` when clean). Git-unavailable fallbacks are `+dev.unknown` (debug), `+unknown` (release), or bare `CARGO_PKG_VERSION` (`HARUTAL_RELEASE=1`).
+- **Linux system tray (`ksni`):** `harutald` exposes an optional `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` tray icon (`crates/harutal-host/src/tray.rs`) rendered from a procedural Harutal Pinch H ARGB32 pixmap. Tooltip: `Harutal daemon v<build_version>` plus `Idle` or `N active sessions · M approvals pending`. Menu: `Open Harutal` (spawns `harutal-app` detached, passing `--daemon` only when supported), a read-only status line (active sessions / pending approvals / socket path), `Stop all sessions` (cascading Stop on active sessions), and `Quit daemon` (graceful shutdown, tray removal). Controlled by schema-driven `daemon.tray_icon: bool` (default `true`) and the `--no-tray` flag, which always disables it. If no D-Bus session bus or `StatusNotifierWatcher` exists, one concise stderr line is printed and the daemon continues headless.
 
 ## 8. Four-wave migration plan & conformance tests
 

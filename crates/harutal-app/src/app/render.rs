@@ -250,6 +250,7 @@ impl eframe::App for HarutalApp {
                             session_dir.as_deref(),
                             &[],
                             TimelineOptions::blueprint(),
+                            Some(&mut self.tooltips),
                         );
                     } else {
                         let central_w = ui.available_width();
@@ -382,6 +383,7 @@ impl eframe::App for HarutalApp {
                                     session_dir.as_deref(),
                                     &[],
                                     TimelineOptions::blueprint(),
+                                    Some(&mut self.tooltips),
                                 );
                             }
                             WorkspaceMode::Review => {

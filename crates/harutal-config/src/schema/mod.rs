@@ -100,6 +100,8 @@ pub const DEFAULT_SESSION_MEMORY_MAX_KEY_CHARS: u32 = 128;
 pub const DEFAULT_SESSION_MEMORY_REMINDER_SOFT_RATIO: f64 = 0.60;
 /// Default session memory hard reminder ratio.
 pub const DEFAULT_SESSION_MEMORY_REMINDER_HARD_RATIO: f64 = 0.85;
+/// Default `daemon.tray_icon` setting (ADR 0051).
+pub const DEFAULT_DAEMON_TRAY_ICON: bool = true;
 
 /// Hard ceiling for program, shell, maximum, and provider timeout settings (600,000 ms).
 pub const MAX_TIMEOUT_MS_CEILING: u64 = 600_000;
@@ -1043,6 +1045,22 @@ impl ProviderConfig {
     }
 }
 
+/// Opt-in local `harutald` daemon settings (ADR 0051).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    /// Whether `harutald` shows a Linux `StatusNotifierItem` tray icon (default `true`).
+    #[serde(default = "default_true")]
+    pub tray_icon: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            tray_icon: DEFAULT_DAEMON_TRAY_ICON,
+        }
+    }
+}
+
 /// Complete typed v1 configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigV1 {
@@ -1063,6 +1081,9 @@ pub struct ConfigV1 {
     /// Session memory dict caps and reminder ratios (ADR 0042).
     #[serde(default)]
     pub session_memory: SessionMemoryConfig,
+    /// Opt-in local `harutald` daemon settings (ADR 0051).
+    #[serde(default)]
+    pub daemon: DaemonConfig,
     /// Configured providers keyed by provider id.
     #[serde(default)]
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
@@ -1077,6 +1098,7 @@ impl Default for ConfigV1 {
             compaction: CompactionConfig::default(),
             limits: LimitsConfig::default(),
             session_memory: SessionMemoryConfig::default(),
+            daemon: DaemonConfig::default(),
             providers: BTreeMap::new(),
         }
     }

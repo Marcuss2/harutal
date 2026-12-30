@@ -37,6 +37,7 @@ use harutal_store::projection::{
 
 use crate::inspector::render_non_wrapping_diff;
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, READING_MAX_WIDTH, highlight_code_job};
+use crate::paradox_tooltip::{ParadoxTooltipState, TipId};
 use crate::sidebar::sanitize_untrusted_text;
 use crate::view_model::{
     AppViewModel, BlockSummary, Notice, NoticeLevel, SessionLoadError, SessionViewModel,
@@ -220,6 +221,7 @@ pub fn show_timeline(
         session_dir,
         raw_events,
         TimelineOptions::standalone(),
+        None,
     )
 }
 
@@ -230,6 +232,7 @@ pub fn show_timeline_with_options(
     session_dir: Option<&Path>,
     raw_events: &[EventEnvelope],
     options: TimelineOptions,
+    tooltips: Option<&mut ParadoxTooltipState>,
 ) -> Vec<TimelineAction> {
     let mut actions = Vec::new();
     if let Some(error) = &app.session_load_error {
@@ -280,7 +283,15 @@ pub fn show_timeline_with_options(
             ui.separator();
         }
     }
-    render_session_timeline(ui, app, session, session_dir, options, &mut actions);
+    render_session_timeline(
+        ui,
+        app,
+        session,
+        session_dir,
+        options,
+        tooltips,
+        &mut actions,
+    );
     actions
 }
 
@@ -290,6 +301,7 @@ fn render_session_timeline(
     session: &SessionViewModel,
     session_dir: Option<&Path>,
     options: TimelineOptions,
+    mut tooltips: Option<&mut ParadoxTooltipState>,
     actions: &mut Vec<TimelineAction>,
 ) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
@@ -581,7 +593,15 @@ fn render_session_timeline(
                 ui.push_id(("timeline-row", index as u64), |ui| {
                     ui.style_mut().interaction.selectable_labels = true;
                     centered_timeline_column(ui, pane_w, minimap_w, min_pad, |ui| {
-                        render_row(ui, row, session, session_dir, &mut state, actions);
+                        render_row(
+                            ui,
+                            row,
+                            session,
+                            session_dir,
+                            &mut state,
+                            tooltips.as_deref_mut(),
+                            actions,
+                        );
                     });
                 });
                 let after = ui.cursor().top();
@@ -797,6 +817,7 @@ fn render_row(
     session: &SessionViewModel,
     session_dir: Option<&Path>,
     state: &mut TimelineState,
+    tooltips: Option<&mut ParadoxTooltipState>,
     actions: &mut Vec<TimelineAction>,
 ) {
     match row {
@@ -808,7 +829,7 @@ fn render_row(
         }
         RowKind::Item(index) => {
             if let Some(item) = session.timeline().get(*index) {
-                render_timeline_item(ui, item, session, session_dir, state, actions);
+                render_timeline_item(ui, item, session, session_dir, state, tooltips, actions);
             }
         }
         RowKind::AssistantText { item, part } => {
@@ -1539,6 +1560,7 @@ fn render_timeline_item(
     session: &SessionViewModel,
     session_dir: Option<&Path>,
     state: &mut TimelineState,
+    tooltips: Option<&mut ParadoxTooltipState>,
     actions: &mut Vec<TimelineAction>,
 ) {
     match item {
@@ -1558,6 +1580,7 @@ fn render_timeline_item(
             reattached_sources,
             session,
             session_dir,
+            tooltips,
             actions,
         ),
         UiTimelineItem::AssistantMessage {
@@ -1977,6 +2000,7 @@ fn render_user_message(
     reattached_sources: &[UiSourceReattach],
     session: &SessionViewModel,
     session_dir: Option<&Path>,
+    tooltips: Option<&mut ParadoxTooltipState>,
     actions: &mut Vec<TimelineAction>,
 ) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
@@ -2075,20 +2099,27 @@ fn render_user_message(
                         .color(theme.fg_muted),
                 );
             }
-            if let Some(state) = session.source_state_for(seq)
-                && ui
-                    .add(
+            if let Some(state) = session.source_state_for(seq) {
+                let source_tip = match state {
+                    harutal_core::source::SourceState::Live => None,
+                    harutal_core::source::SourceState::Summarized { block_range, .. } => {
+                        Some(TipId::SourceSummarized(Some(block_range)))
+                    }
+                    harutal_core::source::SourceState::Archived => Some(TipId::SourceArchived),
+                };
+                if let Some(tip) = source_tip {
+                    let response = ui.add(
                         theme
                             .quiet_button(format!("source {}", state.label()), false)
                             .min_size(egui::vec2(0.0, 20.0)),
-                    )
-                    .on_hover_text(format!(
-                        "Inspect original user source seq {} before reattaching",
-                        seq.0
-                    ))
-                    .clicked()
-            {
-                actions.push(TimelineAction::OpenSource(seq));
+                    );
+                    if let Some(tips) = tooltips {
+                        tips.register_trigger(&response, tip);
+                    }
+                    if response.clicked() {
+                        actions.push(TimelineAction::OpenSource(seq));
+                    }
+                }
             }
             if shadowed {
                 ui.label(

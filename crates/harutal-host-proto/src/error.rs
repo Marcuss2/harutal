@@ -36,6 +36,14 @@ pub enum HostError {
         /// Server protocol version.
         server: u32,
     },
+    /// Client and daemon were built from different Harutal versions.
+    #[error("Harutal version mismatch: client {client} != daemon {server}; restart harutald")]
+    VersionMismatch {
+        /// Harutal version reported by the client.
+        client: String,
+        /// Harutal version reported by the daemon/host.
+        server: String,
+    },
     /// Client and daemon resolved different XDG roots.
     #[error("XDG root mismatch on `{field}`")]
     XdgMismatch {
@@ -104,6 +112,7 @@ impl HostError {
             Self::Validation(_) => -32_009,
             Self::BlobIntegrity(_) => -32_010,
             Self::Cancelled => -32_011,
+            Self::VersionMismatch { .. } => -32_012,
             Self::Internal(_) => -32_603,
         }
     }

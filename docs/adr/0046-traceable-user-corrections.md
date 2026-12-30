@@ -32,7 +32,7 @@ Keep block ids and their meaning unchanged, add no automatic full-transcript inj
 
 - In Review and the timeline, each completed block exposes a source navigator. Candidate sources are the `user/message` seq(s) of the block's turn and, when the block is shadowed by a live summary, the `user/message` seqs in that summary's `shadowed_seqs` closure. The navigator shows seq, state (`live` / `summarized` / `archived`), summary range when summarized, and exact character count. It does not claim automatic causal attribution; the user selects the source.
 - Selecting a candidate opens the bounded verbatim viewer with exact redacted text, Unicode-character pagination, and the state badge. Image parts render as `[image omitted]`; image blobs/base64 are never included. The viewer shows exactly what would be sent, including a truncation marker when only a page is attached.
-- Timeline user-message cards (including shadowed and archived messages) and Context Tape summary segments expose the same state badge and source viewer. The existing Context Tape `Stage recall` action for blocks remains unchanged.
+- Timeline user-message cards (including shadowed and archived messages) and Context Tape summary segments expose the same state badge and source viewer. Unshadowed (`SourceState::Live`) user-message cards hide the source button so normal history stays quiet; `SourceState::Summarized` and `SourceState::Archived` badges expose a Paradox tooltip explaining that compaction or segment archiving replaced/moved the message and that clicking inspects the verbatim redacted text or `Stage reattach`. The existing Context Tape `Stage recall` action for blocks remains unchanged.
 
 ### 3. Explicit user reattachment (authority path)
 

@@ -22,19 +22,22 @@ pub enum SettingsTab {
     Compaction,
     /// Runtime, tool, shell, and image limits.
     Limits,
+    /// Opt-in local `harutald` daemon settings.
+    Daemon,
     /// Resolved XDG paths, session count, version, license, and logs.
     DataAbout,
 }
 
 impl SettingsTab {
-    /// All seven Settings tabs in display order.
-    pub const ALL: [Self; 7] = [
+    /// All eight Settings tabs in display order.
+    pub const ALL: [Self; 8] = [
         Self::Providers,
         Self::Models,
         Self::Agent,
         Self::Permissions,
         Self::Compaction,
         Self::Limits,
+        Self::Daemon,
         Self::DataAbout,
     ];
 
@@ -48,6 +51,7 @@ impl SettingsTab {
             Self::Permissions => "Permissions",
             Self::Compaction => "Compaction",
             Self::Limits => "Limits",
+            Self::Daemon => "Daemon",
             Self::DataAbout => "Data & About",
         }
     }
@@ -61,6 +65,7 @@ impl SettingsTab {
             SettingSection::Permissions => Self::Permissions,
             SettingSection::Compaction => Self::Compaction,
             SettingSection::Limits => Self::Limits,
+            SettingSection::Daemon => Self::Daemon,
             SettingSection::Provider => Self::Providers,
             SettingSection::Model | SettingSection::ModelReasoning => Self::Models,
         }

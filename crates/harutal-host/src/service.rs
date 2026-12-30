@@ -36,7 +36,7 @@ use harutal_host_proto::{
     HostError, HostEvent, LoadedConfigView, PROTOCOL_VERSION, RepairReportDto, RetryViewDto,
     SendAck, SendMessageRequest, SessionActivity, SessionListItem, SessionOverrides,
     SessionStatusKind, SnapshotChunk, SourcePageOutput, SourcePageRequest, StagedBlobRef,
-    StreamChannel, SubscribeAck, SubscribeRequest, TurnPhase, UploadId,
+    StreamChannel, SubscribeAck, SubscribeRequest, TurnPhase, UploadId, build_version,
 };
 use harutal_llm::{
     ConcurrencyLimitedLlmClient, HttpLlmClient, ModelConcurrencyGate, ProviderResolver,
@@ -56,7 +56,6 @@ use crate::resolver::{HostProviderResolver, resolve_worker_binary};
 
 const DEFAULT_SUBSCRIBER_CAPACITY: usize = 4096;
 const SNAPSHOT_CHUNK_BUDGET_BYTES: usize = 3 * 1024 * 1024;
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LICENSE_NAME: &str = "GPL-3.0-only";
 
 /// Startup configuration for [`HostService`].
@@ -251,6 +250,30 @@ struct SessionLiveState {
     status: SessionStatusKind,
 }
 
+impl SessionLiveState {
+    /// Whether the session has active work, pending approvals, or running compaction.
+    fn is_active(&self) -> bool {
+        self.running
+            || !self.pending_approvals.is_empty()
+            || matches!(
+                self.status,
+                SessionStatusKind::Running
+                    | SessionStatusKind::AwaitingApproval
+                    | SessionStatusKind::Compacting
+                    | SessionStatusKind::WaitingForChildren
+            )
+    }
+}
+
+/// Aggregate live daemon status shown by the `harutald` system tray (ADR 0051).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DaemonStatus {
+    /// Number of sessions with active work, pending approvals, or compaction.
+    pub active_sessions: u32,
+    /// Total pending approvals across active sessions.
+    pub pending_approvals: u32,
+}
+
 struct ManagedSession {
     work_tx: mpsc::UnboundedSender<ActorWork>,
     cancel: Arc<Mutex<CancelToken>>,
@@ -433,16 +456,24 @@ impl HostService {
         lock_unpoison(&self.subscribers).emit(session_id, event, durable, last_seq);
     }
 
-    /// Validates protocol version, XDG roots, and negotiates frame size.
+    /// Validates protocol version, Harutal build version, and XDG roots, then negotiates frame size.
     ///
     /// # Errors
     ///
-    /// Returns [`HostError::ProtocolMismatch`] or [`HostError::XdgMismatch`] on incompatibility.
+    /// Returns [`HostError::ProtocolMismatch`], [`HostError::VersionMismatch`], or
+    /// [`HostError::XdgMismatch`] on incompatibility.
     pub fn handshake(&self, req: &HandshakeRequest) -> Result<HostCapabilities, HostError> {
         if req.protocol_version != PROTOCOL_VERSION {
             return Err(HostError::ProtocolMismatch {
                 client: req.protocol_version,
                 server: PROTOCOL_VERSION,
+            });
+        }
+        let server_version = build_version();
+        if req.harutal_version != server_version {
+            return Err(HostError::VersionMismatch {
+                client: req.harutal_version.clone(),
+                server: server_version.to_owned(),
             });
         }
         let data_dir = self.xdg.data_dir();
@@ -463,7 +494,7 @@ impl HostService {
             .clamp(1, HARD_MAX_FRAME_BYTES);
         Ok(HostCapabilities {
             protocol_version: PROTOCOL_VERSION,
-            harutal_version: APP_VERSION.to_owned(),
+            harutal_version: server_version.to_owned(),
             pid: std::process::id(),
             xdg_data_dir: data_dir,
             xdg_config_dir: config_dir,
@@ -514,7 +545,7 @@ impl HostService {
             session_id,
             Timestamp::now(),
             workspace.clone(),
-            APP_VERSION.to_owned(),
+            build_version().to_owned(),
         );
         log.create(&header)
             .map_err(|error| HostError::Internal(format!("session create failed: {error}")))?;
@@ -857,6 +888,49 @@ impl HostService {
             reply: reply_tx,
         });
         Ok(())
+    }
+
+    /// Returns aggregate active-session and pending-approval counts for the daemon tray.
+    pub async fn daemon_status(&self) -> DaemonStatus {
+        let sessions = self.sessions.lock().await;
+        let mut active_sessions: u32 = 0;
+        let mut pending_approvals: u32 = 0;
+        for managed in sessions.values() {
+            let live = lock_unpoison(&managed.live);
+            let pending = u32::try_from(live.pending_approvals.len()).unwrap_or(u32::MAX);
+            pending_approvals = pending_approvals.saturating_add(pending);
+            if live.is_active() {
+                active_sessions = active_sessions.saturating_add(1);
+            }
+        }
+        DaemonStatus {
+            active_sessions,
+            pending_approvals,
+        }
+    }
+
+    /// Returns whether `config.toml` enables the `harutald` system tray icon (ADR 0051).
+    #[must_use]
+    pub fn daemon_tray_icon_enabled(&self) -> bool {
+        self.effective_config().daemon.tray_icon
+    }
+
+    /// Requests cascading Stop on every active session and returns how many were signalled.
+    pub async fn stop_all_sessions(&self) -> usize {
+        let ids: Vec<SessionId> = {
+            let sessions = self.sessions.lock().await;
+            sessions
+                .iter()
+                .filter_map(|(&id, managed)| lock_unpoison(&managed.live).is_active().then_some(id))
+                .collect()
+        };
+        let mut stopped = 0_usize;
+        for id in ids {
+            if self.stop_session(id).await.is_ok() {
+                stopped = stopped.saturating_add(1);
+            }
+        }
+        stopped
     }
 
     /// Settles a pending approval with first-wins CAS keyed by `approval_id`.
@@ -1274,7 +1348,7 @@ impl HostService {
                 .await
                 .map_err(|error| HostError::Internal(format!("about_info join failed: {error}")))?;
         Ok(AboutInfo {
-            app_version: APP_VERSION.to_owned(),
+            app_version: build_version().to_owned(),
             license: LICENSE_NAME.to_owned(),
             config_dir,
             data_dir,

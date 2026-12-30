@@ -19,13 +19,11 @@ use harutal_core::policy::ApprovalDecision;
 use harutal_host::{HostService, HostServiceConfig, InProcessHost, UnixSocketHostClient};
 use harutal_host_proto::{
     DEFAULT_MAX_FRAME_BYTES, HandshakeRequest, HostClient, HostEvent, PROTOCOL_VERSION,
-    SendMessageRequest, SessionActivity, StreamChannel, SubscribeRequest,
+    SendMessageRequest, SessionActivity, StreamChannel, SubscribeRequest, build_version,
 };
 use serde::Serialize;
 
 pub use crate::args::{ArgError, CliArgs, HELP_TEXT, parse_args};
-
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Final NDJSON summary emitted on stdout when `--json` is passed.
 #[derive(Debug, Clone, Serialize)]
@@ -140,7 +138,7 @@ pub async fn run_with_client(
 ) -> ExitCode {
     let handshake = HandshakeRequest {
         protocol_version: PROTOCOL_VERSION,
-        harutal_version: APP_VERSION.to_owned(),
+        harutal_version: build_version().to_owned(),
         xdg_data_dir: xdg.data_dir(),
         xdg_config_dir: xdg.config_dir(),
         max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,

@@ -416,6 +416,8 @@ async fn drive_child_turn(
             duration,
         },
     );
+    // Evict every settled child's Monty worker, including isolated `board=False` children,
+    // so idle `harutal-monty-worker` subprocesses never leak after settlement.
     let _evicted = runtime.evict_session(live.session_id);
     live.cancel_token().is_cancelled()
 }

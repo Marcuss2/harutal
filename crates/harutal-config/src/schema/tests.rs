@@ -836,6 +836,7 @@ fn every_v1_setting_has_schema_metadata_with_help_and_default() {
         "session_memory.max_key_chars",
         "session_memory.reminder_soft_ratio",
         "session_memory.reminder_hard_ratio",
+        "daemon.tray_icon",
         "providers.<name>.display_name",
         "providers.<name>.base_url",
         "providers.<name>.api",
@@ -859,7 +860,11 @@ fn every_v1_setting_has_schema_metadata_with_help_and_default() {
         let spec = setting_spec(required).unwrap_or_else(|| panic!("missing spec {required}"));
         assert!(!spec.help.is_empty(), "empty help for {required}");
         assert!(!spec.label.is_empty(), "empty label for {required}");
-        assert_eq!(spec.restart, SettingRestart::Live);
+        if required == "daemon.tray_icon" {
+            assert_eq!(spec.restart, SettingRestart::RestartRequired);
+        } else {
+            assert_eq!(spec.restart, SettingRestart::Live);
+        }
     }
     assert!(!specs.is_empty());
     assert_eq!(

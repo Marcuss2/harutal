@@ -103,7 +103,8 @@ impl SettingsState {
             SettingsTab::Agent
             | SettingsTab::Permissions
             | SettingsTab::Compaction
-            | SettingsTab::Limits => {
+            | SettingsTab::Limits
+            | SettingsTab::Daemon => {
                 if self.tab == SettingsTab::Compaction {
                     self.render_compaction_preview(ui, theme);
                 }

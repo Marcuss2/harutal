@@ -17,6 +17,7 @@ harutal-llm.workspace = true
 harutal-runtime.workspace = true
 harutal-store.workspace = true
 jiff.workspace = true
+ksni.workspace = true
 rustix.workspace = true
 secrecy.workspace = true
 serde.workspace = true

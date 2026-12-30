@@ -209,7 +209,7 @@ fn schema_rows_cover_every_setting_spec_and_section() {
         .map(|spec| spec.path)
         .collect();
     assert_eq!(rendered, specs);
-    assert_eq!(SettingsTab::ALL.len(), 7);
+    assert_eq!(SettingsTab::ALL.len(), 8);
     for spec in schema::setting_specs() {
         if matches!(
             spec.section,
@@ -2351,6 +2351,48 @@ fn headless_ui_renders_all_tabs_and_dialogs() {
         state.ui(ui);
     });
     output.textures_delta.clear();
+}
+
+#[test]
+fn daemon_tray_icon_defaults_true_round_trips_with_provenance_and_reset() {
+    let env = TestEnv::new(BASE_CONFIG);
+    let mut state = env.open();
+    let row = state
+        .static_rows(SettingsTab::Daemon)
+        .into_iter()
+        .find(|row| row.schema_path == "daemon.tray_icon")
+        .expect("daemon.tray_icon row");
+    assert!(row.editable);
+    assert_eq!(row.effective, "enabled");
+    assert_eq!(row.provenance, Provenance::Default);
+    assert!(matches!(row.control, RowControl::Bool { value: true }));
+
+    assert_eq!(
+        state.set_field(&["daemon", "tray_icon"], SettingInput::Bool(false)),
+        CommitOutcome::Applied
+    );
+    assert!(env.config_text().contains("tray_icon = false"));
+    let row = state
+        .static_rows(SettingsTab::Daemon)
+        .into_iter()
+        .find(|row| row.schema_path == "daemon.tray_icon")
+        .expect("daemon.tray_icon row");
+    assert_eq!(row.effective, "disabled");
+    assert_eq!(row.provenance, Provenance::User);
+    assert!(row.can_reset);
+    assert!(matches!(row.control, RowControl::Bool { value: false }));
+
+    assert_eq!(
+        state.reset_field(&["daemon", "tray_icon"]),
+        CommitOutcome::Applied
+    );
+    let row = state
+        .static_rows(SettingsTab::Daemon)
+        .into_iter()
+        .find(|row| row.schema_path == "daemon.tray_icon")
+        .expect("daemon.tray_icon row");
+    assert_eq!(row.effective, "enabled");
+    assert_eq!(row.provenance, Provenance::Default);
 }
 
 #[test]

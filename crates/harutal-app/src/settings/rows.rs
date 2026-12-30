@@ -531,6 +531,7 @@ impl SettingsState {
             SettingsTab::Permissions,
             SettingsTab::Compaction,
             SettingsTab::Limits,
+            SettingsTab::Daemon,
         ] {
             rows.extend(self.static_rows(tab));
         }
@@ -574,6 +575,7 @@ impl SettingsState {
             SettingSection::Compaction => Self::compaction_control(spec, config),
             SettingSection::Limits => Self::limits_control(spec, config),
             SettingSection::SessionMemory => Self::session_memory_control(spec, config),
+            SettingSection::Daemon => Self::daemon_control(spec, config),
             SettingSection::Provider | SettingSection::Model | SettingSection::ModelReasoning => (
                 RowControl::Group,
                 String::new(),
@@ -595,6 +597,34 @@ impl SettingsState {
                 warning,
             },
         )
+    }
+
+    fn daemon_control(
+        spec: &SettingSpec,
+        config: &ConfigV1,
+    ) -> (RowControl, String, bool, Option<String>, Option<String>) {
+        match spec.key {
+            "tray_icon" => (
+                RowControl::Bool {
+                    value: config.daemon.tray_icon,
+                },
+                if config.daemon.tray_icon {
+                    "enabled".to_owned()
+                } else {
+                    "disabled".to_owned()
+                },
+                true,
+                None,
+                None,
+            ),
+            _ => (
+                RowControl::ReadOnly,
+                String::new(),
+                false,
+                Some("unsupported daemon setting".to_owned()),
+                None,
+            ),
+        }
     }
 
     fn agent_control(

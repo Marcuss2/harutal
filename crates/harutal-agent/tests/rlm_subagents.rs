@@ -1835,3 +1835,97 @@ models = await tools.agents.list_models()
     assert_eq!(probe["last_tool"], "shell.exec");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn isolated_board_false_child_evicts_worker_on_settlement() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    let root_id = fixture.root_session_id;
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        let is_root = req.session_id == Some(root_id);
+        if is_root {
+            if count_tool_results(&req) == 0 {
+                code_step_events(
+                    "root_spawn_solo",
+                    r#"
+h = await tools.agents.spawn_rlm(name="solo", prompt="work", board=False)
+{"name": h["name"], "board": h["board"]}
+"#,
+                    100,
+                )
+            } else if runtime_notices(&req)
+                .iter()
+                .any(|notice| notice.contains("subagent settled"))
+            {
+                text_step_events("root-final", 130)
+            } else {
+                text_step_events("root-waiting", 110)
+            }
+        } else if count_tool_results(&req) == 0 {
+            code_step_events("solo_work", r#""solo-done""#, 50)
+        } else {
+            text_step_events("solo-final", 70)
+        }
+    });
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("start solo").await?;
+    driver.close().await?;
+
+    let events = log.read_active_prefix()?.events;
+    let child_id = events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                lineage,
+                ..
+            } if lineage.name.as_ref() == "solo" => Some(*child_session_id),
+            _ => None,
+        })
+        .ok_or_else(|| test_err("missing solo spawn"))?;
+    let lineage = events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::SubagentSpawned {
+                lineage,
+                child_session_id,
+                ..
+            } if *child_session_id == child_id => Some(lineage.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| test_err("missing solo lineage"))?;
+    assert_eq!(
+        lineage.board,
+        harutal_core::subagent::BoardParticipation::Isolated
+    );
+
+    // The child must actually have spawned a Monty worker to run its code step.
+    let child_dir = SessionDir::for_session(&fixture.xdg.sessions_dir(), &child_id);
+    let child_events = JsonlLog::for_session(&child_dir)
+        .read_active_prefix()?
+        .events;
+    assert!(
+        child_events.iter().any(|event| matches!(
+            event.event,
+            SessionEvent::ToolResult {
+                outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { .. }),
+                ..
+            }
+        )),
+        "isolated child must have executed a run_code step in a Monty worker"
+    );
+
+    let mut evicted = false;
+    for _ in 0..100 {
+        if fixture.runtime.worker_pid(child_id).is_none() {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        evicted,
+        "isolated board=false child must evict its Monty worker upon settlement"
+    );
+    Ok(())
+}

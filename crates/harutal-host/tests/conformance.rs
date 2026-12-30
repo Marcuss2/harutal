@@ -35,9 +35,10 @@ use harutal_host::{
     UnixSocketHostClient,
 };
 use harutal_host_proto::{
-    BlobGetChunkRequest, BlobPutChunkRequest, ConfigCommitOutcome, ConfigEditOp, ConfigEditRequest,
-    DEFAULT_MAX_FRAME_BYTES, HandshakeRequest, HostClient, HostError, HostEvent, PROTOCOL_VERSION,
-    SendMessageRequest, SubscribeRequest, UploadId,
+    BlobGetChunkRequest, BlobPutChunkRequest, BoundedNdjsonCodec, ConfigCommitOutcome,
+    ConfigEditOp, ConfigEditRequest, DEFAULT_MAX_FRAME_BYTES, HandshakeRequest, HostCapabilities,
+    HostClient, HostError, HostEvent, JsonRpcRequest, JsonRpcResponse, PROTOCOL_VERSION,
+    SendMessageRequest, SubscribeRequest, UploadId, build_version,
 };
 use image::{ImageFormat, RgbImage};
 use tempfile::TempDir;
@@ -305,7 +306,7 @@ async fn run_conformance_suite<C: HostClient + ?Sized>(
     let caps = client
         .handshake(HandshakeRequest {
             protocol_version: PROTOCOL_VERSION,
-            harutal_version: "0.0.1".to_owned(),
+            harutal_version: build_version().to_owned(),
             xdg_data_dir: xdg.data_dir(),
             xdg_config_dir: xdg.config_dir(),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -313,6 +314,7 @@ async fn run_conformance_suite<C: HostClient + ?Sized>(
         .await
         .unwrap();
     assert_eq!(caps.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(caps.harutal_version, build_version());
     let about = client
         .about_info(Some(workspace.to_path_buf()))
         .await
@@ -999,7 +1001,7 @@ async fn handshake_rejects_protocol_and_xdg_mismatches() {
     let wrong_protocol = client
         .handshake(HandshakeRequest {
             protocol_version: PROTOCOL_VERSION + 1,
-            harutal_version: "0.0.1".to_owned(),
+            harutal_version: build_version().to_owned(),
             xdg_data_dir: xdg.data_dir(),
             xdg_config_dir: xdg.config_dir(),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -1015,7 +1017,7 @@ async fn handshake_rejects_protocol_and_xdg_mismatches() {
     let wrong_data = client
         .handshake(HandshakeRequest {
             protocol_version: PROTOCOL_VERSION,
-            harutal_version: "0.0.1".to_owned(),
+            harutal_version: build_version().to_owned(),
             xdg_data_dir: tmp.path().join("other-data"),
             xdg_config_dir: xdg.config_dir(),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -1030,7 +1032,7 @@ async fn handshake_rejects_protocol_and_xdg_mismatches() {
     let wrong_config = client
         .handshake(HandshakeRequest {
             protocol_version: PROTOCOL_VERSION,
-            harutal_version: "0.0.1".to_owned(),
+            harutal_version: build_version().to_owned(),
             xdg_data_dir: xdg.data_dir(),
             xdg_config_dir: tmp.path().join("other-config"),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -1043,4 +1045,90 @@ async fn handshake_rejects_protocol_and_xdg_mismatches() {
         })
     );
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn handshake_rejects_version_mismatch_over_both_clients_and_verifies_server_response() {
+    let (tmp, xdg, service, inproc) = make_env(Vec::new(), 64);
+    let wrong_version = format!("{}-mismatch", build_version());
+    let wrong_request = || HandshakeRequest {
+        protocol_version: PROTOCOL_VERSION,
+        harutal_version: wrong_version.clone(),
+        xdg_data_dir: xdg.data_dir(),
+        xdg_config_dir: xdg.config_dir(),
+        max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+    };
+    let valid_request = || HandshakeRequest {
+        protocol_version: PROTOCOL_VERSION,
+        harutal_version: build_version().to_owned(),
+        xdg_data_dir: xdg.data_dir(),
+        xdg_config_dir: xdg.config_dir(),
+        max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+    };
+
+    // InProcessHost rejects a wrong client version with the typed VersionMismatch error.
+    assert_eq!(
+        inproc.handshake(wrong_request()).await,
+        Err(HostError::VersionMismatch {
+            client: wrong_version.clone(),
+            server: build_version().to_owned(),
+        })
+    );
+    let inproc_caps = inproc.handshake(valid_request()).await.unwrap();
+    assert_eq!(inproc_caps.harutal_version, build_version());
+
+    // UnixSocketHostClient against the real daemon rejects a wrong request version server-side.
+    let socket_path = tmp.path().join("run").join("daemon.sock");
+    let daemon = TestDaemon::start(Arc::clone(&service), &socket_path);
+    let client = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    assert_eq!(
+        client.handshake(wrong_request()).await,
+        Err(HostError::VersionMismatch {
+            client: wrong_version.clone(),
+            server: build_version().to_owned(),
+        })
+    );
+    let unix_caps = client.handshake(valid_request()).await.unwrap();
+    assert_eq!(unix_caps.harutal_version, build_version());
+    daemon.shutdown().await;
+
+    // A tiny fake Unix server returning mismatched caps exercises the client-side verification.
+    let fake_socket = tmp.path().join("fake-daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&fake_socket).unwrap();
+    let fake_server_version = format!("{}-fake-server", build_version());
+    let server_caps = HostCapabilities {
+        protocol_version: PROTOCOL_VERSION,
+        harutal_version: fake_server_version.clone(),
+        pid: std::process::id(),
+        xdg_data_dir: xdg.data_dir(),
+        xdg_config_dir: xdg.config_dir(),
+        max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+        daemon_mode: true,
+    };
+    let server_task = tokio::spawn(async move {
+        let (stream, _addr) = listener.accept().await.unwrap();
+        let (read_half, mut write_half) = stream.into_split();
+        let codec = BoundedNdjsonCodec::default();
+        let mut reader = tokio::io::BufReader::new(read_half);
+        let request: Option<JsonRpcRequest> = codec.read_frame(&mut reader).await.unwrap();
+        let request = request.expect("fake server expected host.handshake request");
+        assert_eq!(request.method, "host.handshake");
+        let response = JsonRpcResponse {
+            jsonrpc: "2.0".to_owned(),
+            id: request.id,
+            result: Some(serde_json::to_value(server_caps).unwrap()),
+            error: None,
+        };
+        codec.write_frame(&mut write_half, &response).await.unwrap();
+    });
+    let fake_client = UnixSocketHostClient::connect(&fake_socket).await.unwrap();
+    let client_err = fake_client.handshake(valid_request()).await;
+    assert_eq!(
+        client_err,
+        Err(HostError::VersionMismatch {
+            client: build_version().to_owned(),
+            server: fake_server_version,
+        })
+    );
+    server_task.await.unwrap();
 }
