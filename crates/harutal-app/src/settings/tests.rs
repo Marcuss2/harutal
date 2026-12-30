@@ -236,6 +236,7 @@ fn schema_rows_cover_every_setting_spec_and_section() {
             (row.value_type, &row.control),
             (SettingType::Boolean, RowControl::Bool { .. })
                 | (SettingType::Integer, RowControl::Integer { .. })
+                | (SettingType::OptionalInteger, RowControl::Text { .. })
                 | (
                     SettingType::Float | SettingType::Ratio,
                     RowControl::Float { .. }

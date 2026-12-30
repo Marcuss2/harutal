@@ -1637,13 +1637,13 @@ fn render_timeline_item(
             summaries,
         ),
         UiTimelineItem::Diagnostic { diagnostic, .. } => render_diagnostic(ui, diagnostic),
-        UiTimelineItem::AgentQuery {
-            model,
-            usage,
-            duration,
-            context_ref,
+        UiTimelineItem::SwarmPost {
+            author,
+            body,
+            mentions,
             ..
-        } => render_agent_query_card(ui, model.as_ref(), *usage, *duration, context_ref.as_ref()),
+        } => render_swarm_post_card(ui, author, body, mentions),
+        UiTimelineItem::RuntimeNotice { text, .. } => render_runtime_notice_card(ui, text),
         UiTimelineItem::Subagent {
             child_session_id,
             lineage,
@@ -1681,14 +1681,17 @@ fn format_short_duration(duration: Duration) -> String {
     }
 }
 
-fn render_agent_query_card(
+fn render_swarm_post_card(
     ui: &mut Ui,
-    model: &str,
-    usage: Option<harutal_core::llm::UsageStats>,
-    duration: Duration,
-    context_ref: Option<&harutal_core::subagent::DataPayloadRef>,
+    author: &harutal_core::subagent::SwarmAuthor,
+    body: &str,
+    mentions: &[harutal_core::subagent::SwarmMention],
 ) {
     let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    let author_label = match author {
+        harutal_core::subagent::SwarmAuthor::Lead => "lead".to_owned(),
+        harutal_core::subagent::SwarmAuthor::Agent { name } => name.to_string(),
+    };
     egui::Frame::new()
         .fill(theme.win_alt)
         .stroke(Stroke::new(1.0, theme.hairline))
@@ -1699,42 +1702,56 @@ fn render_agent_query_card(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(
-                    RichText::new("Leaf query")
+                    RichText::new("Swarm Board")
                         .small()
                         .strong()
                         .color(theme.fg_sec),
                 );
                 ui.label(
-                    RichText::new(sanitize_untrusted_text(model, 48))
+                    RichText::new(format!("@{author_label}"))
                         .monospace()
                         .small()
                         .color(theme.fg_muted),
                 );
-                ui.label(
-                    RichText::new(format_short_duration(duration))
-                        .monospace()
-                        .small()
-                        .color(theme.fg_muted),
-                );
-                if let Some(stats) = usage {
+                if !mentions.is_empty() {
+                    let targets = mentions
+                        .iter()
+                        .map(|mention| match mention {
+                            harutal_core::subagent::SwarmMention::Lead => "@lead".to_owned(),
+                            harutal_core::subagent::SwarmMention::All => "@all".to_owned(),
+                            harutal_core::subagent::SwarmMention::Agent { name } => {
+                                format!("@{name}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     ui.label(
-                        RichText::new(format!(
-                            "{} in / {} out",
-                            stats.input_tokens, stats.output_tokens
-                        ))
-                        .monospace()
-                        .small()
-                        .color(theme.fg_muted),
-                    );
-                }
-                if let Some(payload) = context_ref {
-                    ui.label(
-                        RichText::new(format!("context {}", payload.shape().describe()))
+                        RichText::new(format!("mentions {targets}"))
                             .small()
                             .color(theme.fg_muted),
                     );
                 }
             });
+            ui.label(RichText::new(sanitize_untrusted_text(body, 2000)).small());
+        });
+}
+
+fn render_runtime_notice_card(ui: &mut Ui, text: &str) {
+    let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+    egui::Frame::new()
+        .fill(theme.win_alt)
+        .stroke(Stroke::new(1.0, theme.hairline))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("Runtime notice")
+                    .small()
+                    .strong()
+                    .color(theme.fg_sec),
+            );
+            ui.label(RichText::new(sanitize_untrusted_text(text, 4000)).small());
         });
 }
 

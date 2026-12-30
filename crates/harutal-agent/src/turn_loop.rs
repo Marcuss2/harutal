@@ -57,6 +57,7 @@ use crate::memory::{
 use crate::prompt::PromptManager;
 use crate::protocol::{AgentError, StreamChannel, UiEvent};
 use crate::redact::{SharedRedactor, redact_ui_event};
+use crate::swarm::{SharedEndpoint, format_inbound_batch};
 use crate::tools::pipeline::{EventSink, StepContext, ToolPipeline};
 
 /// Maximum bytes retained in a logged outer `run_code` tool result.
@@ -157,6 +158,7 @@ pub(crate) struct TurnContext {
     pub(crate) _writer_lock: Arc<SessionLock>,
     pub(crate) cancel: CancelToken,
     pub(crate) subagent_context: Option<serde_json::Value>,
+    pub(crate) endpoint: SharedEndpoint,
 }
 
 impl TurnContext {
@@ -1035,6 +1037,8 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             }])?;
             return Ok(());
         }
+        deliver_pending_inbound(&ctx, &emitter)?;
+        ctx.endpoint.heartbeat_note_step();
         let (pipeline, prompt, settings, blobs, state_cache) = {
             let session = lock(&ctx.session);
             (
@@ -1752,6 +1756,9 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                 continue;
             }
             let timeout = resolve_program_timeout(args.timeout, &settings);
+            if let Ok(tool) = ToolName::try_new("run_code") {
+                ctx.endpoint.heartbeat_note_tool(tool);
+            }
             let started = Instant::now();
             let start_seqs = emitter.append(&[SessionEvent::ProgramStart {
                 call_id: call_id.clone(),
@@ -2042,6 +2049,23 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             return Ok(());
         }
     }
+}
+
+/// Drains queued inbound `@mention`/settlement notices into one runtime notice event.
+///
+/// Called at the top of each step so a busy session receives the coalesced batch right after the
+/// current `run_code` completes and before the next LLM request, never mid-program.
+fn deliver_pending_inbound(ctx: &TurnContext, emitter: &UiEmitter) -> Result<(), AgentError> {
+    let items = ctx.endpoint.take_pending();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let text = format_inbound_batch(&items);
+    if text.is_empty() {
+        return Ok(());
+    }
+    emitter.append(&[SessionEvent::RuntimeNotice { text }])?;
+    Ok(())
 }
 
 async fn stream_attempt(
@@ -2465,15 +2489,20 @@ fn host_tool_summary(call: &HostToolCall) -> String {
         }
         HostToolCall::ContextRecall(args) => args.block_id.to_string(),
         HostToolCall::ContextSource(args) => format!("seq {}", args.seq.0),
-        HostToolCall::AgentsQuery(args) => args.prompt.clone(),
         HostToolCall::AgentsSpawnRlm(args) => args
             .name
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| args.prompt.clone()),
+        HostToolCall::AgentsGetResult(args) => args.agent_id.to_string(),
+        HostToolCall::AgentsCancel(args) => args.agent_id.to_string(),
         HostToolCall::AgentsSetResult(args) => args.value.prompt_metadata_summary(),
         HostToolCall::AgentsListModels(_) => "list models".to_owned(),
         HostToolCall::AgentsListAgents(_) => "list agents".to_owned(),
+        HostToolCall::SwarmPost(args) => args.body.clone(),
+        HostToolCall::SwarmRead(args) => args
+            .since_seq
+            .map_or_else(|| "all".to_owned(), |seq| format!("since {}", seq.0)),
     };
     let detail = detail.trim();
     if detail.is_empty() {

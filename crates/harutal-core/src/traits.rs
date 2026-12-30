@@ -379,6 +379,14 @@ pub trait CodeRuntime: Send + Sync {
 
     /// Resets the persistent worker for a session, discarding prior program state.
     fn reset(&self, session_id: SessionId, reason: ResetReason);
+
+    /// Evicts one idle session's worker process while preserving durable `memory.session` and
+    /// `context` for transparent respawn on wake (ADR 0049).
+    ///
+    /// Returns `true` when a worker process was discarded.
+    fn evict_session(&self, _session_id: SessionId) -> bool {
+        false
+    }
 }
 
 /// Host-side receiver for nested SDK tool calls from the Python worker.

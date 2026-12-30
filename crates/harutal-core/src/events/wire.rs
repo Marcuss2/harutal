@@ -321,20 +321,17 @@ pub(super) mod payload {
     }
 
     #[derive(Deserialize)]
-    pub(crate) struct AgentQuery {
-        pub(crate) query_id: QueryId,
-        pub(crate) provider: ProviderId,
-        pub(crate) model: ModelId,
-        #[serde(default)]
-        pub(crate) reasoning: Option<ReasoningLevel>,
-        #[serde(default)]
-        pub(crate) usage: Option<UsageStats>,
-        #[serde(rename = "duration_ms", with = "crate::ids::duration_millis")]
-        pub(crate) duration: Duration,
-        #[serde(default)]
-        pub(crate) finish_reason: Option<FinishReason>,
-        #[serde(default)]
-        pub(crate) context_ref: Option<DataPayloadRef>,
+    pub(crate) struct SwarmPost {
+        pub(crate) post_id: SwarmPostId,
+        pub(crate) author_session_id: SessionId,
+        pub(crate) author: SwarmAuthor,
+        pub(crate) body: String,
+        pub(crate) mentions: Vec<SwarmMention>,
+    }
+
+    #[derive(Deserialize)]
+    pub(crate) struct RuntimeNotice {
+        pub(crate) text: String,
     }
 
     #[derive(Deserialize)]

@@ -418,11 +418,11 @@ host_uuid_id!(
 );
 
 host_uuid_id!(
-    /// Type-level marker for leaf `agents.query` identifiers.
-    QueryIdKind,
-    /// A host-generated `UUIDv7` identifier for one leaf `agents.query` call (ADR 0049).
-    QueryId,
-    "query"
+    /// Type-level marker for Swarm Board post identifiers.
+    SwarmPostIdKind,
+    /// A host-generated `UUIDv7` identifier for one Swarm Board post (ADR 0049).
+    SwarmPostId,
+    "swarm_post"
 );
 
 macro_rules! non_empty_string_id {

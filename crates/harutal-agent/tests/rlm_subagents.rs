@@ -1,12 +1,13 @@
-//! Deterministic end-to-end tests for RLM subagents Phase 1 (ADR 0049):
-//! `agents.query`, `agents.spawn_rlm`, `agents.set_result`, Python data passing
-//! (inline + `BlobStore`), worktree isolation + shared `CARGO_TARGET_DIR`,
-//! `fork=True`, `resume`, `board=False`, limits, permission ceiling,
-//! `subagents_enabled=false`, forwarded child approvals, and cascading `Stop`.
+//! Deterministic end-to-end tests for reactive RLM subagents and the Swarm Board
+//! (ADR 0049 amended 2026-12-30).
 
 #![expect(
     clippy::unwrap_used,
     reason = "integration tests assert deterministic invariants directly"
+)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "end-to-end reactive subagent scenarios are easier to read as one scripted flow"
 )]
 
 #[expect(
@@ -15,60 +16,47 @@
 )]
 mod common;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use harutal_agent::policy::PolicyEngine;
-use harutal_agent::protocol::{SessionCommand, SessionCommandHandler as _, UiEvent};
-use harutal_agent::redactor::SecretRedactor;
-use harutal_agent::tools::context_read::ContextBudget;
-use harutal_agent::tools::fs::FsExecutor;
-use harutal_agent::tools::pipeline::{
-    ApprovalChannel, ApprovalOutcome, EventSink, ToolPipeline, ToolPipelineConfig,
-};
+use harutal_agent::protocol::{SessionCommand, SessionCommandHandler as _, SessionStatus, UiEvent};
+use harutal_agent::tools::pipeline::EventSink;
 use harutal_agent::{
     MontyRuntime, MontyRuntimeConfig, SessionActor, SessionActorConfig, SessionEventSink,
     SessionResetSink,
 };
 use harutal_config::credentials::CredentialRef;
-use harutal_config::schema::{ConfigV1, ModelConfig, ProviderConfig, ResponseState, ShellPriority};
+use harutal_config::schema::{ConfigV1, ModelConfig, ProviderConfig, ResponseState};
 use harutal_config::xdg::XdgRoots;
 use harutal_core::SecretString;
-use harutal_core::compaction::CompactionPolicy;
 use harutal_core::content::UserContentPart;
-use harutal_core::error::ToolError;
 use harutal_core::events::{EventEnvelope, SessionEvent, ToolOutcome, ToolResultPayload};
-use harutal_core::ids::{
-    ApiProtocol, ApprovalId, BaseUrl, CallId, ModelId, ProviderId, Seq, SessionId,
-};
+use harutal_core::ids::{ApiProtocol, BaseUrl, CallId, ModelId, ProviderId, SessionId};
 use harutal_core::llm::{
     DiscoveredModel, EventStream, FinishReason, GenerateRequest, HistoryItem, ModelCapabilities,
-    ModelDiscoveryRequest, Provenance, ProviderError, ProviderErrorKind, Resolved, StreamEvent,
-    UsageStats, WireToolMode,
+    ModelDiscoveryRequest, Provenance, ProviderError, Resolved, StreamEvent, UsageStats,
 };
-use harutal_core::policy::{ApprovalDecision, ApprovalPrompt, PermissionMode, ToolContext};
-use harutal_core::subagent::{
-    BoardParticipation, DataPayloadRef, InlineDataPayload, SpawnSeedRequest, SubagentStatus,
-    SubagentWorkspace, WorkspaceRequest, WorktreeCargoTarget,
-};
-use harutal_core::tools::{
-    AgentsQueryArgs, AgentsSetResultArgs, AgentsSpawnRlmArgs, HostToolCall, RunCodeArgs,
-};
-use harutal_core::traits::{BlobReader, CancelToken, CodeRuntime, LlmClient, ToolExecutor as _};
-use harutal_llm::ProviderResolver;
+use harutal_core::subagent::SubagentStatus;
+use harutal_core::tools::RunCodeArgs;
+use harutal_core::traits::{BlobReader, CancelToken, CodeRuntime, LlmClient};
+use harutal_llm::{ConcurrencyLimitedLlmClient, ModelConcurrencyGate, ProviderResolver};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::JsonlLog;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::{Notify, mpsc};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn test_err(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(std::io::Error::other(message.into()))
+}
 
 type ScriptFn = Arc<
     dyn Fn(
@@ -97,7 +85,7 @@ impl ScriptedLlm {
 
 struct VecEventStream {
     fut: Option<Pin<Box<dyn std::future::Future<Output = Vec<StreamEvent>> + Send>>>,
-    events: VecDeque<StreamEvent>,
+    events: std::collections::VecDeque<StreamEvent>,
 }
 
 impl EventStream for VecEventStream {
@@ -128,7 +116,7 @@ impl LlmClient for ScriptedLlm {
         let fut = (self.handler)(request, cancel);
         Box::pin(VecEventStream {
             fut: Some(fut),
-            events: VecDeque::new(),
+            events: std::collections::VecDeque::new(),
         })
     }
 
@@ -238,18 +226,21 @@ fn last_user_text(req: &GenerateRequest) -> String {
         .unwrap_or_default()
 }
 
-fn last_tool_result_text(req: &GenerateRequest) -> Option<String> {
-    req.history.iter().rev().find_map(|item| match item {
-        HistoryItem::ToolResult { content, .. } => Some(content.clone()),
-        _ => None,
-    })
-}
-
 fn count_tool_results(req: &GenerateRequest) -> usize {
     req.history
         .iter()
         .filter(|item| matches!(item, HistoryItem::ToolResult { .. }))
         .count()
+}
+
+fn runtime_notices(req: &GenerateRequest) -> Vec<String> {
+    req.history
+        .iter()
+        .filter_map(|item| match item {
+            HistoryItem::RuntimeNotice { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 struct RlmTestFixture {
@@ -311,7 +302,10 @@ impl RlmTestFixture {
         })
     }
 
-    fn build_actor(&self, llm: Arc<dyn LlmClient>) -> TestResult<(SessionActor, JsonlLog)> {
+    fn build_actor(
+        &self,
+        llm: Arc<dyn LlmClient>,
+    ) -> TestResult<(SessionActor, Option<mpsc::UnboundedReceiver<()>>, JsonlLog)> {
         let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &self.root_session_id);
         dir.ensure_layout()?;
         let log = JsonlLog::for_session(&dir);
@@ -320,7 +314,7 @@ impl RlmTestFixture {
             self.root_session_id,
             Arc::clone(&sink),
         ));
-        let actor = SessionActor::new(SessionActorConfig {
+        let mut actor = SessionActor::new(SessionActorConfig {
             session_id: self.root_session_id,
             workspace: self.workspace.clone(),
             xdg: self.xdg.clone(),
@@ -337,963 +331,262 @@ impl RlmTestFixture {
             reset_sink,
             child_observer: None,
         })?;
-        Ok((actor, log))
+        let wake_rx = actor.take_wake_receiver();
+        Ok((actor, wake_rx, log))
     }
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> TestResult<String> {
-    let output = StdCommand::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+struct ActorDriver {
+    actor: SessionActor,
+    wake_rx: Option<mpsc::UnboundedReceiver<()>>,
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agents_query_single_and_parallel_gather_with_concurrency_cap() -> TestResult {
-    let fixture = RlmTestFixture::new(|config| {
-        config.limits.subagent_max_parallel_queries = NonZeroU32::new(2).unwrap();
-    })
-    .await?;
+impl ActorDriver {
+    fn new(actor: SessionActor, wake_rx: Option<mpsc::UnboundedReceiver<()>>) -> Self {
+        Self { actor, wake_rx }
+    }
 
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let peak_in_flight = Arc::new(AtomicUsize::new(0));
-    let in_flight_clone = Arc::clone(&in_flight);
-    let peak_clone = Arc::clone(&peak_in_flight);
-
-    let llm = ScriptedLlm::new(move |req, _cancel| {
-        let in_flight = Arc::clone(&in_flight_clone);
-        let peak = Arc::clone(&peak_clone);
-        async move {
-            if req.tool_mode == WireToolMode::None {
-                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(current, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                in_flight.fetch_sub(1, Ordering::SeqCst);
-                let prompt = last_user_text(&req);
-                let tag = prompt.lines().next().unwrap_or("unknown");
-                return text_step_events(&format!("leaf:{tag}"), 25);
-            }
-            if count_tool_results(&req) == 0 {
-                let code = r#"
-import asyncio
-results = await asyncio.gather(
-    tools.agents.query(prompt="chunk-0", context={"idx": 0}),
-    tools.agents.query(prompt="chunk-1", context={"idx": 1}),
-    tools.agents.query(prompt="chunk-2", context={"idx": 2}),
-    tools.agents.query(prompt="chunk-3", context={"idx": 3}),
-)
-[r["text"] for r in results]
-"#;
-                return code_step_events("call_gather", code, 100);
-            }
-            let tool_out = last_tool_result_text(&req).unwrap_or_default();
-            text_step_events(&format!("done:{tool_out}"), 120)
-        }
-    });
-
-    let (mut actor, log) = fixture.build_actor(llm)?;
-    let _ui = actor
-        .handle(SessionCommand::SendMessage {
-            text: "fan out 4 queries".to_owned(),
-            images: Vec::new(),
+    fn final_status(events: &[UiEvent]) -> Option<SessionStatus> {
+        events.iter().rev().find_map(|event| match event {
+            UiEvent::StatusChanged(status) => Some(*status),
+            _ => None,
         })
-        .await?;
-    actor.close().await?;
+    }
 
-    assert!(
-        peak_in_flight.load(Ordering::SeqCst) <= 2,
-        "peak concurrent queries must respect subagent_max_parallel_queries=2, got {}",
-        peak_in_flight.load(Ordering::SeqCst)
-    );
-    assert_eq!(
-        peak_in_flight.load(Ordering::SeqCst),
-        2,
-        "asyncio.gather should execute 2 leaf queries concurrently"
-    );
-
-    let events = log.read_active_prefix()?.events;
-    let query_events: Vec<&EventEnvelope> = events
-        .iter()
-        .filter(|e| matches!(e.event, SessionEvent::AgentQuery { .. }))
-        .collect();
-    assert_eq!(query_events.len(), 4);
-
-    let run_code_out = events.iter().find_map(|e| match &e.event {
-        SessionEvent::ToolResult {
-            outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
-            ..
-        } => Some(text.clone()),
-        _ => None,
-    });
-    let text = run_code_out.expect("run_code output");
-    assert!(text.contains("leaf:chunk-0"));
-    assert!(text.contains("leaf:chunk-1"));
-    assert!(text.contains("leaf:chunk-2"));
-    assert!(text.contains("leaf:chunk-3"));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn spawn_rlm_python_context_and_structured_data_inline_and_blob() -> TestResult {
-    let fixture = RlmTestFixture::new(|_| {}).await?;
-    let root_id = fixture.root_session_id;
-    let child_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let child_prompts_clone = Arc::clone(&child_prompts);
-
-    let llm = ScriptedLlm::new(move |req, _cancel| {
-        let child_prompts = Arc::clone(&child_prompts_clone);
-        async move {
-            let is_root = req.session_id == Some(root_id);
-            if is_root {
-                match count_tool_results(&req) {
-                    0 => {
-                        let code = r#"
-small = await tools.agents.spawn_rlm(
-    name="small-worker",
-    prompt="transform inline context",
-    context={"items": [1, 2, 3], "tag": "inline-check"},
-)
-big_payload = {"rows": [{"i": i, "pad": "x" * 120} for i in range(600)]}
-big = await tools.agents.spawn_rlm(
-    name="big-worker",
-    prompt="transform blob context",
-    context=big_payload,
-)
-{
-    "small_status": small["status"],
-    "small_data": small["data"],
-    "big_status": big["status"],
-    "big_count": len(big["data"]["doubled"]),
-    "big_last": big["data"]["doubled"][-1],
-}
-"#;
-                        code_step_events("root_1", code, 100)
+    async fn send_and_settle(&mut self, command: SessionCommand) -> TestResult<Vec<UiEvent>> {
+        let mut all = self.actor.handle(command).await?;
+        let mut transitions = 0;
+        loop {
+            transitions += 1;
+            if transitions > 40 {
+                return Err(test_err("root did not settle after 40 reactive turns"));
+            }
+            match Self::final_status(&all) {
+                Some(SessionStatus::Idle) => {
+                    let wake_ready = self
+                        .wake_rx
+                        .as_mut()
+                        .is_some_and(|rx| rx.try_recv().is_ok());
+                    if wake_ready {
+                        let events = self.actor.handle(SessionCommand::DeliverInbound).await?;
+                        all.extend(events);
+                        continue;
                     }
-                    _ => text_step_events("root-complete", 120),
+                    break;
                 }
-            } else {
-                // Child session!
-                if count_tool_results(&req) == 0 {
-                    let user_text = last_user_text(&req);
-                    child_prompts.lock().unwrap().push(user_text.clone());
-                    if user_text.contains("transform inline context") {
-                        let code = r#"
-assert context["tag"] == "inline-check"
-out = {"sum": sum(context["items"]), "nested": [True, None, 3.5]}
-await tools.agents.set_result(value=out)
-"ok-small"
-"#;
-                        code_step_events("child_small_1", code, 50)
-                    } else {
-                        let code = r#"
-rows = context["rows"]
-assert len(rows) == 600
-big_out = {"doubled": [{"i": r["i"] * 2, "pad": r["pad"]} for r in rows]}
-await tools.agents.set_result(value=big_out)
-"ok-big"
-"#;
-                        code_step_events("child_big_1", code, 60)
+                Some(SessionStatus::WaitingForChildren { .. }) => {
+                    let Some(rx) = self.wake_rx.as_mut() else {
+                        return Err(test_err("actor has no wake receiver"));
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                        .await
+                        .map_err(|_timeout| test_err("timed out waiting for reactive wakeup"))?;
+                    let events = self.actor.handle(SessionCommand::DeliverInbound).await?;
+                    if events.is_empty() {
+                        continue;
                     }
-                } else {
-                    text_step_events("child-done", 80)
+                    all.extend(events);
                 }
-            }
-        }
-    });
-
-    let (mut actor, log) = fixture.build_actor(llm)?;
-    let _ui = actor
-        .handle(SessionCommand::SendMessage {
-            text: "test inline and blob context/data".to_owned(),
-            images: Vec::new(),
-        })
-        .await?;
-    actor.close().await?;
-
-    // Verify child prompts never received dumped blob payload body.
-    let prompts = child_prompts.lock().unwrap().clone();
-    assert_eq!(prompts.len(), 2);
-    for prompt in &prompts {
-        assert!(prompt.contains("top-level variable `context`"));
-        assert!(!prompt.contains(&"x".repeat(120)));
-    }
-
-    let events = log.read_active_prefix()?.events;
-    let run_code_out = events
-        .iter()
-        .find_map(|e| match &e.event {
-            SessionEvent::ToolResult {
-                outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
-                ..
-            } => Some(text.clone()),
-            _ => None,
-        })
-        .expect("root run_code output");
-    let parsed: Value = serde_json::from_str(&run_code_out)?;
-    assert_eq!(parsed["small_status"], "completed");
-    assert_eq!(parsed["small_data"]["sum"], 6);
-    assert_eq!(parsed["small_data"]["nested"], json!([true, null, 3.5]));
-    assert_eq!(parsed["big_status"], "completed");
-    assert_eq!(parsed["big_count"], 600);
-    assert_eq!(parsed["big_last"]["i"], 1198);
-
-    // Verify inline vs BlobStore storage on parent's logged events.
-    let mut saw_inline_ctx = false;
-    let mut saw_blob_ctx = false;
-    let mut saw_inline_data = false;
-    let mut saw_blob_data = false;
-    for env in &events {
-        match &env.event {
-            SessionEvent::SubagentSpawned {
-                lineage,
-                context_ref,
-                child_session_id,
-                ..
-            } => {
-                assert_eq!(lineage.depth.get(), 1);
-                assert_eq!(lineage.board, BoardParticipation::Joined);
-                let child_dir =
-                    SessionDir::for_session(&fixture.xdg.sessions_dir(), child_session_id);
-                let child_header = JsonlLog::for_session(&child_dir).read_header()?;
-                assert_eq!(child_header.lineage(), Some(lineage));
-                match context_ref {
-                    Some(DataPayloadRef::Inline(_)) => saw_inline_ctx = true,
-                    Some(DataPayloadRef::Blob { .. }) => saw_blob_ctx = true,
-                    None => {}
-                }
-            }
-            SessionEvent::SubagentSettled {
-                status, data_ref, ..
-            } => {
-                assert_eq!(*status, SubagentStatus::Completed);
-                match data_ref {
-                    Some(DataPayloadRef::Inline(_)) => saw_inline_data = true,
-                    Some(DataPayloadRef::Blob { .. }) => saw_blob_data = true,
-                    None => {}
-                }
-            }
-            _ => {}
-        }
-    }
-    assert!(saw_inline_ctx, "expected inline context ref");
-    assert!(
-        saw_blob_ctx,
-        "expected blob-backed context ref for >64 KiB payload"
-    );
-    assert!(saw_inline_data, "expected inline data ref");
-    assert!(
-        saw_blob_data,
-        "expected blob-backed data ref for >64 KiB result"
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn spawn_rlm_context_survives_worker_restart_and_invalid_values_rejected() -> TestResult {
-    let fixture = RlmTestFixture::new(|config| {
-        config.limits.subagent_max_data_bytes = NonZeroU64::new(4096).unwrap();
-    })
-    .await?;
-    let root_id = fixture.root_session_id;
-
-    let llm = ScriptedLlm::new(move |req, _cancel| async move {
-        let session_id = req.session_id.unwrap();
-        if session_id == root_id {
-            if count_tool_results(&req) == 0 {
-                let code = r#"
-errors = []
-for label, fn_call in [
-    ("nan", lambda: tools.agents.query(prompt="p", context=float("nan"))),
-    ("int_key", lambda: tools.agents.query(prompt="p", context={1: "a"})),
-    ("oversize", lambda: tools.agents.query(prompt="p", context="z" * 5000)),
-]:
-    try:
-        await fn_call()
-    except Exception as err:
-        errors.append((label, str(err)))
-
-res = await tools.agents.spawn_rlm(
-    name="restart-check",
-    prompt="verify context after worker reset",
-    context={"token": "survives-reset"},
-)
-{"errors": [e[0] for e in errors], "child_data": res["data"]}
-"#;
-                code_step_events("root_1", code, 100)
-            } else {
-                text_step_events("done", 120)
-            }
-        } else {
-            match count_tool_results(&req) {
-                0 => {
-                    // Step 1: verify context and set an ephemeral Python variable `ephemeral = 123`.
-                    code_step_events(
-                        "c1",
-                        "assert context['token'] == 'survives-reset'\nephemeral = 123\n'step1'",
-                        50,
-                    )
-                }
-                1 => {
-                    // Step 2: trigger a real Monty worker timeout reset!
-                    let id = CallId::try_new("c2_timeout").unwrap();
-                    vec![
-                        StreamEvent::ToolCallDone {
-                            id,
-                            args: RunCodeArgs {
-                                code: "while True:\n    pass".to_owned(),
-                                timeout: Some(Duration::from_millis(50)),
-                            },
-                        },
-                        StreamEvent::Usage(UsageStats {
-                            input_tokens: 55,
-                            output_tokens: 10,
-                            reasoning_tokens: None,
-                            cached_input_tokens: None,
-                        }),
-                        StreamEvent::Completed {
-                            finish_reason: FinishReason::ToolCalls,
-                            response_id: None,
-                        },
-                    ]
-                }
-                2 => {
-                    // Step 3: after timeout worker restart, `ephemeral` is gone, yet `context` is restored!
-                    code_step_events(
-                        "c3",
-                        "try:\n    _ = ephemeral\n    ephemeral_gone = False\nexcept NameError:\n    ephemeral_gone = True\nawait tools.agents.set_result(value={'after_reset': context['token'], 'ephemeral_gone': ephemeral_gone})\n'step3'",
-                        60,
-                    )
-                }
-                _ => text_step_events("child-ok", 70),
-            }
-        }
-    });
-
-    let (mut actor, log) = fixture.build_actor(llm)?;
-    let _ui = actor
-        .handle(SessionCommand::SendMessage {
-            text: "check validation and reset".to_owned(),
-            images: Vec::new(),
-        })
-        .await?;
-    actor.close().await?;
-
-    let events = log.read_active_prefix()?.events;
-    let out = events
-        .iter()
-        .find_map(|e| match &e.event {
-            SessionEvent::ToolResult {
-                outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
-                ..
-            } => Some(text.clone()),
-            _ => None,
-        })
-        .expect("run_code output");
-    let parsed: Value = serde_json::from_str(&out)?;
-    assert_eq!(parsed["errors"], json!(["nan", "int_key", "oversize"]));
-    assert_eq!(parsed["child_data"]["after_reset"], "survives-reset");
-    assert_eq!(parsed["child_data"]["ephemeral_gone"], true);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn spawn_rlm_worktree_isolation_shared_cargo_target_and_diff_summary() -> TestResult {
-    let fixture = RlmTestFixture::new(|config| {
-        config.permissions.mode = PermissionMode::DangerFullAccess;
-        config.limits.worktree_cargo_target = WorktreeCargoTarget::Shared;
-    })
-    .await?;
-
-    // Initialize a real git repo with Cargo.toml so shared CARGO_TARGET_DIR activates.
-    run_git(&fixture.workspace, &["init"])?;
-    run_git(
-        &fixture.workspace,
-        &["config", "user.email", "test@harutal.local"],
-    )?;
-    run_git(&fixture.workspace, &["config", "user.name", "Harutal Test"])?;
-    std::fs::write(
-        fixture.workspace.join("Cargo.toml"),
-        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-    )?;
-    std::fs::write(fixture.workspace.join("README.md"), "initial\n")?;
-    run_git(&fixture.workspace, &["add", "."])?;
-    run_git(&fixture.workspace, &["commit", "-m", "init"])?;
-
-    let root_id = fixture.root_session_id;
-    let llm = ScriptedLlm::new(move |req, _cancel| async move {
-        if req.session_id == Some(root_id) {
-            if count_tool_results(&req) == 0 {
-                let code = r#"
-res = await tools.agents.spawn_rlm(
-    name="impl-1",
-    prompt="edit in worktree",
-    workspace="worktree",
-    board=False,
-)
-res
-"#;
-                code_step_events("root_wt", code, 100)
-            } else {
-                text_step_events("wt-done", 120)
-            }
-        } else if count_tool_results(&req) == 0 {
-            let code = r#"
-await tools.fs.write(path="README.md", content="initial\nupdated in worktree\n")
-await tools.fs.write(path="added.txt", content="line1\nline2\n")
-sh = await tools.shell.exec(command="printf '%s' \"$CARGO_TARGET_DIR\"")
-await tools.agents.set_result(value={"cargo_target_dir": sh["stdout"]})
-"edited"
-"#;
-            code_step_events("child_wt", code, 60)
-        } else {
-            text_step_events("child-wt-done", 80)
-        }
-    });
-
-    let (mut actor, log) = fixture.build_actor(llm)?;
-    let _ui = actor
-        .handle(SessionCommand::SendMessage {
-            text: "worktree test".to_owned(),
-            images: Vec::new(),
-        })
-        .await?;
-    actor.close().await?;
-
-    // Root checkout must be completely untouched.
-    assert_eq!(
-        std::fs::read_to_string(fixture.workspace.join("README.md"))?,
-        "initial\n"
-    );
-    assert!(!fixture.workspace.join("added.txt").exists());
-
-    let expected_target = std::fs::canonicalize(&fixture.workspace)?.join("target");
-    let events = log.read_active_prefix()?.events;
-    let settled = events
-        .iter()
-        .find_map(|e| match &e.event {
-            SessionEvent::SubagentSettled {
-                status,
-                diff_summary,
-                data_ref,
-                ..
-            } => Some((*status, diff_summary.clone(), data_ref.clone())),
-            _ => None,
-        })
-        .expect("subagent/settled event");
-    assert_eq!(settled.0, SubagentStatus::Completed);
-    let diff = settled.1.expect("worktree diff_summary");
-    assert_eq!(diff.files_changed, 2);
-    assert!(diff.insertions >= 3);
-    assert!(diff.paths.contains(&PathBuf::from("README.md")));
-    assert!(diff.paths.contains(&PathBuf::from("added.txt")));
-
-    if let Some(DataPayloadRef::Inline(inline)) = settled.2 {
-        let value = inline.value();
-        assert_eq!(
-            value["cargo_target_dir"],
-            Value::String(expected_target.display().to_string())
-        );
-    } else {
-        panic!("expected inline cargo_target_dir data");
-    }
-
-    let spawned_lineage = events
-        .iter()
-        .find_map(|e| match &e.event {
-            SessionEvent::SubagentSpawned { lineage, .. } => Some(lineage.clone()),
-            _ => None,
-        })
-        .expect("subagent/spawned");
-    assert_eq!(spawned_lineage.board, BoardParticipation::Isolated);
-    assert!(matches!(
-        spawned_lineage.workspace,
-        SubagentWorkspace::Worktree { .. }
-    ));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn spawn_rlm_fork_resume_and_mutual_exclusion() -> TestResult {
-    let fixture = RlmTestFixture::new(|_| {}).await?;
-    let root_id = fixture.root_session_id;
-    let child_seen_histories: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen_clone = Arc::clone(&child_seen_histories);
-
-    let llm = ScriptedLlm::new(move |req, _cancel| {
-        let seen = Arc::clone(&seen_clone);
-        async move {
-            if req.session_id == Some(root_id) {
-                let user = last_user_text(&req);
-                if user.contains("seed parent") {
-                    return text_step_events("Parent remembered ALPHA-42", 40);
-                }
-                if count_tool_results(&req) == 0 {
-                    let code = r#"
-first = await tools.agents.spawn_rlm(
-    name="forked-1",
-    prompt="what code did parent remember?",
-    fork=True,
-)
-second = await tools.agents.spawn_rlm(
-    prompt="follow up on same child",
-    resume=first["agent_id"],
-)
-conflict_err = None
-try:
-    await tools.agents.spawn_rlm(prompt="bad", fork=True, resume=first["agent_id"])
-except Exception as err:
-    conflict_err = str(err)
-{
-    "same_id": first["agent_id"] == second["agent_id"],
-    "first_text": first["text"],
-    "second_text": second["text"],
-    "conflict": conflict_err is not None and "mutually exclusive" in conflict_err,
-}
-"#;
-                    return code_step_events("root_fork", code, 80);
-                }
-                return text_step_events("done-fork-resume", 100);
-            }
-            // Child session: verify ALPHA-42 appears in forked history!
-            let has_alpha = req.history.iter().any(|item| match item {
-                HistoryItem::Assistant { content, .. } => content.iter().any(|p| match p {
-                    harutal_core::content::AssistantPart::Text { text } => {
-                        text.contains("ALPHA-42")
-                    }
-                    harutal_core::content::AssistantPart::Reasoning { .. } => false,
-                }),
-                _ => false,
-            });
-            seen.lock().unwrap().push(req.history.len());
-            let prompt = last_user_text(&req);
-            if prompt.contains("follow up") {
-                text_step_events(&format!("resumed:has_alpha={has_alpha}"), 60)
-            } else {
-                text_step_events(&format!("forked:has_alpha={has_alpha}"), 50)
-            }
-        }
-    });
-
-    let (mut actor, log) = fixture.build_actor(llm)?;
-    actor
-        .handle(SessionCommand::SendMessage {
-            text: "seed parent with ALPHA-42".to_owned(),
-            images: Vec::new(),
-        })
-        .await?;
-    actor
-        .handle(SessionCommand::SendMessage {
-            text: "fork and resume".to_owned(),
-            images: Vec::new(),
-        })
-        .await?;
-    actor.close().await?;
-
-    let events = log.read_active_prefix()?.events;
-    let out = events
-        .iter()
-        .find_map(|e| match &e.event {
-            SessionEvent::ToolResult {
-                outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
-                ..
-            } => Some(text.clone()),
-            _ => None,
-        })
-        .expect("run_code output");
-    let parsed: Value = serde_json::from_str(&out)?;
-    assert_eq!(
-        parsed["same_id"], true,
-        "expected resume to keep agent_id: {out}"
-    );
-    assert_eq!(parsed["first_text"], "forked:has_alpha=true");
-    assert_eq!(parsed["second_text"], "resumed:has_alpha=true");
-    assert_eq!(parsed["conflict"], true);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn spawn_rlm_depth_active_limits_and_permission_ceiling() -> TestResult {
-    let fixture = RlmTestFixture::new(|config| {
-        config.permissions.mode = PermissionMode::ReadOnly;
-        config.limits.subagent_max_depth = NonZeroU32::new(1).unwrap();
-        config.limits.subagent_max_active = NonZeroU32::new(1).unwrap();
-    })
-    .await?;
-    let root_id = fixture.root_session_id;
-
-    let llm = ScriptedLlm::new(move |req, _cancel| async move {
-        if req.session_id == Some(root_id) {
-            if count_tool_results(&req) == 0 {
-                let code = r#"
-import asyncio
-async def try_spawn(name):
-    try:
-        return ("ok", await tools.agents.spawn_rlm(name=name, prompt="test limits"))
-    except Exception as err:
-        return ("err", str(err))
-
-a, b = await asyncio.gather(try_spawn("c1"), try_spawn("c2"))
-{"a_kind": a[0], "b_kind": b[0], "a_val": a[1], "b_val": b[1]}
-"#;
-                code_step_events("root_lim", code, 100)
-            } else {
-                text_step_events("limits-checked", 120)
-            }
-        } else if count_tool_results(&req) == 0 {
-            // Delay slightly so the sibling concurrent spawn hits max_active=1.
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            let code = r#"
-depth_err = None
-try:
-    await tools.agents.spawn_rlm(prompt="depth 2 should fail")
-except Exception as err:
-    depth_err = str(err)
-
-write_err = None
-try:
-    await tools.fs.write(path="nope.txt", content="denied")
-except Exception as err:
-    write_err = str(err)
-
-await tools.agents.set_result(value={"depth_err": depth_err, "write_err": write_err})
-"checked"
-"#;
-            code_step_events("child_lim", code, 60)
-        } else {
-            text_step_events("child-lim-done", 70)
-        }
-    });
-
-    let (mut actor, log) = fixture.build_actor(llm)?;
-    actor
-        .handle(SessionCommand::SendMessage {
-            text: "check limits".to_owned(),
-            images: Vec::new(),
-        })
-        .await?;
-    actor.close().await?;
-
-    let events = log.read_active_prefix()?.events;
-    let out = events
-        .iter()
-        .find_map(|e| match &e.event {
-            SessionEvent::ToolResult {
-                outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
-                ..
-            } => Some(text.clone()),
-            _ => None,
-        })
-        .expect("run_code output");
-    assert!(
-        out.contains("active subagent limit reached"),
-        "expected max_active rejection: {out}"
-    );
-    assert!(
-        out.contains("subagent depth limit reached"),
-        "expected max_depth rejection: {out}"
-    );
-    assert!(
-        out.contains("read-only mode denies writes"),
-        "expected permission ceiling: {out}"
-    );
-    assert!(!fixture.workspace.join("nope.txt").exists());
-    Ok(())
-}
-
-struct NoopSink;
-impl EventSink for NoopSink {
-    fn append_batch(&self, _events: &[SessionEvent]) -> Result<Vec<Seq>, ToolError> {
-        Ok(Vec::new())
-    }
-}
-
-struct DenyApprovals;
-impl ApprovalChannel for DenyApprovals {
-    fn request<'a>(
-        &'a self,
-        _prompt: ApprovalPrompt,
-        _cancel: CancelToken,
-    ) -> Pin<Box<dyn std::future::Future<Output = ApprovalOutcome> + Send + 'a>> {
-        Box::pin(async { ApprovalOutcome::Decided(ApprovalDecision::Deny) })
-    }
-}
-
-#[tokio::test]
-async fn subagents_disabled_omits_sdk_prompt_and_fails_closed() -> TestResult {
-    let fixture = RlmTestFixture::new(|config| {
-        config.agent.subagents_enabled = false;
-    })
-    .await?;
-
-    let llm = ScriptedLlm::new(|_req, _cancel| async { text_step_events("ok", 10) });
-    let (mut actor, log) = fixture.build_actor(llm)?;
-    actor.close().await?;
-
-    let events = log.read_active_prefix()?.events;
-    let system_text = events
-        .iter()
-        .find_map(|e| match &e.event {
-            SessionEvent::SystemMessage { text, .. } => Some(text.clone()),
-            _ => None,
-        })
-        .expect("system/message");
-    assert!(!system_text.contains("## RLM subagents"));
-    assert!(!system_text.contains("agents.spawn_rlm"));
-    assert!(!system_text.contains("agents.query"));
-
-    // Direct ToolPipeline::execute must fail closed with PermissionDenied when disabled.
-    let policy = PolicyEngine::with_xdg_roots(&fixture.workspace, &fixture.xdg)?;
-    let pipeline = ToolPipeline::new(ToolPipelineConfig {
-        session_id: fixture.root_session_id,
-        policy: policy.clone(),
-        redactor: SecretRedactor::empty(),
-        sessions_root: fixture.xdg.sessions_dir(),
-        budget: ContextBudget {
-            context_window: NonZeroU64::new(1_000_000).unwrap(),
-            output_limit_tokens: NonZeroU64::new(16_384).unwrap(),
-            policy: CompactionPolicy::default(),
-        },
-        fs: Arc::new(FsExecutor::new(policy)),
-        sink: Arc::new(NoopSink),
-        approvals: Arc::new(DenyApprovals),
-        permission_mode: PermissionMode::DangerFullAccess,
-        shell_priority: ShellPriority::Low,
-    })
-    .with_subagents_enabled(false);
-
-    assert!(
-        pipeline
-            .descriptors()
-            .iter()
-            .all(|d| !d.name.as_ref().starts_with("agents."))
-    );
-
-    let ctx = ToolContext {
-        session_id: fixture.root_session_id,
-        workspace_root: fixture.workspace.clone(),
-        permission_mode: PermissionMode::DangerFullAccess,
-    };
-    let err = pipeline
-        .execute(
-            &ctx,
-            HostToolCall::AgentsQuery(AgentsQueryArgs {
-                prompt: "hi".to_owned(),
-                context: None,
-                model: None,
-                reasoning: None,
-                max_output_tokens: None,
-            }),
-            CancelToken::new(),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(err, ToolError::PermissionDenied { .. }));
-
-    let err_spawn = pipeline
-        .execute(
-            &ctx,
-            HostToolCall::AgentsSpawnRlm(AgentsSpawnRlmArgs {
-                prompt: "hi".to_owned(),
-                name: None,
-                context: None,
-                model: None,
-                reasoning: None,
-                workspace: WorkspaceRequest::Inherit,
-                seed: SpawnSeedRequest::Fresh,
-                board: BoardParticipation::Joined,
-                permissions: None,
-                compact_handoff: false,
-                max_steps: None,
-                timeout: None,
-            }),
-            CancelToken::new(),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(err_spawn, ToolError::PermissionDenied { .. }));
-
-    let err_set = pipeline
-        .execute(
-            &ctx,
-            HostToolCall::AgentsSetResult(AgentsSetResultArgs {
-                value: DataPayloadRef::Inline(InlineDataPayload::new_bounded(json!(1)).unwrap()),
-            }),
-            CancelToken::new(),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(err_set, ToolError::PermissionDenied { .. }));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn forwarded_child_approval_and_cascading_stop() -> TestResult {
-    // 1. Forwarded child approval in WorkspaceWrite mode.
-    let fixture = RlmTestFixture::new(|config| {
-        config.permissions.mode = PermissionMode::WorkspaceWrite;
-    })
-    .await?;
-    let root_id = fixture.root_session_id;
-
-    let llm = ScriptedLlm::new(move |req, _cancel| async move {
-        if req.session_id == Some(root_id) {
-            if count_tool_results(&req) == 0 {
-                code_step_events(
-                    "root_appr",
-                    r#"await tools.agents.spawn_rlm(name="shell-child", prompt="run echo")"#,
-                    80,
+                Some(
+                    SessionStatus::Closed
+                    | SessionStatus::RunningTurn
+                    | SessionStatus::AwaitingApproval
+                    | SessionStatus::Compacting,
                 )
-            } else {
-                text_step_events("approval-flow-complete", 100)
+                | None => break,
+            }
+        }
+        Ok(all)
+    }
+
+    async fn send_text(&mut self, text: &str) -> TestResult<Vec<UiEvent>> {
+        self.send_and_settle(SessionCommand::SendMessage {
+            text: text.to_owned(),
+            images: Vec::new(),
+        })
+        .await
+    }
+
+    async fn send_turn(&mut self, text: &str) -> TestResult<Vec<UiEvent>> {
+        Ok(self
+            .actor
+            .handle(SessionCommand::SendMessage {
+                text: text.to_owned(),
+                images: Vec::new(),
+            })
+            .await?)
+    }
+
+    async fn wait_wake_and_settle(&mut self, timeout: Duration) -> TestResult<Vec<UiEvent>> {
+        let Some(rx) = self.wake_rx.as_mut() else {
+            return Err(test_err("actor has no wake receiver"));
+        };
+        let _ = tokio::time::timeout(timeout, rx.recv())
+            .await
+            .map_err(|_timeout| test_err("timed out waiting for wakeup"))?;
+        let mut all = self.actor.handle(SessionCommand::DeliverInbound).await?;
+        let mut transitions = 0;
+        loop {
+            transitions += 1;
+            if transitions > 40 {
+                return Err(test_err("wake turn did not settle"));
+            }
+            match Self::final_status(&all) {
+                Some(SessionStatus::WaitingForChildren { .. }) => {
+                    let Some(rx) = self.wake_rx.as_mut() else {
+                        return Err(test_err("actor has no wake receiver"));
+                    };
+                    let _ = tokio::time::timeout(timeout, rx.recv())
+                        .await
+                        .map_err(|_timeout| test_err("timed out waiting for wakeup"))?;
+                    let events = self.actor.handle(SessionCommand::DeliverInbound).await?;
+                    all.extend(events);
+                }
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    async fn settle_remaining(&mut self, idle_gap: Duration) -> TestResult<Vec<UiEvent>> {
+        let mut all = Vec::new();
+        while let Some(rx) = self.wake_rx.as_mut() {
+            match tokio::time::timeout(idle_gap, rx.recv()).await {
+                Ok(Some(())) => {
+                    let events = self.actor.handle(SessionCommand::DeliverInbound).await?;
+                    if events.is_empty() {
+                        continue;
+                    }
+                    let mut transitions = 0;
+                    let mut current = events;
+                    loop {
+                        transitions += 1;
+                        if transitions > 40 {
+                            return Err(test_err("wake turn did not settle"));
+                        }
+                        if let Some(SessionStatus::WaitingForChildren { .. }) =
+                            Self::final_status(&current)
+                        {
+                            let Some(rx) = self.wake_rx.as_mut() else {
+                                return Err(test_err("actor has no wake receiver"));
+                            };
+                            let _ = tokio::time::timeout(idle_gap, rx.recv())
+                                .await
+                                .map_err(|_timeout| test_err("timed out settling wake turn"))?;
+                            current = self.actor.handle(SessionCommand::DeliverInbound).await?;
+                            all.extend(current.iter().cloned());
+                        } else {
+                            all.extend(current);
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    async fn close(mut self) -> TestResult<()> {
+        self.actor.close().await?;
+        Ok(())
+    }
+}
+
+fn parsed_tool_outputs(events: &[EventEnvelope]) -> Vec<Value> {
+    events
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::ToolResult {
+                outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
+                ..
+            } => serde_json::from_str::<Value>(text).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_blocking_spawn_waits_for_children_then_hydrates_get_result() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    let root_id = fixture.root_session_id;
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        let is_root = req.session_id == Some(root_id);
+        if is_root {
+            match count_tool_results(&req) {
+                0 => code_step_events(
+                    "root_spawn",
+                    r#"
+h = await tools.agents.spawn_rlm(name="worker", prompt="compute answer", context={"seed": 2})
+{"agent_id": h["agent_id"], "status": h["status"], "name": h["name"], "has_text": "text" in h}
+"#,
+                    100,
+                ),
+                1 if runtime_notices(&req)
+                    .iter()
+                    .any(|notice| notice.contains("subagent settled")) =>
+                {
+                    code_step_events(
+                        "root_get",
+                        r#"
+r = await tools.agents.get_result(agent_id=h["agent_id"])
+{"status": r["status"], "text": r["text"], "data": r["data"]}
+"#,
+                        120,
+                    )
+                }
+                1 => text_step_events("root-waiting", 120),
+                _ => text_step_events("root-final", 140),
             }
         } else if count_tool_results(&req) == 0 {
             code_step_events(
-                "child_sh",
-                r#"sh = await tools.shell.exec(command="echo child-approved")
-await tools.agents.set_result(value={"out": sh["stdout"].strip()})
-"ran""#,
+                "child_work",
+                r#"
+await tools.agents.set_result(value={"answer": context["seed"] * 21, "items": [1, 2]})
+"child-done"
+"#,
                 50,
             )
         } else {
-            text_step_events("child-approved-done", 60)
+            text_step_events("child-complete", 80)
         }
     });
-
-    let (mut actor, log) = fixture.build_actor(llm)?;
-    let paused_events = actor
-        .handle(SessionCommand::SendMessage {
-            text: "spawn child needing shell approval".to_owned(),
-            images: Vec::new(),
-        })
-        .await?;
-    let mut approval_id: Option<ApprovalId> = None;
-    let mut saw_tagged_reason = false;
-    for event in &paused_events {
-        if let UiEvent::ApprovalRequired {
-            approval_id: id,
-            prompt,
-            child_session_id,
-        } = event
-        {
-            assert!(
-                child_session_id.is_some(),
-                "expected forwarded child_session_id"
-            );
-            approval_id = Some(*id);
-            if prompt.reason.contains("[subagent:shell-child]") {
-                saw_tagged_reason = true;
-            }
-        }
-    }
-    let approval_id = approval_id.expect("forwarded child approval_id");
-    assert!(
-        saw_tagged_reason,
-        "expected [subagent:shell-child] tag in approval prompt"
-    );
-
-    let _resumed = actor
-        .handle(SessionCommand::DecideApproval {
-            approval_id,
-            decision: ApprovalDecision::Once,
-        })
-        .await?;
-    actor.close().await?;
-
-    let events = log.read_active_prefix()?.events;
-    let out = events
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let events = driver.send_text("start worker").await?;
+    let statuses: Vec<SessionStatus> = events
         .iter()
-        .find_map(|e| match &e.event {
-            SessionEvent::ToolResult {
-                outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { text }),
-                ..
-            } => Some(text.clone()),
+        .filter_map(|event| match event {
+            UiEvent::StatusChanged(status) => Some(*status),
             _ => None,
         })
-        .expect("run_code output");
+        .collect();
     assert!(
-        out.contains("child-approved"),
-        "expected approved child output: {out}"
+        statuses
+            .iter()
+            .any(|status| matches!(status, SessionStatus::WaitingForChildren { .. })),
+        "root must enter WaitingForChildren while the child runs: {statuses:?}"
     );
+    assert_eq!(statuses.last(), Some(&SessionStatus::Idle));
+    driver.close().await?;
 
-    // 2. Cascading Stop cancels an active child immediately.
-    let stop_fixture = RlmTestFixture::new(|_| {}).await?;
-    let stop_root_id = stop_fixture.root_session_id;
-    let child_started = Arc::new(tokio::sync::Notify::new());
-    let captured_child_cancel: Arc<Mutex<Option<CancelToken>>> = Arc::new(Mutex::new(None));
-    let child_started_clone = Arc::clone(&child_started);
-    let captured_clone = Arc::clone(&captured_child_cancel);
-
-    let stop_llm = ScriptedLlm::new(move |req, cancel| {
-        let started = Arc::clone(&child_started_clone);
-        let captured = Arc::clone(&captured_clone);
-        async move {
-            if req.session_id == Some(stop_root_id) {
-                code_step_events(
-                    "root_stop",
-                    r#"await tools.agents.spawn_rlm(name="slow-child", prompt="wait forever")"#,
-                    50,
-                )
-            } else {
-                *captured.lock().unwrap() = Some(cancel.clone());
-                started.notify_one();
-                cancel.cancelled().await;
-                vec![StreamEvent::Failed(ProviderError::new(
-                    ProviderErrorKind::Cancelled,
-                    "cancelled by parent stop",
-                ))]
-            }
-        }
-    });
-
-    let (mut stop_actor, stop_log) = stop_fixture.build_actor(stop_llm)?;
-    let parent_cancel = CancelToken::new();
-    let cancel_trigger = parent_cancel.clone();
-    let wait_for_child = Arc::clone(&child_started);
-    let canceller = tokio::spawn(async move {
-        wait_for_child.notified().await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        cancel_trigger.cancel();
-    });
-
-    let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
-    stop_actor
-        .handle_with_cancel(
-            SessionCommand::SendMessage {
-                text: "spawn slow child then stop".to_owned(),
-                images: Vec::new(),
-            },
-            Some(parent_cancel),
-            ui_tx,
-            None,
-        )
-        .await?;
-    canceller.await?;
-    stop_actor.close().await?;
-
-    let child_token = captured_child_cancel
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("child LLM stream should have started");
-    assert!(
-        child_token.is_cancelled(),
-        "parent Stop must cascade immediately to child CancelToken"
-    );
-    let stop_events = stop_log.read_active_prefix()?.events;
-    assert!(stop_events.iter().any(|e| matches!(
-        e.event,
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    assert_eq!(outputs[0]["status"], "running");
+    assert_eq!(outputs[0]["name"], "worker");
+    assert_eq!(outputs[0]["has_text"], false);
+    assert_eq!(outputs[1]["status"], "completed");
+    assert_eq!(outputs[1]["text"], "child-complete");
+    assert_eq!(outputs[1]["data"]["answer"], 42);
+    assert_eq!(outputs[1]["data"]["items"], json!([1, 2]));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        SessionEvent::RuntimeNotice { text } if text.contains("subagent settled")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
         SessionEvent::SubagentSettled {
-            status: SubagentStatus::Cancelled,
+            status: SubagentStatus::Completed,
             ..
         }
     )));
@@ -1301,420 +594,1244 @@ await tools.agents.set_result(value={"out": sh["stdout"].strip()})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hardened_rlm_invariants_redact_blobs_and_reject_invalid_spawn_args() -> TestResult {
+async fn sleeping_waiting_child_does_not_hold_root_in_waiting_for_children() -> TestResult {
     let fixture = RlmTestFixture::new(|_| {}).await?;
     let root_id = fixture.root_session_id;
-    let root_step = Arc::new(AtomicUsize::new(0));
-    let child_step = Arc::new(AtomicUsize::new(0));
-    let root_step_clone = Arc::clone(&root_step);
-    let child_step_clone = Arc::clone(&child_step);
-
-    let llm = ScriptedLlm::new(move |req, _cancel| {
-        let root_step = Arc::clone(&root_step_clone);
-        let child_step = Arc::clone(&child_step_clone);
-        async move {
-            if req.session_id == Some(root_id) {
-                let step = root_step.fetch_add(1, Ordering::SeqCst);
-                if step == 0 {
-                    code_step_events(
-                        "hardened_checks",
-                        r#"
-errors = {}
-try:
-    await tools.agents.spawn_rlm(prompt="bad", fork=True, resume="01900000-0000-7000-8000-000000000001")
-except Exception as exc:
-    errors["fork_resume"] = str(exc)
-
-try:
-    await tools.agents.spawn_rlm(prompt="bad", timeout_ms=0)
-except Exception as exc:
-    errors["zero_timeout"] = str(exc)
-
-try:
-    await tools.agents.spawn_rlm(prompt="bad", reasoning="high")
-except Exception as exc:
-    errors["bad_reasoning"] = str(exc)
-
-res = await tools.agents.spawn_rlm(name="blob-secret", prompt="return large secret payload")
-{"errors": errors, "leaked": res["data"]["leaked"], "pad_len": len(res["data"]["pad"]), "child_id": res["agent_id"]}
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        if req.session_id == Some(root_id) {
+            if count_tool_results(&req) == 0 {
+                code_step_events(
+                    "root_sleep_check",
+                    r#"
+import asyncio
+h = await tools.agents.spawn_rlm(name="sleeper", prompt="finish immediately")
+for _ in range(200):
+    r = await tools.agents.get_result(agent_id=h["agent_id"])
+    if r["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+r["status"]
 "#,
-                        50,
-                    )
-                } else {
-                    text_step_events("hardened checks complete", 80)
-                }
+                    100,
+                )
             } else {
-                let step = child_step.fetch_add(1, Ordering::SeqCst);
-                if step == 0 {
-                    code_step_events(
-                        "child_big_secret",
-                        r#"
-await tools.agents.set_result(value={"leaked": "test-secret-token", "pad": "x" * 70000})
-"done"
-"#,
-                        30,
-                    )
-                } else {
-                    text_step_events("stored large payload", 40)
-                }
+                text_step_events("root-done", 120)
             }
+        } else {
+            text_step_events("child-done", 50)
         }
     });
-
-    let (mut actor, root_log) = fixture.build_actor(llm)?;
-    let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
-    actor
-        .handle_with_cancel(
-            SessionCommand::SendMessage {
-                text: "run hardened invariant checks".to_owned(),
-                images: Vec::new(),
-            },
-            None,
-            ui_tx,
-            None,
-        )
-        .await?;
-    actor.close().await?;
-
-    let events = root_log.read_active_prefix()?.events;
-    let settled_blob = events.iter().find_map(|env| match env.event {
-        SessionEvent::SubagentSettled {
-            child_session_id,
-            data_ref: Some(DataPayloadRef::Blob { digest, .. }),
-            ..
-        } => Some((child_session_id, digest)),
-        _ => None,
-    });
-    let (child_id, blob_digest) = settled_blob.expect("large child result must be blob-backed");
-
-    // Verify the parent's and child's blob files on disk NEVER contain the raw secret.
-    for sid in [root_id, child_id] {
-        let blobs_dir = SessionDir::for_session(&fixture.xdg.sessions_dir(), &sid).blobs_dir();
-        if blobs_dir.exists() {
-            for entry in std::fs::read_dir(&blobs_dir)? {
-                let raw = std::fs::read_to_string(entry?.path())?;
-                assert!(
-                    !raw.contains("test-secret-token"),
-                    "raw secret leaked into blob file for session {sid}"
-                );
-            }
-        }
-    }
-    let parent_blob = std::fs::read_to_string(
-        SessionDir::for_session(&fixture.xdg.sessions_dir(), &root_id).blob_path(&blob_digest),
-    )?;
-    assert!(
-        parent_blob.contains("[REDACTED]"),
-        "parent blob must contain redacted placeholder: {parent_blob:.120}"
-    );
-
-    // Verify Python observed all three validation rejections + redacted hydrated payload.
-    let program_out = events
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let events = driver.send_text("sleep check").await?;
+    let statuses: Vec<SessionStatus> = events
         .iter()
-        .find_map(|env| match &env.event {
-            SessionEvent::ProgramEnd { outcome, .. } => Some(format!("{outcome:?}")),
+        .filter_map(|event| match event {
+            UiEvent::StatusChanged(status) => Some(*status),
             _ => None,
         })
-        .expect("root program end");
+        .collect();
     assert!(
-        program_out.contains("mutually exclusive"),
-        "fork+resume must be rejected: {program_out}"
+        !statuses
+            .iter()
+            .any(|status| matches!(status, SessionStatus::WaitingForChildren { .. })),
+        "a sleeping waiting child must not hold the root in WaitingForChildren: {statuses:?}"
+    );
+    assert_eq!(statuses.last(), Some(&SessionStatus::Idle));
+    driver.close().await?;
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    assert_eq!(outputs[0], "completed");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_recipient_batches_posts_and_settlements_after_run_code() -> TestResult {
+    let fixture = RlmTestFixture::new(|config| {
+        config.permissions.mode = harutal_core::policy::PermissionMode::DangerFullAccess;
+    })
+    .await?;
+    let root_id = fixture.root_session_id;
+    let root_second_request_notices: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let notices_clone = Arc::clone(&root_second_request_notices);
+    let llm = ScriptedLlm::new(move |req, _cancel| {
+        let notices_clone = Arc::clone(&notices_clone);
+        async move {
+            let is_root = req.session_id == Some(root_id);
+            if is_root {
+                match count_tool_results(&req) {
+                    0 => code_step_events(
+                        "root_busy",
+                        r#"
+h = await tools.agents.spawn_rlm(name="poster", prompt="post while parent is busy")
+await tools.shell.exec(command="sleep 0.5")
+"root-program-done"
+"#,
+                        100,
+                    ),
+                    1 => {
+                        notices_clone.lock().unwrap().extend(runtime_notices(&req));
+                        text_step_events("root-turn-complete", 120)
+                    }
+                    _ => text_step_events("root-done", 140),
+                }
+            } else if count_tool_results(&req) == 0 {
+                code_step_events(
+                    "child_post",
+                    r#"
+await tools.swarm.post(body="@lead mid-program report")
+await tools.agents.set_result(value={"ok": True})
+"child-step-done"
+"#,
+                    50,
+                )
+            } else {
+                text_step_events("child-settled", 80)
+            }
+        }
+    });
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("busy test").await?;
+    driver.close().await?;
+
+    let notices = root_second_request_notices.lock().unwrap().clone();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("swarm board post")),
+        "busy root must receive the board post before its next LLM step: {notices:?}"
     );
     assert!(
-        program_out.contains("timeout_ms"),
-        "zero timeout must be rejected: {program_out}"
+        notices
+            .iter()
+            .any(|notice| notice.contains("subagent settled")),
+        "busy root must receive the settlement notice before its next LLM step: {notices:?}"
+    );
+
+    let events = log.read_active_prefix()?.events;
+    let tool_result_seq = events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::ToolResult {
+                outcome: ToolOutcome::Ok(ToolResultPayload::RunCode { .. }),
+                ..
+            } => Some(event.seq),
+            _ => None,
+        })
+        .ok_or_else(|| test_err("missing root run_code tool result"))?;
+    let notice_seq = events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::RuntimeNotice { text } if text.contains("swarm board post") => {
+                Some(event.seq)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| test_err("missing runtime notice event"))?;
+    assert!(
+        notice_seq > tool_result_seq,
+        "inbound batch must be appended after run_code completes ({notice_seq:?} vs {tool_result_seq:?})"
+    );
+    let outputs = parsed_tool_outputs(&events);
+    assert_eq!(outputs[0], json!("root-program-done"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_wakeup_evicts_worker_and_respawns_with_context_and_memory() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    let root_id = fixture.root_session_id;
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        let is_root = req.session_id == Some(root_id);
+        if is_root {
+            let user = last_user_text(&req);
+            if user.contains("ping alpha") {
+                let notices = runtime_notices(&req);
+                let alpha_woken = notices.iter().any(|notice| {
+                    notice.contains("subagent settled")
+                        && notice.contains("name=alpha")
+                        && notice.contains("alpha-woken")
+                });
+                match count_tool_results(&req) {
+                    1 => code_step_events(
+                        "root_ping",
+                        r#"await tools.swarm.post(body="@alpha ping")"#,
+                        120,
+                    ),
+                    2 if alpha_woken => code_step_events(
+                        "root_result",
+                        r#"
+r = await tools.agents.get_result(agent_id=h["agent_id"])
+{"status": r["status"], "data": r["data"]}
+"#,
+                        140,
+                    ),
+                    3 => text_step_events("root-final", 160),
+                    _ => text_step_events("root-waiting", 130),
+                }
+            } else if count_tool_results(&req) == 0 {
+                code_step_events(
+                    "root_spawn",
+                    r#"
+h = await tools.agents.spawn_rlm(name="alpha", prompt="alpha init", context={"token": "ctx-alpha"})
+h["name"]
+"#,
+                    100,
+                )
+            } else {
+                text_step_events("root-ack", 110)
+            }
+        } else if runtime_notices(&req)
+            .iter()
+            .any(|notice| notice.contains("swarm board post"))
+        {
+            if count_tool_results(&req) <= 1 {
+                code_step_events(
+                    "alpha_wake",
+                    r#"
+assert context["token"] == "ctx-alpha"
+assert memory.session["persist"]["n"] == 7
+await tools.agents.set_result(value={"respawned": True})
+"alpha-after-wake"
+"#,
+                    50,
+                )
+            } else {
+                text_step_events("alpha-woken", 70)
+            }
+        } else if count_tool_results(&req) == 0 {
+            code_step_events(
+                "alpha_init",
+                r#"
+assert context["token"] == "ctx-alpha"
+memory.session["persist"] = {"n": 7}
+"alpha-init"
+"#,
+                50,
+            )
+        } else {
+            text_step_events("alpha-initial-done", 70)
+        }
+    });
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("start alpha").await?;
+
+    let events = log.read_active_prefix()?.events;
+    let alpha_id = events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                lineage,
+                ..
+            } if lineage.name.as_ref() == "alpha" => Some(*child_session_id),
+            _ => None,
+        })
+        .ok_or_else(|| test_err("missing alpha spawn"))?;
+
+    // Wait for the idle worker eviction task to discard alpha's Monty process.
+    let mut evicted = false;
+    for _ in 0..100 {
+        if fixture.runtime.worker_pid(alpha_id).is_none() {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        evicted,
+        "idle board child worker must be evicted while waiting"
+    );
+
+    let _ = driver.send_turn("ping alpha").await?;
+    let _ = driver.wait_wake_and_settle(Duration::from_secs(10)).await?;
+    driver.close().await?;
+
+    let root_events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&root_events);
+    let final_output = outputs
+        .last()
+        .ok_or_else(|| test_err("missing root get_result output"))?;
+    assert_eq!(final_output["status"], "completed");
+    assert_eq!(final_output["data"]["respawned"], true);
+
+    let child_dir = SessionDir::for_session(&fixture.xdg.sessions_dir(), &alpha_id);
+    let child_events = JsonlLog::for_session(&child_dir)
+        .read_active_prefix()?
+        .events;
+    let child_turn_starts = child_events
+        .iter()
+        .filter(|event| matches!(event.event, SessionEvent::TurnStart { .. }))
+        .count();
+    assert!(
+        child_turn_starts >= 2,
+        "alpha must respawn and run a second wake turn"
+    );
+    assert!(child_events.iter().any(|event| matches!(
+        &event.event,
+        SessionEvent::AssistantMessage { content, .. }
+            if content.iter().any(|part| matches!(part, harutal_core::content::AssistantPart::Text { text } if text == "alpha-woken"))
+    )));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn autonomous_board_ping_pong_stops_at_hop_limit() -> TestResult {
+    let fixture = RlmTestFixture::new(|config| {
+        config.limits.swarm_max_autonomous_hops = NonZeroU32::new(2).unwrap();
+    })
+    .await?;
+    let root_id = fixture.root_session_id;
+    let child_posts: Arc<Mutex<BTreeMap<SessionId, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let posts_clone = Arc::clone(&child_posts);
+    let llm = ScriptedLlm::new(move |req, _cancel| {
+        let posts_clone = Arc::clone(&posts_clone);
+        async move {
+            let is_root = req.session_id == Some(root_id);
+            if is_root {
+                let user = last_user_text(&req);
+                if user.contains("kick") && count_tool_results(&req) == 2 {
+                    return code_step_events(
+                        "root_kick",
+                        r#"await tools.swarm.post(body="@alpha go")"#,
+                        120,
+                    );
+                }
+                match count_tool_results(&req) {
+                    0 => code_step_events(
+                        "root_spawn",
+                        r#"
+a = await tools.agents.spawn_rlm(name="alpha", prompt="you are alpha")
+b = await tools.agents.spawn_rlm(name="beta", prompt="you are beta")
+[a["name"], b["name"]]
+"#,
+                        100,
+                    ),
+                    _ => text_step_events("root-ack", 130),
+                }
+            } else {
+                let sid = req.session_id.unwrap();
+                let identity = if last_user_text(&req).contains("alpha") {
+                    "alpha"
+                } else {
+                    "beta"
+                };
+                let other = if identity == "alpha" { "beta" } else { "alpha" };
+                let notices = runtime_notices(&req)
+                    .iter()
+                    .filter(|notice| notice.contains("swarm board post"))
+                    .count();
+                let posted = posts_clone.lock().unwrap().get(&sid).copied().unwrap_or(0);
+                if notices > posted {
+                    posts_clone.lock().unwrap().insert(sid, posted + 1);
+                    code_step_events(
+                        &format!("{identity}_post_{posted}"),
+                        &format!("await tools.swarm.post(body=\"@{other} ping\")"),
+                        50,
+                    )
+                } else if matches!(req.history.last(), Some(HistoryItem::ToolResult { .. })) {
+                    text_step_events(&format!("{identity}-posted"), 70)
+                } else {
+                    text_step_events("ready", 40)
+                }
+            }
+        }
+    });
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("start ping pong").await?;
+    let _ = driver.send_text("kick").await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    driver.close().await?;
+
+    let events = log.read_active_prefix()?.events;
+    let board_posts: Vec<&SessionEvent> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::SwarmPost { .. } => Some(&event.event),
+            _ => None,
+        })
+        .collect();
+    // root kick + alpha->beta + beta->alpha + alpha->beta (blocked dispatch) = 4 posts.
+    assert!(
+        board_posts.len() <= 4,
+        "hop cutoff must bound autonomous board posts, got {}",
+        board_posts.len()
+    );
+    let alpha_id = events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                lineage,
+                ..
+            } if lineage.name.as_ref() == "alpha" => Some(*child_session_id),
+            _ => None,
+        })
+        .ok_or_else(|| test_err("missing alpha spawn"))?;
+    let beta_id = events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                lineage,
+                ..
+            } if lineage.name.as_ref() == "beta" => Some(*child_session_id),
+            _ => None,
+        })
+        .ok_or_else(|| test_err("missing beta spawn"))?;
+    let turn_starts = |session_id: SessionId| -> TestResult<usize> {
+        let dir = SessionDir::for_session(&fixture.xdg.sessions_dir(), &session_id);
+        let events = JsonlLog::for_session(&dir).read_active_prefix()?.events;
+        Ok(events
+            .iter()
+            .filter(|event| matches!(event.event, SessionEvent::TurnStart { .. }))
+            .count())
+    };
+    let alpha_turns = turn_starts(alpha_id)?;
+    let beta_turns = turn_starts(beta_id)?;
+    assert!(
+        alpha_turns <= 3,
+        "alpha must stop after the hop limit, ran {alpha_turns} turns"
     );
     assert!(
-        program_out.contains("not supported"),
-        "unsupported reasoning override must be rejected: {program_out}"
-    );
-    assert!(
-        program_out.contains("[REDACTED]") && !program_out.contains("test-secret-token"),
-        "hydrated parent data must be redacted: {program_out}"
+        beta_turns <= 2,
+        "beta must stop after the hop limit, ran {beta_turns} turns"
     );
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rlm_list_models_display_names_permissions_log_route_and_model_swap() -> TestResult {
-    let main_provider = ProviderId::try_new("mock").unwrap();
-    let alt_provider = ProviderId::try_new("alt").unwrap();
-    let main_model = ModelId::try_new("mock-model").unwrap();
-    let reviewer_model = ModelId::try_new("accounts/alt/models/reviewer-v2").unwrap();
-    let disabled_model = ModelId::try_new("accounts/alt/models/expensive-v9").unwrap();
-    let replay_model = ModelId::try_new("accounts/alt/models/strict-thinker").unwrap();
-
-    let mut fixture = RlmTestFixture::new(|config| {
-        let mut alt_models = std::collections::BTreeMap::new();
-        alt_models.insert(
-            reviewer_model.clone(),
-            harutal_config::schema::ModelConfig {
-                display_name: "Fast Reviewer".to_owned(),
-                rlm_enabled: true,
-                ..Default::default()
-            },
-        );
-        alt_models.insert(
-            disabled_model.clone(),
-            harutal_config::schema::ModelConfig {
-                display_name: "Expensive".to_owned(),
-                rlm_enabled: false,
-                ..Default::default()
-            },
-        );
-        alt_models.insert(
-            replay_model.clone(),
-            harutal_config::schema::ModelConfig {
-                display_name: "Strict Thinker".to_owned(),
-                rlm_enabled: true,
-                reasoning_replay: Some(
-                    harutal_core::llm::ReasoningReplayRequirement::ReasoningContent,
+async fn isolated_child_cannot_use_board_but_still_notifies_parent() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    let root_id = fixture.root_session_id;
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        let is_root = req.session_id == Some(root_id);
+        if is_root {
+            match count_tool_results(&req) {
+                0 => code_step_events(
+                    "root_spawn",
+                    r#"
+h = await tools.agents.spawn_rlm(name="blind", prompt="isolated reviewer", board=False)
+h["board"]
+"#,
+                    100,
                 ),
-                ..Default::default()
-            },
-        );
-        config
-            .providers
-            .get_mut(&main_provider)
-            .unwrap()
-            .models
-            .insert(
-                main_model.clone(),
-                harutal_config::schema::ModelConfig {
-                    display_name: "Main Coder".to_owned(),
-                    rlm_enabled: true,
-                    ..Default::default()
-                },
-            );
-        config.providers.insert(
-            alt_provider.clone(),
-            harutal_config::schema::ProviderConfig {
-                display_name: "Alt Provider".to_owned(),
-                base_url: BaseUrl::parse("http://127.0.0.1:9999/v1").unwrap(),
-                api: ApiProtocol::ChatCompletions,
-                response_state: harutal_config::schema::ResponseState::Stateless,
-                credential: CredentialRef::parse("env:ALT_KEY").unwrap(),
-                timeout_ms: 30_000,
-                max_retries: 0,
-                prompt_cache_key: false,
-                models: alt_models,
-            },
-        );
-        config.permissions.mode = PermissionMode::WorkspaceWrite;
+                1 if runtime_notices(&req)
+                    .iter()
+                    .any(|notice| notice.contains("subagent settled")) =>
+                {
+                    code_step_events(
+                        "root_get",
+                        r#"
+r = await tools.agents.get_result(agent_id=h["agent_id"])
+{"status": r["status"], "data": r["data"]}
+"#,
+                        120,
+                    )
+                }
+                1 => text_step_events("root-waiting", 120),
+                _ => text_step_events("root-done", 140),
+            }
+        } else if count_tool_results(&req) == 0 {
+            code_step_events(
+                "blind_work",
+                r#"
+errors = []
+for call in (
+    lambda: tools.swarm.read(),
+    lambda: tools.swarm.post(body="@lead hello"),
+):
+    try:
+        await call()
+    except Exception as err:
+        errors.append(str(err))
+await tools.agents.set_result(value={"isolated": True, "errors": len(errors)})
+{"errors": errors}
+"#,
+                50,
+            )
+        } else {
+            text_step_events("blind-done", 70)
+        }
+    });
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("isolate").await?;
+    driver.close().await?;
+
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    assert_eq!(outputs[0], json!("isolated"));
+    assert_eq!(outputs[1]["status"], "completed");
+    assert_eq!(outputs[1]["data"]["isolated"], true);
+    assert_eq!(outputs[1]["data"]["errors"], 2);
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        SessionEvent::RuntimeNotice { text } if text.contains("subagent settled")
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.event, SessionEvent::SwarmPost { .. })),
+        "isolated child must not append board posts"
+    );
+    let child_id = events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id, ..
+            } => Some(*child_session_id),
+            _ => None,
+        })
+        .unwrap();
+    let child_dir = SessionDir::for_session(&fixture.xdg.sessions_dir(), &child_id);
+    let child_events = JsonlLog::for_session(&child_dir)
+        .read_active_prefix()?
+        .events;
+    let errors: Vec<String> = child_events
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::ToolResult {
+                outcome: ToolOutcome::Err(error),
+                ..
+            } => Some(error.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 2);
+    assert!(
+        errors.iter().all(|message| message.contains("isolated")),
+        "isolated board calls must fail with the isolation reason: {errors:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_cancel_stops_child_subtree_without_touching_siblings() -> TestResult {
+    let fixture = RlmTestFixture::new(|config| {
+        config.permissions.mode = harutal_core::policy::PermissionMode::DangerFullAccess;
     })
     .await?;
-
     let root_id = fixture.root_session_id;
-    let root_step = Arc::new(AtomicUsize::new(0));
-    let child_step = Arc::new(AtomicUsize::new(0));
-
-    let llm = ScriptedLlm::new({
-        let root_step = Arc::clone(&root_step);
-        let child_step = Arc::clone(&child_step);
-        move |req, _cancel| {
-            let root_step = Arc::clone(&root_step);
-            let child_step = Arc::clone(&child_step);
-            async move {
-                let sid = req.session_id.unwrap_or(root_id);
-                if sid == root_id {
-                    let step = root_step.fetch_add(1, Ordering::SeqCst);
-                    if step == 0 {
-                        code_step_events(
-                            "rlm_model_routing_checks",
+    let grandchild_spawned = Arc::new(Notify::new());
+    let grandchild_spawned_c = Arc::clone(&grandchild_spawned);
+    let llm = ScriptedLlm::new(move |req, cancel| {
+        let grandchild_spawned_c = Arc::clone(&grandchild_spawned_c);
+        async move {
+            let is_root = req.session_id == Some(root_id);
+            if is_root {
+                let notices = runtime_notices(&req);
+                let blocker_settled = notices.iter().any(|notice| {
+                    notice.contains("name=blocker") && notice.contains("status=cancelled")
+                });
+                let user = last_user_text(&req);
+                if user.contains("cancel now") {
+                    match count_tool_results(&req) {
+                        1 => code_step_events(
+                            "root_cancel",
                             r#"
-models_res = await tools.agents.list_models()
-names = [m["display_name"] for m in models_res["models"]]
-assert "Fast Reviewer" in names, f"missing Fast Reviewer in {names}"
-assert "Expensive" not in names, f"disabled model leaked into {names}"
-
-errors = {}
-try:
-    await tools.agents.spawn_rlm(prompt="nope", model="Expensive")
-except Exception as exc:
-    errors["disabled_model"] = str(exc)
-
-try:
-    await tools.agents.spawn_rlm(prompt="nope", permissions="danger-full-access")
-except Exception as exc:
-    errors["escalation"] = str(exc)
-
-# Spawn a read-only reviewer using its display name.
-rev = await tools.agents.spawn_rlm(
-    name="rev-1",
-    prompt="try writing a file and report what happened",
-    model="Fast Reviewer",
-    permissions="read-only",
-)
-agents_res = await tools.agents.list_agents()
-{"names": names, "errors": errors, "rev_id": rev["agent_id"], "rev_text": rev["text"], "agents": agents_res["agents"]}
+r = await tools.agents.cancel(agent_id=ha["agent_id"])
+{"cancelled": r["cancelled"]}
 "#,
+                            110,
+                        ),
+                        2 if blocker_settled => code_step_events(
+                            "root_results",
+                            r#"
+ra = await tools.agents.get_result(agent_id=ha["agent_id"])
+rb = await tools.agents.get_result(agent_id=hb["agent_id"])
+{"a": ra["status"], "b": rb["status"]}
+"#,
+                            130,
+                        ),
+                        _ => text_step_events("root-waiting", 140),
+                    }
+                } else if count_tool_results(&req) == 0 {
+                    code_step_events(
+                        "root_spawn",
+                        r#"
+ha = await tools.agents.spawn_rlm(name="blocker", prompt="block until cancelled")
+hb = await tools.agents.spawn_rlm(name="quick", prompt="finish quickly")
+[ha["agent_id"], hb["agent_id"]]
+"#,
+                        100,
+                    )
+                } else {
+                    text_step_events("root-ack", 140)
+                }
+            } else {
+                let prompt = last_user_text(&req);
+                if prompt.contains("block until cancelled") {
+                    if count_tool_results(&req) == 0 {
+                        code_step_events(
+                            "blocker_spawn_grandchild",
+                            r#"g = await tools.agents.spawn_rlm(name="grandchild", prompt="grandchild blocks")"#,
                             50,
                         )
                     } else {
-                        text_step_events("routing phase 1 complete", 80)
+                        grandchild_spawned_c.notify_one();
+                        let _ = cancel.cancelled().await;
+                        vec![StreamEvent::Failed(ProviderError::new(
+                            harutal_core::llm::ProviderErrorKind::Cancelled,
+                            "cancelled",
+                        ))]
                     }
-                } else if req.tool_mode == WireToolMode::None {
-                    text_step_events("Compacted handoff summary of rev-1 prior review.", 60)
+                } else if prompt.contains("grandchild blocks") {
+                    let _ = cancel.cancelled().await;
+                    vec![StreamEvent::Failed(ProviderError::new(
+                        harutal_core::llm::ProviderErrorKind::Cancelled,
+                        "cancelled",
+                    ))]
+                } else if count_tool_results(&req) == 0 {
+                    code_step_events(
+                        "quick_work",
+                        r#"await tools.agents.set_result(value={"quick": True})"#,
+                        50,
+                    )
                 } else {
-                    let step = child_step.fetch_add(1, Ordering::SeqCst);
-                    if step == 0 {
-                        code_step_events(
-                            "rev_try_write",
-                            r#"
-try:
-    await tools.fs.write(path="forbidden.txt", content="nope")
-    status = "unexpectedly_wrote"
-except Exception as exc:
-    status = f"blocked:{exc}"
-status
-"#,
-                            30,
-                        )
-                    } else {
-                        text_step_events("read-only reviewer verified write blocked", 40)
-                    }
+                    text_step_events("quick-done", 60)
                 }
             }
         }
     });
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_turn("cancel test").await?;
+    let spawned =
+        tokio::time::timeout(Duration::from_secs(10), grandchild_spawned.notified()).await;
+    assert!(spawned.is_ok(), "blocker did not spawn its grandchild");
+    let _ = driver.send_turn("cancel now").await?;
+    let _ = driver.settle_remaining(Duration::from_millis(500)).await?;
+    driver.close().await?;
 
-    let (mut actor, root_log) = fixture.build_actor(llm)?;
-    let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
-    actor
-        .handle_with_cancel(
-            SessionCommand::SendMessage {
-                text: "run RLM model routing checks".to_owned(),
-                images: Vec::new(),
-            },
-            None,
-            ui_tx.clone(),
-            None,
-        )
-        .await?;
-    actor.close().await?;
-
-    let root_events = root_log.read_active_prefix()?.events;
-    let rev_child_id = root_events
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    let cancel_out = outputs
         .iter()
-        .find_map(|env| match &env.event {
+        .find(|value| value.get("cancelled").is_some())
+        .ok_or_else(|| test_err("missing cancel output"))?;
+    assert_eq!(cancel_out["cancelled"], true);
+    let result_out = outputs
+        .iter()
+        .find(|value| value.get("a").is_some())
+        .ok_or_else(|| test_err("missing get_result output"))?;
+    assert_eq!(result_out["a"], "cancelled");
+    assert_eq!(result_out["b"], "completed");
+
+    let spawns: BTreeMap<SessionId, (String, SessionId)> = events
+        .iter()
+        .filter_map(|event| match &event.event {
             SessionEvent::SubagentSpawned {
                 child_session_id,
-                model,
-                permission_mode,
+                lineage,
                 ..
-            } => {
-                assert_eq!(*model, reviewer_model);
-                assert_eq!(*permission_mode, Some(PermissionMode::ReadOnly));
+            } => Some((
+                *child_session_id,
+                (lineage.name.to_string(), lineage.parent_session_id),
+            )),
+            _ => None,
+        })
+        .collect();
+    let blocker_id = spawns
+        .iter()
+        .find_map(|(id, (name, _))| (name == "blocker").then_some(*id))
+        .ok_or_else(|| test_err("missing blocker spawn"))?;
+    let quick_id = spawns
+        .iter()
+        .find_map(|(id, (name, _))| (name == "quick").then_some(*id))
+        .ok_or_else(|| test_err("missing quick spawn"))?;
+    let blocker_dir = SessionDir::for_session(&fixture.xdg.sessions_dir(), &blocker_id);
+    let blocker_events = JsonlLog::for_session(&blocker_dir)
+        .read_active_prefix()?
+        .events;
+    let grandchild_id = blocker_events
+        .iter()
+        .find_map(|event| match &event.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                lineage,
+                ..
+            } if lineage.name.as_ref() == "grandchild"
+                && lineage.parent_session_id == blocker_id =>
+            {
                 Some(*child_session_id)
             }
             _ => None,
         })
-        .expect("rev-1 spawn event");
-
-    // Verify child's OWN event log durably recorded SessionEvent::SessionRoute!
-    let child_dir = SessionDir::for_session(&fixture.xdg.sessions_dir(), &rev_child_id);
-    let child_log = JsonlLog::for_session(&child_dir);
-    let child_events = child_log.read_active_prefix()?.events;
-    let recorded_route = harutal_store::projection::latest_session_route(&child_events)
-        .expect("child log must contain SessionEvent::SessionRoute");
-    assert_eq!(recorded_route.provider, alt_provider);
-    assert_eq!(recorded_route.model, reviewer_model);
-    assert_eq!(recorded_route.permission_mode, PermissionMode::ReadOnly);
-    assert!(
-        !fixture.workspace.join("forbidden.txt").exists(),
-        "read-only child must not create files"
+        .ok_or_else(|| test_err("missing grandchild spawn"))?;
+    let settled_in = |source: &[EventEnvelope], id: SessionId| -> Option<SubagentStatus> {
+        source.iter().rev().find_map(|event| match &event.event {
+            SessionEvent::SubagentSettled {
+                child_session_id,
+                status,
+                ..
+            } if *child_session_id == id => Some(*status),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        settled_in(&events, blocker_id),
+        Some(SubagentStatus::Cancelled)
     );
+    assert_eq!(
+        settled_in(&blocker_events, grandchild_id),
+        Some(SubagentStatus::Cancelled)
+    );
+    assert_eq!(
+        settled_in(&events, quick_id),
+        Some(SubagentStatus::Completed)
+    );
+    Ok(())
+}
 
-    // Phase 2: remove "Fast Reviewer" from config and rebuild a FRESH root actor
-    // (simulating an app restart with an empty in-memory KnownChild map!).
-    // 1. list_agents() discovers rev-1 from disk with model_configured == false.
-    // 2. resuming rev-1 with model=None fails with an actionable swap error.
-    // 3. resuming rev-1 with model="Strict Thinker" (ReasoningContent replay requirement)
-    //    auto-compacts the child log before running the resumed turn and updates SessionRoute.
-    fixture
-        .config
-        .providers
-        .get_mut(&alt_provider)
-        .unwrap()
-        .models
-        .remove(&reviewer_model);
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_names_deduplicate_and_reserve_lead_all() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    let root_id = fixture.root_session_id;
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        let is_root = req.session_id == Some(root_id);
+        if is_root {
+            match count_tool_results(&req) {
+                0 => code_step_events(
+                    "root_names",
+                    r#"
+errors = []
+for reserved in ("lead", "all"):
+    try:
+        await tools.agents.spawn_rlm(name=reserved, prompt="bad")
+    except Exception as err:
+        errors.append(str(err))
+r1 = await tools.agents.spawn_rlm(name="reviewer", prompt="one")
+r2 = await tools.agents.spawn_rlm(name="reviewer", prompt="two")
+{"names": [r1["name"], r2["name"]], "errors": errors}
+"#,
+                    100,
+                ),
+                _ => text_step_events("root-done", 120),
+            }
+        } else {
+            text_step_events("child-ok", 40)
+        }
+    });
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("names").await?;
+    driver.close().await?;
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    assert_eq!(outputs[0]["names"], json!(["reviewer", "reviewer-2"]));
+    let errors = outputs[0]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().all(|error| {
+        error
+            .as_str()
+            .is_some_and(|text| text.contains("TOOL_ERROR"))
+    }));
+    Ok(())
+}
 
-    let root_step_2 = Arc::new(AtomicUsize::new(0));
-    let rev_id_str = rev_child_id.to_string();
-    let llm2 = ScriptedLlm::new({
-        let root_step_2 = Arc::clone(&root_step_2);
-        move |req, _cancel| {
-            let root_step_2 = Arc::clone(&root_step_2);
-            let rev_id_str = rev_id_str.clone();
-            async move {
-                let sid = req.session_id.unwrap_or(root_id);
-                if sid == root_id {
-                    let step = root_step_2.fetch_add(1, Ordering::SeqCst);
-                    if step == 0 {
-                        let code = format!(
-                            r#"
-listed = await tools.agents.list_agents()
-rev_entries = [a for a in listed["agents"] if a["agent_id"] == "{rev_id_str}"]
-assert len(rev_entries) == 1, f"expected rev-1 from disk: {{listed}}"
-assert rev_entries[0]["model_configured"] is False, f"removed model should be unconfigured: {{rev_entries[0]}}"
-
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_validation_errors_include_path_and_python_type() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    let root_id = fixture.root_session_id;
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        if req.session_id == Some(root_id) {
+            if count_tool_results(&req) == 0 {
+                code_step_events(
+                    "root_validation",
+                    r#"
+errors = {}
 try:
-    await tools.agents.spawn_rlm(resume="{rev_id_str}", prompt="continue")
-    resume_err = "unexpected_ok"
-except Exception as exc:
-    resume_err = str(exc)
+    await tools.agents.spawn_rlm(prompt="x", context={"rows": [1, {"data": b"x"}]})
+except Exception as err:
+    errors["context"] = str(err)
+try:
+    await tools.agents.set_result(value={"ok": 1, "bad": {1, 2}})
+except Exception as err:
+    errors["set_result"] = str(err)
+errors
+"#,
+                    100,
+                )
+            } else {
+                text_step_events("done", 120)
+            }
+        } else {
+            text_step_events("child", 20)
+        }
+    });
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("validation").await?;
+    driver.close().await?;
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    let errors = &outputs[0];
+    let context_error = errors["context"].as_str().unwrap();
+    let set_error = errors["set_result"].as_str().unwrap();
+    assert!(
+        context_error.contains("context.rows[1].data is bytes, expected a JSON type"),
+        "unexpected context error: {context_error}"
+    );
+    assert!(
+        set_error.contains("value.bad is set, expected a JSON type"),
+        "unexpected set_result error: {set_error}"
+    );
+    Ok(())
+}
 
-assert "swap" in resume_err.lower(), f"expected actionable swap error: {{resume_err}}"
-
-swapped = await tools.agents.spawn_rlm(
-    resume="{rev_id_str}",
-    model="Strict Thinker",
-    prompt="continue on strict thinker",
-)
-{{"resume_err": resume_err, "swapped_status": swapped["status"], "swapped_text": swapped["text"]}}
-"#
-                        );
-                        code_step_events("resume_after_removal_and_swap", &code, 50)
-                    } else {
-                        text_step_events("swap verified", 80)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_model_concurrency_limit_serializes_requests_and_cancels_queued() -> TestResult {
+    let fixture = RlmTestFixture::new(|config| {
+        let provider = config
+            .providers
+            .get_mut(&ProviderId::try_new("mock").unwrap())
+            .unwrap();
+        provider.models.insert(
+            ModelId::try_new("root-model").unwrap(),
+            ModelConfig::default(),
+        );
+        provider.models.insert(
+            ModelId::try_new("limited-model").unwrap(),
+            ModelConfig {
+                max_concurrent_requests: Some(NonZeroU32::new(1).unwrap()),
+                ..ModelConfig::default()
+            },
+        );
+        config.agent.model = Some(ModelId::try_new("root-model").unwrap());
+        config.agent.subagent_provider = Some(ProviderId::try_new("mock").unwrap());
+        config.agent.subagent_model = Some(ModelId::try_new("limited-model").unwrap());
+    })
+    .await?;
+    let root_id = fixture.root_session_id;
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let release_first = Arc::new(Notify::new());
+    let first_entered = Arc::new(Notify::new());
+    let in_flight_c = Arc::clone(&in_flight);
+    let peak_c = Arc::clone(&peak);
+    let release_c = Arc::clone(&release_first);
+    let entered_c = Arc::clone(&first_entered);
+    let llm = ScriptedLlm::new(move |req, cancel| {
+        let in_flight_c = Arc::clone(&in_flight_c);
+        let peak_c = Arc::clone(&peak_c);
+        let release_c = Arc::clone(&release_c);
+        let entered_c = Arc::clone(&entered_c);
+        async move {
+            let is_root = req.session_id == Some(root_id);
+            if is_root {
+                let user = last_user_text(&req);
+                if user.contains("cancel queued") && count_tool_results(&req) == 1 {
+                    return code_step_events(
+                        "root_cancel",
+                        r#"r = await tools.agents.cancel(agent_id=hc["agent_id"]); {"cancelled": r["cancelled"]}"#,
+                        120,
+                    );
+                }
+                match count_tool_results(&req) {
+                    0 => code_step_events(
+                        "root_spawn",
+                        r#"
+ha = await tools.agents.spawn_rlm(name="holder", prompt="hold permit")
+hc = await tools.agents.spawn_rlm(name="queued", prompt="queue behind holder")
+[ha["agent_id"], hc["agent_id"]]
+"#,
+                        100,
+                    ),
+                    _ => text_step_events("root-ack", 130),
+                }
+            } else {
+                let prompt = last_user_text(&req);
+                if prompt.contains("hold permit") {
+                    let active = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_c.fetch_max(active, Ordering::SeqCst);
+                    entered_c.notify_one();
+                    let cancelled = cancel.cancelled();
+                    tokio::pin!(cancelled);
+                    tokio::select! {
+                        () = &mut cancelled => {
+                            in_flight_c.fetch_sub(1, Ordering::SeqCst);
+                            return vec![StreamEvent::Failed(ProviderError::new(
+                                harutal_core::llm::ProviderErrorKind::Cancelled,
+                                "cancelled",
+                            ))];
+                        }
+                        () = release_c.notified() => {}
                     }
-                } else if req.tool_mode == WireToolMode::None {
-                    text_step_events("Compacted handoff summary of rev-1.", 60)
+                    in_flight_c.fetch_sub(1, Ordering::SeqCst);
+                    text_step_events("holder-done", 60)
+                } else if prompt.contains("queue behind holder") {
+                    if cancel.is_cancelled() {
+                        return vec![StreamEvent::Failed(ProviderError::new(
+                            harutal_core::llm::ProviderErrorKind::Cancelled,
+                            "cancelled",
+                        ))];
+                    }
+                    let active = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_c.fetch_max(active, Ordering::SeqCst);
+                    in_flight_c.fetch_sub(1, Ordering::SeqCst);
+                    text_step_events("queued-done", 60)
                 } else {
-                    text_step_events("resumed cleanly on Strict Thinker", 50)
+                    text_step_events("child-other", 40)
                 }
             }
         }
     });
+    let gate = Arc::new(ModelConcurrencyGate::new());
+    let provider = ProviderId::try_new("mock")?;
+    let model = ModelId::try_new("limited-model")?;
+    gate.set_limit(&provider, &model, NonZeroU32::new(1));
+    let base: Arc<dyn LlmClient> = llm;
+    let gated: Arc<dyn LlmClient> =
+        Arc::new(ConcurrencyLimitedLlmClient::new(base, Arc::clone(&gate)));
+    let (actor, wake_rx, log) = fixture.build_actor(gated)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_turn("spawn holder and queued").await?;
 
-    let (mut actor2, _) = fixture.build_actor(llm2)?;
-    actor2
-        .handle_with_cancel(
-            SessionCommand::SendMessage {
-                text: "verify restart discovery and swap compaction".to_owned(),
-                images: Vec::new(),
-            },
-            None,
-            ui_tx,
-            None,
-        )
+    // Holder should now be inside its first LLM request holding the only permit.
+    let entered = tokio::time::timeout(Duration::from_secs(5), first_entered.notified()).await;
+    assert!(entered.is_ok(), "holder did not start");
+    // Cancel the queued child while it waits for a permit without waiting for root to settle.
+    let _ = driver
+        .actor
+        .handle(SessionCommand::SendMessage {
+            text: "cancel queued".to_owned(),
+            images: Vec::new(),
+        })
         .await?;
-    actor2.close().await?;
+    release_first.notify_one();
+    let _ = driver.send_text("finish").await?;
+    driver.close().await?;
 
-    let child_events_after = child_log.read_active_prefix()?.events;
-    let updated_route = harutal_store::projection::latest_session_route(&child_events_after)
-        .expect("updated child SessionRoute");
-    assert_eq!(updated_route.model, replay_model);
     assert_eq!(
-        updated_route.permission_mode,
-        PermissionMode::ReadOnly,
-        "resuming without explicit permissions preserves the child's narrowed permission mode"
+        peak.load(Ordering::SeqCst),
+        1,
+        "max_concurrent_requests=1 must serialize provider requests"
+    );
+    let events = log.read_active_prefix()?.events;
+    let settled = |name: &str| -> Option<SubagentStatus> {
+        let id = events.iter().find_map(|event| match &event.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                lineage,
+                ..
+            } if lineage.name.as_ref() == name => Some(*child_session_id),
+            _ => None,
+        })?;
+        events.iter().rev().find_map(|event| match &event.event {
+            SessionEvent::SubagentSettled {
+                child_session_id,
+                status,
+                ..
+            } if *child_session_id == id => Some(*status),
+            _ => None,
+        })
+    };
+    assert_eq!(settled("queued"), Some(SubagentStatus::Cancelled));
+    assert_eq!(settled("holder"), Some(SubagentStatus::Completed));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_request_waits_for_permit_before_entering_provider_client() -> TestResult {
+    let fixture = RlmTestFixture::new(|config| {
+        let provider = config
+            .providers
+            .get_mut(&ProviderId::try_new("mock").unwrap())
+            .unwrap();
+        provider.models.insert(
+            ModelId::try_new("root-model").unwrap(),
+            ModelConfig::default(),
+        );
+        provider.models.insert(
+            ModelId::try_new("limited-model").unwrap(),
+            ModelConfig {
+                max_concurrent_requests: Some(NonZeroU32::new(1).unwrap()),
+                ..ModelConfig::default()
+            },
+        );
+        config.agent.model = Some(ModelId::try_new("root-model").unwrap());
+        config.agent.subagent_provider = Some(ProviderId::try_new("mock").unwrap());
+        config.agent.subagent_model = Some(ModelId::try_new("limited-model").unwrap());
+    })
+    .await?;
+    let root_id = fixture.root_session_id;
+    let entered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let holder_entered = Arc::new(Notify::new());
+    let release_holder = Arc::new(Notify::new());
+    let entered_c = Arc::clone(&entered);
+    let in_flight_c = Arc::clone(&in_flight);
+    let peak_c = Arc::clone(&peak);
+    let holder_entered_c = Arc::clone(&holder_entered);
+    let release_c = Arc::clone(&release_holder);
+    let llm = ScriptedLlm::new(move |req, cancel| {
+        let entered_c = Arc::clone(&entered_c);
+        let in_flight_c = Arc::clone(&in_flight_c);
+        let peak_c = Arc::clone(&peak_c);
+        let holder_entered_c = Arc::clone(&holder_entered_c);
+        let release_c = Arc::clone(&release_c);
+        async move {
+            if req.session_id == Some(root_id) {
+                return match count_tool_results(&req) {
+                    0 => code_step_events(
+                        "root_spawn_two",
+                        r#"
+ha = await tools.agents.spawn_rlm(name="holder", prompt="hold permit")
+hc = await tools.agents.spawn_rlm(name="queued", prompt="wait for permit")
+[ha["agent_id"], hc["agent_id"]]
+"#,
+                        100,
+                    ),
+                    _ => text_step_events("root-ack", 120),
+                };
+            }
+            let prompt = last_user_text(&req);
+            let active = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_c.fetch_max(active, Ordering::SeqCst);
+            if prompt.contains("hold permit") {
+                entered_c.lock().unwrap().push("holder".to_owned());
+                holder_entered_c.notify_one();
+                let cancelled = cancel.cancelled();
+                tokio::pin!(cancelled);
+                tokio::select! {
+                    () = &mut cancelled => {
+                        in_flight_c.fetch_sub(1, Ordering::SeqCst);
+                        return vec![StreamEvent::Failed(ProviderError::new(
+                            harutal_core::llm::ProviderErrorKind::Cancelled,
+                            "cancelled",
+                        ))];
+                    }
+                    () = release_c.notified() => {}
+                }
+                in_flight_c.fetch_sub(1, Ordering::SeqCst);
+                text_step_events("holder-done", 60)
+            } else {
+                entered_c.lock().unwrap().push("queued".to_owned());
+                in_flight_c.fetch_sub(1, Ordering::SeqCst);
+                text_step_events("queued-done", 60)
+            }
+        }
+    });
+    let gate = Arc::new(ModelConcurrencyGate::new());
+    let provider = ProviderId::try_new("mock")?;
+    let model = ModelId::try_new("limited-model")?;
+    gate.set_limit(&provider, &model, NonZeroU32::new(1));
+    let base: Arc<dyn LlmClient> = llm;
+    let gated: Arc<dyn LlmClient> =
+        Arc::new(ConcurrencyLimitedLlmClient::new(base, Arc::clone(&gate)));
+    let (actor, wake_rx, log) = fixture.build_actor(gated)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_turn("spawn holder and queued").await?;
+
+    let entered_holder =
+        tokio::time::timeout(Duration::from_secs(5), holder_entered.notified()).await;
+    assert!(
+        entered_holder.is_ok(),
+        "holder did not enter the provider client"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        entered.lock().unwrap().clone(),
+        vec!["holder".to_owned()],
+        "the queued request must not enter the provider client before acquiring a permit"
+    );
+    release_holder.notify_one();
+    let mut queued_entered = false;
+    for _ in 0..100 {
+        if entered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "queued")
+        {
+            queued_entered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        queued_entered,
+        "the queued request must enter the provider client after the permit is released"
+    );
+    assert_eq!(
+        entered.lock().unwrap().clone(),
+        vec!["holder".to_owned(), "queued".to_owned()],
+        "the queued request must only start its provider call after the holder released the permit"
+    );
+    let mut both_settled = false;
+    for _ in 0..250 {
+        if let Ok(prefix) = log.read_active_prefix() {
+            let holder_ok = prefix.events.iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SessionEvent::SubagentSettled { name, status, .. }
+                        if name.as_ref() == "holder" && *status == SubagentStatus::Completed
+                )
+            });
+            let queued_ok = prefix.events.iter().any(|event| {
+                matches!(
+                    &event.event,
+                    SessionEvent::SubagentSettled { name, status, .. }
+                        if name.as_ref() == "queued" && *status == SubagentStatus::Completed
+                )
+            });
+            if holder_ok && queued_ok {
+                both_settled = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(both_settled, "both children must settle completed");
+    let _ = driver.settle_remaining(Duration::from_millis(300)).await?;
+    driver.close().await?;
+
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "max_concurrent_requests=1 must serialize provider requests"
+    );
+    let events = log.read_active_prefix()?.events;
+    let settled = |name: &str| -> Option<SubagentStatus> {
+        let id = events.iter().find_map(|event| match &event.event {
+            SessionEvent::SubagentSpawned {
+                child_session_id,
+                lineage,
+                ..
+            } if lineage.name.as_ref() == name => Some(*child_session_id),
+            _ => None,
+        })?;
+        events.iter().rev().find_map(|event| match &event.event {
+            SessionEvent::SubagentSettled {
+                child_session_id,
+                status,
+                ..
+            } if *child_session_id == id => Some(*status),
+            _ => None,
+        })
+    };
+    assert_eq!(settled("holder"), Some(SubagentStatus::Completed));
+    assert_eq!(settled("queued"), Some(SubagentStatus::Completed));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_models_selectors_and_live_list_agents_heartbeat() -> TestResult {
+    let fixture = RlmTestFixture::new(|config| {
+        config.permissions.mode = harutal_core::policy::PermissionMode::DangerFullAccess;
+        let mock = config
+            .providers
+            .get_mut(&ProviderId::try_new("mock").unwrap())
+            .unwrap();
+        mock.models
+            .get_mut(&ModelId::try_new("mock-model").unwrap())
+            .unwrap()
+            .display_name = "shared".to_owned();
+        mock.models.insert(
+            ModelId::try_new("solo").unwrap(),
+            ModelConfig {
+                display_name: "solo".to_owned(),
+                max_concurrent_requests: Some(NonZeroU32::new(3).unwrap()),
+                ..ModelConfig::default()
+            },
+        );
+        config.providers.insert(
+            ProviderId::try_new("mock2").unwrap(),
+            ProviderConfig {
+                display_name: "Mock Two".to_owned(),
+                base_url: BaseUrl::parse("http://127.0.0.1:9").unwrap(),
+                api: ApiProtocol::Responses,
+                response_state: ResponseState::Stateless,
+                credential: CredentialRef::parse("credential:mock2").unwrap(),
+                timeout_ms: 5_000,
+                max_retries: 0,
+                prompt_cache_key: false,
+                models: BTreeMap::from([(
+                    ModelId::try_new("other").unwrap(),
+                    ModelConfig {
+                        display_name: "shared".to_owned(),
+                        ..ModelConfig::default()
+                    },
+                )]),
+            },
+        );
+    })
+    .await?;
+    let root_id = fixture.root_session_id;
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        let is_root = req.session_id == Some(root_id);
+        if is_root {
+            if count_tool_results(&req) == 0 {
+                code_step_events(
+                    "root_observe",
+                    r#"
+h = await tools.agents.spawn_rlm(name="probe", prompt="slow shell")
+await tools.shell.exec(command="sleep 0.15")
+agents = await tools.agents.list_agents()
+models = await tools.agents.list_models()
+{"models": models["models"], "agents": agents["agents"], "agent_id": h["agent_id"]}
+"#,
+                    100,
+                )
+            } else {
+                text_step_events("root-done", 120)
+            }
+        } else if count_tool_results(&req) == 0 {
+            code_step_events(
+                "probe_shell",
+                r#"await tools.shell.exec(command="sleep 0.6")"#,
+                50,
+            )
+        } else {
+            text_step_events("probe-done", 70)
+        }
+    });
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("observe").await?;
+    driver.close().await?;
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    let observed = &outputs[0];
+    let models = observed["models"].as_array().unwrap();
+    assert!(
+        models
+            .iter()
+            .all(|model| model.get("display_name").is_none())
+    );
+    let selectors: Vec<String> = models
+        .iter()
+        .map(|model| model["selector"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(selectors.contains(&"solo".to_owned()), "{selectors:?}");
+    assert!(
+        selectors.contains(&"mock/shared".to_owned()),
+        "{selectors:?}"
     );
     assert!(
-        child_events_after
-            .iter()
-            .any(|env| matches!(env.event, SessionEvent::CompactionEnd { .. })),
-        "swapping onto a ReasoningContent model must automatically compact prior child turns"
+        selectors.contains(&"mock2/shared".to_owned()),
+        "{selectors:?}"
     );
+    let solo = models
+        .iter()
+        .find(|model| model["selector"] == "solo")
+        .unwrap();
+    assert_eq!(solo["max_concurrent_requests"], 3);
+    let agent_id = observed["agent_id"].as_str().unwrap();
+    let agents = observed["agents"].as_array().unwrap();
+    let probe = agents
+        .iter()
+        .find(|agent| agent["agent_id"] == agent_id)
+        .ok_or_else(|| test_err("probe child missing from list_agents"))?;
+    assert_eq!(probe["active"], true);
+    assert_eq!(probe["board"], "joined");
+    assert!(probe["steps"].as_u64().unwrap_or(0) >= 1);
+    assert!(probe["elapsed_ms"].is_u64());
+    assert_eq!(probe["last_tool"], "shell.exec");
     Ok(())
 }

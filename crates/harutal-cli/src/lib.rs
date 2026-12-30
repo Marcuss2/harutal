@@ -216,6 +216,7 @@ pub async fn run_with_client(
     let mut timed_out = false;
     let mut interrupted = false;
     let mut had_error = false;
+    let mut waiting_for_children = false;
     let mut cancel_deadline: Option<tokio::time::Instant> = None;
 
     loop {
@@ -319,13 +320,16 @@ pub async fn run_with_client(
                                         cached_input_tokens: *cached_input_tokens,
                                     });
                                 }
+                                SessionEvent::TurnStart { .. } => {
+                                    turn_end_reason = None;
+                                }
                                 SessionEvent::TurnEnd { reason, .. } => {
                                     turn_end_reason = Some(*reason);
                                 }
                                 _ => {}
                             }
                         }
-                        if chunk.done && turn_end_reason.is_some() {
+                        if chunk.done && turn_end_reason.is_some() && !waiting_for_children {
                             if !args.json && !saw_stream_text && !final_assistant_text.is_empty() {
                                 let _ignored = writeln!(stdout, "{final_assistant_text}");
                             }
@@ -436,6 +440,9 @@ pub async fn run_with_client(
                                     "subagent settled: {name} ({status:?})"
                                 );
                             }
+                            SessionEvent::TurnStart { .. } => {
+                                turn_end_reason = None;
+                            }
                             SessionEvent::TurnEnd { reason, .. } => {
                                 turn_end_reason = Some(*reason);
                                 if !args.json && !saw_stream_text && !final_assistant_text.is_empty() {
@@ -443,17 +450,33 @@ pub async fn run_with_client(
                                 } else if !args.json && saw_stream_text {
                                     let _ignored = writeln!(stdout);
                                 }
-                                break;
                             }
                             _ => {}
                         }
                     }
                     HostEvent::StatusChanged {
                         session_id: ev_sid,
+                        activity: SessionActivity::WaitingForChildren { .. },
+                        ..
+                    } if *ev_sid == session_id => {
+                        waiting_for_children = true;
+                    }
+                    HostEvent::StatusChanged {
+                        session_id: ev_sid,
                         activity: SessionActivity::Idle { .. } | SessionActivity::Closed,
                         compaction: None,
-                    } if *ev_sid == session_id && (turn_end_reason.is_some() || had_error) => {
-                        break;
+                    } if *ev_sid == session_id => {
+                        waiting_for_children = false;
+                        if turn_end_reason.is_some() || had_error {
+                            break;
+                        }
+                    }
+                    HostEvent::StatusChanged {
+                        session_id: ev_sid,
+                        activity: SessionActivity::Running { .. },
+                        ..
+                    } if *ev_sid == session_id => {
+                        waiting_for_children = false;
                     }
                     HostEvent::HostError {
                         session_id: ev_sid,

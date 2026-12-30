@@ -44,6 +44,7 @@ use crate::redact::{
     SharedRedactor, redact_event, redact_events, redact_ui_event, replace_redactor, shared_redactor,
 };
 use crate::redactor::SecretRedactor;
+use crate::swarm::{InboundItem, SharedEndpoint, format_inbound_batch};
 use crate::tools::agents::{
     AgentToolsHandler, SubagentOrchestrator, SubagentOrchestratorConfig, SubagentResultSlot,
     SubagentTreeState,
@@ -207,6 +208,7 @@ struct RuntimeDeps {
     result_slot: SubagentResultSlot,
     cargo_target_dir: Option<PathBuf>,
     child_observer: Option<Arc<dyn ChildSessionObserver>>,
+    endpoint: SharedEndpoint,
 }
 
 impl RuntimeDeps {
@@ -255,11 +257,10 @@ impl RuntimeDeps {
         let sink: Arc<dyn EventSink> = sink_ref;
         let approvals_ref: Arc<ActorApprovals> = Arc::clone(&self.approvals);
         let approvals: Arc<dyn ApprovalChannel> = approvals_ref;
-        let depth = self.lineage.as_ref().map(|lineage| lineage.depth);
         let agents_handler: Arc<dyn AgentToolsHandler> =
             Arc::new(SubagentOrchestrator::new(SubagentOrchestratorConfig {
                 session_id: self.session_id,
-                depth,
+                lineage: self.lineage.clone(),
                 workspace: self.workspace.clone(),
                 cargo_target_dir: self.cargo_target_dir.clone(),
                 xdg: self.xdg.clone(),
@@ -295,6 +296,7 @@ impl RuntimeDeps {
         .with_max_data_bytes(config.limits.subagent_max_data_bytes)
         .with_cargo_target_dir(self.cargo_target_dir.clone())
         .with_subagents_enabled(config.agent.subagents_enabled)
+        .with_endpoint(Arc::clone(&self.endpoint))
         .with_agents_handler(agents_handler);
         let prompt = match existing_prompt {
             Some(existing) => {
@@ -380,6 +382,8 @@ pub struct SessionActor {
     live_sender: Option<mpsc::UnboundedSender<UiEvent>>,
     settings_rx: Option<Arc<Mutex<mpsc::UnboundedReceiver<ConfigV1>>>>,
     subagent_context: Option<Value>,
+    endpoint: SharedEndpoint,
+    wake_rx: Option<mpsc::UnboundedReceiver<()>>,
     deps: RuntimeDeps,
     active: Option<ActiveTurn>,
     closed: bool,
@@ -456,17 +460,14 @@ impl SessionActor {
                 ),
                 SessionRole::Root => (
                     None,
-                    Arc::new(SubagentTreeState::new(
-                        session_id,
-                        workspace.clone(),
-                        initial_config.limits.subagent_max_parallel_queries,
-                    )),
+                    Arc::new(SubagentTreeState::new(session_id, workspace.clone())),
                     None,
                     None,
                     Arc::new(Mutex::new(None)),
                     None,
                 ),
             };
+        let (endpoint, wake_rx) = tree.register_endpoint(session_id);
         let log = JsonlLog::for_session(&dir);
         if log.path().exists() {
             let header = log.read_header()?;
@@ -493,6 +494,7 @@ impl SessionActor {
             Arc::clone(&pending_approval),
             forwarded_approvals,
         ));
+        approvals.set_idle_wake(Arc::clone(&endpoint));
         let root_approvals = approvals.root_target();
         let redactor = shared_redactor(SecretRedactor::empty());
         let warning_watchdog = Arc::new(Mutex::new(WarningWatchdog::new()));
@@ -502,6 +504,10 @@ impl SessionActor {
             Arc::clone(&redactor),
             Arc::clone(&warning_watchdog),
         ));
+        if lineage.is_none() {
+            let sink_trait: Arc<dyn EventSink> = Arc::clone(&sink) as Arc<dyn EventSink>;
+            tree.set_root_sink(sink_trait);
+        }
         reset_sink.set_redactor(Arc::clone(&redactor));
         let fs: Arc<dyn FsToolHandler> = Arc::new(FsExecutor::new(policy.clone()));
         let deps = RuntimeDeps {
@@ -525,6 +531,7 @@ impl SessionActor {
             result_slot,
             cargo_target_dir,
             child_observer,
+            endpoint: Arc::clone(&endpoint),
         };
         let session = Arc::new(Mutex::new(deps.build(&initial_config, None)?));
         let prompt = {
@@ -583,10 +590,23 @@ impl SessionActor {
             live_sender: None,
             settings_rx: None,
             subagent_context,
+            endpoint,
+            wake_rx: Some(wake_rx),
             deps,
             active: None,
             closed: false,
         })
+    }
+
+    /// Returns the shared reactive endpoint for this session.
+    pub(crate) fn endpoint(&self) -> SharedEndpoint {
+        Arc::clone(&self.endpoint)
+    }
+
+    /// Takes the reactive wakeup receiver once; drivers select on it to wake idle sessions.
+    #[must_use]
+    pub fn take_wake_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<()>> {
+        self.wake_rx.take()
     }
 
     fn ensure_open(&self) -> Result<(), AgentError> {
@@ -644,6 +664,7 @@ impl SessionActor {
         images: Vec<UserImageAttachment>,
         reattachments: Vec<SourceReattachment>,
         bound_cancel: Option<CancelToken>,
+        inbound: Option<Vec<InboundItem>>,
     ) -> Result<Vec<UiEvent>, AgentError> {
         self.ensure_open()?;
         let runtime_handle = tokio::runtime::Handle::try_current().map_err(|error| {
@@ -686,7 +707,11 @@ impl SessionActor {
             return Ok(prelude);
         }
         let settings_snapshot = lock(&self.session).settings.clone();
-        let content = self.build_user_content(&settings_snapshot, text, images)?;
+        let content = if inbound.is_some() {
+            Vec::new()
+        } else {
+            self.build_user_content(&settings_snapshot, text, images)?
+        };
         if cancel.is_cancelled() {
             push_live(
                 &mut prelude,
@@ -700,10 +725,15 @@ impl SessionActor {
         self.sink.set_ui(Some(Arc::clone(&events)));
         self.reset_sink.set_ui(Some(Arc::clone(&events)));
         push_ui(&events, UiEvent::StatusChanged(SessionStatus::RunningTurn));
-        let mut batch = vec![
-            SessionEvent::TurnStart { turn_id },
-            SessionEvent::UserMessage { turn_id, content },
-        ];
+        let mut batch = vec![SessionEvent::TurnStart { turn_id }];
+        if let Some(items) = inbound {
+            let notice_text = format_inbound_batch(&items);
+            if !notice_text.is_empty() {
+                batch.push(SessionEvent::RuntimeNotice { text: notice_text });
+            }
+        } else {
+            batch.push(SessionEvent::UserMessage { turn_id, content });
+        }
         for reattachment in reattachments {
             batch.push(SessionEvent::SourceReattach {
                 source: reattachment.source,
@@ -715,6 +745,11 @@ impl SessionActor {
             });
         }
         self.sink.append_batch(&batch)?;
+        self.endpoint.mark_busy();
+        self.endpoint.heartbeat_start_turn();
+        if self.deps.lineage.is_none() {
+            self.deps.tree.reset_autonomous_hops();
+        }
         lock(&self.warning_watchdog).reset(cancel.clone());
         let (notice_tx, notice_rx) = mpsc::unbounded_channel();
         self.approvals.set_notifier(Some(notice_tx));
@@ -740,6 +775,7 @@ impl SessionActor {
             })?,
             cancel: cancel.clone(),
             subagent_context: self.subagent_context.clone(),
+            endpoint: Arc::clone(&self.endpoint),
         };
         let (done_tx, done_rx) = oneshot::channel();
         let task = runtime_handle.spawn(async move {
@@ -766,7 +802,7 @@ impl SessionActor {
     ) -> Result<Vec<UiEvent>, AgentError> {
         match command {
             SessionCommand::SendMessage { text, images } => {
-                self.start_turn(text, images, Vec::new(), bound_cancel)
+                self.start_turn(text, images, Vec::new(), bound_cancel, None)
                     .await
             }
             SessionCommand::SendMessageWithSources {
@@ -774,22 +810,107 @@ impl SessionActor {
                 images,
                 reattachments,
             } => {
-                self.start_turn(text, images, reattachments, bound_cancel)
+                self.start_turn(text, images, reattachments, bound_cancel, None)
                     .await
+            }
+            SessionCommand::DeliverInbound => {
+                self.ensure_open()?;
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| !active.task.is_finished())
+                {
+                    // A turn is still in flight; leave queued notices for its next step.
+                    return Ok(Vec::new());
+                }
+                if bound_cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+                    || !self.endpoint.has_pending()
+                {
+                    return Ok(Vec::new());
+                }
+                let pending = self.endpoint.take_pending();
+                if pending.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut approvals = Vec::new();
+                let mut items = Vec::new();
+                for item in pending {
+                    match item {
+                        InboundItem::Approval(notice) => approvals.push(notice),
+                        other => items.push(other),
+                    }
+                }
+                if !approvals.is_empty() {
+                    let mut out = Vec::new();
+                    for notice in approvals {
+                        if !self.approvals.has_pending(&notice.approval_id) {
+                            continue;
+                        }
+                        push_live(
+                            &mut out,
+                            self.live_sender.as_ref(),
+                            UiEvent::ApprovalRequired {
+                                approval_id: notice.approval_id,
+                                prompt: notice.prompt,
+                                child_session_id: notice.child_session_id,
+                            },
+                        );
+                    }
+                    if out.is_empty() {
+                        if !items.is_empty() {
+                            self.endpoint.requeue(items);
+                        }
+                        return Ok(Vec::new());
+                    }
+                    self.endpoint.mark_busy();
+                    self.endpoint.requeue_silent(items);
+                    push_live(
+                        &mut out,
+                        self.live_sender.as_ref(),
+                        UiEvent::StatusChanged(SessionStatus::AwaitingApproval),
+                    );
+                    return Ok(out);
+                }
+                if items.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let pending = items;
+                match self
+                    .start_turn(
+                        String::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        bound_cancel,
+                        Some(pending.clone()),
+                    )
+                    .await
+                {
+                    Ok(events) => {
+                        let started = events.iter().any(|event| {
+                            matches!(event, UiEvent::StatusChanged(SessionStatus::RunningTurn))
+                        });
+                        if !started {
+                            self.endpoint.requeue(pending);
+                        }
+                        Ok(events)
+                    }
+                    Err(error) => {
+                        self.endpoint.requeue(pending);
+                        Err(error)
+                    }
+                }
             }
             SessionCommand::DecideApproval {
                 approval_id,
                 decision,
             } => {
                 self.ensure_open()?;
-                if self.active.is_none() {
-                    return Err(AgentError::InvalidState("no active turn".to_owned()));
-                }
                 let Some(was_forwarded) = self.approvals.decide(&approval_id, decision) else {
                     return Err(AgentError::InvalidState(
                         "no pending approval matches this id".to_owned(),
                     ));
                 };
+                let mut out = Vec::new();
                 if let Some(active) = self.active.as_ref() {
                     let _was_forwarded = was_forwarded;
                     push_ui(
@@ -803,9 +924,24 @@ impl SessionActor {
                         &active.events,
                         UiEvent::StatusChanged(SessionStatus::RunningTurn),
                     );
+                    self.drive_into(&mut out).await?;
+                    return Ok(out);
                 }
-                let mut out = Vec::new();
-                self.drive_into(&mut out).await?;
+                let _ = was_forwarded;
+                push_live(
+                    &mut out,
+                    self.live_sender.as_ref(),
+                    UiEvent::ApprovalDecided {
+                        approval_id,
+                        decision,
+                    },
+                );
+                push_live(
+                    &mut out,
+                    self.live_sender.as_ref(),
+                    UiEvent::StatusChanged(self.idle_status()),
+                );
+                self.endpoint.mark_idle();
                 Ok(out)
             }
             SessionCommand::Stop => {
@@ -813,10 +949,34 @@ impl SessionActor {
                 if let Some(active) = self.active.as_ref() {
                     active.cancel.cancel();
                 }
-                if self.active.is_none() {
-                    return Ok(Vec::new());
-                }
                 let mut out = Vec::new();
+                let had_children = if self.deps.lineage.is_none() {
+                    self.deps.tree.cancel_all_children()
+                } else {
+                    false
+                };
+                if self.active.is_none() {
+                    let cancelled_approvals = self.approvals.cancel_pending();
+                    if had_children || !cancelled_approvals.is_empty() {
+                        self.endpoint.mark_idle();
+                        for approval_id in cancelled_approvals {
+                            push_live(
+                                &mut out,
+                                self.live_sender.as_ref(),
+                                UiEvent::ApprovalDecided {
+                                    approval_id,
+                                    decision: ApprovalDecision::Deny,
+                                },
+                            );
+                        }
+                        push_live(
+                            &mut out,
+                            self.live_sender.as_ref(),
+                            UiEvent::StatusChanged(SessionStatus::Idle),
+                        );
+                    }
+                    return Ok(out);
+                }
                 self.cancel_active(&mut out).await?;
                 Ok(out)
             }
@@ -953,7 +1113,9 @@ impl SessionActor {
                 Ok(DriveStatus::Finished)
             };
             match outcome {
-                Ok(DriveStatus::AwaitingApproval) => self.approvals.cancel_pending(),
+                Ok(DriveStatus::AwaitingApproval) => {
+                    let _ = self.approvals.cancel_pending();
+                }
                 Ok(DriveStatus::Finished) => {
                     self.finish_active(out);
                     self.take_reset_error()?;
@@ -1262,20 +1424,43 @@ impl SessionActor {
         if let Some(active) = self.active.take() {
             active.task.abort();
             drain_live(&active.events, out, self.live_sender.as_ref());
+            let mut approval_rx = active.approval_rx;
+            while let Ok(notice) = approval_rx.try_recv() {
+                self.endpoint.enqueue(InboundItem::Approval(notice));
+            }
         }
         lock(&self.warning_watchdog).reset(CancelToken::new());
         self.approvals.set_notifier(None);
         self.sink.set_ui(None);
         self.reset_sink.set_ui(None);
         lock(&self.session).pipeline.clear_step_context();
+        self.endpoint.heartbeat_finish_turn();
+        self.endpoint.mark_idle();
+        let status = self.idle_status();
         push_live(
             out,
             self.live_sender.as_ref(),
-            UiEvent::StatusChanged(SessionStatus::Idle),
+            UiEvent::StatusChanged(status),
         );
     }
 
+    fn idle_status(&self) -> SessionStatus {
+        if self.deps.lineage.is_none() {
+            let running = self.deps.tree.running_child_count();
+            if running > 0 {
+                SessionStatus::WaitingForChildren { running }
+            } else {
+                SessionStatus::Idle
+            }
+        } else {
+            SessionStatus::Idle
+        }
+    }
+
     fn release(&mut self) {
+        if self.deps.lineage.is_none() {
+            let _ = self.deps.tree.cancel_all_children();
+        }
         self.approvals.set_notifier(None);
         self.sink.set_ui(None);
         self.reset_sink.set_ui(None);
@@ -1303,7 +1488,7 @@ impl Drop for SessionActor {
         lock(&self.cancel).cancel();
         if let Some(active) = self.active.take() {
             active.cancel.cancel();
-            self.approvals.cancel_pending();
+            let _ = self.approvals.cancel_pending();
             active.task.abort();
         }
         self.approvals.set_notifier(None);
@@ -1320,6 +1505,10 @@ impl SessionCommandHandler for SessionActor {
         command: SessionCommand,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<UiEvent>, AgentError>> + Send + 'a>> {
         Box::pin(async move { self.handle_command(command, None).await })
+    }
+
+    fn take_wake_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<()>> {
+        self.wake_rx.take()
     }
 
     fn close<'a>(
@@ -1349,6 +1538,7 @@ impl SessionCommandHandler for SessionActor {
                 command,
                 SessionCommand::SendMessage { .. }
                     | SessionCommand::SendMessageWithSources { .. }
+                    | SessionCommand::DeliverInbound
                     | SessionCommand::Stop
                     | SessionCommand::DecideApproval { .. }
                     | SessionCommand::FullCompaction
@@ -1419,16 +1609,18 @@ struct PendingApproval {
     forwarded: bool,
 }
 
-struct ApprovalNotice {
-    approval_id: ApprovalId,
-    prompt: ApprovalPrompt,
-    child_session_id: Option<SessionId>,
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovalNotice {
+    pub(crate) approval_id: ApprovalId,
+    pub(crate) prompt: ApprovalPrompt,
+    pub(crate) child_session_id: Option<SessionId>,
 }
 
 pub(crate) struct ActorApprovals {
     pending: Mutex<BTreeMap<ApprovalId, PendingApproval>>,
     pending_requests: Arc<Mutex<VecDeque<RecordedApprovalRequest>>>,
     notifier: Mutex<Option<mpsc::UnboundedSender<ApprovalNotice>>>,
+    idle_wake: Mutex<Option<SharedEndpoint>>,
     forwarded: Option<ForwardedApprovals>,
 }
 
@@ -1441,8 +1633,17 @@ impl ActorApprovals {
             pending: Mutex::new(BTreeMap::new()),
             pending_requests,
             notifier: Mutex::new(None),
+            idle_wake: Mutex::new(None),
             forwarded,
         }
+    }
+
+    fn set_idle_wake(&self, endpoint: SharedEndpoint) {
+        *lock(&self.idle_wake) = Some(endpoint);
+    }
+
+    fn has_pending(&self, approval_id: &ApprovalId) -> bool {
+        lock(&self.pending).contains_key(approval_id)
     }
 
     fn root_target(self: &Arc<Self>) -> Arc<Self> {
@@ -1466,11 +1667,14 @@ impl ActorApprovals {
         None
     }
 
-    fn cancel_pending(&self) {
+    fn cancel_pending(&self) -> Vec<ApprovalId> {
         let entries = std::mem::take(&mut *lock(&self.pending));
-        for (_, entry) in entries {
+        let mut ids = Vec::with_capacity(entries.len());
+        for (approval_id, entry) in entries {
+            ids.push(approval_id);
             let _ignored = entry.decision.send(ApprovalOutcome::Cancelled);
         }
+        ids
     }
 
     async fn await_on_channel(
@@ -1493,18 +1697,20 @@ impl ActorApprovals {
             approvals: self,
             approval_id,
         };
-        let Some(notifier) = lock(&self.notifier).clone() else {
-            return ApprovalOutcome::Cancelled;
+        let notice = ApprovalNotice {
+            approval_id,
+            prompt,
+            child_session_id,
         };
-        if notifier
-            .send(ApprovalNotice {
-                approval_id,
-                prompt,
-                child_session_id,
-            })
-            .is_err()
-        {
-            return ApprovalOutcome::Cancelled;
+        if let Some(notifier) = lock(&self.notifier).clone() {
+            if notifier.send(notice).is_err() {
+                return ApprovalOutcome::Cancelled;
+            }
+        } else {
+            let Some(endpoint) = lock(&self.idle_wake).clone() else {
+                return ApprovalOutcome::Cancelled;
+            };
+            endpoint.enqueue(crate::swarm::InboundItem::Approval(notice));
         }
         let cancelled = cancel.cancelled();
         tokio::pin!(cancelled);

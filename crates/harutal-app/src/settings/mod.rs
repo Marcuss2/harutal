@@ -1029,6 +1029,7 @@ impl SettingsState {
                 Ok(value) => SettingInput::Integer(value),
                 Err(_) => return self.reject_at(&path, "must be a non-negative whole number"),
             },
+            SettingType::OptionalInteger => SettingInput::Text(raw.trim().to_owned()),
             SettingType::Float | SettingType::Ratio => match raw.trim().parse::<f64>() {
                 Ok(value) if value.is_finite() => SettingInput::Float(value),
                 _ => return self.reject_at(&path, "must be a finite number"),

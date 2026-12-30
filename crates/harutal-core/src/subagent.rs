@@ -10,6 +10,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use derive_more::{AsRef, Display, From};
 use nutype::nutype;
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::error::CoreError;
-use crate::ids::{Seq, SessionId, Sha256Digest};
+use crate::ids::{Seq, SessionId, Sha256Digest, ToolName};
 
 /// Serialized JSON payloads at or below 64 KiB are stored inline in session events.
 pub const INLINE_DATA_LIMIT_BYTES: u64 = 65_536;
@@ -392,6 +393,144 @@ impl fmt::Display for SubagentStatus {
     }
 }
 
+/// Live-or-terminal execution state reported by `tools.agents.get_result` / `list_agents`.
+///
+/// [`SubagentStatus`] models terminal settlement outcomes; this enum additionally represents an
+/// actively running child so tool results can report `status: "running"` without pretending a
+/// running child has settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunStatus {
+    /// The child is currently executing a turn.
+    Running,
+    /// The child completed normally.
+    Completed,
+    /// The child hit its configured step cap.
+    MaxStepsReached,
+    /// The child exceeded its wall-clock timeout.
+    TimedOut,
+    /// The child was cancelled.
+    Cancelled,
+    /// The child failed with a runtime, provider, or tool error.
+    Failed,
+    /// A host-enforced budget terminated the child.
+    BudgetExhausted,
+}
+
+impl AgentRunStatus {
+    /// Returns the canonical wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::MaxStepsReached => "max_steps_reached",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::BudgetExhausted => "budget_exhausted",
+        }
+    }
+}
+
+impl From<SubagentStatus> for AgentRunStatus {
+    fn from(status: SubagentStatus) -> Self {
+        match status {
+            SubagentStatus::Completed => Self::Completed,
+            SubagentStatus::MaxStepsReached => Self::MaxStepsReached,
+            SubagentStatus::TimedOut => Self::TimedOut,
+            SubagentStatus::Cancelled => Self::Cancelled,
+            SubagentStatus::Failed => Self::Failed,
+            SubagentStatus::BudgetExhausted => Self::BudgetExhausted,
+        }
+    }
+}
+
+impl fmt::Display for AgentRunStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Who authored one Swarm Board post.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SwarmAuthor {
+    /// The root session acting as the board lead.
+    Lead,
+    /// A named joined child subagent.
+    Agent {
+        /// Roster name of the posting child.
+        name: SubagentName,
+    },
+}
+
+/// One `@mention` target parsed from a Swarm Board post body.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SwarmMention {
+    /// `@lead` addresses the root session.
+    Lead,
+    /// `@all` addresses every joined session except the author.
+    All,
+    /// `@<name>` addresses one joined child by roster name.
+    Agent {
+        /// Roster name addressed by the mention.
+        name: SubagentName,
+    },
+}
+
+impl SwarmMention {
+    /// Returns the addressed child roster name for `@<name>` mentions.
+    #[must_use]
+    pub const fn target_name(&self) -> Option<&SubagentName> {
+        match self {
+            Self::Agent { name } => Some(name),
+            Self::Lead | Self::All => None,
+        }
+    }
+}
+
+/// Zero-transcript live heartbeat reported by `tools.agents.list_agents` for a child session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentHeartbeat {
+    /// Number of model steps started in the child's current/last turn.
+    pub steps: u32,
+    /// Elapsed wall-clock time serialized as `elapsed_ms`.
+    #[serde(rename = "elapsed_ms", with = "crate::ids::duration_millis")]
+    pub elapsed: Duration,
+    /// Canonical tool name of the most recent host tool call, when one occurred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<ToolName>,
+}
+
+/// Deterministically deduplicates a requested subagent name against names already in use.
+///
+/// Returns `requested` unchanged when free, otherwise `name-2`, `name-3`, ... truncating the stem
+/// as needed to stay within [`MAX_SUBAGENT_NAME_LEN`].
+#[must_use]
+pub fn deduplicate_subagent_name(
+    requested: &SubagentName,
+    is_taken: impl Fn(&SubagentName) -> bool,
+) -> SubagentName {
+    if !is_taken(requested) {
+        return requested.clone();
+    }
+    let mut suffix_number: u64 = 2;
+    loop {
+        let suffix = format!("-{suffix_number}");
+        let max_stem = MAX_SUBAGENT_NAME_LEN.saturating_sub(suffix.len()).max(1);
+        let stem: String = requested.as_ref().chars().take(max_stem).collect();
+        let candidate = format!("{stem}{suffix}");
+        if let Ok(name) = SubagentName::try_new(candidate)
+            && !is_taken(&name)
+        {
+            return name;
+        }
+        suffix_number = suffix_number.saturating_add(1);
+    }
+}
+
 /// Strategy for `CARGO_TARGET_DIR` inside isolated git worktrees (ADR 0049).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -741,6 +880,28 @@ mod tests {
         assert!(SubagentName::try_new("Upper").is_err());
         assert!(SubagentName::try_new("has space").is_err());
         assert!(SubagentName::try_new("a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn subagent_name_deduplicates_deterministically_with_truncation() {
+        let base = SubagentName::try_new("reviewer").unwrap();
+        let mut taken = std::collections::BTreeSet::new();
+        let first = deduplicate_subagent_name(&base, |name| taken.contains(name));
+        assert_eq!(first.as_ref(), "reviewer");
+        taken.insert(first);
+        let second = deduplicate_subagent_name(&base, |name| taken.contains(name));
+        assert_eq!(second.as_ref(), "reviewer-2");
+        taken.insert(second);
+        let third = deduplicate_subagent_name(&base, |name| taken.contains(name));
+        assert_eq!(third.as_ref(), "reviewer-3");
+
+        let long = SubagentName::try_new("a".repeat(32)).unwrap();
+        let mut long_taken = std::collections::BTreeSet::new();
+        long_taken.insert(long.clone());
+        let deduped = deduplicate_subagent_name(&long, |name| long_taken.contains(name));
+        assert!(deduped.as_ref().len() <= MAX_SUBAGENT_NAME_LEN);
+        assert!(deduped.as_ref().ends_with("-2"));
+        assert!(SubagentName::try_new(deduped.as_ref()).is_ok());
     }
 
     #[test]

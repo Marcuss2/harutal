@@ -391,24 +391,23 @@ pub enum SessionEvent {
         /// Live `memory.session` snapshot so the dict restores without older segments.
         memory: Option<MemorySessionSnapshot>,
     },
-    /// A leaf single-shot `tools.agents.query` completion (`agent/query`, ADR 0049).
-    AgentQuery {
-        /// Host-generated query identifier.
-        query_id: QueryId,
-        /// Provider that served the leaf completion.
-        provider: ProviderId,
-        /// Model that served the leaf completion.
-        model: ModelId,
-        /// Optional reasoning level applied to the leaf call.
-        reasoning: Option<ReasoningLevel>,
-        /// Exact provider-reported usage, when reported.
-        usage: Option<UsageStats>,
-        /// Wall-clock duration of the leaf query.
-        duration: Duration,
-        /// Provider finish reason, when reported.
-        finish_reason: Option<FinishReason>,
-        /// Optional structured context payload reference (inline `<= 64 KiB` or blob-backed).
-        context_ref: Option<DataPayloadRef>,
+    /// One durable Swarm Board post stored in the root session log (`swarm/post`, ADR 0049).
+    SwarmPost {
+        /// Host-generated board post identifier.
+        post_id: SwarmPostId,
+        /// Session that authored the post (root or joined child).
+        author_session_id: SessionId,
+        /// Typed author identity (`Lead` for the root, `Agent { name }` for a child).
+        author: SwarmAuthor,
+        /// Post body text (redacted before persistence).
+        body: String,
+        /// Parsed `@lead`, `@all`, and `@<name>` mention targets.
+        mentions: Vec<SwarmMention>,
+    },
+    /// A reactive runtime notice injected into the model conversation (`runtime/notice`).
+    RuntimeNotice {
+        /// Redacted notice text delivered to the model.
+        text: String,
     },
     /// Durable active route and permission ceiling recorded in a session's own log (`session/route`, ADR 0049).
     SessionRoute {
@@ -510,7 +509,8 @@ impl SessionEvent {
             Self::CompactionViolation { .. } => "compaction/violation",
             Self::CompactionEnd { .. } => "compaction/end",
             Self::ContextCheckpoint { .. } => "context/checkpoint",
-            Self::AgentQuery { .. } => "agent/query",
+            Self::SwarmPost { .. } => "swarm/post",
+            Self::RuntimeNotice { .. } => "runtime/notice",
             Self::SessionRoute { .. } => "session/route",
             Self::SubagentSpawned { .. } => "subagent/spawned",
             Self::SubagentSettled { .. } => "subagent/settled",
@@ -878,28 +878,20 @@ impl SessionEvent {
             Self::MemorySessionSnapshot(payload) => serde_json::to_value(payload)?,
             Self::MemorySessionRejected(payload) => serde_json::to_value(payload)?,
             Self::MemoryReminder(payload) => serde_json::to_value(payload)?,
-            Self::AgentQuery {
-                query_id,
-                provider,
-                model,
-                reasoning,
-                usage,
-                duration,
-                finish_reason,
-                context_ref,
-            } => {
-                let mut data = payload_map!(
-                    "query_id" => query_id,
-                    "provider" => provider,
-                    "model" => model,
-                    "duration_ms" => DurationMillis(duration),
-                );
-                insert_opt(&mut data, "reasoning", reasoning)?;
-                insert_opt(&mut data, "usage", usage)?;
-                insert_opt(&mut data, "finish_reason", finish_reason)?;
-                insert_opt(&mut data, "context_ref", context_ref)?;
-                data
-            }
+            Self::SwarmPost {
+                post_id,
+                author_session_id,
+                author,
+                body,
+                mentions,
+            } => payload_map!(
+                "post_id" => post_id,
+                "author_session_id" => author_session_id,
+                "author" => author,
+                "body" => body,
+                "mentions" => mentions,
+            ),
+            Self::RuntimeNotice { text } => payload_map!("text" => text),
             Self::SessionRoute {
                 provider,
                 model,
@@ -1312,18 +1304,19 @@ impl SessionEvent {
                     memory: payload.memory,
                 }
             }
-            "agent/query" => {
-                let payload: payload::AgentQuery = decode_payload(&data)?;
-                Self::AgentQuery {
-                    query_id: payload.query_id,
-                    provider: payload.provider,
-                    model: payload.model,
-                    reasoning: payload.reasoning,
-                    usage: payload.usage,
-                    duration: payload.duration,
-                    finish_reason: payload.finish_reason,
-                    context_ref: payload.context_ref,
+            "swarm/post" => {
+                let payload: payload::SwarmPost = decode_payload(&data)?;
+                Self::SwarmPost {
+                    post_id: payload.post_id,
+                    author_session_id: payload.author_session_id,
+                    author: payload.author,
+                    body: payload.body,
+                    mentions: payload.mentions,
                 }
+            }
+            "runtime/notice" => {
+                let payload: payload::RuntimeNotice = decode_payload(&data)?;
+                Self::RuntimeNotice { text: payload.text }
             }
             "session/route" => {
                 let payload: payload::SessionRoute = decode_payload(&data)?;

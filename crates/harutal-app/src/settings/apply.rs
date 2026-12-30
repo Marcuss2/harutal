@@ -402,9 +402,9 @@ pub(super) fn apply_limits_input(
             config.limits.subagent_max_active =
                 NonZeroU32::new(v).ok_or_else(|| "must be greater than 0".to_owned())?;
         }
-        "subagent_max_parallel_queries" => {
+        "swarm_max_autonomous_hops" => {
             let v = u32::try_from(value).map_err(|_error| "value is too large".to_owned())?;
-            config.limits.subagent_max_parallel_queries =
+            config.limits.swarm_max_autonomous_hops =
                 NonZeroU32::new(v).ok_or_else(|| "must be greater than 0".to_owned())?;
         }
         "subagent_max_data_bytes" => {
@@ -710,6 +710,27 @@ pub(super) fn apply_model_input(
                 });
             }
         }
+        "max_concurrent_requests" => {
+            let raw = input_text(input)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                model.max_concurrent_requests = None;
+                edits.push(DocEdit::Remove {
+                    segments: segments.to_vec(),
+                });
+            } else {
+                let parsed: u32 = trimmed
+                    .parse()
+                    .map_err(|_error| "must be a positive integer or empty".to_owned())?;
+                let nonzero = NonZeroU32::new(parsed)
+                    .ok_or_else(|| "must be a positive integer or empty".to_owned())?;
+                model.max_concurrent_requests = Some(nonzero);
+                edits.push(DocEdit::SetValue {
+                    segments: segments.to_vec(),
+                    value: integer_value(u64::from(parsed))?,
+                });
+            }
+        }
         "image_input" => {
             let value = input_bool(input)?;
             model.image_input = Some(value);
@@ -938,9 +959,8 @@ pub(super) fn apply_reset(
                 "subagent_max_active" => {
                     config.limits.subagent_max_active = defaults.subagent_max_active;
                 }
-                "subagent_max_parallel_queries" => {
-                    config.limits.subagent_max_parallel_queries =
-                        defaults.subagent_max_parallel_queries;
+                "swarm_max_autonomous_hops" => {
+                    config.limits.swarm_max_autonomous_hops = defaults.swarm_max_autonomous_hops;
                 }
                 "subagent_max_data_bytes" => {
                     config.limits.subagent_max_data_bytes = defaults.subagent_max_data_bytes;
@@ -1031,6 +1051,7 @@ pub(super) fn apply_reset(
                 "max_output_tokens" => model.max_output_tokens = None,
                 "tool_calling" => model.tool_calling = None,
                 "rlm_enabled" => model.rlm_enabled = true,
+                "max_concurrent_requests" => model.max_concurrent_requests = None,
                 "image_input" => model.image_input = None,
                 "reasoning_replay" => model.reasoning_replay = None,
                 "reasoning" => {

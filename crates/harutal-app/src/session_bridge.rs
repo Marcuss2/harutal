@@ -73,9 +73,12 @@ impl SessionBridge {
         let (sender, commands) = mpsc::unbounded_channel();
         let (settings_sender, settings_receiver) = mpsc::unbounded_channel();
         let (event_sender, receiver) = mpsc::unbounded_channel();
+        let mut actor = actor;
+        let wake_rx = actor.take_wake_receiver();
         let task = runtime.spawn(run_actor(
             actor,
             commands,
+            wake_rx,
             event_sender,
             context,
             settings_receiver,
@@ -175,9 +178,23 @@ impl Drop for SessionBridge {
     }
 }
 
+/// Waits for one wake signal, disabling the wake arm once its sender channel closes.
+async fn wait_wake(wake_rx: &mut Option<mpsc::UnboundedReceiver<()>>) -> bool {
+    let Some(receiver) = wake_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return false;
+    };
+    let woke = receiver.recv().await.is_some();
+    if !woke {
+        *wake_rx = None;
+    }
+    woke
+}
+
 async fn run_actor<A>(
     mut actor: A,
     mut commands: mpsc::UnboundedReceiver<BridgeCommand>,
+    mut wake_rx: Option<mpsc::UnboundedReceiver<()>>,
     events: mpsc::UnboundedSender<UiEvent>,
     context: Context,
     settings: mpsc::UnboundedReceiver<ConfigV1>,
@@ -185,12 +202,58 @@ async fn run_actor<A>(
     A: SessionCommandHandler + 'static,
 {
     let settings = Arc::new(Mutex::new(settings));
-    while let Some(command) = commands.recv().await {
-        match command {
-            BridgeCommand::Command {
+    enum BridgeEvent {
+        Command(BridgeCommand),
+        Wake,
+        Closed,
+    }
+    loop {
+        let event = tokio::select! {
+            biased;
+            command = commands.recv() => match command {
+                Some(command) => Some(BridgeEvent::Command(command)),
+                None => Some(BridgeEvent::Closed),
+            },
+            woke = wait_wake(&mut wake_rx) => woke.then_some(BridgeEvent::Wake),
+        };
+        let Some(event) = event else {
+            continue;
+        };
+        match event {
+            BridgeEvent::Closed => return,
+            BridgeEvent::Wake => {
+                let (live_sender, mut live_receiver) = mpsc::unbounded_channel();
+                let output = events.clone();
+                let repaint = context.clone();
+                let forward = tokio::spawn(async move {
+                    while let Some(event) = live_receiver.recv().await {
+                        if output.send(event).is_err() {
+                            break;
+                        }
+                        repaint.request_repaint();
+                    }
+                });
+                let settings = Arc::clone(&settings);
+                let result = actor
+                    .handle_with_cancel(
+                        SessionCommand::DeliverInbound,
+                        None,
+                        live_sender,
+                        Some(settings),
+                    )
+                    .await;
+                let _unused = forward.await;
+                if let Err(error) = result
+                    && events.send(UiEvent::command_error(&error)).is_err()
+                {
+                    return;
+                }
+                context.request_repaint();
+            }
+            BridgeEvent::Command(BridgeCommand::Command {
                 command,
                 cancel: bound,
-            } => {
+            }) => {
                 let (live_sender, mut live_receiver) = mpsc::unbounded_channel();
                 let output = events.clone();
                 let repaint = context.clone();
@@ -214,10 +277,10 @@ async fn run_actor<A>(
                 }
                 context.request_repaint();
             }
-            BridgeCommand::Close(acknowledge) => {
+            BridgeEvent::Command(BridgeCommand::Close(acknowledge)) => {
                 let result = actor.handle(SessionCommand::Close).await;
                 let (result, closing_events) = match result {
-                    Ok(events) => (Ok(()), events),
+                    Ok(closing) => (Ok(()), closing),
                     Err(error) => (Err(error), Vec::new()),
                 };
                 for event in closing_events {

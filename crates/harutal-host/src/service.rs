@@ -23,7 +23,7 @@ use harutal_config::schema::{ConfigError, ConfigV1};
 use harutal_config::store::{ConfigStore, LoadedConfig};
 use harutal_config::xdg::XdgRoots;
 use harutal_core::events::{EventEnvelope, SessionEvent, SessionHeader};
-use harutal_core::ids::{ApprovalId, ProviderId, Seq, SessionId, Sha256Digest};
+use harutal_core::ids::{ApprovalId, ModelId, ProviderId, Seq, SessionId, Sha256Digest};
 use harutal_core::llm::{ModelCapabilities, ModelDiscoveryRequest, ProviderErrorSummary};
 use harutal_core::policy::ApprovalDecision;
 use harutal_core::tools::ContextSourceArgs;
@@ -38,7 +38,10 @@ use harutal_host_proto::{
     SessionStatusKind, SnapshotChunk, SourcePageOutput, SourcePageRequest, StagedBlobRef,
     StreamChannel, SubscribeAck, SubscribeRequest, TurnPhase, UploadId,
 };
-use harutal_llm::{HttpLlmClient, ProviderResolver, cached_resolved_response_states};
+use harutal_llm::{
+    ConcurrencyLimitedLlmClient, HttpLlmClient, ModelConcurrencyGate, ProviderResolver,
+    cached_resolved_response_states,
+};
 use harutal_store::blobs::{self, BlobLimits, BlobStore};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::JsonlLog;
@@ -275,6 +278,7 @@ pub struct HostService {
     credentials: CredentialStore,
     resolver: Arc<HostProviderResolver>,
     llm: Arc<dyn LlmClient>,
+    concurrency_gate: Arc<ModelConcurrencyGate>,
     config_lock: Mutex<(ConfigRevision, LoadedConfig)>,
     sessions: tokio::sync::Mutex<BTreeMap<SessionId, ManagedSession>>,
     actor_init_lock: tokio::sync::Mutex<()>,
@@ -321,8 +325,14 @@ impl HostService {
         ));
         let resolver_trait: Arc<dyn ProviderResolver> =
             Arc::<HostProviderResolver>::clone(&resolver);
-        let llm: Arc<dyn LlmClient> =
+        let concurrency_gate = Arc::new(ModelConcurrencyGate::new());
+        concurrency_gate.apply_limits(&concurrency_limits(loaded.config()));
+        let base_llm: Arc<dyn LlmClient> =
             Arc::new(HttpLlmClient::new(resolver_trait, config.xdg.cache_dir()));
+        let llm: Arc<dyn LlmClient> = Arc::new(ConcurrencyLimitedLlmClient::new(
+            base_llm,
+            Arc::clone(&concurrency_gate),
+        ));
         Ok(Arc::new(Self {
             xdg: config.xdg,
             worker_binary: config.worker_binary,
@@ -333,6 +343,7 @@ impl HostService {
             credentials,
             resolver,
             llm,
+            concurrency_gate,
             config_lock: Mutex::new((ConfigRevision(1), loaded)),
             sessions: tokio::sync::Mutex::new(BTreeMap::new()),
             actor_init_lock: tokio::sync::Mutex::new(()),
@@ -365,6 +376,12 @@ impl HostService {
             resolver_credentials,
             config.xdg.cache_dir(),
         ));
+        let concurrency_gate = Arc::new(ModelConcurrencyGate::new());
+        concurrency_gate.apply_limits(&concurrency_limits(loaded.config()));
+        let llm: Arc<dyn LlmClient> = Arc::new(ConcurrencyLimitedLlmClient::new(
+            llm,
+            Arc::clone(&concurrency_gate),
+        ));
         Ok(Arc::new(Self {
             xdg: config.xdg,
             worker_binary: config.worker_binary,
@@ -375,6 +392,7 @@ impl HostService {
             credentials,
             resolver,
             llm,
+            concurrency_gate,
             config_lock: Mutex::new((ConfigRevision(1), loaded)),
             sessions: tokio::sync::Mutex::new(BTreeMap::new()),
             actor_init_lock: tokio::sync::Mutex::new(()),
@@ -1125,6 +1143,8 @@ impl HostService {
             Ok(loaded) => {
                 let next_rev = guard.0.next();
                 self.resolver.set_config(loaded.config().clone());
+                self.concurrency_gate
+                    .apply_limits(&concurrency_limits(loaded.config()));
                 let view = build_loaded_config_view(next_rev, &loaded, &self.xdg.cache_dir())?;
                 *guard = (next_rev, loaded);
                 drop(guard);
@@ -1285,6 +1305,7 @@ impl HostService {
                         SessionStatusKind::Running
                             | SessionStatusKind::AwaitingApproval
                             | SessionStatusKind::Compacting
+                            | SessionStatusKind::WaitingForChildren
                     )
                 {
                     continue;
@@ -1407,17 +1428,31 @@ impl HostService {
         let live = Arc::new(Mutex::new(SessionLiveState::default()));
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         let (work_tx, mut work_rx) = mpsc::unbounded_channel::<ActorWork>();
+        let mut wake_rx = actor.take_wake_receiver();
         let subscribers = Arc::clone(&self.subscribers);
         let live_for_task = Arc::clone(&live);
         let runtime_for_task = Arc::clone(&runtime);
         tokio::spawn(async move {
-            while let Some(work) = work_rx.recv().await {
-                match work {
-                    ActorWork::Command {
-                        command,
-                        cancel: bound_cancel,
-                        reply,
-                    } => {
+            loop {
+                enum TaskEvent {
+                    Work(ActorWork),
+                    Wake,
+                    Closed,
+                }
+                let event = tokio::select! {
+                    biased;
+                    work = work_rx.recv() => match work {
+                        Some(work) => Some(TaskEvent::Work(work)),
+                        None => Some(TaskEvent::Closed),
+                    },
+                    woke = wait_wake(&mut wake_rx) => woke.then_some(TaskEvent::Wake),
+                };
+                let Some(event) = event else {
+                    continue;
+                };
+                match event {
+                    TaskEvent::Closed => break,
+                    TaskEvent::Wake => {
                         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<UiEvent>();
                         let subs = Arc::clone(&subscribers);
                         let live_state = Arc::clone(&live_for_task);
@@ -1438,7 +1473,7 @@ impl HostService {
                             }
                         });
                         let res = actor
-                            .handle_with_cancel(command, bound_cancel, ev_tx, None)
+                            .handle_with_cancel(SessionCommand::DeliverInbound, None, ev_tx, None)
                             .await
                             .map_err(|error| HostError::Internal(error.to_string()));
                         let _join = forward.await;
@@ -1453,15 +1488,58 @@ impl HostService {
                                 None,
                             );
                         }
-                        let _ignored = reply.send(res);
                     }
-                    ActorWork::Close { reply } => {
-                        let _ignored = actor.close().await;
-                        runtime_for_task.close().await;
-                        lock_unpoison(&live_for_task).status = SessionStatusKind::Closed;
-                        let _ignored = reply.send(());
-                        break;
-                    }
+                    TaskEvent::Work(work) => match work {
+                        ActorWork::Command {
+                            command,
+                            cancel: bound_cancel,
+                            reply,
+                        } => {
+                            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<UiEvent>();
+                            let subs = Arc::clone(&subscribers);
+                            let live_state = Arc::clone(&live_for_task);
+                            let forward = tokio::spawn(async move {
+                                while let Some(ui_event) = ev_rx.recv().await {
+                                    update_live_state(&live_state, &ui_event);
+                                    if matches!(ui_event, UiEvent::Warning(_)) {
+                                        continue;
+                                    }
+                                    let (host_event, durable, last_seq) =
+                                        translate_ui_event(session_id, ui_event);
+                                    lock_unpoison(&subs).emit(
+                                        session_id,
+                                        &host_event,
+                                        durable,
+                                        last_seq,
+                                    );
+                                }
+                            });
+                            let res = actor
+                                .handle_with_cancel(command, bound_cancel, ev_tx, None)
+                                .await
+                                .map_err(|error| HostError::Internal(error.to_string()));
+                            let _join = forward.await;
+                            if let Err(err) = &res {
+                                lock_unpoison(&subscribers).emit(
+                                    session_id,
+                                    &HostEvent::HostError {
+                                        session_id: Some(session_id),
+                                        error: err.clone(),
+                                    },
+                                    false,
+                                    None,
+                                );
+                            }
+                            let _ignored = reply.send(res);
+                        }
+                        ActorWork::Close { reply } => {
+                            let _ignored = actor.close().await;
+                            runtime_for_task.close().await;
+                            lock_unpoison(&live_for_task).status = SessionStatusKind::Closed;
+                            let _ignored = reply.send(());
+                            break;
+                        }
+                    },
                 }
             }
         });
@@ -1532,6 +1610,10 @@ fn update_live_state(live: &Arc<Mutex<SessionLiveState>>, event: &UiEvent) {
             SessionStatus::Compacting => {
                 state.running = true;
                 state.status = SessionStatusKind::Compacting;
+            }
+            SessionStatus::WaitingForChildren { .. } => {
+                state.running = false;
+                state.status = SessionStatusKind::WaitingForChildren;
             }
             SessionStatus::Closed => {
                 state.running = false;
@@ -1642,6 +1724,9 @@ fn translate_ui_event(session_id: SessionId, event: UiEvent) -> (HostEvent, bool
                     },
                     Some(CompactionState::Running),
                 ),
+                SessionStatus::WaitingForChildren { running } => {
+                    (SessionActivity::WaitingForChildren { running }, None)
+                }
                 SessionStatus::Closed => (SessionActivity::Closed, None),
             };
             (
@@ -1689,6 +1774,34 @@ fn translate_ui_event(session_id: SessionId, event: UiEvent) -> (HostEvent, bool
             )
         }
     }
+}
+
+/// Waits for one wake signal, disabling the wake arm once its sender channel closes.
+async fn wait_wake(wake_rx: &mut Option<mpsc::UnboundedReceiver<()>>) -> bool {
+    let Some(receiver) = wake_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return false;
+    };
+    let woke = receiver.recv().await.is_some();
+    if !woke {
+        *wake_rx = None;
+    }
+    woke
+}
+
+fn concurrency_limits(
+    config: &ConfigV1,
+) -> Vec<((ProviderId, ModelId), Option<std::num::NonZeroU32>)> {
+    let mut entries = Vec::new();
+    for (provider_id, provider) in &config.providers {
+        for (model_id, model) in &provider.models {
+            entries.push((
+                (provider_id.clone(), model_id.clone()),
+                model.max_concurrent_requests,
+            ));
+        }
+    }
+    entries
 }
 
 fn apply_overrides(cfg: &mut ConfigV1, overrides: &SessionOverrides) {

@@ -616,11 +616,14 @@ pub(super) fn host_tool_label(call: &HostToolCall) -> &'static str {
         HostToolCall::ContextCompact(_) => "Context compact",
         HostToolCall::ContextRecall(_) => "Context recall",
         HostToolCall::ContextSource(_) => "Context source",
-        HostToolCall::AgentsQuery(_) => "Agent query",
         HostToolCall::AgentsSpawnRlm(_) => "Spawn subagent",
+        HostToolCall::AgentsGetResult(_) => "Subagent result",
+        HostToolCall::AgentsCancel(_) => "Cancel subagent",
         HostToolCall::AgentsSetResult(_) => "Set subagent result",
         HostToolCall::AgentsListModels(_) => "List RLM models",
         HostToolCall::AgentsListAgents(_) => "List subagents",
+        HostToolCall::SwarmPost(_) => "Swarm post",
+        HostToolCall::SwarmRead(_) => "Read swarm board",
     }
 }
 
@@ -648,15 +651,20 @@ pub(super) fn host_tool_preview(call: &HostToolCall) -> String {
         }
         HostToolCall::ContextRecall(args) => args.block_id.to_string(),
         HostToolCall::ContextSource(args) => format!("user seq {}", args.seq.0),
-        HostToolCall::AgentsQuery(args) => sanitize_untrusted_text(&args.prompt, 72),
         HostToolCall::AgentsSpawnRlm(args) => args
             .name
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| sanitize_untrusted_text(&args.prompt, 72)),
+        HostToolCall::AgentsGetResult(args) => args.agent_id.to_string(),
+        HostToolCall::AgentsCancel(args) => args.agent_id.to_string(),
         HostToolCall::AgentsSetResult(args) => args.value.prompt_metadata_summary(),
         HostToolCall::AgentsListModels(_) => "enabled models".to_owned(),
         HostToolCall::AgentsListAgents(_) => "child sessions".to_owned(),
+        HostToolCall::SwarmPost(args) => sanitize_untrusted_text(&args.body, 72),
+        HostToolCall::SwarmRead(args) => args
+            .since_seq
+            .map_or_else(|| "all posts".to_owned(), |seq| format!("since {}", seq.0)),
     }
 }
 
@@ -857,18 +865,22 @@ pub(super) fn render_host_tool_output(ui: &mut Ui, call: &HostToolCall, output: 
                 CODE_BLOCK_MAX_HEIGHT,
             );
         }
-        HostToolOutput::AgentsQuery(output) => {
+        HostToolOutput::AgentsSpawnRlm(output) => {
             ui.label(
                 RichText::new(format!(
-                    "Leaf query on {} ({} ms)",
+                    "Subagent {} ({}) on {} ({})",
+                    output.name,
+                    output.status,
                     output.model,
-                    output.duration.as_millis()
+                    output
+                        .branch
+                        .as_ref()
+                        .map_or_else(|| "inherit".to_owned(), ToString::to_string)
                 ))
                 .small(),
             );
-            scroll_code(ui, "agents-query-text", &output.text, CODE_BLOCK_MAX_HEIGHT);
         }
-        HostToolOutput::AgentsSpawnRlm(output) => {
+        HostToolOutput::AgentsGetResult(output) => {
             ui.label(
                 RichText::new(format!(
                     "Subagent {} ({}, {} ms)",
@@ -878,13 +890,8 @@ pub(super) fn render_host_tool_output(ui: &mut Ui, call: &HostToolCall, output: 
                 ))
                 .small(),
             );
-            if !output.text.is_empty() {
-                scroll_code(
-                    ui,
-                    "agents-spawn-rlm-text",
-                    &output.text,
-                    CODE_BLOCK_MAX_HEIGHT,
-                );
+            if let Some(text) = &output.text {
+                scroll_code(ui, "agents-get-result-text", text, CODE_BLOCK_MAX_HEIGHT);
             }
             if let Some(data) = &output.data {
                 ui.label(
@@ -895,6 +902,29 @@ pub(super) fn render_host_tool_output(ui: &mut Ui, call: &HostToolCall, output: 
                     .small(),
                 );
             }
+        }
+        HostToolOutput::AgentsCancel(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "Cancelled {} ({} descendants)",
+                    output.agent_id, output.descendants_cancelled
+                ))
+                .small(),
+            );
+        }
+        HostToolOutput::SwarmPost(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "Swarm post {} at seq {} ({} mention(s))",
+                    output.post_id,
+                    output.seq.0,
+                    output.mentions.len()
+                ))
+                .small(),
+            );
+        }
+        HostToolOutput::SwarmRead(output) => {
+            ui.label(RichText::new(format!("{} board post(s)", output.posts.len())).small());
         }
         HostToolOutput::AgentsSetResult(output) => {
             ui.label(

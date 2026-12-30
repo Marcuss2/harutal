@@ -174,11 +174,14 @@ fn classify_tool_call(call: &HostToolCall, cats: &mut ActivityCategories) {
         HostToolCall::ShellExec(_) => cats.ran_commands = true,
         HostToolCall::FsWrite(_) | HostToolCall::FsEdit(_) => cats.edited_files = true,
         HostToolCall::ContextCompact(_)
-        | HostToolCall::AgentsQuery(_)
         | HostToolCall::AgentsSpawnRlm(_)
+        | HostToolCall::AgentsGetResult(_)
+        | HostToolCall::AgentsCancel(_)
         | HostToolCall::AgentsSetResult(_)
         | HostToolCall::AgentsListModels(_)
-        | HostToolCall::AgentsListAgents(_) => {}
+        | HostToolCall::AgentsListAgents(_)
+        | HostToolCall::SwarmPost(_)
+        | HostToolCall::SwarmRead(_) => {}
     }
 }
 
@@ -495,7 +498,8 @@ pub(super) fn row_block(row: &RowKind, session: &SessionViewModel) -> Option<Row
             | UiTimelineItem::Retry { seq, .. }
             | UiTimelineItem::RequestFailure { seq, .. }
             | UiTimelineItem::Reminder { seq, .. }
-            | UiTimelineItem::AgentQuery { seq, .. }
+            | UiTimelineItem::SwarmPost { seq, .. }
+            | UiTimelineItem::RuntimeNotice { seq, .. }
             | UiTimelineItem::Subagent { seq, .. }
             | UiTimelineItem::Diagnostic { seq, .. } => block_for_seq(session, *seq),
             UiTimelineItem::Compaction(_) => None,
@@ -1162,7 +1166,8 @@ pub(super) fn estimated_row_height_for_width(
                 88.0 + lines * 18.0
             }
             Some(UiTimelineItem::Approval { .. }) => 72.0,
-            Some(UiTimelineItem::AgentQuery { .. }) => 38.0,
+            Some(UiTimelineItem::SwarmPost { .. }) => 52.0,
+            Some(UiTimelineItem::RuntimeNotice { .. }) => 48.0,
             Some(UiTimelineItem::Subagent { .. }) => 64.0,
             None => DEFAULT_ROW_HEIGHT,
         },

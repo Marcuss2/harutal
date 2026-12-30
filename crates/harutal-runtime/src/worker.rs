@@ -613,6 +613,50 @@ impl MontyRuntime {
             .is_some_and(|slot| slot.has_prior_state.load(Ordering::Acquire))
     }
 
+    /// Evicts one idle session's checked-out Monty worker, discarding its process while keeping
+    /// durable `memory.session` / `context` in the session log for transparent respawn.
+    ///
+    /// Returns `true` when a worker was checked out and is being discarded.
+    pub fn evict_session(&self, session_id: SessionId) -> bool {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let slot = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(existing) = guard.get(&session_id) else {
+                return false;
+            };
+            if existing
+                .active_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+            {
+                return false;
+            }
+            let Ok(run_guard) = existing.run_lock.try_lock() else {
+                return false;
+            };
+            drop(run_guard);
+            guard.remove(&session_id)
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        self.claim_reset(&slot, session_id, ResetReason::IdleEviction);
+        let slot = Arc::clone(&slot);
+        drop(handle.spawn(async move {
+            let mut worker = slot.run_lock.lock().await;
+            worker.discard().await;
+            slot.worker_pid.store(0, Ordering::Release);
+            slot.has_prior_state.store(false, Ordering::Release);
+        }));
+        true
+    }
+
     /// Returns the active program clock for a session, if a program is running.
     #[must_use]
     pub fn program_clock(&self, session_id: SessionId) -> Option<ProgramClock> {
@@ -882,6 +926,10 @@ impl CodeRuntime for MontyRuntime {
 
     fn reset(&self, session_id: SessionId, reason: ResetReason) {
         self.reset_session(session_id, reason);
+    }
+
+    fn evict_session(&self, session_id: SessionId) -> bool {
+        Self::evict_session(self, session_id)
     }
 }
 
@@ -1347,8 +1395,13 @@ fn build_pending_call<'a>(
     };
     let concurrent = matches!(
         call,
-        harutal_core::tools::HostToolCall::AgentsQuery(_)
-            | harutal_core::tools::HostToolCall::AgentsSpawnRlm(_)
+        harutal_core::tools::HostToolCall::AgentsSpawnRlm(_)
+            | harutal_core::tools::HostToolCall::AgentsGetResult(_)
+            | harutal_core::tools::HostToolCall::AgentsCancel(_)
+            | harutal_core::tools::HostToolCall::AgentsListModels(_)
+            | harutal_core::tools::HostToolCall::AgentsListAgents(_)
+            | harutal_core::tools::HostToolCall::SwarmPost(_)
+            | harutal_core::tools::HostToolCall::SwarmRead(_)
     );
     let cancel = child_cancel.clone();
     PendingCall {

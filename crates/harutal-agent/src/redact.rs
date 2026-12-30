@@ -108,7 +108,8 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
         | SessionEvent::ProgramStart { code: text, .. }
         | SessionEvent::ProgramOutput { text, .. }
         | SessionEvent::BlockCompleted { preview: text, .. }
-        | SessionEvent::CompactionReminder { message: text, .. } => redact_str(redactor, text),
+        | SessionEvent::CompactionReminder { message: text, .. }
+        | SessionEvent::RuntimeNotice { text } => redact_str(redactor, text),
         SessionEvent::InstructionsSnapshot { files, text, .. } => {
             for file in files {
                 redact_path(redactor, file);
@@ -203,12 +204,12 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
                 redact_memory_snapshot(redactor, snapshot);
             }
         }
-        SessionEvent::AgentQuery { context_ref, .. }
-        | SessionEvent::SubagentSpawned { context_ref, .. } => {
+        SessionEvent::SubagentSpawned { context_ref, .. } => {
             if let Some(payload) = context_ref {
                 redact_data_payload_ref(redactor, payload);
             }
         }
+        SessionEvent::SwarmPost { body, .. } => redact_str(redactor, body),
         SessionEvent::SubagentSettled {
             diff_summary,
             data_ref,
@@ -233,6 +234,18 @@ fn redact_str(redactor: &SecretRedactor, text: &mut String) {
 fn redact_opt(redactor: &SecretRedactor, text: &mut Option<String>) {
     if let Some(text) = text {
         redact_str(redactor, text);
+    }
+}
+
+fn redact_subagent_name(
+    redactor: &SecretRedactor,
+    name: &mut harutal_core::subagent::SubagentName,
+) {
+    let redacted = redactor.redact(name.as_ref());
+    if redacted != name.as_ref()
+        && let Ok(replacement) = harutal_core::subagent::SubagentName::try_new(redacted)
+    {
+        *name = replacement;
     }
 }
 
@@ -355,19 +368,17 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
         HostToolCall::ContextStats(_)
         | HostToolCall::ContextRecall(_)
         | HostToolCall::ContextSource(_)
+        | HostToolCall::AgentsGetResult(_)
+        | HostToolCall::AgentsCancel(_)
         | HostToolCall::AgentsListModels(_)
-        | HostToolCall::AgentsListAgents(_) => {}
+        | HostToolCall::AgentsListAgents(_)
+        | HostToolCall::SwarmRead(_) => {}
+        HostToolCall::SwarmPost(args) => redact_str(redactor, &mut args.body),
         HostToolCall::ContextCompact(args) => {
             if let Some(ranges) = &mut args.ranges {
                 for range in ranges {
                     redact_opt(redactor, &mut range.summary);
                 }
-            }
-        }
-        HostToolCall::AgentsQuery(args) => {
-            redact_str(redactor, &mut args.prompt);
-            if let Some(context) = &mut args.context {
-                redact_data_payload_ref(redactor, context);
             }
         }
         HostToolCall::AgentsSpawnRlm(args) => {
@@ -426,9 +437,11 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
         }
         HostToolOutput::ContextRecall(output) => redact_str(redactor, &mut output.text),
         HostToolOutput::ContextSource(output) => redact_str(redactor, &mut output.text),
-        HostToolOutput::AgentsQuery(output) => redact_str(redactor, &mut output.text),
         HostToolOutput::AgentsSpawnRlm(output) => {
-            redact_str(redactor, &mut output.text);
+            redact_str(redactor, &mut output.model);
+        }
+        HostToolOutput::AgentsGetResult(output) => {
+            redact_opt(redactor, &mut output.text);
             if let Some(data) = &mut output.data {
                 redact_data_payload_ref(redactor, data);
             }
@@ -436,12 +449,32 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
                 redact_worktree_diff_summary(redactor, summary);
             }
         }
+        HostToolOutput::AgentsCancel(_) => {}
+        HostToolOutput::SwarmPost(output) => {
+            for mention in &mut output.mentions {
+                if let harutal_core::subagent::SwarmMention::Agent { name } = mention {
+                    redact_subagent_name(redactor, name);
+                }
+            }
+        }
+        HostToolOutput::SwarmRead(output) => {
+            for post in &mut output.posts {
+                redact_str(redactor, &mut post.body);
+                if let harutal_core::subagent::SwarmAuthor::Agent { name } = &mut post.author {
+                    redact_subagent_name(redactor, name);
+                }
+                for mention in &mut post.mentions {
+                    if let harutal_core::subagent::SwarmMention::Agent { name } = mention {
+                        redact_subagent_name(redactor, name);
+                    }
+                }
+            }
+        }
         HostToolOutput::AgentsSetResult(output) => {
             redact_data_payload_ref(redactor, &mut output.stored);
         }
         HostToolOutput::AgentsListModels(output) => {
             for model in &mut output.models {
-                redact_str(redactor, &mut model.display_name);
                 redact_str(redactor, &mut model.provider);
             }
         }

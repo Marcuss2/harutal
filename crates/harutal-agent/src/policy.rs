@@ -306,11 +306,14 @@ impl PolicyEngine {
             | HostToolCall::ContextCompact(_)
             | HostToolCall::ContextRecall(_)
             | HostToolCall::ContextSource(_)
-            | HostToolCall::AgentsQuery(_)
             | HostToolCall::AgentsSpawnRlm(_)
+            | HostToolCall::AgentsGetResult(_)
+            | HostToolCall::AgentsCancel(_)
             | HostToolCall::AgentsSetResult(_)
             | HostToolCall::AgentsListModels(_)
-            | HostToolCall::AgentsListAgents(_) => Ok(PolicyDecision::Allow),
+            | HostToolCall::AgentsListAgents(_)
+            | HostToolCall::SwarmPost(_)
+            | HostToolCall::SwarmRead(_) => Ok(PolicyDecision::Allow),
             HostToolCall::ShellExec(args) => self.evaluate_shell(call, args, mode, grants),
             HostToolCall::FsRead(args) => {
                 self.evaluate_path(call, &args.path, PathAccess::Read, mode, grants)

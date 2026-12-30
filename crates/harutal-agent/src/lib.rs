@@ -10,6 +10,7 @@ pub mod prompt;
 pub mod protocol;
 mod redact;
 pub mod redactor;
+pub(crate) mod swarm;
 pub mod tools;
 pub mod turn_loop;
 

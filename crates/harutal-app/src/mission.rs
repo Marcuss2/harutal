@@ -18,7 +18,9 @@ use egui::{
 use egui_phosphor::regular as icon;
 use harutal_core::ids::{ApprovalId, SessionId};
 use harutal_core::policy::ApprovalDecision;
-use harutal_core::subagent::{DataPayloadRef, SubagentStatus, WorktreeDiffSummary};
+use harutal_core::subagent::{
+    DataPayloadRef, SubagentStatus, SwarmAuthor, SwarmMention, WorktreeDiffSummary,
+};
 use harutal_store::projection::UiTimelineItem;
 
 use crate::approval_card::{
@@ -1573,6 +1575,127 @@ fn render_tree_table_row(
     }
 }
 
+/// Renders the read-only Swarm Board feed for the selected session's root log.
+fn render_swarm_board_section(
+    ui: &mut Ui,
+    inner_w: f32,
+    app: &AppViewModel,
+    item: &SessionListItem,
+    theme: &HarutalTheme,
+) {
+    let root_id = item
+        .lineage
+        .as_ref()
+        .map_or(item.session_id, |lineage| lineage.root_session_id);
+    let mut posts: Vec<(String, String, String)> = app
+        .session(root_id)
+        .map(|session| {
+            session
+                .timeline()
+                .iter()
+                .filter_map(|entry| match entry {
+                    UiTimelineItem::SwarmPost {
+                        author,
+                        body,
+                        mentions,
+                        ..
+                    } => {
+                        let author = match author {
+                            SwarmAuthor::Lead => "lead".to_owned(),
+                            SwarmAuthor::Agent { name } => name.to_string(),
+                        };
+                        let mentions = mentions
+                            .iter()
+                            .map(|mention| match mention {
+                                SwarmMention::Lead => "@lead".to_owned(),
+                                SwarmMention::All => "@all".to_owned(),
+                                SwarmMention::Agent { name } => format!("@{name}"),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        Some((author, sanitize_untrusted_text(body, 180), mentions))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = posts.len();
+    if posts.len() > 3 {
+        posts.drain(0..posts.len() - 3);
+    }
+    let board_w = (inner_w - 22.0).max(120.0);
+    egui::Frame::new()
+        .fill(theme.win_alt)
+        .stroke(Stroke::new(1.0, theme.hairline))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(board_w);
+            ui.set_max_width(board_w);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            egui::Sides::new().spacing(8.0).shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        RichText::new("Swarm Board")
+                            .size(12.0)
+                            .strong()
+                            .color(theme.fg),
+                    );
+                },
+                |ui| {
+                    theme.paint_pill(
+                        ui,
+                        &format!("{total} posts"),
+                        theme.fg_muted,
+                        theme.btn_bg,
+                        Color32::TRANSPARENT,
+                    );
+                },
+            );
+            if posts.is_empty() {
+                ui.label(
+                    RichText::new("No swarm board posts yet.")
+                        .small()
+                        .color(theme.fg_muted),
+                );
+                return;
+            }
+            for (author, body, mentions) in posts {
+                ui.vertical(|ui| {
+                    ui.set_min_width(board_w);
+                    ui.set_max_width(board_w);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new(format!("@{author}"))
+                                .monospace()
+                                .size(11.0)
+                                .strong()
+                                .color(theme.accent),
+                        );
+                        if !mentions.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(mentions)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme.fg_muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                    ui.add(
+                        egui::Label::new(RichText::new(body).size(11.5).color(theme.fg_sec)).wrap(),
+                    );
+                });
+            }
+        });
+}
+
 /// Renders the Option B right-hand Live Triage Inspector for the currently selected row.
 #[expect(
     clippy::too_many_arguments,
@@ -1709,6 +1832,8 @@ fn render_triage_inspector(
                         );
                     }
                 });
+
+            render_swarm_board_section(ui, inner_w, app, item, theme);
 
             // 3. Pending host approval triage callout (opens bound review modal; never one-click Allow once).
             if let Some(approval) = pending_approval {
@@ -2957,6 +3082,96 @@ mod tests {
         assert_eq!(
             harness.state().actions,
             vec![MissionAction::OpenSession(beta_id)]
+        );
+    }
+
+    #[test]
+    fn triage_inspector_renders_swarm_board_posts_from_root_log() {
+        use harutal_core::ids::SwarmPostId;
+        use harutal_core::subagent::{SubagentName, SwarmAuthor, SwarmMention};
+
+        let session_id = SessionId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 300, 0));
+        let ts = jiff::Timestamp::from_second(300).unwrap();
+        let agent = SubagentName::try_new("impl-1").unwrap();
+        let events = vec![
+            EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id }),
+            EventEnvelope::new(
+                Seq(1),
+                ts,
+                SessionEvent::UserMessage {
+                    turn_id,
+                    content: vec![UserContentPart::Text {
+                        text: "Coordinate the swarm".to_owned(),
+                    }],
+                },
+            ),
+            EventEnvelope::new(
+                Seq(2),
+                ts,
+                SessionEvent::SwarmPost {
+                    post_id: SwarmPostId::from_u128(uuid::Uuid::now_v7().as_u128()),
+                    author_session_id: session_id,
+                    author: SwarmAuthor::Lead,
+                    body: "@impl-1 please report status".to_owned(),
+                    mentions: vec![SwarmMention::Agent {
+                        name: agent.clone(),
+                    }],
+                },
+            ),
+            EventEnvelope::new(
+                Seq(3),
+                ts,
+                SessionEvent::SwarmPost {
+                    post_id: SwarmPostId::from_u128(uuid::Uuid::now_v7().as_u128()),
+                    author_session_id: session_id,
+                    author: SwarmAuthor::Agent { name: agent },
+                    body: "Implementation is green; running review.".to_owned(),
+                    mentions: vec![SwarmMention::Lead],
+                },
+            ),
+        ];
+        let workspace = PathBuf::from("/tmp/mission-workspace");
+        let item = SessionListItem {
+            session_id,
+            workspace: workspace.clone(),
+            created_at: ts,
+            updated_at: ts,
+            preview: Some("Coordinate the swarm".to_owned()),
+            preview_role: Some(PreviewRole::User),
+            title: Some("Coordinate the swarm".to_owned()),
+            running: false,
+            lineage: None,
+        };
+        let view = SessionViewModel::from_events(session_id, workspace, &events);
+        let mut app = AppViewModel::new();
+        app.open_workspace(PathBuf::from("/tmp/mission-workspace"));
+        app.set_sessions(vec![item]);
+        app.upsert_session(view);
+        app.select_session(session_id);
+
+        let mut harness = mission_harness(app, 1440.0, 900.0);
+        harness.step();
+        harness.step();
+        assert!(
+            harness.query_by_label("Swarm Board").is_some(),
+            "Triage Inspector exposes the Swarm Board section"
+        );
+        assert!(
+            harness.query_by_label("2 posts").is_some(),
+            "Swarm Board shows the root log post count"
+        );
+        assert!(
+            harness
+                .query_by_label_contains("@impl-1 please report status")
+                .is_some(),
+            "Swarm Board renders the post body"
+        );
+        assert!(
+            harness
+                .query_by_label_contains("Implementation is green; running review.")
+                .is_some(),
+            "Swarm Board renders posts authored by children"
         );
     }
 

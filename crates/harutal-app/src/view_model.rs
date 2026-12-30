@@ -47,6 +47,11 @@ pub enum SessionUiStatus {
     Streaming,
     /// A turn is active without provisional streaming output (for example a running program).
     Running,
+    /// The root session is waiting at zero token cost for running descendant subagents.
+    WaitingForChildren {
+        /// Number of actively running descendant subagents.
+        running: u32,
+    },
     /// A host tool approval is pending.
     AwaitingApproval,
     /// A compaction transaction is in progress.
@@ -70,6 +75,7 @@ impl SessionUiStatus {
             Self::Idle => "idle",
             Self::Streaming => "streaming",
             Self::Running => "running",
+            Self::WaitingForChildren { .. } => "waiting on subagents",
             Self::AwaitingApproval => "awaiting approval",
             Self::Compacting => "compacting",
             Self::Retrying { .. } => "retrying",
@@ -83,6 +89,7 @@ impl SessionUiStatus {
             Self::Idle => false,
             Self::Streaming
             | Self::Running
+            | Self::WaitingForChildren { .. }
             | Self::AwaitingApproval
             | Self::Compacting
             | Self::Retrying { .. } => true,
@@ -96,6 +103,7 @@ impl SessionUiStatus {
             Self::Streaming => true,
             Self::Idle
             | Self::Running
+            | Self::WaitingForChildren { .. }
             | Self::AwaitingApproval
             | Self::Compacting
             | Self::Retrying { .. } => false,
@@ -851,7 +859,9 @@ impl SessionViewModel {
                 self.live_status = Some(*status);
                 match status {
                     SessionStatus::Compacting => self.live_compaction = None,
-                    SessionStatus::Idle | SessionStatus::Closed => {
+                    SessionStatus::Idle
+                    | SessionStatus::WaitingForChildren { .. }
+                    | SessionStatus::Closed => {
                         self.live_compaction = None;
                         self.clear_provisional();
                         self.retry = None;
@@ -1553,7 +1563,7 @@ impl SessionViewModel {
             Some(SessionStatus::Compacting) => {
                 matches!(self.projection.status, UiStatus::Compacting { .. })
             }
-            Some(SessionStatus::Closed) | None => false,
+            Some(SessionStatus::WaitingForChildren { .. } | SessionStatus::Closed) | None => false,
         };
         if agrees_with_projection {
             self.live_status = None;
@@ -1562,7 +1572,14 @@ impl SessionViewModel {
 
     fn recompute_status(&mut self) {
         let compacting = match (self.live_status, self.live_compaction) {
-            (Some(SessionStatus::Idle | SessionStatus::Closed), _) => false,
+            (
+                Some(
+                    SessionStatus::Idle
+                    | SessionStatus::WaitingForChildren { .. }
+                    | SessionStatus::Closed,
+                ),
+                _,
+            ) => false,
             (_, Some(open)) => open,
             (Some(SessionStatus::Compacting), _) => true,
             (_, None) => matches!(self.projection.status, UiStatus::Compacting { .. }),
@@ -1599,8 +1616,16 @@ impl SessionViewModel {
             self.status = SessionUiStatus::AwaitingApproval;
             return;
         }
+        if let Some(SessionStatus::WaitingForChildren { running }) = self.live_status {
+            self.status = SessionUiStatus::WaitingForChildren { running };
+            return;
+        }
         let turn_active = match self.live_status {
-            Some(SessionStatus::Idle | SessionStatus::Closed) => false,
+            Some(
+                SessionStatus::Idle
+                | SessionStatus::WaitingForChildren { .. }
+                | SessionStatus::Closed,
+            ) => false,
             Some(SessionStatus::RunningTurn | SessionStatus::AwaitingApproval) => true,
             Some(SessionStatus::Compacting) | None => {
                 matches!(self.projection.status, UiStatus::TurnActive { .. })

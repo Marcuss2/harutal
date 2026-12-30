@@ -546,6 +546,42 @@ fn active_work_turns_send_into_stop_for_every_state() {
 }
 
 #[test]
+fn waiting_for_children_shows_stop_and_allows_steering_send() {
+    assert_eq!(
+        WorkState::from_session_status(SessionStatus::WaitingForChildren { running: 2 }),
+        WorkState::WaitingForChildren
+    );
+    assert_eq!(
+        WorkState::WaitingForChildren.status_label(),
+        "waiting on subagents"
+    );
+    let waiting = ComposerEnvironment {
+        work: WorkState::WaitingForChildren,
+        ..env()
+    };
+    assert_eq!(waiting.primary_mode(), ComposerMode::Stop);
+    assert!(waiting.can_submit(), "steering remains available");
+    let mut app = TestApp::new(ComposerState::new(), waiting);
+    app.composer.request_focus();
+    let mut harness = harness(app);
+    harness.run();
+    assert!(
+        harness.query_by_label("Stop").is_some(),
+        "WaitingForChildren exposes the active Stop control"
+    );
+    harness.event(Event::Text("steer now".to_owned()));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    let sent = last_send(harness.state()).expect("steering message sends");
+    assert_eq!(sent.text, "steer now");
+    assert!(
+        !last_stop(harness.state()),
+        "Enter sends a steering message instead of stopping"
+    );
+}
+
+#[test]
 fn missing_provider_model_disables_composer_with_settings_reason() {
     let env = ComposerEnvironment {
         provider_model_configured: false,

@@ -11,6 +11,8 @@ pub enum SettingType {
     StringList,
     /// Positive or non-negative integer.
     Integer,
+    /// Optional positive integer that may be left empty (unlimited).
+    OptionalInteger,
     /// Floating-point number.
     Float,
     /// Boolean toggle.
@@ -712,7 +714,7 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         label: "Subagent max active",
         value_type: SettingType::Integer,
         default: SettingDefault::Integer(DEFAULT_SUBAGENT_MAX_ACTIVE as u64),
-        help: "Maximum active child subagents running concurrently in one root tree.",
+        help: "Maximum active child subagents running concurrently in one root tree (default 16).",
         validation: SettingValidation {
             min: Some(1),
             max: Some(MAX_SUBAGENT_ACTIVE_CEILING as u64),
@@ -722,17 +724,17 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         user_editable: true,
     },
     SettingSpec {
-        path: "limits.subagent_max_parallel_queries",
+        path: "limits.swarm_max_autonomous_hops",
         section: SettingSection::Limits,
-        key: "subagent_max_parallel_queries",
-        label: "Subagent parallel queries",
+        key: "swarm_max_autonomous_hops",
+        label: "Swarm max autonomous hops",
         value_type: SettingType::Integer,
-        default: SettingDefault::Integer(DEFAULT_SUBAGENT_MAX_PARALLEL_QUERIES as u64),
-        help: "Maximum concurrent tools.agents.query leaf completions in one root tree.",
+        default: SettingDefault::Integer(DEFAULT_SWARM_MAX_AUTONOMOUS_HOPS as u64),
+        help: "Maximum consecutive autonomous worker-to-worker Swarm Board wakeups without root or user intervention.",
         validation: SettingValidation {
             min: Some(1),
-            max: Some(MAX_SUBAGENT_PARALLEL_QUERIES_CEILING as u64),
-            rules: &["must be in 1..=64"],
+            max: Some(MAX_SWARM_MAX_AUTONOMOUS_HOPS_CEILING as u64),
+            rules: &["must be in 1..=100"],
         },
         restart: SettingRestart::Live,
         user_editable: true,
@@ -1090,6 +1092,22 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         default: SettingDefault::Bool(true),
         help: "Allow RLM subagents (tools.agents.*) to select this model. Disable to prevent subagents from spawning expensive or unsuitable models.",
         validation: SettingValidation::ANY,
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
+        path: "providers.<name>.models.<id>.max_concurrent_requests",
+        section: SettingSection::Model,
+        key: "max_concurrent_requests",
+        label: "Max concurrent requests",
+        value_type: SettingType::OptionalInteger,
+        default: SettingDefault::Optional,
+        help: "Optional per-model concurrent provider request cap across all root sessions and subagents (empty = unlimited). Waiting for a permit is cooperatively cancellable by Stop.",
+        validation: SettingValidation {
+            min: Some(1),
+            max: None,
+            rules: &["must be a positive integer or empty"],
+        },
         restart: SettingRestart::Live,
         user_editable: true,
     },

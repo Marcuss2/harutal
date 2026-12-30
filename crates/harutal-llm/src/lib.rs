@@ -7,6 +7,7 @@
 
 pub mod chat;
 pub mod client;
+pub mod concurrency;
 pub mod discovery;
 pub mod error;
 mod overrides;
@@ -17,6 +18,9 @@ pub mod sse;
 pub mod wire_mapper;
 
 pub use client::{HttpLlmClient, ProviderResolver};
+pub use concurrency::{
+    AcquireError, ConcurrencyLimitedLlmClient, ModelConcurrencyGate, ModelPermit,
+};
 pub use discovery::ModelDiscovery;
 pub use response_state::{
     RESPONSE_STATE_CACHE_FILE, RESPONSE_STATE_CACHE_VERSION, ResponseStateCache,

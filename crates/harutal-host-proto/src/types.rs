@@ -78,6 +78,9 @@ pub enum SessionStatusKind {
     AwaitingApproval,
     /// Compaction is running.
     Compacting,
+    /// The root session finished its turn and is waiting for actively running descendant
+    /// subagents (ADR 0049).
+    WaitingForChildren,
     /// Session actor is closed.
     Closed,
 }
@@ -160,6 +163,12 @@ pub enum SessionActivity {
     Running {
         /// Current execution phase.
         phase: TurnPhase,
+    },
+    /// The root session finished its turn and is waiting at zero token cost for `running`
+    /// actively executing descendant subagents (ADR 0049).
+    WaitingForChildren {
+        /// Number of actively running descendant subagents.
+        running: u32,
     },
     /// Actor is closed.
     Closed,

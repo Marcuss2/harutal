@@ -2,10 +2,11 @@
 
 use std::io::{BufRead as _, BufReader};
 
-use harutal_core::ids::{ModelId, ProviderId, QueryId, ReasoningLevel, SessionId};
+use harutal_core::ids::{ModelId, ProviderId, ReasoningLevel, SessionId, SwarmPostId};
 use harutal_core::llm::UsageStats;
 use harutal_core::subagent::{
-    DataPayloadRef, SubagentLineage, SubagentSeed, SubagentStatus, WorktreeDiffSummary,
+    DataPayloadRef, SubagentLineage, SubagentSeed, SubagentStatus, SwarmAuthor, SwarmMention,
+    WorktreeDiffSummary,
 };
 
 use super::*;
@@ -292,24 +293,27 @@ pub enum UiTimelineItem {
         /// Aggregate live summaries recorded at reminder time.
         summaries: SummaryAggregate,
     },
-    /// A leaf single-shot `agents.query` completion (ADR 0049).
-    AgentQuery {
+    /// One durable Swarm Board post (`swarm/post`, ADR 0049).
+    SwarmPost {
+        /// Event sequence number in the root log.
+        seq: Seq,
+        /// Host-generated post identifier.
+        post_id: SwarmPostId,
+        /// Session that authored the post.
+        author_session_id: SessionId,
+        /// Typed author identity.
+        author: SwarmAuthor,
+        /// Post body text.
+        body: String,
+        /// Parsed mention targets.
+        mentions: Vec<SwarmMention>,
+    },
+    /// A reactive runtime notice injected into the model conversation (`runtime/notice`).
+    RuntimeNotice {
         /// Event sequence number.
         seq: Seq,
-        /// Host-generated query identifier.
-        query_id: QueryId,
-        /// Provider that served the leaf completion.
-        provider: ProviderId,
-        /// Model that served the leaf completion.
-        model: ModelId,
-        /// Optional reasoning level.
-        reasoning: Option<ReasoningLevel>,
-        /// Exact provider usage, when reported.
-        usage: Option<UsageStats>,
-        /// Wall-clock duration of the leaf query.
-        duration: Duration,
-        /// Optional structured context reference.
-        context_ref: Option<DataPayloadRef>,
+        /// Notice text.
+        text: String,
     },
     /// A child RLM subagent invocation (`subagent/spawned` paired with `subagent/settled`).
     Subagent {
@@ -824,25 +828,26 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
                     });
                 }
             }
-            SessionEvent::AgentQuery {
-                query_id,
-                provider,
-                model,
-                reasoning,
-                usage,
-                duration,
-                context_ref,
-                ..
+            SessionEvent::SwarmPost {
+                post_id,
+                author_session_id,
+                author,
+                body,
+                mentions,
             } => {
-                timeline.push(UiTimelineItem::AgentQuery {
+                timeline.push(UiTimelineItem::SwarmPost {
                     seq,
-                    query_id: *query_id,
-                    provider: provider.clone(),
-                    model: model.clone(),
-                    reasoning: reasoning.clone(),
-                    usage: *usage,
-                    duration: *duration,
-                    context_ref: context_ref.clone(),
+                    post_id: *post_id,
+                    author_session_id: *author_session_id,
+                    author: author.clone(),
+                    body: body.clone(),
+                    mentions: mentions.clone(),
+                });
+            }
+            SessionEvent::RuntimeNotice { text } => {
+                timeline.push(UiTimelineItem::RuntimeNotice {
+                    seq,
+                    text: text.clone(),
                 });
             }
             SessionEvent::SubagentSpawned {

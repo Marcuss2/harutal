@@ -70,14 +70,14 @@ pub const DEFAULT_MAX_MESSAGE_IMAGE_BYTES: u64 = 20_971_520;
 pub const DEFAULT_SUBAGENT_MAX_DEPTH: u32 = 2;
 /// Hard ceiling for RLM subagent recursion depth.
 pub const MAX_SUBAGENT_DEPTH_CEILING: u32 = 8;
-/// Default maximum active child subagents per root tree (ADR 0049).
-pub const DEFAULT_SUBAGENT_MAX_ACTIVE: u32 = 8;
+/// Default maximum active child subagents per root tree (ADR 0049, amended 2026-12-30).
+pub const DEFAULT_SUBAGENT_MAX_ACTIVE: u32 = 16;
 /// Hard ceiling for active child subagents per root tree.
 pub const MAX_SUBAGENT_ACTIVE_CEILING: u32 = 32;
-/// Default maximum concurrent `tools.agents.query` leaf completions per root tree (ADR 0049).
-pub const DEFAULT_SUBAGENT_MAX_PARALLEL_QUERIES: u32 = 16;
-/// Hard ceiling for concurrent `tools.agents.query` leaf completions.
-pub const MAX_SUBAGENT_PARALLEL_QUERIES_CEILING: u32 = 64;
+/// Default cap on consecutive autonomous worker-to-worker Swarm Board wakeups (ADR 0049).
+pub const DEFAULT_SWARM_MAX_AUTONOMOUS_HOPS: u32 = 12;
+/// Hard ceiling for `swarm_max_autonomous_hops`.
+pub const MAX_SWARM_MAX_AUTONOMOUS_HOPS_CEILING: u32 = 100;
 /// Default maximum bytes for one subagent `context` or `data` payload (8 MiB, ADR 0049).
 pub const DEFAULT_SUBAGENT_MAX_DATA_BYTES: u64 = DEFAULT_MAX_DATA_BYTES.get();
 /// Hard ceiling for one subagent `context` or `data` payload (64 MiB).
@@ -418,8 +418,8 @@ fn default_subagent_max_active() -> NonZeroU32 {
     NonZeroU32::new(DEFAULT_SUBAGENT_MAX_ACTIVE).unwrap_or(NonZeroU32::MIN)
 }
 
-fn default_subagent_max_parallel_queries() -> NonZeroU32 {
-    NonZeroU32::new(DEFAULT_SUBAGENT_MAX_PARALLEL_QUERIES).unwrap_or(NonZeroU32::MIN)
+fn default_swarm_max_autonomous_hops() -> NonZeroU32 {
+    NonZeroU32::new(DEFAULT_SWARM_MAX_AUTONOMOUS_HOPS).unwrap_or(NonZeroU32::MIN)
 }
 
 fn default_subagent_max_data_bytes() -> NonZeroU64 {
@@ -844,12 +844,12 @@ pub struct LimitsConfig {
     /// Maximum RLM subagent nesting depth (default 2, ADR 0049).
     #[serde(default = "default_subagent_max_depth")]
     pub subagent_max_depth: NonZeroU32,
-    /// Maximum active child subagents per root tree (default 8, ADR 0049).
+    /// Maximum active child subagents per root tree (default 16, ADR 0049).
     #[serde(default = "default_subagent_max_active")]
     pub subagent_max_active: NonZeroU32,
-    /// Maximum concurrent `tools.agents.query` leaf completions per root tree (default 16, ADR 0049).
-    #[serde(default = "default_subagent_max_parallel_queries")]
-    pub subagent_max_parallel_queries: NonZeroU32,
+    /// Maximum consecutive autonomous worker-to-worker Swarm Board wakeups (default 12, ADR 0049).
+    #[serde(default = "default_swarm_max_autonomous_hops")]
+    pub swarm_max_autonomous_hops: NonZeroU32,
     /// Maximum serialized JSON bytes for one subagent `context` or `data` payload (default 8 MiB).
     #[serde(default = "default_subagent_max_data_bytes")]
     pub subagent_max_data_bytes: NonZeroU64,
@@ -877,7 +877,7 @@ impl Default for LimitsConfig {
             max_message_image_bytes: default_max_message_image_bytes(),
             subagent_max_depth: default_subagent_max_depth(),
             subagent_max_active: default_subagent_max_active(),
-            subagent_max_parallel_queries: default_subagent_max_parallel_queries(),
+            swarm_max_autonomous_hops: default_swarm_max_autonomous_hops(),
             subagent_max_data_bytes: default_subagent_max_data_bytes(),
             subagent_default_max_steps: default_subagent_default_max_steps(),
             worktree_cargo_target: WorktreeCargoTarget::Shared,
@@ -915,6 +915,9 @@ pub struct ModelConfig {
     /// Whether this model may be used by RLM subagents (`tools.agents.*`, ADR 0049; default true).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub rlm_enabled: bool,
+    /// Per-model concurrent provider request cap (`None` = unlimited; ADR 0049).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_requests: Option<NonZeroU32>,
     /// Image-input override; fallback false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_input: Option<bool>,
@@ -934,6 +937,7 @@ impl Default for ModelConfig {
             max_output_tokens: None,
             tool_calling: None,
             rlm_enabled: true,
+            max_concurrent_requests: None,
             image_input: None,
             reasoning: None,
             reasoning_replay: None,
@@ -1264,11 +1268,11 @@ impl ConfigV1 {
                 format!("subagent max active must be in 1..={MAX_SUBAGENT_ACTIVE_CEILING}"),
             ));
         }
-        if limits.subagent_max_parallel_queries.get() > MAX_SUBAGENT_PARALLEL_QUERIES_CEILING {
+        if limits.swarm_max_autonomous_hops.get() > MAX_SWARM_MAX_AUTONOMOUS_HOPS_CEILING {
             issues.push(ConfigIssue::new(
-                "limits.subagent_max_parallel_queries",
+                "limits.swarm_max_autonomous_hops",
                 format!(
-                    "subagent max parallel queries must be in 1..={MAX_SUBAGENT_PARALLEL_QUERIES_CEILING}"
+                    "swarm max autonomous hops must be in 1..={MAX_SWARM_MAX_AUTONOMOUS_HOPS_CEILING}"
                 ),
             ));
         }

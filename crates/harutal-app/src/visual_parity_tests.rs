@@ -3134,14 +3134,13 @@ fn visual_parity_portrait_480x840_keeps_history_tape_and_composer_aligned() {
 
 #[test]
 fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
-    use harutal_core::ids::{ModelId, ProviderId, QueryId};
+    use harutal_core::ids::{ModelId, ProviderId, SwarmPostId};
     use harutal_core::llm::{FinishReason, UsageStats};
     use harutal_core::policy::SessionGrantKey;
     use harutal_core::subagent::{
         BoardParticipation, DataPayloadRef, GitBranchName, GitCommitOid, InlineDataPayload,
-        SubagentDepth,
-        SubagentLineage, SubagentName, SubagentSeed, SubagentStatus, SubagentWorkspace,
-        WorktreeDiffSummary,
+        SubagentDepth, SubagentLineage, SubagentName, SubagentSeed, SubagentStatus,
+        SubagentWorkspace, SwarmAuthor, SwarmMention, WorktreeDiffSummary,
     };
     use harutal_core::tools::ShellExecArgs;
 
@@ -3199,7 +3198,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
     let step_id = StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 206, 0));
     let provider = ProviderId::try_new("fireworks").unwrap();
     let model = ModelId::try_new("deepseek-v4-flash").unwrap();
-    let query_id = QueryId::from_u128(uuid::Uuid::now_v7().as_u128());
+    let swarm_post_id = SwarmPostId::from_u128(uuid::Uuid::now_v7().as_u128());
     let data_value = serde_json::json!({"files": 2, "passed": true});
     let data_ref =
         DataPayloadRef::Inline(InlineDataPayload::new_bounded(data_value).unwrap());
@@ -3222,20 +3221,14 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
         EventEnvelope::new(
             Seq(2),
             now,
-            SessionEvent::AgentQuery {
-                query_id,
-                provider: provider.clone(),
-                model: model.clone(),
-                reasoning: None,
-                usage: Some(UsageStats {
-                    input_tokens: 1_240,
-                    output_tokens: 185,
-                    reasoning_tokens: None,
-                    cached_input_tokens: None,
-                }),
-                duration: Duration::from_millis(640),
-                finish_reason: Some(FinishReason::Stop),
-                context_ref: None,
+            SessionEvent::SwarmPost {
+                post_id: swarm_post_id,
+                author_session_id: root_id,
+                author: SwarmAuthor::Lead,
+                body: "@impl-1 please report status".to_owned(),
+                mentions: vec![SwarmMention::Agent {
+                    name: wt_lineage.name.clone(),
+                }],
             },
         ),
         EventEnvelope::new(
@@ -3537,7 +3530,13 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
     }
     harness.step();
     harness.step();
-    assert!(harness.query_all_by_label_contains("Leaf query").next().is_some());
+    assert!(
+        harness
+            .query_all_by_label_contains("@impl-1 please report status")
+            .next()
+            .is_some(),
+        "timeline renders the durable Swarm Board post card"
+    );
     assert!(harness.query_all_by_label_contains("Subagent impl-1").next().is_some());
     assert!(harness.query_all_by_label_contains("Subagent reviewer").next().is_some());
     assert!(harness.query_all_by_label_contains("3 file(s) +42 -7").next().is_some());
@@ -3567,6 +3566,16 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
     assert!(harness.query_by_label("Collapse sessions").is_some());
     assert!(harness.query_by_label("Activity").is_some());
     assert!(harness.query_by_label("Open session").is_some());
+    assert!(
+        harness.query_by_label("Swarm Board").is_some(),
+        "expanded Triage Inspector includes the Swarm Board feed"
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("@impl-1 please report status")
+            .next()
+            .is_some()
+    );
     assert!(harness.query_all_by_label_contains("type-audit").next().is_some());
     assert!(harness.query_all_by_label_contains("test-runner").next().is_some());
     assert!(

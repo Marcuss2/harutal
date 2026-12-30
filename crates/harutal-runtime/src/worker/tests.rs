@@ -1035,6 +1035,79 @@ async fn idle_eviction_and_tool_set_change_reset_exactly_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evict_session_requires_idle_and_discards_worker_once() {
+    let recorder = Arc::new(ResetRecorder::default());
+    let runtime = Arc::new(new_runtime(test_tools(), Some(Arc::clone(&recorder))).await);
+    let session_id = session(15);
+    let host = TestHost::new(session_id);
+
+    assert!(
+        !runtime.evict_session(session_id),
+        "a session without a checked-out worker has nothing to evict"
+    );
+
+    let outcome = runtime
+        .run(
+            spec(session_id, "x = 1", 5_000, RunLimits::default()),
+            &host,
+            CancelToken::new(),
+        )
+        .await;
+    assert!(matches!(outcome, RunOutcome::Success { .. }));
+    let pid = runtime.worker_pid(session_id).unwrap();
+    assert!(runtime.evict_session(session_id));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        recorder.events(),
+        vec![(session_id, ResetReason::IdleEviction)]
+    );
+    assert!(
+        wait_process_gone(pid).await,
+        "worker pid {pid} survived idle eviction"
+    );
+    assert!(
+        !runtime.evict_session(session_id),
+        "an already-evicted session must not report a second eviction"
+    );
+    assert_eq!(recorder.events().len(), 1);
+
+    let run_runtime = Arc::clone(&runtime);
+    let run_host = TestHost::new(session_id);
+    let run = tokio::spawn(async move {
+        run_runtime
+            .run(
+                spec(
+                    session_id,
+                    "import asyncio\nawait asyncio.sleep(0.3)\n'ok'",
+                    5_000,
+                    RunLimits::default(),
+                ),
+                &run_host,
+                CancelToken::new(),
+            )
+            .await
+    });
+    let mut active_pid = None;
+    for _ in 0..100 {
+        active_pid = runtime.worker_pid(session_id);
+        if active_pid.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let active_pid = active_pid.expect("running program checks out a worker");
+    assert!(
+        !runtime.evict_session(session_id),
+        "a running program must block eviction"
+    );
+    assert_eq!(runtime.worker_pid(session_id), Some(active_pid));
+    let outcome = run.await.unwrap();
+    assert!(matches!(outcome, RunOutcome::Success { .. }));
+    assert_eq!(recorder.events().len(), 1);
+    runtime.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn taskgroup_reports_explicit_unsupported_feature_error() {
     let recorder = Arc::new(ResetRecorder::default());
     let runtime = new_runtime(Vec::new(), Some(Arc::clone(&recorder))).await;

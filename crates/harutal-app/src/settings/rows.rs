@@ -368,6 +368,36 @@ impl SettingsState {
                         None,
                     )
                 }
+                "max_concurrent_requests" => {
+                    let limit = config
+                        .providers
+                        .get(&provider_id)
+                        .and_then(|provider| provider.models.get(&model_id))
+                        .and_then(|model| model.max_concurrent_requests);
+                    let text = limit
+                        .map(|value| value.get().to_string())
+                        .unwrap_or_default();
+                    let effective = if limit.is_some() {
+                        text.clone()
+                    } else {
+                        "unlimited".to_owned()
+                    };
+                    (
+                        if limit.is_some() {
+                            Provenance::User
+                        } else {
+                            Provenance::Default
+                        },
+                        RowControl::Text {
+                            value: text,
+                            multiline: false,
+                        },
+                        effective,
+                        true,
+                        None,
+                        None,
+                    )
+                }
                 "image_input" => {
                     let value = capabilities.image_input.value;
                     (
@@ -1081,8 +1111,8 @@ impl SettingsState {
             "subagent_max_active" => {
                 Some(NonZeroU64::from(config.limits.subagent_max_active).get())
             }
-            "subagent_max_parallel_queries" => {
-                Some(NonZeroU64::from(config.limits.subagent_max_parallel_queries).get())
+            "swarm_max_autonomous_hops" => {
+                Some(NonZeroU64::from(config.limits.swarm_max_autonomous_hops).get())
             }
             "subagent_max_data_bytes" => Some(config.limits.subagent_max_data_bytes.get()),
             "subagent_default_max_steps" => {

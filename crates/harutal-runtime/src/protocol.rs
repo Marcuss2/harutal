@@ -110,6 +110,14 @@ pub enum ConversionError {
     /// JSON serialization or deserialization failed.
     #[error("invalid serialized value: {0}")]
     InvalidValue(String),
+    /// A Python value at `path` has no JSON representation.
+    #[error("{path} {detail}")]
+    InvalidJsonValue {
+        /// Dotted/indexed path of the offending value.
+        path: String,
+        /// Human-readable detail, e.g. `is bytes, expected a JSON type`.
+        detail: String,
+    },
 }
 
 /// Positional and keyword arguments decoded from one Monty call.
@@ -259,6 +267,86 @@ fn convert_ref(
         }
         other => Err(ConversionError::UnsupportedType {
             type_name: other.to_owned(),
+        }),
+    }
+}
+
+/// Validates that a Monty call argument is JSON-compatible, reporting the exact failing path
+/// and runtime Python type for non-JSON values (`bytes`, `tuple`, `set`, callables, non-finite
+/// floats, and non-string dict keys).
+fn validate_json_argument(
+    value: ObjectRef<'_>,
+    path: &str,
+    depth: usize,
+    max_depth: usize,
+) -> Result<(), ConversionError> {
+    if depth > max_depth {
+        return Err(ConversionError::DepthLimit { limit: max_depth });
+    }
+    let type_name = value.type_name();
+    match type_name {
+        "NoneType" | "bool" | "int" | "str" => Ok(()),
+        "float" => {
+            let Some(number) = value.as_float() else {
+                return Err(ConversionError::InvalidJsonValue {
+                    path: path.to_owned(),
+                    detail: "is float, expected a JSON type".to_owned(),
+                });
+            };
+            if !number.is_finite() {
+                return Err(ConversionError::InvalidJsonValue {
+                    path: path.to_owned(),
+                    detail: "is a non-finite float, expected a JSON type".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        "list" => {
+            let items = value
+                .items()
+                .ok_or_else(|| ConversionError::InvalidJsonValue {
+                    path: path.to_owned(),
+                    detail: "is list, expected a JSON type".to_owned(),
+                })?;
+            for (index, item) in items.into_iter().enumerate() {
+                let child = format!("{path}[{index}]");
+                validate_json_argument(item, &child, depth.saturating_add(1), max_depth)?;
+            }
+            Ok(())
+        }
+        "dict" => {
+            let pairs = value
+                .pairs()
+                .ok_or_else(|| ConversionError::InvalidJsonValue {
+                    path: path.to_owned(),
+                    detail: "is dict, expected a JSON type".to_owned(),
+                })?;
+            for (key, item) in pairs {
+                let Some(key_text) = key.as_str() else {
+                    return Err(ConversionError::InvalidJsonValue {
+                        path: path.to_owned(),
+                        detail: format!(
+                            "has a {} dict key, expected a JSON type (string keys only)",
+                            key.type_name()
+                        ),
+                    });
+                };
+                let child = if key_text
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    && !key_text.is_empty()
+                {
+                    format!("{path}.{key_text}")
+                } else {
+                    format!("{path}[{key_text:?}]")
+                };
+                validate_json_argument(item, &child, depth.saturating_add(1), max_depth)?;
+            }
+            Ok(())
+        }
+        other => Err(ConversionError::InvalidJsonValue {
+            path: path.to_owned(),
+            detail: format!("is {other}, expected a JSON type"),
         }),
     }
 }
@@ -611,7 +699,8 @@ pub fn call_args_to_json(
     let bounds = ConversionBounds::control(max_bytes);
     let mut state = ConversionState::new(bounds);
     let mut positional = Vec::new();
-    for arg in args.args() {
+    for (index, arg) in args.args().enumerate() {
+        validate_json_argument(arg, &format!("args[{index}]"), 0, bounds.max_depth)?;
         positional.push(convert_ref(arg, 0, &mut state)?);
     }
     let mut kwargs = BTreeMap::new();
@@ -619,6 +708,7 @@ pub fn call_args_to_json(
         let key_text = key.as_str().ok_or(ConversionError::NonStringKey)?;
         let key_len = u64::try_from(key_text.len()).unwrap_or(u64::MAX);
         state.add_bytes(key_len.saturating_add(3))?;
+        validate_json_argument(value, key_text, 0, bounds.max_depth)?;
         let converted = convert_ref(value, 0, &mut state)?;
         if kwargs.insert(key_text.to_owned(), converted).is_some() {
             return Err(ConversionError::DuplicateKeyword {
@@ -681,13 +771,6 @@ fn normalize_subagent_kwargs(
     args: &mut Map<String, Value>,
 ) -> Result<(), ToolError> {
     match tool_name {
-        "agents.query" => {
-            if let Some(raw) = args.remove("context")
-                && !raw.is_null()
-            {
-                args.insert("context".to_owned(), wrap_inline_payload(raw)?);
-            }
-        }
         "agents.spawn_rlm" => {
             if let Some(raw) = args.remove("context")
                 && !raw.is_null()
@@ -796,10 +879,10 @@ where
     let result = value.get_mut("result").ok_or_else(|| {
         ConversionError::InvalidValue("tool output has no result payload".to_owned())
     })?;
-    if let HostToolOutput::AgentsSpawnRlm(spawn_out) = output
+    if let HostToolOutput::AgentsGetResult(result_out) = output
         && let Value::Object(map) = result
     {
-        let hydrated = match &spawn_out.data {
+        let hydrated = match &result_out.data {
             None => Value::Null,
             Some(DataPayloadRef::Inline(inline)) => inline.value().clone(),
             Some(DataPayloadRef::Blob { digest, .. }) => resolve_blob(digest)
@@ -1077,6 +1160,84 @@ mod tests {
         let arguments = call_args_to_json(&unknown, MAX_CONTROL_MESSAGE_BYTES).unwrap();
         let error = decode_tool_call(&descriptor, &arguments).unwrap_err();
         assert!(matches!(error, ToolError::Validation { .. }));
+    }
+
+    #[test]
+    fn call_args_validation_reports_path_and_python_type_for_non_json_values() {
+        let mut args = CallArgs::new();
+        args.push_kwarg(
+            "context",
+            MontyObject::dict([(
+                MontyObject::string("rows"),
+                MontyObject::list([
+                    MontyObject::int(1),
+                    MontyObject::dict([(
+                        MontyObject::string("data"),
+                        MontyObject::bytes(vec![1, 2, 3]),
+                    )]),
+                ]),
+            )]),
+        );
+        let error = call_args_to_json(&args, MAX_CONTROL_MESSAGE_BYTES).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "context.rows[1].data is bytes, expected a JSON type"
+        );
+
+        let mut nan = CallArgs::new();
+        nan.push_kwarg("value", MontyObject::float(f64::NAN));
+        let error = call_args_to_json(&nan, MAX_CONTROL_MESSAGE_BYTES).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "value is a non-finite float, expected a JSON type"
+        );
+
+        let mut key = CallArgs::new();
+        key.push_kwarg(
+            "value",
+            MontyObject::dict([(MontyObject::int(1), MontyObject::int(2))]),
+        );
+        let error = call_args_to_json(&key, MAX_CONTROL_MESSAGE_BYTES).unwrap_err();
+        assert!(
+            error.to_string().contains("value has a int dict key"),
+            "{error}"
+        );
+
+        let mut positional = CallArgs::new();
+        positional.push_arg(MontyObject::bytes(vec![1]));
+        let error = call_args_to_json(&positional, MAX_CONTROL_MESSAGE_BYTES).unwrap_err();
+        assert_eq!(error.to_string(), "args[0] is bytes, expected a JSON type");
+    }
+
+    #[test]
+    fn call_args_validation_accepts_json_compatible_values() {
+        let mut args = CallArgs::new();
+        args.push_kwarg(
+            "value",
+            MontyObject::dict([
+                (MontyObject::string("none"), MontyObject::none()),
+                (MontyObject::string("flag"), MontyObject::bool(true)),
+                (MontyObject::string("n"), MontyObject::int(42)),
+                (MontyObject::string("f"), MontyObject::float(1.5)),
+                (MontyObject::string("s"), MontyObject::string("ok")),
+                (
+                    MontyObject::string("list"),
+                    MontyObject::list([MontyObject::int(1), MontyObject::none()]),
+                ),
+            ]),
+        );
+        let decoded = call_args_to_json(&args, MAX_CONTROL_MESSAGE_BYTES).unwrap();
+        assert_eq!(
+            decoded.kwargs.get("value"),
+            Some(&json!({
+                "none": null,
+                "flag": true,
+                "n": 42,
+                "f": 1.5,
+                "s": "ok",
+                "list": [1, null],
+            }))
+        );
     }
 
     #[test]

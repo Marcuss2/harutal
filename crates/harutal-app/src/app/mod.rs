@@ -30,7 +30,10 @@ use harutal_core::llm::{
 use harutal_core::policy::{ApprovalDecision, PermissionMode};
 use harutal_core::tools::{ContextSourceArgs, ContextSourceOutput};
 use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
-use harutal_llm::{HttpLlmClient, ModelDiscovery, ProviderResolver};
+use harutal_llm::{
+    ConcurrencyLimitedLlmClient, HttpLlmClient, ModelConcurrencyGate, ModelDiscovery,
+    ProviderResolver,
+};
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::{JsonlLog, JsonlWriter, LogCursor};
 use harutal_store::lock::SessionLock;
@@ -413,7 +416,8 @@ pub struct HarutalApp {
     owned_runtime: Option<tokio::runtime::Runtime>,
     worker_binary: PathBuf,
     resolver: Arc<AppProviderResolver>,
-    llm: Arc<HttpLlmClient>,
+    llm: Arc<dyn LlmClient>,
+    concurrency_gate: Arc<ModelConcurrencyGate>,
     open_logs: OpenLogsHandler,
     bridges: BTreeMap<SessionId, SessionBridge>,
     session_runtimes: BTreeMap<SessionId, Arc<MontyRuntime>>,
@@ -505,6 +509,12 @@ impl HarutalApp {
         } = parts;
         let config = settings.config().clone();
         resolver.set_config(config.clone());
+        let concurrency_gate = Arc::new(ModelConcurrencyGate::new());
+        concurrency_gate.apply_limits(&model_concurrency_limits(&config));
+        let llm: Arc<dyn LlmClient> = Arc::new(ConcurrencyLimitedLlmClient::new(
+            llm,
+            Arc::clone(&concurrency_gate),
+        ));
         let mut view = AppViewModel::new();
         let capabilities = resolver.agent_capabilities(&config);
         if let Err(error) = view.apply_config(&config, &capabilities) {
@@ -544,6 +554,7 @@ impl HarutalApp {
             worker_binary,
             resolver,
             llm,
+            concurrency_gate,
             open_logs,
             bridges: BTreeMap::new(),
             session_runtimes: BTreeMap::new(),
@@ -926,7 +937,7 @@ impl HarutalApp {
         let runtime = Arc::new(runtime);
         let cancel = Arc::new(Mutex::new(CancelToken::new()));
         let resolver: Arc<dyn ProviderResolver> = Arc::<AppProviderResolver>::clone(&self.resolver);
-        let llm: Arc<dyn LlmClient> = Arc::<HttpLlmClient>::clone(&self.llm);
+        let llm: Arc<dyn LlmClient> = Arc::clone(&self.llm);
         let runtime_trait: Arc<dyn CodeRuntime> = Arc::<MontyRuntime>::clone(&runtime);
         let clock: Arc<dyn ProgramClockPause> = Arc::<MontyRuntime>::clone(&runtime);
         let actor_config = SessionActorConfig {
@@ -1483,6 +1494,7 @@ impl HarutalApp {
             SessionUiStatus::Idle => None,
             SessionUiStatus::Streaming => Some(WorkState::Streaming),
             SessionUiStatus::Running => Some(WorkState::ProgramRunning),
+            SessionUiStatus::WaitingForChildren { .. } => Some(WorkState::WaitingForChildren),
             SessionUiStatus::AwaitingApproval => Some(WorkState::AwaitingApproval),
             SessionUiStatus::Compacting => Some(WorkState::Compacting),
             SessionUiStatus::Retrying { .. } => Some(WorkState::RetryWait),
@@ -1656,6 +1668,8 @@ impl HarutalApp {
 
     fn apply_config_snapshot(&mut self, config: &ConfigV1) {
         self.resolver.set_config(config.clone());
+        self.concurrency_gate
+            .apply_limits(&model_concurrency_limits(config));
         let mut runtime_tools = harutal_agent::tools::fs::descriptors();
         runtime_tools.push(harutal_agent::tools::shell::shell_descriptor());
         runtime_tools.extend(harutal_agent::tools::context_read::descriptors());
@@ -1860,6 +1874,11 @@ impl HarutalApp {
                 }
             }
             UiEvent::StatusChanged(status) => match status {
+                SessionStatus::WaitingForChildren { .. } => {
+                    self.view.set_session_running(session_id, true);
+                    // A waiting root still has active child work; show its durable state now.
+                    durable.insert(session_id, true);
+                }
                 SessionStatus::Idle | SessionStatus::Closed => {
                     self.view.set_session_running(session_id, false);
                     // An idle session shows its final durable state immediately.
@@ -2219,6 +2238,24 @@ impl Drop for HarutalApp {
 
 fn canonicalize_or(path: PathBuf) -> PathBuf {
     fs::canonicalize(&path).unwrap_or(path)
+}
+
+fn model_concurrency_limits(
+    config: &ConfigV1,
+) -> Vec<(
+    (harutal_core::ids::ProviderId, harutal_core::ids::ModelId),
+    Option<std::num::NonZeroU32>,
+)> {
+    let mut entries = Vec::new();
+    for (provider_id, provider) in &config.providers {
+        for (model_id, model) in &provider.models {
+            entries.push((
+                (provider_id.clone(), model_id.clone()),
+                model.max_concurrent_requests,
+            ));
+        }
+    }
+    entries
 }
 
 fn permission_mode_label(mode: PermissionMode) -> &'static str {

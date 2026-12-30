@@ -1,39 +1,41 @@
-//! RLM subagent tools (`agents.query`, `agents.spawn_rlm`, `agents.set_result`) and
-//! worktree orchestration (ADR 0049).
+//! RLM subagent tools and reactive Swarm Board tools (ADR 0049 amended 2026-12-30).
+//!
+//! Includes `agents.spawn_rlm`, `agents.get_result`, `agents.cancel`, `agents.set_result`,
+//! `agents.list_models`, `agents.list_agents`, `swarm.post`, `swarm.read`, and worktree
+//! orchestration.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harutal_config::schema::ConfigV1;
 use harutal_config::xdg::XdgRoots;
-use harutal_core::content::{AssistantPart, OriginIdentity, UserContentPart};
+use harutal_core::content::{AssistantPart, OriginIdentity};
 use harutal_core::error::ToolError;
 use harutal_core::events::{EventEnvelope, SessionEvent, SessionHeader, TurnEndReason};
 use harutal_core::ids::{
-    ModelId, ModelSelector, PositiveDuration, ProviderId, QueryId, ReasoningLevel, Seq, SessionId,
-    ToolName,
+    ModelId, ModelSelector, PositiveDuration, ProviderId, ReasoningLevel, Seq, SessionId,
+    SwarmPostId, ToolName,
 };
-use harutal_core::llm::{
-    FinishReason, GenerateRequest, HistoryItem, ReasoningReplayRequirement, RequestProtocol,
-    ResponsesRequestState, StreamEvent, UsageStats, WireToolMode,
-};
+use harutal_core::llm::{HistoryItem, ReasoningReplayRequirement, UsageStats};
 use harutal_core::policy::ToolContext;
 use harutal_core::subagent::{
-    DataPayloadRef, GitBranchName, GitCommitOid, MAX_WORKTREE_DIFF_PATHS, SpawnSeedRequest,
-    SubagentDepth, SubagentLineage, SubagentName, SubagentSeed, SubagentStatus, SubagentWorkspace,
-    WorkspaceRequest, WorktreeCargoTarget, WorktreeDiffSummary,
+    AgentRunStatus, DataPayloadRef, GitBranchName, GitCommitOid, MAX_WORKTREE_DIFF_PATHS,
+    SpawnSeedRequest, SubagentDepth, SubagentHeartbeat, SubagentLineage, SubagentName,
+    SubagentSeed, SubagentStatus, SubagentWorkspace, SwarmAuthor, SwarmMention, WorkspaceRequest,
+    WorktreeCargoTarget, WorktreeDiffSummary, deduplicate_subagent_name,
 };
 use harutal_core::tools::{
+    AgentsCancelArgs, AgentsCancelOutput, AgentsGetResultArgs, AgentsGetResultOutput,
     AgentsListAgentsArgs, AgentsListAgentsOutput, AgentsListModelsArgs, AgentsListModelsOutput,
-    AgentsQueryArgs, AgentsQueryOutput, AgentsSetResultArgs, AgentsSetResultOutput,
-    AgentsSpawnRlmArgs, AgentsSpawnRlmOutput, FieldSpec, ParamSpec, RlmAgentEntry, RlmModelEntry,
-    ToolAnnotations, ToolDescriptor, ValueType,
+    AgentsSetResultArgs, AgentsSetResultOutput, AgentsSpawnRlmArgs, AgentsSpawnRlmOutput,
+    FieldSpec, ParamSpec, RlmAgentEntry, RlmModelEntry, SwarmPostArgs, SwarmPostEntry,
+    SwarmPostOutput, SwarmReadArgs, SwarmReadOutput, ToolAnnotations, ToolDescriptor, ValueType,
 };
 use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::ProviderResolver;
@@ -46,18 +48,17 @@ use harutal_store::projection::{
 use jiff::Timestamp;
 use serde_json::Value;
 use tokio::process::Command;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 
 use crate::actor::{
     ActorApprovals, ChildSessionOptions, ForwardedApprovals, SessionActor, SessionActorConfig,
     SessionEventSink, SessionResetSink, SessionRole,
 };
-use crate::protocol::{ChildSessionObserver, SessionCommand, SessionCommandHandler as _, UiEvent};
-use crate::redact::{SharedRedactor, redact_data_payload_ref, redact_memory_value};
+use crate::protocol::ChildSessionObserver;
+use crate::redact::{SharedRedactor, redact_memory_value};
+use crate::swarm::{InboundItem, SessionEndpoint, SharedEndpoint};
 use crate::tools::pipeline::{EventSink, ProgramClockPause};
 use crate::turn_loop::lock;
-
-const LEAF_QUERY_SYSTEM_PROMPT: &str = "You are a focused leaf sub-query assistant. Answer the request directly and concisely from the prompt and any attached context. No tools are available.";
 
 #[expect(
     clippy::expect_used,
@@ -85,50 +86,19 @@ fn field(name: &str, ty: ValueType, required: bool, description: &str) -> FieldS
     }
 }
 
-/// Returns the deterministic RLM subagent tool descriptors (`agents.query`,
-/// `agents.spawn_rlm`, `agents.set_result`, `agents.list_models`, `agents.list_agents`).
+/// Returns the deterministic RLM subagent and Swarm Board tool descriptors.
 #[must_use]
 pub fn descriptors() -> Vec<ToolDescriptor> {
     vec![
         ToolDescriptor {
-            name: canonical_tool_name("agents.query"),
-            display_name: "agents.query".to_owned(),
-            description: "Run a single-shot leaf LLM query without tools or a child session. Safe to fan out concurrently with `asyncio.gather(...)`.".to_owned(),
-            params: vec![
-                param("prompt", ValueType::Str, true, "Instruction or question for the leaf query."),
-                param("context", ValueType::Any, false, "Optional JSON-compatible Python data passed as query context."),
-                param("model", ValueType::Str, false, "Optional RLM-enabled model display name, `provider/display_name`, or wire id (see `tools.agents.list_models`)."),
-                param("reasoning", ValueType::Str, false, "Optional reasoning effort level override."),
-                param("max_output_tokens", ValueType::Int, false, "Optional output token cap for this query."),
-            ],
-            returns: ValueType::Object {
-                name: "AgentQueryResult".to_owned(),
-                fields: vec![
-                    field("query_id", ValueType::Str, true, "Host-generated query identifier."),
-                    field("text", ValueType::Str, true, "Leaf completion text."),
-                    field("provider", ValueType::Str, true, "Provider that served the query."),
-                    field("model", ValueType::Str, true, "Model that served the query."),
-                    field("usage", ValueType::Any, false, "Exact provider-reported token usage, when available."),
-                    field("duration_ms", ValueType::Int, true, "Wall-clock duration in milliseconds."),
-                ],
-            },
-            annotations: ToolAnnotations {
-                read_only: true,
-                destructive: false,
-                idempotent: false,
-                open_world: true,
-            },
-            version: "1".to_owned(),
-        },
-        ToolDescriptor {
             name: canonical_tool_name("agents.spawn_rlm"),
             display_name: "agents.spawn_rlm".to_owned(),
-            description: "Spawn or resume a recursive Harutal child session with its own Monty Python worker and tools. Safe to run in parallel with `asyncio.gather(...)`.".to_owned(),
+            description: "Spawn or resume a recursive Harutal child session in the background. Always non-blocking: returns a handle immediately; finish your turn to wait reactively at 0 token cost, and call `agents.get_result(agent_id=...)` to hydrate results.".to_owned(),
             params: vec![
                 param("prompt", ValueType::Str, true, "Task prompt delegated to the child session."),
-                param("name", ValueType::Str, false, "Optional roster name (lowercase `[a-z0-9-_]`, 1-32 chars, not `lead` or `all`)."),
+                param("name", ValueType::Str, false, "Optional roster name (lowercase `[a-z0-9-_]`, 1-32 chars, not `lead` or `all`); collisions auto-deduplicate to `name-2`, `name-3`, ...."),
                 param("context", ValueType::Any, false, "Optional JSON-compatible Python value injected as top-level variable `context` in the child worker without dumping it into the child prompt."),
-                param("model", ValueType::Str, false, "Optional RLM-enabled model display name, `provider/display_name`, or wire id (see `tools.agents.list_models`). Omit to use the default RLM model or a resumed child's last model."),
+                param("model", ValueType::Str, false, "Optional RLM-enabled model `selector` from `tools.agents.list_models()`. Omit to use the default RLM model or a resumed child's last model."),
                 param("reasoning", ValueType::Str, false, "Optional reasoning effort level override."),
                 param(
                     "workspace",
@@ -154,17 +124,17 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                 param("timeout_ms", ValueType::Int, false, "Optional wall-clock timeout in milliseconds."),
             ],
             returns: ValueType::Object {
-                name: "SubagentResult".to_owned(),
+                name: "SubagentHandle".to_owned(),
                 fields: vec![
-                    field("agent_id", ValueType::Str, true, "Durable child session id (pass to `resume`)."),
+                    field("agent_id", ValueType::Str, true, "Durable child session id (pass to `resume`, `get_result`, or `cancel`)."),
                     field("name", ValueType::Str, true, "Resolved subagent roster name."),
-                    field("status", ValueType::Str, true, "Terminal status (`completed`, `max_steps_reached`, `timed_out`, `cancelled`, `failed`, `budget_exhausted`)."),
-                    field("text", ValueType::Str, true, "Final assistant text returned by the child."),
-                    field("data", ValueType::Any, false, "Structured Python value returned via `tools.agents.set_result`, if set."),
+                    field("status", ValueType::Str, true, "Current execution state (`running` immediately after spawn)."),
+                    field("model", ValueType::Str, true, "Display name of the resolved model serving the child."),
+                    field("reasoning", ValueType::Str, false, "Resolved reasoning effort level, if any."),
+                    field("workspace", ValueType::Str, true, "Workspace mode (`inherit` or `worktree`)."),
                     field("branch", ValueType::Str, false, "Git branch name when `workspace=\"worktree\"` was used."),
-                    field("diff_summary", ValueType::Any, false, "Worktree diff summary (`files_changed`, `insertions`, `deletions`, `paths`)."),
-                    field("usage", ValueType::Any, true, "Aggregated exact provider usage across the child invocation."),
-                    field("duration_ms", ValueType::Int, true, "Wall-clock duration in milliseconds."),
+                    field("permission_mode", ValueType::Str, true, "Effective permission mode enforced for the child."),
+                    field("board", ValueType::Str, true, "Whether the child participates in the root Swarm Board."),
                 ],
             },
             annotations: ToolAnnotations {
@@ -176,9 +146,67 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             version: "1".to_owned(),
         },
         ToolDescriptor {
+            name: canonical_tool_name("agents.get_result"),
+            display_name: "agents.get_result".to_owned(),
+            description: "Read a child session's latest settled turn result by exact `agent_id`, hydrating structured `data` as native Python. Returns `status: \"running\"` with `text: None`, `data: None` when the child has no settled turn yet.".to_owned(),
+            params: vec![param(
+                "agent_id",
+                ValueType::Str,
+                true,
+                "Durable child session id returned by `agents.spawn_rlm`.",
+            )],
+            returns: ValueType::Object {
+                name: "SubagentResult".to_owned(),
+                fields: vec![
+                    field("agent_id", ValueType::Str, true, "Durable child session id."),
+                    field("name", ValueType::Str, true, "Roster name of the child."),
+                    field("status", ValueType::Str, true, "`running` or terminal status (`completed`, `max_steps_reached`, `timed_out`, `cancelled`, `failed`, `budget_exhausted`)."),
+                    field("text", ValueType::Str, false, "Latest settled turn's final assistant text."),
+                    field("data", ValueType::Any, false, "Hydrated structured Python value returned via `agents.set_result`, or None."),
+                    field("branch", ValueType::Str, false, "Git branch name when `workspace=\"worktree\"` was used."),
+                    field("diff_summary", ValueType::Any, false, "Worktree diff summary (`files_changed`, `insertions`, `deletions`, `paths`)."),
+                    field("usage", ValueType::Any, true, "Aggregated exact provider usage across the latest settled invocation."),
+                    field("duration_ms", ValueType::Int, true, "Wall-clock duration in milliseconds."),
+                ],
+            },
+            annotations: ToolAnnotations {
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            version: "1".to_owned(),
+        },
+        ToolDescriptor {
+            name: canonical_tool_name("agents.cancel"),
+            display_name: "agents.cancel".to_owned(),
+            description: "Cancel one child session and all of its descendants via its CancelToken without cancelling the caller or sibling workers.".to_owned(),
+            params: vec![param(
+                "agent_id",
+                ValueType::Str,
+                true,
+                "Durable child session id whose subtree should be cancelled.",
+            )],
+            returns: ValueType::Object {
+                name: "SubagentCancelAck".to_owned(),
+                fields: vec![
+                    field("agent_id", ValueType::Str, true, "Target child session id."),
+                    field("cancelled", ValueType::Bool, true, "Whether the target child (or a descendant) was cancelled."),
+                    field("descendants_cancelled", ValueType::Int, true, "Number of descendant child sessions cancelled with it."),
+                ],
+            },
+            annotations: ToolAnnotations {
+                read_only: false,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            version: "1".to_owned(),
+        },
+        ToolDescriptor {
             name: canonical_tool_name("agents.set_result"),
             display_name: "agents.set_result".to_owned(),
-            description: "Store a structured JSON-compatible Python value returned directly to the parent's `spawn_rlm` result `data` field.".to_owned(),
+            description: "Store a structured JSON-compatible Python value returned directly to the parent's `agents.get_result(agent_id=...)` `data` field.".to_owned(),
             params: vec![param(
                 "value",
                 ValueType::Any,
@@ -205,7 +233,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: canonical_tool_name("agents.list_models"),
             display_name: "agents.list_models".to_owned(),
-            description: "List configured models enabled for RLM subagents (`rlm_enabled = true` with tool calling) using their user-facing display names.".to_owned(),
+            description: "List configured models enabled for RLM subagents (`rlm_enabled = true` with tool calling) with a single unambiguous copyable `selector`.".to_owned(),
             params: vec![],
             returns: ValueType::Object {
                 name: "AgentModelsList".to_owned(),
@@ -213,7 +241,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                     "models",
                     ValueType::List(Box::new(ValueType::Any)),
                     true,
-                    "Available RLM models with `display_name`, unambiguous `selector`, `provider`, `provider_id`, `is_default`, `reasoning_levels`, `default_reasoning`, `context_window`, and `image_input`.",
+                    "Available RLM models with `selector`, `provider`, `provider_id`, `is_default`, `reasoning_levels`, `default_reasoning`, `context_window`, `image_input`, and `max_concurrent_requests`.",
                 )],
             },
             annotations: ToolAnnotations {
@@ -227,7 +255,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: canonical_tool_name("agents.list_agents"),
             display_name: "agents.list_agents".to_owned(),
-            description: "List child RLM sessions in the current root session tree with their status, last recorded model display name, availability, workspace, and permission mode.".to_owned(),
+            description: "List child RLM sessions in the current root session tree with status, model, board participation, and live zero-transcript heartbeat fields.".to_owned(),
             params: vec![],
             returns: ValueType::Object {
                 name: "AgentChildrenList".to_owned(),
@@ -235,7 +263,58 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                     "agents",
                     ValueType::List(Box::new(ValueType::Any)),
                     true,
-                    "Child sessions in this tree with `agent_id`, `name`, `depth`, `active`, `status`, `model`, `model_configured`, `reasoning`, `workspace`, `branch`, and `permission_mode`.",
+                    "Child sessions in this tree with `agent_id`, `name`, `depth`, `active`, `status`, `board`, `model`, `model_configured`, `reasoning`, `workspace`, `branch`, `permission_mode`, `steps`, `elapsed_ms`, and `last_tool`.",
+                )],
+            },
+            annotations: ToolAnnotations {
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            version: "1".to_owned(),
+        },
+        ToolDescriptor {
+            name: canonical_tool_name("swarm.post"),
+            display_name: "swarm.post".to_owned(),
+            description: "Append a post to the root session's durable Swarm Board and dispatch `@lead`, `@all`, and `@<name>` mentions reactively.".to_owned(),
+            params: vec![param(
+                "body",
+                ValueType::Str,
+                true,
+                "Board post body; `@lead`, `@all`, and `@<name>` mentions are parsed and dispatched to joined sessions.",
+            )],
+            returns: ValueType::Object {
+                name: "SwarmPostAck".to_owned(),
+                fields: vec![
+                    field("post_id", ValueType::Str, true, "Host-generated board post id."),
+                    field("seq", ValueType::Int, true, "Root-log sequence number of the durable `swarm/post` event."),
+                    field("mentions", ValueType::List(Box::new(ValueType::Any)), true, "Parsed mention targets."),
+                ],
+            },
+            annotations: ToolAnnotations {
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+            version: "1".to_owned(),
+        },
+        ToolDescriptor {
+            name: canonical_tool_name("swarm.read"),
+            display_name: "swarm.read".to_owned(),
+            description: "Read Swarm Board history deterministically from the root session log.".to_owned(),
+            params: vec![
+                param("since_seq", ValueType::Int, false, "Return posts with sequence number greater than `since_seq`."),
+                param("limit", ValueType::Int, false, "Maximum number of posts to return (default 50)."),
+            ],
+            returns: ValueType::Object {
+                name: "SwarmBoardPage".to_owned(),
+                fields: vec![field(
+                    "posts",
+                    ValueType::List(Box::new(ValueType::Any)),
+                    true,
+                    "Board posts in sequence order with `seq`, `post_id`, `author_session_id`, `author`, `body`, and `mentions`.",
                 )],
             },
             annotations: ToolAnnotations {
@@ -249,23 +328,37 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
     ]
 }
 
-/// Host handler seam for `agents.*` RLM tools.
+/// Host handler seam for `agents.*` and `swarm.*` tools.
 pub trait AgentToolsHandler: Send + Sync {
-    /// Executes one single-shot leaf `agents.query` call.
-    fn query<'a>(
-        &'a self,
-        ctx: &'a ToolContext,
-        args: AgentsQueryArgs,
-        cancel: CancelToken,
-    ) -> Pin<Box<dyn Future<Output = Result<AgentsQueryOutput, ToolError>> + Send + 'a>>;
-
-    /// Spawns or resumes one recursive `agents.spawn_rlm` child session.
+    /// Spawns or resumes one recursive child session in the background.
     fn spawn_rlm<'a>(
         &'a self,
         ctx: &'a ToolContext,
         args: AgentsSpawnRlmArgs,
         cancel: CancelToken,
     ) -> Pin<Box<dyn Future<Output = Result<AgentsSpawnRlmOutput, ToolError>> + Send + 'a>>;
+
+    /// Reads a child session's latest settled turn result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] when `agent_id` is unknown in this root tree.
+    fn get_result(
+        &self,
+        ctx: &ToolContext,
+        args: AgentsGetResultArgs,
+    ) -> Result<AgentsGetResultOutput, ToolError>;
+
+    /// Cancels one child session and its descendants without cancelling the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] when `agent_id` is unknown in this root tree.
+    fn cancel(
+        &self,
+        ctx: &ToolContext,
+        args: AgentsCancelArgs,
+    ) -> Result<AgentsCancelOutput, ToolError>;
 
     /// Stores a structured Python result payload for the caller's parent.
     ///
@@ -278,7 +371,7 @@ pub trait AgentToolsHandler: Send + Sync {
         args: AgentsSetResultArgs,
     ) -> Result<AgentsSetResultOutput, ToolError>;
 
-    /// Lists all configured RLM-enabled, tool-calling models by display name.
+    /// Lists all configured RLM-enabled, tool-calling models with unambiguous selectors.
     ///
     /// # Errors
     ///
@@ -289,7 +382,7 @@ pub trait AgentToolsHandler: Send + Sync {
         args: AgentsListModelsArgs,
     ) -> Result<AgentsListModelsOutput, ToolError>;
 
-    /// Lists all durable child sessions in the current root tree from session logs.
+    /// Lists all durable child sessions in the current root tree with live heartbeats.
     ///
     /// # Errors
     ///
@@ -299,6 +392,25 @@ pub trait AgentToolsHandler: Send + Sync {
         ctx: &ToolContext,
         args: AgentsListAgentsArgs,
     ) -> Result<AgentsListAgentsOutput, ToolError>;
+
+    /// Appends a Swarm Board post and dispatches its mentions reactively.
+    fn swarm_post<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+        args: SwarmPostArgs,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = Result<SwarmPostOutput, ToolError>> + Send + 'a>>;
+
+    /// Reads Swarm Board history from the root session log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] when the board cannot be read.
+    fn swarm_read(
+        &self,
+        ctx: &ToolContext,
+        args: SwarmReadArgs,
+    ) -> Result<SwarmReadOutput, ToolError>;
 }
 
 /// Shared slot where a child session stores its latest `agents.set_result` payload.
@@ -310,40 +422,166 @@ struct KnownChild {
     lineage: SubagentLineage,
     workspace_path: PathBuf,
     cargo_target_dir: Option<PathBuf>,
-    in_use: bool,
+}
+
+/// Last settled turn snapshot cached for live `agents.get_result` reads.
+#[derive(Debug, Clone)]
+pub(crate) struct SettledSnapshot {
+    pub(crate) status: SubagentStatus,
+    pub(crate) text: String,
+    pub(crate) data_ref: Option<DataPayloadRef>,
+    pub(crate) branch: Option<GitBranchName>,
+    pub(crate) diff_summary: Option<WorktreeDiffSummary>,
+    pub(crate) usage: UsageStats,
+    pub(crate) duration: Duration,
+}
+
+/// Live runtime state of one spawned child session driver.
+pub(crate) struct LiveChildState {
+    pub(crate) running: bool,
+    pub(crate) last_settled: Option<SettledSnapshot>,
+}
+
+/// Commands sent to a live child session driver task.
+pub(crate) enum ChildDriverCommand {
+    /// Starts a new turn with a user prompt (initial spawn or `resume`).
+    RunPrompt {
+        text: String,
+        config_update: Option<Box<ConfigV1>>,
+        run_swap_compaction: bool,
+        timeout: Option<PositiveDuration>,
+        guard: Option<ActiveChildGuard>,
+    },
+    /// Starts an inbound-only wake turn carrying queued `@mention`/settlement notices.
+    RunInbound,
+    /// Cancels this child subtree and settles any active turn as cancelled.
+    Cancel,
+}
+
+/// Shared handle for one live child session driver.
+pub(crate) struct LiveChild {
+    pub(crate) session_id: SessionId,
+    pub(crate) lineage: SubagentLineage,
+    pub(crate) workspace_path: PathBuf,
+    pub(crate) endpoint: SharedEndpoint,
+    pub(crate) cancel: Mutex<CancelToken>,
+    pub(crate) state: Mutex<LiveChildState>,
+    pub(crate) command_tx: mpsc::UnboundedSender<ChildDriverCommand>,
+}
+
+impl LiveChild {
+    pub(crate) fn cancel_token(&self) -> CancelToken {
+        lock(&self.cancel).clone()
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        lock(&self.state).running
+    }
 }
 
 /// Shared coordination state for one root session and all of its descendant subagents.
 pub(crate) struct SubagentTreeState {
     root_session_id: SessionId,
     root_workspace: PathBuf,
-    query_semaphore: Arc<Semaphore>,
     active_children: AtomicU32,
     child_counter: AtomicU32,
     known_children: Mutex<BTreeMap<SessionId, KnownChild>>,
     used_names: Mutex<BTreeSet<SubagentName>>,
+    root_sink: Mutex<Option<Arc<dyn EventSink>>>,
+    endpoints: Mutex<BTreeMap<SessionId, SharedEndpoint>>,
+    live_children: Mutex<BTreeMap<SessionId, Arc<LiveChild>>>,
+    cancelled_sessions: Mutex<BTreeSet<SessionId>>,
+    autonomous_hops: AtomicU32,
 }
 
 impl SubagentTreeState {
-    /// Creates fresh root tree state bounded by `max_parallel_queries`.
-    pub(crate) fn new(
-        root_session_id: SessionId,
-        root_workspace: PathBuf,
-        max_parallel_queries: NonZeroU32,
-    ) -> Self {
-        let permits = usize::try_from(max_parallel_queries.get()).unwrap_or(16);
+    /// Creates fresh root tree state.
+    pub(crate) fn new(root_session_id: SessionId, root_workspace: PathBuf) -> Self {
         Self {
             root_session_id,
             root_workspace,
-            query_semaphore: Arc::new(Semaphore::new(permits)),
             active_children: AtomicU32::new(0),
             child_counter: AtomicU32::new(0),
             known_children: Mutex::new(BTreeMap::new()),
             used_names: Mutex::new(BTreeSet::new()),
+            root_sink: Mutex::new(None),
+            endpoints: Mutex::new(BTreeMap::new()),
+            live_children: Mutex::new(BTreeMap::new()),
+            cancelled_sessions: Mutex::new(BTreeSet::new()),
+            autonomous_hops: AtomicU32::new(0),
         }
     }
 
-    fn try_acquire_child_slot(
+    pub(crate) fn set_root_sink(&self, sink: Arc<dyn EventSink>) {
+        *lock(&self.root_sink) = Some(sink);
+    }
+
+    pub(crate) fn root_sink(&self) -> Option<Arc<dyn EventSink>> {
+        lock(&self.root_sink).clone()
+    }
+
+    pub(crate) fn register_endpoint(
+        &self,
+        session_id: SessionId,
+    ) -> (SharedEndpoint, mpsc::UnboundedReceiver<()>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let endpoint = Arc::new(SessionEndpoint::new(session_id, tx));
+        lock(&self.endpoints).insert(session_id, Arc::clone(&endpoint));
+        (endpoint, rx)
+    }
+
+    pub(crate) fn endpoint(&self, session_id: SessionId) -> Option<SharedEndpoint> {
+        lock(&self.endpoints).get(&session_id).cloned()
+    }
+
+    pub(crate) fn register_live_child(&self, child: &Arc<LiveChild>) {
+        let parent_cancelled = {
+            let cancelled = lock(&self.cancelled_sessions);
+            cancelled.contains(&child.session_id)
+                || cancelled.contains(&child.lineage.parent_session_id)
+        };
+        lock(&self.live_children).insert(child.session_id, Arc::clone(child));
+        if parent_cancelled {
+            child.cancel_token().cancel();
+            let _ignored = child.command_tx.send(ChildDriverCommand::Cancel);
+        }
+    }
+
+    fn is_cancelled(&self, session_id: SessionId) -> bool {
+        lock(&self.cancelled_sessions).contains(&session_id)
+    }
+
+    fn clear_cancelled(&self, session_id: SessionId) {
+        lock(&self.cancelled_sessions).remove(&session_id);
+    }
+
+    pub(crate) fn remove_live_child(&self, session_id: SessionId) {
+        lock(&self.live_children).remove(&session_id);
+    }
+
+    pub(crate) fn remove_endpoint(&self, session_id: SessionId) {
+        lock(&self.endpoints).remove(&session_id);
+    }
+
+    pub(crate) fn live_child(&self, session_id: SessionId) -> Option<Arc<LiveChild>> {
+        lock(&self.live_children).get(&session_id).cloned()
+    }
+
+    pub(crate) fn live_children_snapshot(&self) -> BTreeMap<SessionId, Arc<LiveChild>> {
+        lock(&self.live_children).clone()
+    }
+
+    /// Counts live child sessions in this root tree that are actively executing a turn.
+    pub(crate) fn running_child_count(&self) -> u32 {
+        lock(&self.live_children)
+            .values()
+            .filter(|child| child.is_running())
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn try_acquire_child_slot(
         self: &Arc<Self>,
         max_active: NonZeroU32,
     ) -> Result<ActiveChildGuard, ToolError> {
@@ -373,17 +611,12 @@ impl SubagentTreeState {
         }
     }
 
-    fn allocate_name(&self, requested: Option<SubagentName>) -> Result<SubagentName, ToolError> {
+    fn allocate_name(&self, requested: Option<SubagentName>) -> SubagentName {
         let mut used = lock(&self.used_names);
         if let Some(name) = requested {
-            if !used.insert(name.clone()) {
-                return Err(ToolError::Validation {
-                    message: format!(
-                        "subagent name `{name}` is already in use in this session tree"
-                    ),
-                });
-            }
-            return Ok(name);
+            let resolved = deduplicate_subagent_name(&name, |candidate| used.contains(candidate));
+            used.insert(resolved.clone());
+            return resolved;
         }
         loop {
             let n = self.child_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -391,7 +624,7 @@ impl SubagentTreeState {
             if let Ok(name) = SubagentName::try_new(candidate)
                 && used.insert(name.clone())
             {
-                return Ok(name);
+                return name;
             }
         }
     }
@@ -399,9 +632,99 @@ impl SubagentTreeState {
     fn release_name(&self, name: &SubagentName) {
         lock(&self.used_names).remove(name);
     }
+
+    pub(crate) fn reset_autonomous_hops(&self) {
+        self.autonomous_hops.store(0, Ordering::Release);
+    }
+
+    fn try_autonomous_hop(&self, limit: u32) -> bool {
+        let mut current = self.autonomous_hops.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return false;
+            }
+            match self.autonomous_hops.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn cancel_subtree(&self, session_id: SessionId, include_self: bool) -> (bool, u32) {
+        let live = self.live_children_snapshot();
+        let mut targets: Vec<SessionId> = Vec::new();
+        if include_self {
+            targets.push(session_id);
+        }
+        let mut frontier = vec![session_id];
+        while let Some(parent) = frontier.pop() {
+            for (child_id, child) in &live {
+                if child.lineage.parent_session_id == parent && !targets.contains(child_id) {
+                    targets.push(*child_id);
+                    frontier.push(*child_id);
+                }
+            }
+        }
+        if !include_self {
+            targets.retain(|id| *id != session_id);
+        }
+        {
+            let mut cancelled = lock(&self.cancelled_sessions);
+            for target in &targets {
+                cancelled.insert(*target);
+            }
+        }
+        let descendants = targets
+            .iter()
+            .filter(|id| **id != session_id)
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX);
+        let mut cancelled = false;
+        for target_id in &targets {
+            if let Some(child) = live.get(target_id) {
+                child.cancel_token().cancel();
+                let _ignored = child.command_tx.send(ChildDriverCommand::Cancel);
+                cancelled = true;
+            }
+        }
+        (cancelled, descendants)
+    }
+
+    /// Cancels every live descendant of a root session (cascading Stop).
+    pub(crate) fn cancel_all_children(&self) -> bool {
+        let live = self.live_children_snapshot();
+        let mut any = false;
+        {
+            let mut cancelled = lock(&self.cancelled_sessions);
+            for child in live.values() {
+                cancelled.insert(child.session_id);
+            }
+        }
+        for child in live.values() {
+            child.cancel_token().cancel();
+            let _ignored = child.command_tx.send(ChildDriverCommand::Cancel);
+            any = true;
+        }
+        any
+    }
+
+    fn deliver_to_session(&self, session_id: SessionId, item: InboundItem) -> bool {
+        let Some(endpoint) = self.endpoint(session_id) else {
+            return false;
+        };
+        endpoint.enqueue(item);
+        true
+    }
 }
 
-struct ActiveChildGuard {
+/// RAII guard that decrements the active child count when a running child settles.
+pub(crate) struct ActiveChildGuard {
     tree: Arc<SubagentTreeState>,
 }
 
@@ -411,23 +734,10 @@ impl Drop for ActiveChildGuard {
     }
 }
 
-struct ChildInUseGuard {
-    tree: Arc<SubagentTreeState>,
-    child_id: SessionId,
-}
-
-impl Drop for ChildInUseGuard {
-    fn drop(&mut self) {
-        if let Some(record) = lock(&self.tree.known_children).get_mut(&self.child_id) {
-            record.in_use = false;
-        }
-    }
-}
-
 /// Construction inputs for [`SubagentOrchestrator`].
 pub(crate) struct SubagentOrchestratorConfig {
     pub(crate) session_id: SessionId,
-    pub(crate) depth: Option<SubagentDepth>,
+    pub(crate) lineage: Option<SubagentLineage>,
     pub(crate) workspace: PathBuf,
     pub(crate) cargo_target_dir: Option<PathBuf>,
     pub(crate) xdg: XdgRoots,
@@ -447,10 +757,10 @@ pub(crate) struct SubagentOrchestratorConfig {
     pub(crate) child_observer: Option<Arc<dyn ChildSessionObserver>>,
 }
 
-/// Concrete [`AgentToolsHandler`] executing leaf queries and recursive child `SessionActor`s.
+/// Concrete [`AgentToolsHandler`] executing recursive child `SessionActor`s and Swarm tools.
 pub(crate) struct SubagentOrchestrator {
     session_id: SessionId,
-    depth: Option<SubagentDepth>,
+    lineage: Option<SubagentLineage>,
     workspace: PathBuf,
     cargo_target_dir: Option<PathBuf>,
     xdg: XdgRoots,
@@ -474,7 +784,7 @@ impl SubagentOrchestrator {
     pub(crate) fn new(config: SubagentOrchestratorConfig) -> Self {
         Self {
             session_id: config.session_id,
-            depth: config.depth,
+            lineage: config.lineage,
             workspace: config.workspace,
             cargo_target_dir: config.cargo_target_dir,
             xdg: config.xdg,
@@ -495,8 +805,10 @@ impl SubagentOrchestrator {
         }
     }
 
-    /// Collects all configured models eligible for RLM subagents (`rlm_enabled == true` and
-    /// effective `tool_calling == true`), preserving deterministic provider/model ordering.
+    fn depth(&self) -> Option<SubagentDepth> {
+        self.lineage.as_ref().map(|lineage| lineage.depth)
+    }
+
     fn eligible_rlm_models(&self) -> Vec<EligibleModel> {
         let mut out = Vec::new();
         for (provider_id, provider) in &self.config.providers {
@@ -516,11 +828,10 @@ impl SubagentOrchestrator {
                     provider_display_name: provider.effective_display_name(provider_id).to_owned(),
                     model_id: model_id.clone(),
                     display_name,
+                    max_concurrent_requests: model_cfg.max_concurrent_requests,
                     capabilities,
                 });
             }
-            // Also include the active main agent's model when configured directly under `[agent]`
-            // without an explicit `[providers.<p>.models.<m>]` override table.
             if self.config.agent.provider == *provider_id
                 && let Some(active_model) = &self.config.agent.model
                 && !seen_models.contains(active_model)
@@ -528,6 +839,12 @@ impl SubagentOrchestrator {
                 let capabilities = self.resolver.capabilities(provider_id, active_model);
                 if capabilities.tool_calling.value {
                     let display_name = self.config.model_display_name(provider_id, active_model);
+                    let max_concurrent_requests = self
+                        .config
+                        .providers
+                        .get(provider_id)
+                        .and_then(|p| p.models.get(active_model))
+                        .and_then(|m| m.max_concurrent_requests);
                     out.push(EligibleModel {
                         provider_id: provider_id.clone(),
                         provider_display_name: provider
@@ -535,6 +852,7 @@ impl SubagentOrchestrator {
                             .to_owned(),
                         model_id: active_model.clone(),
                         display_name,
+                        max_concurrent_requests,
                         capabilities,
                     });
                 }
@@ -543,9 +861,6 @@ impl SubagentOrchestrator {
         out
     }
 
-    /// Resolves the effective default `(provider, model, reasoning)` when `model=` is omitted on a
-    /// fresh/fork spawn or leaf query. Never silently falls back if an explicit `agent.subagent_*`
-    /// default was removed or disabled.
     fn resolve_default_rlm_route(
         &self,
         eligible: &[EligibleModel],
@@ -607,7 +922,6 @@ impl SubagentOrchestrator {
         let needle = requested.as_ref();
         let needle_lower = needle.to_ascii_lowercase();
 
-        // 1. Exact display_name match.
         let exact_display: Vec<&EligibleModel> = eligible
             .iter()
             .filter(|entry| entry.display_name == needle)
@@ -622,7 +936,6 @@ impl SubagentOrchestrator {
             return Err(ambiguous_model_error(needle, &exact_display));
         }
 
-        // 2. Case-insensitive display_name match.
         let ci_display: Vec<&EligibleModel> = eligible
             .iter()
             .filter(|entry| entry.display_name.to_ascii_lowercase() == needle_lower)
@@ -637,7 +950,6 @@ impl SubagentOrchestrator {
             return Err(ambiguous_model_error(needle, &ci_display));
         }
 
-        // 3. Disambiguated `<provider_id>/<display_name>` or `<provider_display_name>/<display_name>`.
         let qualified: Vec<&EligibleModel> = eligible
             .iter()
             .filter(|entry| {
@@ -658,7 +970,6 @@ impl SubagentOrchestrator {
             return Err(ambiguous_model_error(needle, &qualified));
         }
 
-        // 4. Exact wire ModelId fallback (preferring caller's active provider when duplicated).
         let wire_matches: Vec<&EligibleModel> = eligible
             .iter()
             .filter(|entry| entry.model_id.as_ref() == needle)
@@ -679,7 +990,6 @@ impl SubagentOrchestrator {
             return Err(ambiguous_model_error(needle, &wire_matches));
         }
 
-        // 5. Distinguish disabled-for-RLM from completely unconfigured models.
         for (provider_id, provider) in &self.config.providers {
             for (model_id, model_cfg) in &provider.models {
                 let display = model_cfg.effective_display_name(model_id);
@@ -807,7 +1117,6 @@ impl SubagentOrchestrator {
                 .as_ref()
                 .is_some_and(|(p, m)| *p == entry.provider_id && *m == entry.model_id);
             models.push(RlmModelEntry {
-                display_name: entry.display_name,
                 selector,
                 provider: entry.provider_display_name,
                 provider_id: entry.provider_id,
@@ -816,6 +1125,7 @@ impl SubagentOrchestrator {
                 default_reasoning,
                 context_window: entry.capabilities.context_window.value,
                 image_input: entry.capabilities.image_input.value,
+                max_concurrent_requests: entry.max_concurrent_requests,
             });
         }
         Ok(AgentsListModelsOutput { models })
@@ -870,11 +1180,9 @@ impl SubagentOrchestrator {
 
     fn execute_list_agents(&self) -> AgentsListAgentsOutput {
         let eligible = self.eligible_rlm_models();
-        let known_snapshot: BTreeMap<SessionId, KnownChild> =
-            lock(&self.tree.known_children).clone();
+        let live_snapshot = self.tree.live_children_snapshot();
         let mut by_id: BTreeMap<SessionId, DiskChildRecord> = BTreeMap::new();
 
-        // Discover durable children directly from session logs on disk (survives restarts).
         if let Ok(entries) = std::fs::read_dir(self.xdg.sessions_dir()) {
             for entry in entries.flatten() {
                 if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
@@ -891,7 +1199,16 @@ impl SubagentOrchestrator {
                 }
             }
         }
-        // Include any in-memory known children whose log is still initializing.
+        for (child_id, live) in &live_snapshot {
+            by_id.entry(*child_id).or_insert_with(|| DiskChildRecord {
+                lineage: live.lineage.clone(),
+                workspace_path: live.workspace_path.clone(),
+                route: self.fallback_route_from_parent_log(*child_id),
+                status: None,
+            });
+        }
+        let known_snapshot: BTreeMap<SessionId, KnownChild> =
+            lock(&self.tree.known_children).clone();
         for (child_id, known) in &known_snapshot {
             by_id.entry(*child_id).or_insert_with(|| DiskChildRecord {
                 lineage: known.lineage.clone(),
@@ -903,7 +1220,21 @@ impl SubagentOrchestrator {
 
         let mut agents = Vec::with_capacity(by_id.len());
         for (child_id, record) in by_id {
-            let active = known_snapshot.get(&child_id).is_some_and(|k| k.in_use);
+            let live = live_snapshot.get(&child_id);
+            let (active, live_status) = match live {
+                Some(child) => {
+                    let state = lock(&child.state);
+                    if state.running {
+                        (true, None)
+                    } else {
+                        (false, state.last_settled.as_ref().map(|s| s.status))
+                    }
+                }
+                None => (false, None),
+            };
+            let heartbeat = live.map_or_else(SubagentHeartbeat::default, |child| {
+                child.endpoint.heartbeat_snapshot()
+            });
             let (model_display, model_configured, reasoning, permission_mode) =
                 if let Some(route) = &record.route {
                     let configured = eligible.iter().any(|entry| {
@@ -932,13 +1263,19 @@ impl SubagentOrchestrator {
                 name: record.lineage.name,
                 depth: record.lineage.depth,
                 active,
-                status: if active { None } else { record.status },
+                status: if active {
+                    None
+                } else {
+                    live_status.or(record.status)
+                },
                 model: model_display,
                 model_configured,
                 reasoning,
                 workspace,
                 branch,
                 permission_mode,
+                board: record.lineage.board,
+                heartbeat,
             });
         }
         AgentsListAgentsOutput { agents }
@@ -957,161 +1294,439 @@ impl SubagentOrchestrator {
         }
     }
 
-    async fn execute_query(
+    fn ensure_data_in_caller_blobs(
         &self,
-        args: AgentsQueryArgs,
-        cancel: CancelToken,
-    ) -> Result<AgentsQueryOutput, ToolError> {
+        payload: Option<DataPayloadRef>,
+        parent_session_id: Option<SessionId>,
+    ) -> Option<DataPayloadRef> {
+        let payload = payload?;
+        let DataPayloadRef::Blob { digest, .. } = &payload else {
+            return Some(payload);
+        };
+        if self.blobs.read_data_value(digest).is_ok() {
+            return Some(payload);
+        }
+        let parent_id = parent_session_id?;
+        let parent_dir = SessionDir::for_session(&self.xdg.sessions_dir(), &parent_id);
+        let parent_blobs = BlobStore::with_limits(
+            parent_dir,
+            BlobLimits {
+                max_image_bytes: self.config.limits.max_image_bytes,
+                max_pixels: BlobLimits::default().max_pixels,
+            },
+        );
+        let value = parent_blobs.read_data_value(digest).ok()?;
+        self.blobs
+            .store_data_payload(value, self.config.limits.subagent_max_data_bytes)
+            .ok()
+    }
+
+    fn live_usage_for(&self, child_id: SessionId) -> UsageStats {
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &child_id);
+        let log = JsonlLog::for_session(&dir);
+        let events = log
+            .read_active_prefix()
+            .map(|prefix| prefix.events)
+            .unwrap_or_default();
+        let last_turn_start = events
+            .iter()
+            .rposition(|env| matches!(env.event, SessionEvent::TurnStart { .. }))
+            .unwrap_or(0);
+        summarize_child_turn(&events[last_turn_start..]).1
+    }
+
+    fn latest_parent_settled_event(
+        &self,
+        parent_session_id: SessionId,
+        child_id: SessionId,
+    ) -> Option<SettledSnapshot> {
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &parent_session_id);
+        let log = JsonlLog::for_session(&dir);
+        let events = if log.path().exists() {
+            log.read_active_prefix()
+                .map(|prefix| prefix.events)
+                .unwrap_or_default()
+        } else {
+            self.log
+                .read_active_prefix()
+                .map(|prefix| prefix.events)
+                .unwrap_or_default()
+        };
+        let expanded = expand_context_checkpoints(&events);
+        expanded.iter().rev().find_map(|env| match &env.event {
+            SessionEvent::SubagentSettled {
+                child_session_id,
+                status,
+                usage,
+                duration,
+                diff_summary,
+                data_ref,
+                ..
+            } if *child_session_id == child_id => Some(SettledSnapshot {
+                status: *status,
+                text: String::new(),
+                data_ref: data_ref.clone(),
+                branch: None,
+                diff_summary: diff_summary.clone(),
+                usage: *usage,
+                duration: *duration,
+            }),
+            _ => None,
+        })
+    }
+
+    fn execute_get_result(&self, agent_id: SessionId) -> Result<AgentsGetResultOutput, ToolError> {
+        let live = self.tree.live_child(agent_id);
+        if let Some(live) = live {
+            let lineage = live.lineage.clone();
+            let (settled, heartbeat) = {
+                let state = lock(&live.state);
+                (
+                    state.last_settled.clone(),
+                    live.endpoint.heartbeat_snapshot(),
+                )
+            };
+            if let Some(settled) = settled {
+                let data = self.ensure_data_in_caller_blobs(
+                    settled.data_ref.clone(),
+                    Some(lineage.parent_session_id),
+                );
+                return Ok(AgentsGetResultOutput {
+                    agent_id,
+                    name: lineage.name.clone(),
+                    status: AgentRunStatus::from(settled.status),
+                    text: Some(settled.text),
+                    data,
+                    branch: settled.branch,
+                    diff_summary: settled.diff_summary,
+                    usage: settled.usage,
+                    duration: settled.duration,
+                });
+            }
+            let branch = lineage.workspace.branch().cloned();
+            return Ok(AgentsGetResultOutput {
+                agent_id,
+                name: lineage.name,
+                status: AgentRunStatus::Running,
+                text: None,
+                data: None,
+                branch,
+                diff_summary: None,
+                usage: self.live_usage_for(agent_id),
+                duration: heartbeat.elapsed,
+            });
+        }
+
+        let known = lock(&self.tree.known_children).get(&agent_id).cloned();
+        let disk = self.discover_child_on_disk(agent_id);
+        let lineage = known
+            .as_ref()
+            .map(|child| child.lineage.clone())
+            .or_else(|| disk.as_ref().map(|record| record.lineage.clone()))
+            .ok_or_else(|| ToolError::Validation {
+                message: format!("unknown child session `{agent_id}` in this root tree"),
+            })?;
+        let settled = self.latest_parent_settled_event(lineage.parent_session_id, agent_id);
+        let child_dir = SessionDir::for_session(&self.xdg.sessions_dir(), &agent_id);
+        let child_log = JsonlLog::for_session(&child_dir);
+        let child_events = child_log
+            .read_active_prefix()
+            .map(|prefix| prefix.events)
+            .unwrap_or_default();
+        let (text, usage, turn_end) = summarize_child_turn(&child_events);
+        let branch = lineage.workspace.branch().cloned();
+        if let Some(mut settled) = settled {
+            if settled.text.is_empty() {
+                settled.text = text;
+            }
+            if settled.branch.is_none() {
+                settled.branch = branch;
+            }
+            let data = self.ensure_data_in_caller_blobs(
+                settled.data_ref.clone(),
+                Some(lineage.parent_session_id),
+            );
+            return Ok(AgentsGetResultOutput {
+                agent_id,
+                name: lineage.name,
+                status: AgentRunStatus::from(settled.status),
+                text: Some(settled.text),
+                data,
+                branch: settled.branch,
+                diff_summary: settled.diff_summary,
+                usage: settled.usage,
+                duration: settled.duration,
+            });
+        }
+        let status = match turn_end {
+            Some(TurnEndReason::Complete) => AgentRunStatus::Completed,
+            Some(TurnEndReason::Limit) => AgentRunStatus::MaxStepsReached,
+            Some(TurnEndReason::Cancelled | TurnEndReason::Interrupted) => {
+                AgentRunStatus::Cancelled
+            }
+            Some(TurnEndReason::Error) | None => AgentRunStatus::Failed,
+        };
+        Ok(AgentsGetResultOutput {
+            agent_id,
+            name: lineage.name,
+            status,
+            text: if text.is_empty() { None } else { Some(text) },
+            data: None,
+            branch,
+            diff_summary: None,
+            usage,
+            duration: Duration::ZERO,
+        })
+    }
+
+    fn execute_cancel(&self, agent_id: SessionId) -> Result<AgentsCancelOutput, ToolError> {
+        let known = self.tree.live_child(agent_id).is_some()
+            || lock(&self.tree.known_children).contains_key(&agent_id)
+            || self.discover_child_on_disk(agent_id).is_some();
+        if !known {
+            return Err(ToolError::Validation {
+                message: format!("unknown child session `{agent_id}` in this root tree"),
+            });
+        }
+        let (cancelled, descendants_cancelled) = self.tree.cancel_subtree(agent_id, true);
+        Ok(AgentsCancelOutput {
+            agent_id,
+            cancelled,
+            descendants_cancelled,
+        })
+    }
+
+    fn parse_mentions(&self, body: &str) -> Result<Vec<SwarmMention>, ToolError> {
+        let live = self.tree.live_children_snapshot();
+        let joined_names: BTreeSet<SubagentName> = live
+            .values()
+            .filter(|child| child.lineage.board.is_joined())
+            .map(|child| child.lineage.name.clone())
+            .collect();
+        let mut mentions = Vec::new();
+        let mut chars = body.char_indices().peekable();
+        let mut prev: Option<char> = None;
+        while let Some((index, ch)) = chars.next() {
+            if ch != '@' || prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_' || p == '-')
+            {
+                prev = Some(ch);
+                continue;
+            }
+            let start = index + ch.len_utf8();
+            let mut end = start;
+            let mut last = Some('@');
+            while let Some((_, next)) = chars.peek() {
+                if next.is_ascii_alphanumeric() || *next == '-' || *next == '_' {
+                    end += next.len_utf8();
+                    last = Some(*next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            prev = last;
+            if end == start {
+                continue;
+            }
+            let token = &body[start..end];
+            let mention = match token {
+                "lead" => SwarmMention::Lead,
+                "all" => SwarmMention::All,
+                _ => {
+                    let name = SubagentName::try_new(token).map_err(|_error| ToolError::Validation {
+                        message: format!(
+                            "unknown Swarm Board mention target `@{token}`; use `@lead`, `@all`, or a joined child roster name"
+                        ),
+                    })?;
+                    if !joined_names.contains(&name) {
+                        return Err(ToolError::Validation {
+                            message: format!(
+                                "unknown Swarm Board mention target `@{token}`; joined child names: {}",
+                                if joined_names.is_empty() {
+                                    "none".to_owned()
+                                } else {
+                                    joined_names
+                                        .iter()
+                                        .map(ToString::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                }
+                            ),
+                        });
+                    }
+                    SwarmMention::Agent { name }
+                }
+            };
+            if !mentions.contains(&mention) {
+                mentions.push(mention);
+            }
+        }
+        Ok(mentions)
+    }
+
+    fn ensure_board_joined(&self, tool: &str) -> Result<(), ToolError> {
+        if let Some(lineage) = &self.lineage
+            && !lineage.board.is_joined()
+        {
+            return Err(ToolError::PermissionDenied {
+                tool: canonical_tool_name(tool),
+                reason: "this child is isolated from the Swarm Board (`board=False`)".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn dispatch_swarm_post(
+        &self,
+        seq: Seq,
+        post_id: SwarmPostId,
+        author: &SwarmAuthor,
+        author_session_id: SessionId,
+        body: &str,
+        mentions: &[SwarmMention],
+    ) {
+        let live = self.tree.live_children_snapshot();
+        let mut recipients: Vec<(SessionId, bool)> = Vec::new();
+        for mention in mentions {
+            match mention {
+                SwarmMention::Lead => {
+                    recipients.push((self.tree.root_session_id, true));
+                }
+                SwarmMention::All => {
+                    recipients.push((self.tree.root_session_id, true));
+                    for (child_id, child) in &live {
+                        if child.lineage.board.is_joined() {
+                            recipients.push((*child_id, false));
+                        }
+                    }
+                }
+                SwarmMention::Agent { name } => {
+                    if let Some((child_id, _)) = live.iter().find(|(_, child)| {
+                        child.lineage.board.is_joined() && child.lineage.name == *name
+                    }) {
+                        recipients.push((*child_id, false));
+                    }
+                }
+            }
+        }
+        if matches!(author, SwarmAuthor::Lead) {
+            self.tree.reset_autonomous_hops();
+        }
+        let mut seen: BTreeSet<SessionId> = BTreeSet::new();
+        let hop_limit = self.config.limits.swarm_max_autonomous_hops.get();
+        for (recipient_id, is_root) in recipients {
+            if recipient_id == author_session_id || !seen.insert(recipient_id) {
+                continue;
+            }
+            if matches!(author, SwarmAuthor::Agent { .. })
+                && !is_root
+                && !self.tree.try_autonomous_hop(hop_limit)
+            {
+                continue;
+            }
+            let item = InboundItem::BoardPost {
+                seq,
+                post_id,
+                author: author.clone(),
+                body: body.to_owned(),
+                mentions: mentions.to_vec(),
+            };
+            let _ignored = self.tree.deliver_to_session(recipient_id, item);
+        }
+    }
+
+    fn execute_swarm_post(
+        &self,
+        args: &SwarmPostArgs,
+        cancel: &CancelToken,
+    ) -> Result<SwarmPostOutput, ToolError> {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let permit = {
-            let acquire = Arc::clone(&self.tree.query_semaphore).acquire_owned();
-            let cancelled = cancel.cancelled();
-            tokio::pin!(cancelled);
-            tokio::select! {
-                biased;
-                () = &mut cancelled => return Err(ToolError::Cancelled),
-                permit = acquire => permit.map_err(|_closed| ToolError::Cancelled)?,
-            }
+        self.ensure_board_joined("swarm.post")?;
+        let mentions = self.parse_mentions(&args.body)?;
+        let (author, author_session_id) = match &self.lineage {
+            None => (SwarmAuthor::Lead, self.tree.root_session_id),
+            Some(lineage) => (
+                SwarmAuthor::Agent {
+                    name: lineage.name.clone(),
+                },
+                self.session_id,
+            ),
         };
-        let _permit = permit;
-        let started = Instant::now();
-        let query_id = next_query_id();
-        let (provider_id, model_id, reasoning) =
-            self.resolve_model_route(args.model.as_ref(), args.reasoning.as_ref())?;
-        let provider =
-            self.config
-                .providers
-                .get(&provider_id)
-                .ok_or_else(|| ToolError::Validation {
-                    message: format!("provider `{provider_id}` is not configured"),
-                })?;
-        let capabilities = self.resolver.capabilities(&provider_id, &model_id);
-        let default_output =
-            capabilities.effective_output_limit(self.config.agent.output_limit_tokens);
-        let output_limit = match args.max_output_tokens {
-            Some(requested) => {
-                let capped = requested
-                    .get()
-                    .min(capabilities.max_output_tokens.value.get());
-                NonZeroU64::new(capped).unwrap_or(default_output)
-            }
-            None => default_output,
+        let sink = self.tree.root_sink().ok_or_else(|| ToolError::Io {
+            message: "Swarm Board root session sink is unavailable".to_owned(),
+        })?;
+        let post_id = next_swarm_post_id();
+        let event = SessionEvent::SwarmPost {
+            post_id,
+            author_session_id,
+            author: author.clone(),
+            body: args.body.clone(),
+            mentions: mentions.clone(),
         };
-        let protocol = match provider.api {
-            harutal_core::ids::ApiProtocol::ChatCompletions => RequestProtocol::ChatCompletions,
-            harutal_core::ids::ApiProtocol::Responses => RequestProtocol::Responses {
-                state: ResponsesRequestState::Stateless,
-            },
-        };
-        let prompt_sha256 =
-            harutal_core::ids::Sha256Digest::from_bytes(LEAF_QUERY_SYSTEM_PROMPT.as_bytes());
-        let origin = OriginIdentity {
-            provider: provider_id.clone(),
-            base_url: provider.base_url.clone(),
-            model: model_id.clone(),
-            api: provider.api,
-            prompt_sha256,
-            sdk_sha256: prompt_sha256,
-        };
+        let seqs = sink.append_batch(std::slice::from_ref(&event))?;
+        let seq = seqs.first().copied().ok_or_else(|| ToolError::Io {
+            message: "Swarm Board append returned no sequence number".to_owned(),
+        })?;
+        self.dispatch_swarm_post(
+            seq,
+            post_id,
+            &author,
+            author_session_id,
+            &args.body,
+            &mentions,
+        );
+        Ok(SwarmPostOutput {
+            post_id,
+            seq,
+            mentions,
+        })
+    }
 
-        let mut user_text = args.prompt.clone();
-        if let Some(context_ref) = &args.context {
-            let value = self.hydrate_payload(context_ref)?;
-            let serialized = serde_json::to_string(&value).map_err(|error| ToolError::Io {
-                message: format!("failed to serialize query context: {error}"),
+    fn execute_swarm_read(&self, args: SwarmReadArgs) -> Result<SwarmReadOutput, ToolError> {
+        self.ensure_board_joined("swarm.read")?;
+        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &self.tree.root_session_id);
+        let log = JsonlLog::for_session(&dir);
+        let events = log
+            .read_valid_prefix()
+            .map(|prefix| prefix.events)
+            .map_err(|error| ToolError::Io {
+                message: format!("failed to read Swarm Board log: {error}"),
             })?;
-            user_text.push_str("\n\n<context>\n");
-            user_text.push_str(&serialized);
-            user_text.push_str("\n</context>");
-        }
-        {
-            let redactor = lock(&self.redactor);
-            redactor.redact_in_place(&mut user_text);
-        }
-
-        let request = GenerateRequest {
-            origin,
-            protocol,
-            system: LEAF_QUERY_SYSTEM_PROMPT.to_owned(),
-            history: vec![HistoryItem::User {
-                content: vec![UserContentPart::Text { text: user_text }],
-            }],
-            tool_mode: WireToolMode::None,
-            reasoning: reasoning.clone(),
-            output_limit,
-            prompt_cache_key: None,
-            session_id: Some(self.session_id),
-        };
-
-        let query_cancel = cancel.child();
-        let mut stream = self
-            .llm
-            .stream(request, self.blobs.as_ref(), query_cancel.clone());
-        let mut text = String::new();
-        let mut usage: Option<UsageStats> = None;
-        let mut finish_reason: Option<FinishReason> = None;
-        loop {
-            let next = {
-                let cancelled = cancel.cancelled();
-                tokio::pin!(cancelled);
-                tokio::select! {
-                    biased;
-                    () = &mut cancelled => {
-                        query_cancel.cancel();
-                        return Err(ToolError::Cancelled);
-                    }
-                    item = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)) => item,
-                }
-            };
-            match next {
-                None => break,
-                Some(StreamEvent::TextDelta(delta)) => text.push_str(&delta),
-                Some(StreamEvent::Usage(stats)) => usage = Some(stats),
-                Some(StreamEvent::Completed {
-                    finish_reason: reason,
-                    ..
-                }) => {
-                    finish_reason = Some(reason);
+        let expanded = expand_context_checkpoints(&events);
+        let limit = args.limit.map_or(50_usize, |limit| {
+            usize::try_from(limit.get()).unwrap_or(usize::MAX)
+        });
+        let mut posts = Vec::new();
+        for envelope in expanded {
+            if let Some(since) = args.since_seq
+                && envelope.seq <= since
+            {
+                continue;
+            }
+            if let SessionEvent::SwarmPost {
+                post_id,
+                author_session_id,
+                author,
+                body,
+                mentions,
+            } = &envelope.event
+            {
+                posts.push(SwarmPostEntry {
+                    seq: envelope.seq,
+                    post_id: *post_id,
+                    author_session_id: *author_session_id,
+                    author: author.clone(),
+                    body: body.clone(),
+                    mentions: mentions.clone(),
+                });
+                if posts.len() >= limit {
                     break;
                 }
-                Some(StreamEvent::Failed(error)) => {
-                    if error.kind == harutal_core::llm::ProviderErrorKind::Cancelled
-                        || cancel.is_cancelled()
-                    {
-                        return Err(ToolError::Cancelled);
-                    }
-                    return Err(ToolError::Io {
-                        message: format!("agents.query provider error: {}", error.message),
-                    });
-                }
-                Some(_) => {}
             }
         }
-        {
-            let redactor = lock(&self.redactor);
-            redactor.redact_in_place(&mut text);
-        }
-        let duration = started.elapsed();
-        self.sink.append_batch(&[SessionEvent::AgentQuery {
-            query_id,
-            provider: provider_id.clone(),
-            model: model_id.clone(),
-            reasoning,
-            usage,
-            duration,
-            finish_reason,
-            context_ref: args.context,
-        }])?;
-        Ok(AgentsQueryOutput {
-            query_id,
-            text,
-            provider: provider_id,
-            model: model_id,
-            usage,
-            duration,
-        })
+        Ok(SwarmReadOutput { posts })
     }
 
     async fn execute_spawn_rlm(
@@ -1120,13 +1735,13 @@ impl SubagentOrchestrator {
         args: AgentsSpawnRlmArgs,
         cancel: CancelToken,
     ) -> Result<AgentsSpawnRlmOutput, ToolError> {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || self.tree.is_cancelled(self.session_id) {
             return Err(ToolError::Cancelled);
         }
         let next_depth = match args.seed {
             SpawnSeedRequest::Resume { .. } => None,
             SpawnSeedRequest::Fresh | SpawnSeedRequest::Fork => {
-                let candidate = SubagentDepth::next_from(self.depth).map_err(|error| {
+                let candidate = SubagentDepth::next_from(self.depth()).map_err(|error| {
                     ToolError::Validation {
                         message: error.to_string(),
                     }
@@ -1156,8 +1771,6 @@ impl SubagentOrchestrator {
             });
         }
 
-        // For Resume, read the child's durable route from its own session log BEFORE resolving the
-        // target model so omitting `model=` reuses (or errors if removed) the child's last model.
         let (previous_route, resumed_disk_record) = match args.seed {
             SpawnSeedRequest::Resume {
                 child_session_id: resume_id,
@@ -1200,9 +1813,8 @@ impl SubagentOrchestrator {
             }
             _ => self.resolve_model_route(args.model.as_ref(), args.reasoning.as_ref())?,
         };
+        let model_display = self.config.model_display_name(&provider_id, &model_id);
 
-        // Effective permission ceiling: requested narrowed mode, or previous child mode (clamped
-        // to caller ceiling if the parent was narrowed since), or caller's active permission mode.
         let effective_permission_mode = match args.permissions {
             Some(requested) => requested,
             None => match &previous_route {
@@ -1217,17 +1829,109 @@ impl SubagentOrchestrator {
             .tree
             .try_acquire_child_slot(self.config.limits.subagent_max_active)?;
 
-        let started = Instant::now();
-        let hydrated_context = match &args.context {
-            Some(payload) => {
-                let mut value = self.hydrate_payload(payload)?;
-                let redactor = lock(&self.redactor);
-                redact_memory_value(&redactor, &mut value);
-                Some(value)
+        if let SpawnSeedRequest::Resume {
+            child_session_id: resume_id,
+        } = args.seed
+            && let Some(live) = self.tree.live_child(resume_id)
+        {
+            if live.is_running() {
+                return Err(ToolError::Validation {
+                    message: format!(
+                        "cannot resume `{resume_id}`: child session is currently active"
+                    ),
+                });
             }
-            None => None,
-        };
+            let child_dir = SessionDir::for_session(&self.xdg.sessions_dir(), &resume_id);
+            let child_log = JsonlLog::for_session(&child_dir);
+            let prior_events = child_log
+                .read_active_prefix()
+                .map(|prefix| prefix.events)
+                .unwrap_or_default();
+            let mut child_config = self.config.clone();
+            child_config.agent.provider = provider_id.clone();
+            child_config.agent.model = Some(model_id.clone());
+            child_config.agent.reasoning = reasoning.clone();
+            child_config.agent.max_steps_per_turn = args
+                .max_steps
+                .unwrap_or(self.config.limits.subagent_default_max_steps);
+            child_config.permissions.mode = effective_permission_mode;
+            let is_model_swap = previous_route
+                .as_ref()
+                .is_some_and(|prev| prev.provider != provider_id || prev.model != model_id);
+            let needs_swap_compaction = if is_model_swap && !prior_events.is_empty() {
+                self.evaluate_swap_compaction(
+                    &child_config,
+                    &provider_id,
+                    &model_id,
+                    &prior_events,
+                    args.compact_handoff,
+                )?
+            } else {
+                false
+            };
+            let route_changed = previous_route.as_ref().is_none_or(|prev| {
+                prev.provider != provider_id
+                    || prev.model != model_id
+                    || prev.reasoning != reasoning
+                    || prev.permission_mode != effective_permission_mode
+            });
+            if route_changed {
+                append_fork_events(
+                    &child_log,
+                    &[SessionEvent::SessionRoute {
+                        provider: provider_id.clone(),
+                        model: model_id.clone(),
+                        reasoning: reasoning.clone(),
+                        permission_mode: effective_permission_mode,
+                    }],
+                )?;
+            }
+            self.sink.append_batch(&[SessionEvent::SubagentSpawned {
+                child_session_id: resume_id,
+                lineage: live.lineage.clone(),
+                provider: provider_id.clone(),
+                model: model_id.clone(),
+                reasoning: reasoning.clone(),
+                seed: SubagentSeed::Resume {
+                    child_session_id: resume_id,
+                },
+                context_ref: None,
+                permission_mode: Some(effective_permission_mode),
+            }])?;
+            {
+                let mut state = lock(&live.state);
+                state.running = true;
+            }
+            if live
+                .command_tx
+                .send(ChildDriverCommand::RunPrompt {
+                    text: args.prompt.clone(),
+                    config_update: Some(Box::new(child_config)),
+                    run_swap_compaction: needs_swap_compaction,
+                    timeout: args.timeout,
+                    guard: Some(active_guard),
+                })
+                .is_err()
+            {
+                lock(&live.state).running = false;
+                return Err(ToolError::Io {
+                    message: "child session driver is no longer running".to_owned(),
+                });
+            }
+            return Ok(AgentsSpawnRlmOutput {
+                agent_id: resume_id,
+                name: live.lineage.name.clone(),
+                status: AgentRunStatus::Running,
+                model: model_display,
+                reasoning,
+                workspace: workspace_request(&live.lineage.workspace),
+                branch: live.lineage.workspace.branch().cloned(),
+                permission_mode: effective_permission_mode,
+                board: live.lineage.board,
+            });
+        }
 
+        // Fresh, Fork, or cold Resume: build a new child actor + driver.
         let (
             child_session_id,
             child_lineage,
@@ -1235,16 +1939,32 @@ impl SubagentOrchestrator {
             child_cargo_target_dir,
             seed,
             fork_events,
-            _in_use_guard,
+            hydrated_context,
+            started_context_ref,
         ) = match args.seed {
             SpawnSeedRequest::Resume {
                 child_session_id: resume_id,
             } => {
-                let mut known = lock(&self.tree.known_children);
-                if !known.contains_key(&resume_id)
-                    && let Some(disk) = resumed_disk_record
-                {
-                    let cargo_target_dir = match disk.lineage.workspace {
+                let known = lock(&self.tree.known_children).get(&resume_id).cloned();
+                let disk = resumed_disk_record;
+                let lineage = known
+                        .as_ref()
+                        .map(|child| child.lineage.clone())
+                        .or_else(|| disk.as_ref().map(|record| record.lineage.clone()))
+                        .ok_or_else(|| ToolError::Validation {
+                            message: format!(
+                                "cannot resume `{resume_id}`: unknown child session in this session tree"
+                            ),
+                        })?;
+                let workspace_path = known
+                    .as_ref()
+                    .map(|child| child.workspace_path.clone())
+                    .or_else(|| disk.as_ref().map(|record| record.workspace_path.clone()))
+                    .unwrap_or_else(|| self.workspace.clone());
+                let cargo_target_dir = known
+                    .as_ref()
+                    .and_then(|child| child.cargo_target_dir.clone())
+                    .or_else(|| match lineage.workspace {
                         SubagentWorkspace::Inherit => self.cargo_target_dir.clone(),
                         SubagentWorkspace::Worktree { .. } => {
                             if self.config.limits.worktree_cargo_target
@@ -1256,40 +1976,26 @@ impl SubagentOrchestrator {
                                 None
                             }
                         }
-                    };
-                    known.insert(
-                        resume_id,
-                        KnownChild {
-                            lineage: disk.lineage,
-                            workspace_path: disk.workspace_path,
-                            cargo_target_dir,
-                            in_use: false,
-                        },
-                    );
-                }
-                let Some(record) = known.get_mut(&resume_id) else {
-                    return Err(ToolError::Validation {
-                        message: format!(
-                            "cannot resume `{resume_id}`: unknown child session in this session tree"
-                        ),
                     });
+                let context_ref = self.find_spawn_context_ref(resume_id);
+                let hydrated = match &context_ref {
+                    Some(payload) => {
+                        let mut value = self.hydrate_payload(payload)?;
+                        let redactor = lock(&self.redactor);
+                        redact_memory_value(&redactor, &mut value);
+                        Some(value)
+                    }
+                    None => None,
                 };
-                if record.in_use {
-                    return Err(ToolError::Validation {
-                        message: format!(
-                            "cannot resume `{resume_id}`: child session is currently active"
-                        ),
-                    });
-                }
-                record.in_use = true;
-                let lineage = record.lineage.clone();
-                let workspace_path = record.workspace_path.clone();
-                let cargo_target_dir = record.cargo_target_dir.clone();
-                drop(known);
-                let guard = ChildInUseGuard {
-                    tree: Arc::clone(&self.tree),
-                    child_id: resume_id,
-                };
+                self.tree.clear_cancelled(resume_id);
+                lock(&self.tree.known_children).insert(
+                    resume_id,
+                    KnownChild {
+                        lineage: lineage.clone(),
+                        workspace_path: workspace_path.clone(),
+                        cargo_target_dir: cargo_target_dir.clone(),
+                    },
+                );
                 (
                     resume_id,
                     lineage,
@@ -1299,13 +2005,12 @@ impl SubagentOrchestrator {
                         child_session_id: resume_id,
                     },
                     Vec::new(),
-                    guard,
+                    hydrated,
+                    context_ref,
                 )
             }
             SpawnSeedRequest::Fresh | SpawnSeedRequest::Fork => {
                 let depth = next_depth.unwrap_or(SubagentDepth::new(NonZeroU32::MIN));
-                // Collect forked parent prefix BEFORE creating any git worktree so a log read
-                // error never leaves an orphan worktree or branch on disk.
                 let (seed, fork_events) = match args.seed {
                     SpawnSeedRequest::Fork => {
                         let (parent_seq, events) = self.collect_fork_prefix()?;
@@ -1315,7 +2020,7 @@ impl SubagentOrchestrator {
                         (SubagentSeed::Fresh, Vec::new())
                     }
                 };
-                let name = self.tree.allocate_name(args.name.clone())?;
+                let name = self.tree.allocate_name(args.name.clone());
                 let child_session_id = next_session_id();
                 let workspace_setup = match args.workspace {
                     WorkspaceRequest::Inherit => Ok((
@@ -1346,9 +2051,23 @@ impl SubagentOrchestrator {
                     root_session_id: self.tree.root_session_id,
                     parent_session_id: self.session_id,
                     depth,
-                    name,
+                    name: name.clone(),
                     workspace: subagent_workspace,
                     board: args.board,
+                };
+                let hydrated = match &args.context {
+                    Some(payload) => match self.hydrate_payload(payload) {
+                        Ok(mut value) => {
+                            let redactor = lock(&self.redactor);
+                            redact_memory_value(&redactor, &mut value);
+                            Some(value)
+                        }
+                        Err(error) => {
+                            self.tree.release_name(&name);
+                            return Err(error);
+                        }
+                    },
+                    None => None,
                 };
                 lock(&self.tree.known_children).insert(
                     child_session_id,
@@ -1356,13 +2075,8 @@ impl SubagentOrchestrator {
                         lineage: lineage.clone(),
                         workspace_path: workspace_path.clone(),
                         cargo_target_dir: cargo_target_dir.clone(),
-                        in_use: true,
                     },
                 );
-                let guard = ChildInUseGuard {
-                    tree: Arc::clone(&self.tree),
-                    child_id: child_session_id,
-                };
                 (
                     child_session_id,
                     lineage,
@@ -1370,7 +2084,8 @@ impl SubagentOrchestrator {
                     cargo_target_dir,
                     seed,
                     fork_events,
-                    guard,
+                    hydrated,
+                    args.context.clone(),
                 )
             }
         };
@@ -1382,7 +2097,6 @@ impl SubagentOrchestrator {
         child_config.agent.max_steps_per_turn = args
             .max_steps
             .unwrap_or(self.config.limits.subagent_default_max_steps);
-        // Never allow a child to escalate above the caller's active permission mode.
         child_config.permissions.mode = effective_permission_mode;
 
         let child_dir = SessionDir::for_session(&self.xdg.sessions_dir(), &child_session_id);
@@ -1409,7 +2123,6 @@ impl SubagentOrchestrator {
             Vec::new()
         };
 
-        // Evaluate smart compaction requirements BEFORE mutating the child log on a model swap.
         let is_model_swap = matches!(args.seed, SpawnSeedRequest::Resume { .. })
             && previous_route
                 .as_ref()
@@ -1425,8 +2138,6 @@ impl SubagentOrchestrator {
         } else {
             false
         };
-
-        // Persist the child's active route in its own append-only event log on fresh spawn or any change.
         let route_changed = previous_route.as_ref().is_none_or(|prev| {
             prev.provider != provider_id
                 || prev.model != model_id
@@ -1444,12 +2155,7 @@ impl SubagentOrchestrator {
                 }],
             )?;
         }
-        let events_before_count = child_log
-            .read_active_prefix()
-            .map(|prefix| prefix.events.len())
-            .unwrap_or(prior_child_events.len());
 
-        // Ensure any blob-backed context is also present in the child's own BlobStore.
         if let Some(value) = &hydrated_context {
             let child_blobs = BlobStore::with_limits(
                 child_dir.clone(),
@@ -1468,11 +2174,11 @@ impl SubagentOrchestrator {
         self.sink.append_batch(&[SessionEvent::SubagentSpawned {
             child_session_id,
             lineage: child_lineage.clone(),
-            provider: provider_id,
-            model: model_id,
-            reasoning,
+            provider: provider_id.clone(),
+            model: model_id.clone(),
+            reasoning: reasoning.clone(),
             seed,
-            context_ref: args.context.clone(),
+            context_ref: started_context_ref,
             permission_mode: Some(effective_permission_mode),
         }])?;
 
@@ -1481,9 +2187,8 @@ impl SubagentOrchestrator {
             child_session_id,
             Arc::clone(&child_sink),
         ));
-        let child_cancel = cancel.child();
+        let master_cancel = CancelToken::new();
         let child_result_slot: SubagentResultSlot = Arc::new(Mutex::new(None));
-
         let mut child_actor = SessionActor::new_with_role(
             SessionActorConfig {
                 session_id: child_session_id,
@@ -1496,7 +2201,7 @@ impl SubagentOrchestrator {
                 runtime: Arc::clone(&self.runtime),
                 clock: Arc::clone(&self.clock),
                 sink: child_sink,
-                cancel: Arc::new(Mutex::new(child_cancel.clone())),
+                cancel: Arc::new(Mutex::new(master_cancel.clone())),
                 reset_sink: child_reset_sink,
                 child_observer: self.child_observer.clone(),
             },
@@ -1530,191 +2235,87 @@ impl SubagentOrchestrator {
             None => args.prompt.clone(),
         };
 
-        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
-        let ui_forwarder = self.child_observer.clone().map(|observer| {
-            tokio::spawn(async move {
-                while let Some(event) = ui_rx.recv().await {
-                    observer.on_child_event(child_session_id, event);
-                }
-            })
+        let endpoint = child_actor.endpoint();
+        let wake_rx = child_actor.take_wake_receiver();
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let live = Arc::new(LiveChild {
+            session_id: child_session_id,
+            lineage: child_lineage.clone(),
+            workspace_path: child_workspace_path.clone(),
+            endpoint: Arc::clone(&endpoint),
+            cancel: Mutex::new(master_cancel),
+            state: Mutex::new(LiveChildState {
+                running: true,
+                last_settled: None,
+            }),
+            command_tx,
         });
-        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let timeout_handle = args
-            .timeout
-            .map(PositiveDuration::as_duration)
-            .map(|duration| {
-                let cancel_for_timeout = child_cancel.clone();
-                let flag = Arc::clone(&timed_out);
-                tokio::spawn(async move {
-                    tokio::time::sleep(duration).await;
-                    flag.store(true, Ordering::Release);
-                    cancel_for_timeout.cancel();
-                })
-            });
+        self.tree.register_live_child(&live);
 
-        if needs_swap_compaction {
-            let compact_result = child_actor
-                .handle_with_cancel(
-                    SessionCommand::FullCompaction,
-                    Some(child_cancel.clone()),
-                    ui_tx.clone(),
-                    None,
-                )
-                .await;
-            match compact_result {
-                Ok(())
-                | Err(crate::protocol::AgentError::Tool(ToolError::Compaction(
-                    harutal_core::error::CompactionError::Noop { .. },
-                ))) => {}
-                Err(error) => {
-                    if let Some(handle) = timeout_handle {
-                        handle.abort();
-                    }
-                    let _close_result = child_actor.close().await;
-                    drop(active_guard);
-                    return Err(ToolError::Io {
-                        message: format!(
-                            "compaction required during RLM model swap failed: {error}"
-                        ),
-                    });
-                }
-            }
-        }
-
-        let turn_result = child_actor
-            .handle_with_cancel(
-                SessionCommand::SendMessage {
-                    text: child_prompt,
-                    images: Vec::new(),
-                },
-                Some(child_cancel.clone()),
-                ui_tx,
-                None,
-            )
-            .await;
-
-        if let Some(handle) = timeout_handle {
-            handle.abort();
-        }
-        if let Some(forwarder) = ui_forwarder {
-            let _join = forwarder.await;
-        }
-        let _close_result = child_actor.close().await;
-        drop(active_guard);
-
-        let was_timed_out = timed_out.load(Ordering::Acquire);
-        let child_events = child_log
-            .read_active_prefix()
-            .map(|prefix| prefix.events)
-            .unwrap_or_default();
-        let invocation_events = if events_before_count <= child_events.len() {
-            &child_events[events_before_count..]
-        } else {
-            &child_events[..]
+        let driver_setup = crate::tools::child_driver::ChildDriverSetup {
+            actor: child_actor,
+            wake_rx,
+            command_rx,
+            live: Arc::clone(&live),
+            tree: Arc::clone(&self.tree),
+            runtime: Arc::clone(&self.runtime),
+            parent_sink: Arc::clone(&self.sink),
+            parent_blobs: Arc::clone(&self.blobs),
+            redactor: Arc::clone(&self.redactor),
+            xdg: self.xdg.clone(),
+            parent_config: self.config.clone(),
+            child_dir,
+            child_log,
+            result_slot: Arc::clone(&child_result_slot),
+            child_observer: self.child_observer.clone(),
+            initial_command: Some(ChildDriverCommand::RunPrompt {
+                text: child_prompt,
+                config_update: None,
+                run_swap_compaction: needs_swap_compaction,
+                timeout: args.timeout,
+                guard: None,
+            }),
+            initial_guard: Some(active_guard),
         };
-
-        let (mut final_text, usage, turn_end_reason) = summarize_child_turn(invocation_events);
-        let status = if was_timed_out {
-            SubagentStatus::TimedOut
-        } else if cancel.is_cancelled() {
-            SubagentStatus::Cancelled
-        } else if turn_result.is_err() {
-            SubagentStatus::Failed
-        } else {
-            match turn_end_reason {
-                Some(TurnEndReason::Complete) => SubagentStatus::Completed,
-                Some(TurnEndReason::Limit) => SubagentStatus::MaxStepsReached,
-                Some(TurnEndReason::Cancelled | TurnEndReason::Interrupted) => {
-                    SubagentStatus::Cancelled
-                }
-                Some(TurnEndReason::Error) | None => SubagentStatus::Failed,
-            }
-        };
-
-        if final_text.is_empty()
-            && let Err(error) = &turn_result
-        {
-            final_text = error.to_string();
-        }
-        {
-            let redactor = lock(&self.redactor);
-            redactor.redact_in_place(&mut final_text);
-        }
-
-        // Copy blob-backed structured result from child BlobStore into parent BlobStore,
-        // redacting secrets BEFORE persisting to disk so raw secrets never enter parent blobs.
-        let mut data_ref = lock(&child_result_slot).take();
-        if let Some(ref mut payload) = data_ref {
-            if let DataPayloadRef::Blob { digest, .. } = payload {
-                let child_blobs = BlobStore::with_limits(
-                    child_dir,
-                    BlobLimits {
-                        max_image_bytes: child_config.limits.max_image_bytes,
-                        max_pixels: BlobLimits::default().max_pixels,
-                    },
-                );
-                let mut value =
-                    child_blobs
-                        .read_data_value(digest)
-                        .map_err(|error| ToolError::Io {
-                            message: format!("failed to read child result blob {digest}: {error}"),
-                        })?;
-                {
-                    let redactor = lock(&self.redactor);
-                    redact_memory_value(&redactor, &mut value);
-                }
-                let stored = self
-                    .blobs
-                    .store_data_payload(value, self.config.limits.subagent_max_data_bytes)
-                    .map_err(|error| ToolError::Io {
-                        message: format!(
-                            "failed to copy child result blob into parent store: {error}"
-                        ),
-                    })?;
-                *payload = stored;
-            }
-            let redactor = lock(&self.redactor);
-            redact_data_payload_ref(&redactor, payload);
-        }
-
-        let (branch, diff_summary) = match &child_lineage.workspace {
-            SubagentWorkspace::Inherit => (None, None),
-            SubagentWorkspace::Worktree {
-                branch,
-                base_commit,
-            } => {
-                let summary =
-                    compute_worktree_diff_summary(&child_workspace_path, *base_commit).await;
-                (Some(branch.clone()), summary)
-            }
-        };
-
-        let duration = started.elapsed();
-        self.sink.append_batch(&[SessionEvent::SubagentSettled {
-            child_session_id,
-            name: child_lineage.name.clone(),
-            status,
-            usage,
-            duration,
-            diff_summary: diff_summary.clone(),
-            data_ref: data_ref.clone(),
-        }])?;
-
-        if cancel.is_cancelled() && !was_timed_out {
-            return Err(ToolError::Cancelled);
-        }
+        crate::tools::child_driver::spawn_child_driver(driver_setup);
 
         Ok(AgentsSpawnRlmOutput {
             agent_id: child_session_id,
             name: child_lineage.name,
-            status,
-            text: final_text,
-            data: data_ref,
-            branch,
-            diff_summary,
-            usage,
-            duration,
+            status: AgentRunStatus::Running,
+            model: model_display,
+            reasoning,
+            workspace: workspace_request(&child_lineage.workspace),
+            branch: child_lineage.workspace.branch().cloned(),
+            permission_mode: effective_permission_mode,
+            board: child_lineage.board,
         })
+    }
+
+    fn find_spawn_context_ref(&self, child_id: SessionId) -> Option<DataPayloadRef> {
+        let find_in = |log: &JsonlLog| -> Option<DataPayloadRef> {
+            let events = log.read_active_prefix().ok()?.events;
+            let expanded = expand_context_checkpoints(&events);
+            expanded.iter().rev().find_map(|env| match &env.event {
+                SessionEvent::SubagentSpawned {
+                    child_session_id,
+                    context_ref,
+                    ..
+                } if *child_session_id == child_id => context_ref.clone(),
+                _ => None,
+            })
+        };
+        if let Some(found) = find_in(&self.log) {
+            return Some(found);
+        }
+        let root_dir =
+            SessionDir::for_session(&self.xdg.sessions_dir(), &self.tree.root_session_id);
+        let root_log = JsonlLog::for_session(&root_dir);
+        if root_log.path().exists() {
+            find_in(&root_log)
+        } else {
+            None
+        }
     }
 
     fn collect_fork_prefix(&self) -> Result<(Seq, Vec<SessionEvent>), ToolError> {
@@ -1724,8 +2325,6 @@ impl SubagentOrchestrator {
             .map_err(|error| ToolError::Io {
                 message: format!("failed to read parent log for fork: {error}"),
             })?;
-        // Include all settled events prior to the current in-flight step so the forked child
-        // never inherits an unsettled `tool/call` for the `run_code` that spawned it.
         let mut cutoff = 0usize;
         let mut last_seq = Seq(0);
         for (index, envelope) in prefix.events.iter().enumerate() {
@@ -1757,8 +2356,6 @@ impl SubagentOrchestrator {
         Ok((last_seq, copied))
     }
 
-    /// Evaluates whether a `resume` model swap requires running `FullCompaction` before the next
-    /// turn, or must be rejected because uncompacted history already exceeds `W_new`.
     fn evaluate_swap_compaction(
         &self,
         child_config: &ConfigV1,
@@ -1794,8 +2391,6 @@ impl SubagentOrchestrator {
         if compact_handoff {
             return Ok(true);
         }
-        // If the target model requires `reasoning_content` replay on every prior assistant turn,
-        // swapping from another origin strips those provider items and requires compaction first.
         if capabilities.reasoning_replay.value == ReasoningReplayRequirement::ReasoningContent
             && let Some(provider) = self.config.providers.get(provider_id)
         {
@@ -1835,6 +2430,7 @@ struct EligibleModel {
     provider_display_name: String,
     model_id: ModelId,
     display_name: String,
+    max_concurrent_requests: Option<NonZeroU32>,
     capabilities: harutal_core::llm::ModelCapabilities,
 }
 
@@ -1843,6 +2439,13 @@ struct DiskChildRecord {
     workspace_path: PathBuf,
     route: Option<SessionRouteState>,
     status: Option<SubagentStatus>,
+}
+
+fn workspace_request(workspace: &SubagentWorkspace) -> WorkspaceRequest {
+    match workspace {
+        SubagentWorkspace::Inherit => WorkspaceRequest::Inherit,
+        SubagentWorkspace::Worktree { .. } => WorkspaceRequest::Worktree,
+    }
 }
 
 fn ambiguous_model_error(requested: &str, matches: &[&EligibleModel]) -> ToolError {
@@ -1872,15 +2475,6 @@ fn last_status_from_events(events: &[EventEnvelope]) -> Option<SubagentStatus> {
 }
 
 impl AgentToolsHandler for SubagentOrchestrator {
-    fn query<'a>(
-        &'a self,
-        _ctx: &'a ToolContext,
-        args: AgentsQueryArgs,
-        cancel: CancelToken,
-    ) -> Pin<Box<dyn Future<Output = Result<AgentsQueryOutput, ToolError>> + Send + 'a>> {
-        Box::pin(async move { self.execute_query(args, cancel).await })
-    }
-
     fn spawn_rlm<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -1888,6 +2482,22 @@ impl AgentToolsHandler for SubagentOrchestrator {
         cancel: CancelToken,
     ) -> Pin<Box<dyn Future<Output = Result<AgentsSpawnRlmOutput, ToolError>> + Send + 'a>> {
         Box::pin(async move { self.execute_spawn_rlm(ctx, args, cancel).await })
+    }
+
+    fn get_result(
+        &self,
+        _ctx: &ToolContext,
+        args: AgentsGetResultArgs,
+    ) -> Result<AgentsGetResultOutput, ToolError> {
+        self.execute_get_result(args.agent_id)
+    }
+
+    fn cancel(
+        &self,
+        _ctx: &ToolContext,
+        args: AgentsCancelArgs,
+    ) -> Result<AgentsCancelOutput, ToolError> {
+        self.execute_cancel(args.agent_id)
     }
 
     fn set_result(
@@ -1914,6 +2524,23 @@ impl AgentToolsHandler for SubagentOrchestrator {
     ) -> Result<AgentsListAgentsOutput, ToolError> {
         Ok(self.execute_list_agents())
     }
+
+    fn swarm_post<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+        args: SwarmPostArgs,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = Result<SwarmPostOutput, ToolError>> + Send + 'a>> {
+        Box::pin(async move { self.execute_swarm_post(&args, &cancel) })
+    }
+
+    fn swarm_read(
+        &self,
+        _ctx: &ToolContext,
+        args: SwarmReadArgs,
+    ) -> Result<SwarmReadOutput, ToolError> {
+        self.execute_swarm_read(args)
+    }
 }
 
 fn append_fork_events(child_log: &JsonlLog, events: &[SessionEvent]) -> Result<(), ToolError> {
@@ -1921,7 +2548,7 @@ fn append_fork_events(child_log: &JsonlLog, events: &[SessionEvent]) -> Result<(
         return Ok(());
     }
     let mut writer = JsonlWriter::open(child_log.clone()).map_err(|error| ToolError::Io {
-        message: format!("failed to open forked child log: {error}"),
+        message: format!("failed to open child log: {error}"),
     })?;
     let next = writer.next_seq();
     let envelopes: Vec<EventEnvelope> = events
@@ -1939,12 +2566,14 @@ fn append_fork_events(child_log: &JsonlLog, events: &[SessionEvent]) -> Result<(
     writer
         .append_batch(&envelopes)
         .map_err(|error| ToolError::Io {
-            message: format!("failed to write forked prefix to child log: {error}"),
+            message: format!("failed to write events to child log: {error}"),
         })?;
     Ok(())
 }
 
-fn summarize_child_turn(events: &[EventEnvelope]) -> (String, UsageStats, Option<TurnEndReason>) {
+pub(crate) fn summarize_child_turn(
+    events: &[EventEnvelope],
+) -> (String, UsageStats, Option<TurnEndReason>) {
     let mut usage = UsageStats::default();
     let mut last_assistant_text = String::new();
     let mut turn_end_reason = None;
@@ -2085,7 +2714,7 @@ async fn create_git_worktree(
     ))
 }
 
-async fn compute_worktree_diff_summary(
+pub(crate) async fn compute_worktree_diff_summary(
     worktree_path: &Path,
     base_commit: GitCommitOid,
 ) -> Option<WorktreeDiffSummary> {
@@ -2165,7 +2794,7 @@ async fn compute_worktree_diff_summary(
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn next_uuid_v7_bits() -> u128 {
+pub(crate) fn next_uuid_v7_bits() -> u128 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -2190,10 +2819,10 @@ fn next_uuid_v7_bits() -> u128 {
     u128::from_be_bytes(bytes)
 }
 
-fn next_query_id() -> QueryId {
-    QueryId::from_u128(next_uuid_v7_bits())
+fn next_swarm_post_id() -> SwarmPostId {
+    SwarmPostId::from_u128(next_uuid_v7_bits())
 }
 
-fn next_session_id() -> SessionId {
+pub(crate) fn next_session_id() -> SessionId {
     SessionId::from_u128(next_uuid_v7_bits())
 }

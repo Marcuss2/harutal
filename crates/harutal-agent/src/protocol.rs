@@ -65,6 +65,9 @@ pub enum SessionCommand {
         /// Explicit reattachment provenance records, in order.
         reattachments: Vec<SourceReattachment>,
     },
+    /// Start a turn carrying coalesced inbound `@mention`/settlement notices when unread items
+    /// are queued; a no-op when the inbound queue is empty.
+    DeliverInbound,
     /// Cancel every active wait and settle the current turn.
     Stop,
     /// Decide one pending host-tool approval.
@@ -107,6 +110,12 @@ pub enum SessionStatus {
     AwaitingApproval,
     /// Host or model compaction is active.
     Compacting,
+    /// The root session finished its turn and is waiting at zero token cost for `running`
+    /// actively executing descendant subagents (ADR 0049).
+    WaitingForChildren {
+        /// Number of actively running descendant subagents.
+        running: u32,
+    },
     /// The actor is closed.
     Closed,
 }
@@ -284,6 +293,14 @@ pub trait SessionCommandHandler: Send {
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         let _ = cancel;
         self.handle_with_events(command, events, settings)
+    }
+
+    /// Takes the actor's reactive wakeup receiver, when it has one (ADR 0049).
+    ///
+    /// Drivers select on this channel to wake an idle session immediately when an inbound
+    /// board post or child settlement notice is queued.
+    fn take_wake_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<()>> {
+        None
     }
 
     /// Closes the actor and releases session resources.

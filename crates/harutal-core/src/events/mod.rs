@@ -40,8 +40,8 @@ use crate::content::{AssistantPart, OriginIdentity, ProgramValue, ProviderItem, 
 use crate::error::{SessionDiagnostic, ToolError};
 use crate::ids::{
     ApiProtocol, ApprovalId, BlockId, BlockRange, CallId, ChainId, CompactionId, MillisTimestamp,
-    ModelId, PromptCacheKey, ProviderId, QueryId, ReasoningLevel, RequestId, ResponseId, Seq,
-    SessionId, Sha256Digest, StepId, ToolName, TurnId, UserMessageRef,
+    ModelId, PromptCacheKey, ProviderId, ReasoningLevel, RequestId, ResponseId, Seq, SessionId,
+    Sha256Digest, StepId, SwarmPostId, ToolName, TurnId, UserMessageRef,
 };
 use crate::llm::{FinishReason, ProviderErrorSummary, RequestProtocol, UsageStats};
 use crate::memory::{
@@ -51,8 +51,8 @@ use crate::memory::{
 use crate::policy::{ApprovalDecision, PermissionMode, SessionGrantKey};
 use crate::source::SourceState;
 use crate::subagent::{
-    DataPayloadRef, SubagentLineage, SubagentName, SubagentSeed, SubagentStatus,
-    WorktreeDiffSummary,
+    DataPayloadRef, SubagentLineage, SubagentName, SubagentSeed, SubagentStatus, SwarmAuthor,
+    SwarmMention, WorktreeDiffSummary,
 };
 use crate::tools::{HostToolCall, HostToolOutput, RunCodeArgs};
 

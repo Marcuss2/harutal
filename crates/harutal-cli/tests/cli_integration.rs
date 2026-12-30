@@ -9,16 +9,18 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll};
+use std::task::{Context as TaskContext, Poll, Waker};
 
 use harutal_cli::{parse_args, run_with_client};
 use harutal_config::credentials::CredentialStore;
 use harutal_config::xdg::XdgRoots;
+use harutal_core::content::UserContentPart;
 use harutal_core::ids::CallId;
 use harutal_core::llm::{
-    DiscoveredModel, EventStream, FinishReason, GenerateRequest, ModelDiscoveryRequest,
-    ProviderError, StreamEvent,
+    DiscoveredModel, EventStream, FinishReason, GenerateRequest, HistoryItem,
+    ModelDiscoveryRequest, ProviderError, StreamEvent,
 };
 use harutal_core::tools::RunCodeArgs;
 use harutal_core::traits::{BlobReader, CancelToken, LlmClient};
@@ -175,6 +177,24 @@ fn setup(
     Arc<dyn HostClient>,
     String,
 ) {
+    setup_with_llm(
+        Arc::new(FakeLlm {
+            replies: Mutex::new(VecDeque::from(replies)),
+        }),
+        raw_args,
+    )
+}
+
+fn setup_with_llm(
+    llm: Arc<dyn LlmClient>,
+    raw_args: &[&str],
+) -> (
+    TempDir,
+    XdgRoots,
+    harutal_cli::CliArgs,
+    Arc<dyn HostClient>,
+    String,
+) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let cfg_home = root.join("config");
@@ -205,9 +225,7 @@ fn setup(
     cfg.overrides = args.overrides.clone();
     let service = HostService::with_llm(
         cfg,
-        Arc::new(FakeLlm {
-            replies: Mutex::new(VecDeque::from(replies)),
-        }),
+        llm,
         CredentialStore::new(xdg.credentials_file(), Box::new(StaticKeychain)),
         CredentialStore::new(xdg.credentials_file(), Box::new(StaticKeychain)),
     )
@@ -324,6 +342,149 @@ async fn timeout_invokes_stop_and_exits_124() {
         String::from_utf8(stderr)
             .unwrap()
             .contains("timeout reached")
+    );
+}
+
+struct WaitingChildLlm {
+    release: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+struct WaitingChildStream {
+    release: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    sent_text: bool,
+}
+
+impl EventStream for WaitingChildStream {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<StreamEvent>> {
+        if !self.release.load(Ordering::SeqCst) {
+            *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        if self.sent_text {
+            return Poll::Ready(None);
+        }
+        self.sent_text = true;
+        Poll::Ready(Some(StreamEvent::TextDelta("child done".to_owned())))
+    }
+}
+
+impl LlmClient for WaitingChildLlm {
+    fn stream<'a>(
+        &'a self,
+        req: GenerateRequest,
+        _blobs: &'a dyn BlobReader,
+        _cancel: CancelToken,
+    ) -> Pin<Box<dyn EventStream + 'a>> {
+        let is_child = req.history.iter().any(|item| match item {
+            HistoryItem::User { content } => content.iter().any(|part| match part {
+                UserContentPart::Text { text } => text.contains("child waits"),
+                UserContentPart::Image { .. } => false,
+            }),
+            _ => false,
+        });
+        if is_child {
+            return Box::pin(WaitingChildStream {
+                release: Arc::clone(&self.release),
+                waker: Arc::clone(&self.waker),
+                sent_text: false,
+            });
+        }
+        let has_tool_result = req
+            .history
+            .iter()
+            .any(|item| matches!(item, HistoryItem::ToolResult { .. }));
+        let settled_notice = req.history.iter().any(|item| match item {
+            HistoryItem::RuntimeNotice { text } => text.contains("subagent settled"),
+            _ => false,
+        });
+        let events = if !has_tool_result {
+            vec![
+                StreamEvent::ToolCallDone {
+                    id: CallId::try_new("call_1".to_owned()).unwrap(),
+                    args: RunCodeArgs {
+                        code: "await tools.agents.spawn_rlm(name='child', prompt='child waits')"
+                            .to_owned(),
+                        timeout: None,
+                    },
+                },
+                StreamEvent::Completed {
+                    finish_reason: FinishReason::ToolCalls,
+                    response_id: None,
+                },
+            ]
+        } else {
+            let text = if settled_notice {
+                "root done"
+            } else {
+                "root waiting"
+            };
+            vec![
+                StreamEvent::TextDelta(text.to_owned()),
+                StreamEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    response_id: None,
+                },
+            ]
+        };
+        Box::pin(StreamImpl {
+            events: VecDeque::from(events),
+            block: None,
+        })
+    }
+
+    fn discover_models<'a>(
+        &'a self,
+        _request: &ModelDiscoveryRequest,
+        _cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<DiscoveredModel>, ProviderError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[tokio::test]
+async fn stays_alive_while_waiting_for_children_then_exits_on_idle() {
+    let release = Arc::new(AtomicBool::new(false));
+    let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+    let llm = Arc::new(WaitingChildLlm {
+        release: Arc::clone(&release),
+        waker: Arc::clone(&waker),
+    });
+    let (_tmp, xdg, args, host, _) = setup_with_llm(llm, &["--prompt", "spawn child"]);
+    let release_task = {
+        let release = Arc::clone(&release);
+        let waker = Arc::clone(&waker);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            release.store(true, Ordering::SeqCst);
+            if let Some(waker) = waker.lock().unwrap().take() {
+                waker.wake();
+            }
+        })
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_client(
+        &args,
+        "spawn child".to_owned(),
+        host,
+        &xdg,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    release_task.await.unwrap();
+    assert_eq!(code, ExitCode::SUCCESS);
+    let out = String::from_utf8(stdout).unwrap();
+    assert!(
+        out.contains("root done"),
+        "CLI must stay alive through WaitingForChildren and print the final root turn: {out}"
+    );
+    assert!(
+        !out.contains("root waiting") || out.contains("root done"),
+        "root waiting text should not be the final output"
     );
 }
 

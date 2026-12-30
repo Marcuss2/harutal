@@ -15,15 +15,16 @@ use serde_with::{DurationMilliSeconds, serde_as};
 use crate::compaction::{ContextStats, ImageDropCutoff};
 use crate::content::ProgramValue;
 use crate::ids::{
-    BlockId, BlockRange, CallId, ModelId, ModelSelector, PositiveDuration, ProviderId, QueryId,
-    ReasoningLevel, Seq, SessionId, Sha256Digest, ToolName, UserMessageRef,
+    BlockId, BlockRange, CallId, ModelSelector, PositiveDuration, ProviderId, ReasoningLevel, Seq,
+    SessionId, Sha256Digest, SwarmPostId, ToolName, UserMessageRef,
 };
 use crate::llm::UsageStats;
 use crate::policy::PermissionMode;
 use crate::source::SourceState;
 use crate::subagent::{
-    BoardParticipation, DataPayloadRef, GitBranchName, SpawnSeedRequest, SubagentDepth,
-    SubagentName, SubagentStatus, WorkspaceRequest, WorktreeDiffSummary,
+    AgentRunStatus, BoardParticipation, DataPayloadRef, GitBranchName, SpawnSeedRequest,
+    SubagentDepth, SubagentHeartbeat, SubagentName, SubagentStatus, SwarmAuthor, SwarmMention,
+    WorkspaceRequest, WorktreeDiffSummary,
 };
 
 /// Typed, Python-friendly schema IR for one tool descriptor.
@@ -514,12 +515,15 @@ pub enum HostToolCall {
     /// `context.source`
     #[serde(rename = "context.source")]
     ContextSource(ContextSourceArgs),
-    /// `agents.query`
-    #[serde(rename = "agents.query")]
-    AgentsQuery(AgentsQueryArgs),
     /// `agents.spawn_rlm`
     #[serde(rename = "agents.spawn_rlm")]
     AgentsSpawnRlm(AgentsSpawnRlmArgs),
+    /// `agents.get_result`
+    #[serde(rename = "agents.get_result")]
+    AgentsGetResult(AgentsGetResultArgs),
+    /// `agents.cancel`
+    #[serde(rename = "agents.cancel")]
+    AgentsCancel(AgentsCancelArgs),
     /// `agents.set_result`
     #[serde(rename = "agents.set_result")]
     AgentsSetResult(AgentsSetResultArgs),
@@ -529,46 +533,12 @@ pub enum HostToolCall {
     /// `agents.list_agents`
     #[serde(rename = "agents.list_agents")]
     AgentsListAgents(AgentsListAgentsArgs),
-}
-
-/// Logged arguments for `agents.query` (ADR 0049).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentsQueryArgs {
-    /// Leaf query prompt.
-    pub prompt: String,
-    /// Optional structured context reference (inline `<= 64 KiB` or blob-backed).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<DataPayloadRef>,
-    /// Optional configured model selector (display name, `provider/display_name`, or wire id).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<ModelSelector>,
-    /// Optional configured reasoning effort override.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<ReasoningLevel>,
-    /// Optional maximum output tokens cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<NonZeroU64>,
-}
-
-/// Logged result for `agents.query` (ADR 0049).
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentsQueryOutput {
-    /// Host-generated query identifier.
-    pub query_id: QueryId,
-    /// Leaf completion text.
-    pub text: String,
-    /// Provider that served the leaf completion.
-    pub provider: ProviderId,
-    /// Model that served the leaf completion.
-    pub model: ModelId,
-    /// Exact provider usage, when reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<UsageStats>,
-    /// Wall-clock duration serialized as `duration_ms`.
-    #[serde_as(as = "DurationMilliSeconds<u64>")]
-    #[serde(rename = "duration_ms")]
-    pub duration: Duration,
+    /// `swarm.post`
+    #[serde(rename = "swarm.post")]
+    SwarmPost(SwarmPostArgs),
+    /// `swarm.read`
+    #[serde(rename = "swarm.read")]
+    SwarmRead(SwarmReadArgs),
 }
 
 /// Logged arguments for `agents.spawn_rlm` (ADR 0049).
@@ -616,32 +586,86 @@ pub struct AgentsSpawnRlmArgs {
 }
 
 /// Logged result for `agents.spawn_rlm` (ADR 0049).
-#[serde_as]
+///
+/// Spawning is always non-blocking: the handle is returned immediately while the child runs in
+/// the background.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsSpawnRlmOutput {
+    /// Durable child session identifier (pass to `resume`, `get_result`, or `cancel`).
+    pub agent_id: SessionId,
+    /// Resolved (auto-deduplicated) subagent roster name.
+    pub name: SubagentName,
+    /// Current execution state (`running` immediately after spawn).
+    pub status: AgentRunStatus,
+    /// Display name of the resolved model serving the child.
+    pub model: String,
+    /// Resolved reasoning effort level, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningLevel>,
+    /// Workspace mode (`inherit` or `worktree`).
+    pub workspace: WorkspaceRequest,
+    /// Worktree branch name, when the child runs in an isolated git worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<GitBranchName>,
+    /// Effective permission mode enforced for the child.
+    pub permission_mode: PermissionMode,
+    /// Whether the child participates in the root Swarm Board.
+    pub board: BoardParticipation,
+}
+
+/// Logged arguments for `agents.get_result` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsGetResultArgs {
     /// Durable child session identifier.
     pub agent_id: SessionId,
-    /// Resolved subagent roster name.
+}
+
+/// Logged result for `agents.get_result` (ADR 0049).
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsGetResultOutput {
+    /// Durable child session identifier.
+    pub agent_id: SessionId,
+    /// Roster name of the child.
     pub name: SubagentName,
-    /// Terminal outcome of this invocation.
-    pub status: SubagentStatus,
-    /// Final assistant text produced by the child.
-    pub text: String,
-    /// Optional structured result payload reference returned via `agents.set_result`.
+    /// `running` while the child has no settled turn yet, otherwise its terminal status.
+    pub status: AgentRunStatus,
+    /// Latest settled turn's final assistant text (`None` while running with no settled turn).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Latest settled structured result payload (`None` when the child returned text only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<DataPayloadRef>,
-    /// Worktree branch name, when the child ran in an isolated git worktree.
+    /// Worktree branch name, when the child owns one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<GitBranchName>,
     /// Typed diff summary relative to the worktree base commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_summary: Option<WorktreeDiffSummary>,
-    /// Aggregated exact provider usage across the child's invocation.
+    /// Aggregated exact provider usage across the child's latest settled invocation.
     pub usage: UsageStats,
     /// Wall-clock duration serialized as `duration_ms`.
     #[serde_as(as = "DurationMilliSeconds<u64>")]
     #[serde(rename = "duration_ms")]
     pub duration: Duration,
+}
+
+/// Logged arguments for `agents.cancel` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsCancelArgs {
+    /// Durable child session identifier whose subtree should be cancelled.
+    pub agent_id: SessionId,
+}
+
+/// Logged result for `agents.cancel` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsCancelOutput {
+    /// Durable child session identifier targeted for cancellation.
+    pub agent_id: SessionId,
+    /// Whether the target child session (or any descendant) was cancelled.
+    pub cancelled: bool,
+    /// Number of descendant child sessions cancelled with it.
+    pub descendants_cancelled: u32,
 }
 
 /// Logged arguments for `agents.set_result` (ADR 0049).
@@ -665,9 +689,7 @@ pub struct AgentsListModelsArgs {}
 /// One RLM-eligible model entry returned by `agents.list_models`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RlmModelEntry {
-    /// User-facing display name (local alias or compact wire-id tail).
-    pub display_name: String,
-    /// Unambiguous selector to pass to `model=` (`display_name` when unique, else `provider/display_name`).
+    /// Single unambiguous copyable selector to pass to `model=`.
     pub selector: ModelSelector,
     /// Provider display name.
     pub provider: String,
@@ -685,12 +707,15 @@ pub struct RlmModelEntry {
     pub context_window: NonZeroU64,
     /// Whether the model accepts image input.
     pub image_input: bool,
+    /// Per-model concurrent request cap (`None` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_requests: Option<NonZeroU32>,
 }
 
 /// Logged result for `agents.list_models` (ADR 0049).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsListModelsOutput {
-    /// RLM-eligible configured tool-calling models available to `spawn_rlm` / `query`.
+    /// RLM-eligible configured tool-calling models available to `spawn_rlm`.
     pub models: Vec<RlmModelEntry>,
 }
 
@@ -728,6 +753,11 @@ pub struct RlmAgentEntry {
     /// Last recorded permission mode for this child, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
+    /// Whether this child participates in the root Swarm Board.
+    pub board: BoardParticipation,
+    /// Live zero-transcript heartbeat (`steps`, `elapsed_ms`, `last_tool`).
+    #[serde(flatten)]
+    pub heartbeat: SubagentHeartbeat,
 }
 
 /// Logged result for `agents.list_agents` (ADR 0049).
@@ -735,6 +765,59 @@ pub struct RlmAgentEntry {
 pub struct AgentsListAgentsOutput {
     /// Known child sessions in the current root session tree.
     pub agents: Vec<RlmAgentEntry>,
+}
+
+/// Logged arguments for `swarm.post` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmPostArgs {
+    /// Board post body text; `@lead`, `@all`, and `@<name>` mentions are parsed and dispatched.
+    pub body: String,
+}
+
+/// Logged result for `swarm.post` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmPostOutput {
+    /// Host-generated board post identifier.
+    pub post_id: SwarmPostId,
+    /// Root-log sequence number assigned to the durable `swarm/post` event.
+    pub seq: Seq,
+    /// Parsed mention targets.
+    pub mentions: Vec<SwarmMention>,
+}
+
+/// Logged arguments for `swarm.read` (ADR 0049).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmReadArgs {
+    /// Return posts with `seq > since_seq` when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<Seq>,
+    /// Maximum number of posts to return (default 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<NonZeroU32>,
+}
+
+/// One durable Swarm Board post returned by `swarm.read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmPostEntry {
+    /// Root-log sequence number of the `swarm/post` event.
+    pub seq: Seq,
+    /// Host-generated board post identifier.
+    pub post_id: SwarmPostId,
+    /// Session that authored the post.
+    pub author_session_id: SessionId,
+    /// Typed author identity.
+    pub author: SwarmAuthor,
+    /// Post body text.
+    pub body: String,
+    /// Parsed mention targets.
+    pub mentions: Vec<SwarmMention>,
+}
+
+/// Logged result for `swarm.read` (ADR 0049).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmReadOutput {
+    /// Board posts in deterministic sequence order.
+    pub posts: Vec<SwarmPostEntry>,
 }
 
 impl HostToolCall {
@@ -761,11 +844,14 @@ impl HostToolCall {
             Self::ContextCompact(_) => "context.compact",
             Self::ContextRecall(_) => "context.recall",
             Self::ContextSource(_) => "context.source",
-            Self::AgentsQuery(_) => "agents.query",
             Self::AgentsSpawnRlm(_) => "agents.spawn_rlm",
+            Self::AgentsGetResult(_) => "agents.get_result",
+            Self::AgentsCancel(_) => "agents.cancel",
             Self::AgentsSetResult(_) => "agents.set_result",
             Self::AgentsListModels(_) => "agents.list_models",
             Self::AgentsListAgents(_) => "agents.list_agents",
+            Self::SwarmPost(_) => "swarm.post",
+            Self::SwarmRead(_) => "swarm.read",
         };
         ToolName::try_new(name).unwrap()
     }
@@ -808,12 +894,15 @@ pub enum HostToolOutput {
     /// `context.source` result.
     #[serde(rename = "context.source")]
     ContextSource(ContextSourceOutput),
-    /// `agents.query` result.
-    #[serde(rename = "agents.query")]
-    AgentsQuery(AgentsQueryOutput),
     /// `agents.spawn_rlm` result.
     #[serde(rename = "agents.spawn_rlm")]
     AgentsSpawnRlm(Box<AgentsSpawnRlmOutput>),
+    /// `agents.get_result` result.
+    #[serde(rename = "agents.get_result")]
+    AgentsGetResult(Box<AgentsGetResultOutput>),
+    /// `agents.cancel` result.
+    #[serde(rename = "agents.cancel")]
+    AgentsCancel(AgentsCancelOutput),
     /// `agents.set_result` result.
     #[serde(rename = "agents.set_result")]
     AgentsSetResult(AgentsSetResultOutput),
@@ -823,6 +912,12 @@ pub enum HostToolOutput {
     /// `agents.list_agents` result.
     #[serde(rename = "agents.list_agents")]
     AgentsListAgents(AgentsListAgentsOutput),
+    /// `swarm.post` result.
+    #[serde(rename = "swarm.post")]
+    SwarmPost(SwarmPostOutput),
+    /// `swarm.read` result.
+    #[serde(rename = "swarm.read")]
+    SwarmRead(SwarmReadOutput),
 }
 
 /// Limits applied to one Python program run.

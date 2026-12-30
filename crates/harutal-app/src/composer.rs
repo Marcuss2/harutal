@@ -195,6 +195,8 @@ pub enum WorkState {
     ProgramRunning,
     /// A shell process is executing.
     ShellRunning,
+    /// The root session is waiting at zero token cost for running descendant subagents.
+    WaitingForChildren,
     /// A host approval prompt is pending.
     AwaitingApproval,
     /// Automatic or full compaction is active.
@@ -220,6 +222,7 @@ impl WorkState {
             Self::Streaming => "streaming",
             Self::RetryWait => "retrying",
             Self::ProgramRunning | Self::ShellRunning => "running",
+            Self::WaitingForChildren => "waiting on subagents",
             Self::AwaitingApproval => "awaiting approval",
             Self::Compacting => "compacting",
             Self::ModelDiscovery => "discovering models",
@@ -233,6 +236,7 @@ impl WorkState {
         match status {
             SessionStatus::Idle => Self::Idle,
             SessionStatus::RunningTurn => Self::Streaming,
+            SessionStatus::WaitingForChildren { .. } => Self::WaitingForChildren,
             SessionStatus::AwaitingApproval => Self::AwaitingApproval,
             SessionStatus::Compacting => Self::Compacting,
             SessionStatus::Closed => Self::Closed,
@@ -318,6 +322,16 @@ impl ComposerEnvironment {
             return ComposerMode::Disabled(DisabledReason::NoProviderModel);
         }
         ComposerMode::Send
+    }
+
+    /// Returns whether the draft may be submitted right now.
+    ///
+    /// While the root is waiting for subagents the primary button is Stop, but the user can
+    /// still send a steering message that wakes the root immediately.
+    #[must_use]
+    pub const fn can_submit(&self) -> bool {
+        matches!(self.primary_mode(), ComposerMode::Send)
+            || matches!(self.work, WorkState::WaitingForChildren)
     }
 
     /// Returns whether image attach controls are enabled and why not.
@@ -1001,7 +1015,7 @@ impl ComposerState {
                 }
             }
             ComposerKey::ShiftEnter => {
-                if matches!(env.primary_mode(), ComposerMode::Send) {
+                if env.can_submit() {
                     ComposerKeyAction::InsertNewline
                 } else {
                     ComposerKeyAction::None
@@ -1011,7 +1025,7 @@ impl ComposerState {
                 if self.ime_composing {
                     return ComposerKeyAction::None;
                 }
-                if matches!(env.primary_mode(), ComposerMode::Send) {
+                if env.can_submit() {
                     ComposerKeyAction::Send
                 } else {
                     ComposerKeyAction::None
@@ -1151,14 +1165,16 @@ impl ComposerState {
     /// and inline error are left untouched for rejected input.
     pub fn submit(&mut self, env: &ComposerEnvironment) -> Result<SendRequest, ComposerError> {
         match env.primary_mode() {
-            ComposerMode::Stop => return Err(ComposerError::Busy),
+            ComposerMode::Stop if !matches!(env.work, WorkState::WaitingForChildren) => {
+                return Err(ComposerError::Busy);
+            }
+            ComposerMode::Stop | ComposerMode::Send => {}
             ComposerMode::Disabled(DisabledReason::NoProviderModel) => {
                 return Err(ComposerError::NoProviderModel);
             }
             ComposerMode::Disabled(DisabledReason::SessionClosed) => {
                 return Err(ComposerError::SessionClosed);
             }
-            ComposerMode::Send => {}
         }
         if !self.has_content() {
             return Err(ComposerError::Empty);
@@ -1653,7 +1669,9 @@ pub fn show_with_footer(
     }
     let mode = env.primary_mode();
     let gate = env.image_attach_gate();
-    let send_enabled = matches!(mode, ComposerMode::Send);
+    let send_enabled = matches!(mode, ComposerMode::Send)
+        || (matches!(mode, ComposerMode::Stop)
+            && matches!(env.work, WorkState::WaitingForChildren));
     // Allow drafting the next message while work is running; Enter only sends when idle.
     let draft_editable = matches!(mode, ComposerMode::Send | ComposerMode::Stop);
     let context = ui.ctx().clone();
@@ -1959,6 +1977,22 @@ pub fn show_with_footer(
                             }
                         }
                         ComposerMode::Stop => {
+                            if matches!(env.work, WorkState::WaitingForChildren) {
+                                let enter_pressed = send_enabled
+                                    && has_focus
+                                    && !ime_event_this_frame
+                                    && state.shortcut_action(ComposerKey::Enter, env)
+                                        == ComposerKeyAction::Send
+                                    && consume_plain_key(ui, Key::Enter);
+                                let send_blocked =
+                                    pending_pastes > 0 || services.has_pending_paste();
+                                if enter_pressed
+                                    && !send_blocked
+                                    && let Ok(request) = state.submit(env)
+                                {
+                                    output.send = Some(request);
+                                }
+                            }
                             let escape_pressed = state.shortcut_action(ComposerKey::Escape, env)
                                 == ComposerKeyAction::Stop
                                 && consume_plain_key(ui, Key::Escape);

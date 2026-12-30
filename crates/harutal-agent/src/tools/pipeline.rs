@@ -35,6 +35,7 @@ use serde_json::Value;
 use crate::policy::{PolicyEngine, SessionGrantStore};
 use crate::redact::{redact_data_payload_ref, redact_worktree_diff_summary};
 use crate::redactor::SecretRedactor;
+use crate::swarm::SharedEndpoint;
 use crate::tools::agents::{self, AgentToolsHandler};
 use crate::tools::context_read::{self, ContextBudget, ContextTools};
 use crate::tools::fs::FsExecutor;
@@ -332,6 +333,7 @@ pub struct ToolPipeline {
     clock: Option<Arc<dyn ProgramClockPause>>,
     compactor: Option<Arc<dyn CompactionHandler>>,
     agents: Option<Arc<dyn AgentToolsHandler>>,
+    endpoint: Option<SharedEndpoint>,
     blobs: Option<Arc<BlobStore>>,
     subagents_enabled: bool,
     max_data_bytes: std::num::NonZeroU64,
@@ -369,6 +371,7 @@ impl ToolPipeline {
             clock: None,
             compactor: None,
             agents: None,
+            endpoint: None,
             blobs: None,
             subagents_enabled: false,
             max_data_bytes: DEFAULT_MAX_DATA_BYTES,
@@ -408,19 +411,28 @@ impl ToolPipeline {
         self
     }
 
-    /// Enables or disables RLM subagent tools (`agents.*`) in this pipeline (ADR 0049).
+    /// Enables or disables RLM subagent and Swarm Board tools (`agents.*`, `swarm.*`) (ADR 0049).
     #[must_use]
     pub fn with_subagents_enabled(mut self, enabled: bool) -> Self {
         self.subagents_enabled = enabled;
-        self.descriptors
-            .retain(|descriptor| !descriptor.name.as_ref().starts_with("agents."));
+        self.descriptors.retain(|descriptor| {
+            !descriptor.name.as_ref().starts_with("agents.")
+                && !descriptor.name.as_ref().starts_with("swarm.")
+        });
         if enabled {
             self.descriptors.extend(agents::descriptors());
         }
         self
     }
 
-    /// Sets the RLM subagent tool handler (`agents.query`, `agents.spawn_rlm`, `agents.set_result`).
+    /// Sets the live heartbeat endpoint used to record the most recent host tool call.
+    #[must_use]
+    pub(crate) fn with_endpoint(mut self, endpoint: SharedEndpoint) -> Self {
+        self.endpoint = Some(endpoint);
+        self
+    }
+
+    /// Sets the RLM subagent and Swarm tool handler.
     #[must_use]
     pub fn with_agents_handler(mut self, handler: Arc<dyn AgentToolsHandler>) -> Self {
         self.agents = Some(handler);
@@ -559,11 +571,14 @@ impl ToolPipeline {
         let tool = call.tool_name();
         if matches!(
             call,
-            HostToolCall::AgentsQuery(_)
-                | HostToolCall::AgentsSpawnRlm(_)
+            HostToolCall::AgentsSpawnRlm(_)
+                | HostToolCall::AgentsGetResult(_)
+                | HostToolCall::AgentsCancel(_)
                 | HostToolCall::AgentsSetResult(_)
                 | HostToolCall::AgentsListModels(_)
                 | HostToolCall::AgentsListAgents(_)
+                | HostToolCall::SwarmPost(_)
+                | HostToolCall::SwarmRead(_)
         ) {
             if !self.subagents_enabled {
                 return Err(ToolError::PermissionDenied {
@@ -626,17 +641,6 @@ impl ToolPipeline {
         call: HostToolCall,
     ) -> Result<HostToolCall, ToolError> {
         match call {
-            HostToolCall::AgentsQuery(mut args) => {
-                if args.prompt.trim().is_empty() {
-                    return Err(ToolError::Validation {
-                        message: "agents.query `prompt` must not be empty".to_owned(),
-                    });
-                }
-                if let Some(context) = args.context.take() {
-                    args.context = Some(self.prepare_data_payload(context)?);
-                }
-                Ok(HostToolCall::AgentsQuery(args))
-            }
             HostToolCall::AgentsSpawnRlm(mut args) => {
                 if args.prompt.trim().is_empty() {
                     return Err(ToolError::Validation {
@@ -651,6 +655,14 @@ impl ToolPipeline {
             HostToolCall::AgentsSetResult(mut args) => {
                 args.value = self.prepare_data_payload(args.value)?;
                 Ok(HostToolCall::AgentsSetResult(args))
+            }
+            HostToolCall::SwarmPost(args) => {
+                if args.body.trim().is_empty() {
+                    return Err(ToolError::Validation {
+                        message: "swarm.post `body` must not be empty".to_owned(),
+                    });
+                }
+                Ok(HostToolCall::SwarmPost(args))
             }
             other => Ok(other),
         }
@@ -703,6 +715,9 @@ impl ToolPipeline {
             }
             let validated = match self.validate_typed_call(&call) {
                 Ok(validated) => {
+                    if let Some(endpoint) = &self.endpoint {
+                        endpoint.heartbeat_note_tool(validated.tool_name());
+                    }
                     if let Some(guard) = guard.as_mut() {
                         guard.set_call(validated.clone());
                     }
@@ -893,15 +908,6 @@ impl ToolPipeline {
                 // could finish a write after the caller already settled the call as cancelled.
                 self.fs.execute(ctx, call, cancel)
             }
-            HostToolCall::AgentsQuery(args) => match &self.agents {
-                Some(handler) => handler
-                    .query(ctx, args, cancel.clone())
-                    .await
-                    .map(HostToolOutput::AgentsQuery),
-                None => Err(ToolError::Validation {
-                    message: "agents.query handler is not configured".to_owned(),
-                }),
-            },
             HostToolCall::AgentsSpawnRlm(args) => match &self.agents {
                 Some(handler) => handler
                     .spawn_rlm(ctx, args, cancel.clone())
@@ -909,6 +915,20 @@ impl ToolPipeline {
                     .map(|out| HostToolOutput::AgentsSpawnRlm(Box::new(out))),
                 None => Err(ToolError::Validation {
                     message: "agents.spawn_rlm handler is not configured".to_owned(),
+                }),
+            },
+            HostToolCall::AgentsGetResult(args) => match &self.agents {
+                Some(handler) => handler
+                    .get_result(ctx, args)
+                    .map(|out| HostToolOutput::AgentsGetResult(Box::new(out))),
+                None => Err(ToolError::Validation {
+                    message: "agents.get_result handler is not configured".to_owned(),
+                }),
+            },
+            HostToolCall::AgentsCancel(args) => match &self.agents {
+                Some(handler) => handler.cancel(ctx, args).map(HostToolOutput::AgentsCancel),
+                None => Err(ToolError::Validation {
+                    message: "agents.cancel handler is not configured".to_owned(),
                 }),
             },
             HostToolCall::AgentsSetResult(args) => match &self.agents {
@@ -933,6 +953,21 @@ impl ToolPipeline {
                     .map(HostToolOutput::AgentsListAgents),
                 None => Err(ToolError::Validation {
                     message: "agents.list_agents handler is not configured".to_owned(),
+                }),
+            },
+            HostToolCall::SwarmPost(args) => match &self.agents {
+                Some(handler) => handler
+                    .swarm_post(ctx, args, cancel.clone())
+                    .await
+                    .map(HostToolOutput::SwarmPost),
+                None => Err(ToolError::Validation {
+                    message: "swarm.post handler is not configured".to_owned(),
+                }),
+            },
+            HostToolCall::SwarmRead(args) => match &self.agents {
+                Some(handler) => handler.swarm_read(ctx, args).map(HostToolOutput::SwarmRead),
+                None => Err(ToolError::Validation {
+                    message: "swarm.read handler is not configured".to_owned(),
                 }),
             },
         }
@@ -1111,13 +1146,6 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
         }),
         HostToolCall::ContextRecall(args) => HostToolCall::ContextRecall(args),
         HostToolCall::ContextSource(args) => HostToolCall::ContextSource(args),
-        HostToolCall::AgentsQuery(mut args) => {
-            args.prompt = redact(&args.prompt);
-            if let Some(context) = &mut args.context {
-                redact_data_payload_ref(redactor, context);
-            }
-            HostToolCall::AgentsQuery(args)
-        }
         HostToolCall::AgentsSpawnRlm(mut args) => {
             args.prompt = redact(&args.prompt);
             if let Some(context) = &mut args.context {
@@ -1125,12 +1153,19 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
             }
             HostToolCall::AgentsSpawnRlm(args)
         }
+        HostToolCall::AgentsGetResult(args) => HostToolCall::AgentsGetResult(args),
+        HostToolCall::AgentsCancel(args) => HostToolCall::AgentsCancel(args),
         HostToolCall::AgentsSetResult(mut args) => {
             redact_data_payload_ref(redactor, &mut args.value);
             HostToolCall::AgentsSetResult(args)
         }
         HostToolCall::AgentsListModels(args) => HostToolCall::AgentsListModels(args),
         HostToolCall::AgentsListAgents(args) => HostToolCall::AgentsListAgents(args),
+        HostToolCall::SwarmPost(mut args) => {
+            args.body = redact(&args.body);
+            HostToolCall::SwarmPost(args)
+        }
+        HostToolCall::SwarmRead(args) => HostToolCall::SwarmRead(args),
     }
 }
 
@@ -1213,27 +1248,27 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
             truncated: out.truncated,
             redacted: out.redacted,
         }),
-        HostToolOutput::AgentsQuery(mut out) => {
-            out.text = redactor.redact(&out.text);
-            HostToolOutput::AgentsQuery(out)
-        }
         HostToolOutput::AgentsSpawnRlm(mut out) => {
-            out.text = redactor.redact(&out.text);
+            out.model = redactor.redact(&out.model);
+            HostToolOutput::AgentsSpawnRlm(out)
+        }
+        HostToolOutput::AgentsGetResult(mut out) => {
+            out.text = out.text.as_deref().map(|text| redactor.redact(text));
             if let Some(data) = &mut out.data {
                 redact_data_payload_ref(redactor, data);
             }
             if let Some(summary) = &mut out.diff_summary {
                 redact_worktree_diff_summary(redactor, summary);
             }
-            HostToolOutput::AgentsSpawnRlm(out)
+            HostToolOutput::AgentsGetResult(out)
         }
+        HostToolOutput::AgentsCancel(out) => HostToolOutput::AgentsCancel(out),
         HostToolOutput::AgentsSetResult(mut out) => {
             redact_data_payload_ref(redactor, &mut out.stored);
             HostToolOutput::AgentsSetResult(out)
         }
         HostToolOutput::AgentsListModels(mut out) => {
             for model in &mut out.models {
-                model.display_name = redactor.redact(&model.display_name);
                 model.provider = redactor.redact(&model.provider);
             }
             HostToolOutput::AgentsListModels(out)
@@ -1243,6 +1278,24 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
                 agent.model = agent.model.as_deref().map(|m| redactor.redact(m));
             }
             HostToolOutput::AgentsListAgents(out)
+        }
+        HostToolOutput::SwarmPost(mut out) => {
+            for mention in &mut out.mentions {
+                if let harutal_core::subagent::SwarmMention::Agent { name } = mention
+                    && let Ok(redacted) = harutal_core::subagent::SubagentName::try_new(
+                        redactor.redact(name.as_ref()),
+                    )
+                {
+                    *name = redacted;
+                }
+            }
+            HostToolOutput::SwarmPost(out)
+        }
+        HostToolOutput::SwarmRead(mut out) => {
+            for post in &mut out.posts {
+                post.body = redactor.redact(&post.body);
+            }
+            HostToolOutput::SwarmRead(out)
         }
     }
 }

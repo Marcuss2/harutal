@@ -638,6 +638,14 @@ fn session_top_bar_renders_clickable_lineage_breadcrumb() {
 }
 
 #[test]
+fn waiting_for_children_status_text_reports_running_count() {
+    assert_eq!(
+        status_text(&SessionUiStatus::WaitingForChildren { running: 3 }),
+        "Waiting on 3 subagents"
+    );
+}
+
+#[test]
 fn top_bar_renders_workspace_model_permission_badges_context_and_state() {
     let mut top_bar = sample_top_bar();
     top_bar.permission_mode = PermissionMode::DangerFullAccess;

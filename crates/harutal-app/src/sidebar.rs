@@ -1946,6 +1946,9 @@ fn status_text(status: &SessionUiStatus) -> String {
             attempt.get(),
             max_attempts.get()
         ),
+        SessionUiStatus::WaitingForChildren { running } => {
+            format!("Waiting on {running} subagents")
+        }
         other => other.label().to_owned(),
     }
 }
@@ -1953,9 +1956,10 @@ fn status_text(status: &SessionUiStatus) -> String {
 fn status_color_for_theme(status: &SessionUiStatus, theme: &HarutalTheme) -> Color32 {
     match status {
         SessionUiStatus::Idle => theme.fg_muted,
-        SessionUiStatus::Streaming | SessionUiStatus::Running | SessionUiStatus::Compacting => {
-            theme.accent
-        }
+        SessionUiStatus::Streaming
+        | SessionUiStatus::Running
+        | SessionUiStatus::WaitingForChildren { .. }
+        | SessionUiStatus::Compacting => theme.accent,
         SessionUiStatus::AwaitingApproval | SessionUiStatus::Retrying { .. } => theme.warn,
     }
 }

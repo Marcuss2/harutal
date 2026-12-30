@@ -682,6 +682,12 @@ pub(super) fn process_model_event(
                 });
             }
         }
+        SessionEvent::RuntimeNotice { text } => {
+            if !emit || compaction.shadowed_seqs.contains(&seq) {
+                return;
+            }
+            items.push(HistoryItem::RuntimeNotice { text: text.clone() });
+        }
         SessionEvent::RuntimeReset { reason } => {
             if !emit || compaction.shadowed_seqs.contains(&seq) {
                 return;
@@ -717,7 +723,9 @@ pub(super) fn derive_measured_tokens(
                 status: CompactionStatus::Ok,
                 ..
             } => ok_compaction_ends.push(env.seq),
-            SessionEvent::UserMessage { .. } | SessionEvent::RuntimeReset { .. } => {
+            SessionEvent::UserMessage { .. }
+            | SessionEvent::RuntimeReset { .. }
+            | SessionEvent::RuntimeNotice { .. } => {
                 if !compaction.shadowed_seqs.contains(&env.seq) {
                     content_seqs.push(env.seq);
                 }
