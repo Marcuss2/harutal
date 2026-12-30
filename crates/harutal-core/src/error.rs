@@ -266,6 +266,8 @@ pub enum ToolErrorCode {
     SourceKindMismatch,
     /// A source lookup needed unavailable sealed history.
     SourceUnavailable,
+    /// The subagent tree token budget (`limits.subagent_tree_max_tokens`) was exhausted.
+    BudgetExceeded,
 }
 
 impl std::fmt::Display for ToolErrorCode {
@@ -290,6 +292,7 @@ impl std::fmt::Display for ToolErrorCode {
             Self::UnknownSource => "UNKNOWN_SOURCE",
             Self::SourceKindMismatch => "SOURCE_KIND_MISMATCH",
             Self::SourceUnavailable => "SOURCE_UNAVAILABLE",
+            Self::BudgetExceeded => "BUDGET_EXCEEDED",
         })
     }
 }
@@ -381,6 +384,13 @@ pub enum ToolErrorDetails {
         /// Sanitized reason sealed history could not be read.
         reason: String,
     },
+    /// Details for an exhausted subagent tree token budget.
+    BudgetExceeded {
+        /// Current aggregate `input_tokens + output_tokens` across the root tree.
+        used: u64,
+        /// Configured `limits.subagent_tree_max_tokens` ceiling.
+        limit: u64,
+    },
 }
 
 /// The JSONL/Python wire representation of a [`ToolError`].
@@ -470,6 +480,16 @@ pub enum ToolError {
     SourceUnavailable {
         /// Sanitized reason sealed history could not be read.
         reason: String,
+    },
+    /// The subagent tree token budget (`limits.subagent_tree_max_tokens`) was reached or exceeded.
+    #[error(
+        "subagent tree token budget exhausted (used {used} of {limit} tokens; limits.subagent_tree_max_tokens)"
+    )]
+    BudgetExceeded {
+        /// Current aggregate `input_tokens + output_tokens` across the root tree.
+        used: u64,
+        /// Configured `limits.subagent_tree_max_tokens` ceiling.
+        limit: u64,
     },
 }
 
@@ -583,6 +603,13 @@ impl ToolError {
                     reason: reason.clone(),
                 }),
             ),
+            Self::BudgetExceeded { used, limit } => (
+                ToolErrorCode::BudgetExceeded,
+                Some(ToolErrorDetails::BudgetExceeded {
+                    used: *used,
+                    limit: *limit,
+                }),
+            ),
         };
         ToolErrorRecord {
             code,
@@ -674,6 +701,10 @@ impl ToolError {
                 ToolErrorCode::SourceUnavailable,
                 Some(ToolErrorDetails::SourceUnavailable { reason }),
             ) => Self::SourceUnavailable { reason },
+            (
+                ToolErrorCode::BudgetExceeded,
+                Some(ToolErrorDetails::BudgetExceeded { used, limit }),
+            ) => Self::BudgetExceeded { used, limit },
             (code, details) => {
                 return Err(CoreError::InvalidToolErrorRecord {
                     reason: format!("code {code} does not match details {details:?}"),

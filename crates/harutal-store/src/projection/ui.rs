@@ -307,6 +307,8 @@ pub enum UiTimelineItem {
         body: String,
         /// Parsed mention targets.
         mentions: Vec<SwarmMention>,
+        /// Post id this post replies to, when threaded.
+        reply_to: Option<SwarmPostId>,
     },
     /// A reactive runtime notice injected into the model conversation (`runtime/notice`).
     RuntimeNotice {
@@ -834,6 +836,7 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
                 author,
                 body,
                 mentions,
+                reply_to,
             } => {
                 timeline.push(UiTimelineItem::SwarmPost {
                     seq,
@@ -842,6 +845,7 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
                     author: author.clone(),
                     body: body.clone(),
                     mentions: mentions.clone(),
+                    reply_to: *reply_to,
                 });
             }
             SessionEvent::RuntimeNotice { text } => {

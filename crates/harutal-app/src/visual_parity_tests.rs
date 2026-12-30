@@ -3218,6 +3218,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
         parent_session_id: root_id,
         depth: SubagentDepth::new(std::num::NonZeroU32::new(1).unwrap()),
         name: SubagentName::try_new("impl-1").unwrap(),
+        role: None,
         workspace: SubagentWorkspace::Worktree {
             branch: GitBranchName::try_new("harutal/0190root/impl-1").unwrap(),
             base_commit,
@@ -3229,6 +3230,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
         parent_session_id: child_wt_id,
         depth: SubagentDepth::new(std::num::NonZeroU32::new(2).unwrap()),
         name: SubagentName::try_new("type-audit").unwrap(),
+        role: None,
         workspace: SubagentWorkspace::Inherit,
         board: BoardParticipation::Joined,
     };
@@ -3237,6 +3239,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
         parent_session_id: child_wt_id,
         depth: SubagentDepth::new(std::num::NonZeroU32::new(2).unwrap()),
         name: SubagentName::try_new("test-runner").unwrap(),
+        role: None,
         workspace: SubagentWorkspace::Inherit,
         board: BoardParticipation::Joined,
     };
@@ -3245,6 +3248,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
         parent_session_id: root_id,
         depth: SubagentDepth::new(std::num::NonZeroU32::new(1).unwrap()),
         name: SubagentName::try_new("reviewer").unwrap(),
+        role: None,
         workspace: SubagentWorkspace::Inherit,
         board: BoardParticipation::Isolated,
     };
@@ -3284,6 +3288,7 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
                 mentions: vec![SwarmMention::Agent {
                     name: wt_lineage.name.clone(),
                 }],
+                reply_to: None,
             },
         ),
         EventEnvelope::new(

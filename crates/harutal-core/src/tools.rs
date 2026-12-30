@@ -23,8 +23,8 @@ use crate::policy::PermissionMode;
 use crate::source::SourceState;
 use crate::subagent::{
     AgentRunStatus, BoardParticipation, DataPayloadRef, GitBranchName, SpawnSeedRequest,
-    SubagentDepth, SubagentHeartbeat, SubagentName, SubagentStatus, SwarmAuthor, SwarmMention,
-    WorkspaceRequest, WorktreeDiffSummary,
+    SubagentDepth, SubagentHeartbeat, SubagentName, SubagentRole, SubagentStatus, SwarmAuthor,
+    SwarmMention, WorkspaceRequest, WorktreeDiffSummary,
 };
 
 /// Typed, Python-friendly schema IR for one tool descriptor.
@@ -549,6 +549,9 @@ pub struct AgentsSpawnRlmArgs {
     /// Optional requested subagent roster name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<SubagentName>,
+    /// Optional short role describing what this worker owns on the peer roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SubagentRole>,
     /// Optional structured context reference (inline `<= 64 KiB` or blob-backed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<DataPayloadRef>,
@@ -595,6 +598,9 @@ pub struct AgentsSpawnRlmOutput {
     pub agent_id: SessionId,
     /// Resolved (auto-deduplicated) subagent roster name.
     pub name: SubagentName,
+    /// Optional short role describing what this worker owns on the peer roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SubagentRole>,
     /// Current execution state (`running` immediately after spawn).
     pub status: AgentRunStatus,
     /// Display name of the resolved model serving the child.
@@ -730,6 +736,9 @@ pub struct RlmAgentEntry {
     pub agent_id: SessionId,
     /// Roster name of the child.
     pub name: SubagentName,
+    /// Optional short role describing what this worker owns on the peer roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SubagentRole>,
     /// Nesting depth (`>= 1`).
     pub depth: SubagentDepth,
     /// Whether this child is currently executing an active turn.
@@ -755,6 +764,9 @@ pub struct RlmAgentEntry {
     pub permission_mode: Option<PermissionMode>,
     /// Whether this child participates in the root Swarm Board.
     pub board: BoardParticipation,
+    /// Exact cumulative provider token usage for this child session across all recorded requests.
+    #[serde(default)]
+    pub usage: UsageStats,
     /// Live zero-transcript heartbeat (`steps`, `elapsed_ms`, `last_tool`).
     #[serde(flatten)]
     pub heartbeat: SubagentHeartbeat,
@@ -765,6 +777,9 @@ pub struct RlmAgentEntry {
 pub struct AgentsListAgentsOutput {
     /// Known child sessions in the current root session tree.
     pub agents: Vec<RlmAgentEntry>,
+    /// Aggregate exact provider usage across the root session plus all descendant child sessions.
+    #[serde(default)]
+    pub tree_usage: UsageStats,
 }
 
 /// Logged arguments for `swarm.post` (ADR 0049).
@@ -772,6 +787,9 @@ pub struct AgentsListAgentsOutput {
 pub struct SwarmPostArgs {
     /// Board post body text; `@lead`, `@all`, and `@<name>` mentions are parsed and dispatched.
     pub body: String,
+    /// Optional existing Swarm Board post id this post replies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<SwarmPostId>,
 }
 
 /// Logged result for `swarm.post` (ADR 0049).
@@ -794,6 +812,13 @@ pub struct SwarmReadArgs {
     /// Maximum number of posts to return (default 50).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<NonZeroU32>,
+    /// When true, return posts authored by the caller, mentioning the caller or `@all`, or replying
+    /// directly to a post authored by the caller.
+    #[serde(default)]
+    pub for_me: bool,
+    /// When supplied, return the referenced post plus its replies in sequence order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<SwarmPostId>,
 }
 
 /// One durable Swarm Board post returned by `swarm.read`.
@@ -811,6 +836,9 @@ pub struct SwarmPostEntry {
     pub body: String,
     /// Parsed mention targets.
     pub mentions: Vec<SwarmMention>,
+    /// Post id this post replies to, when threaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<SwarmPostId>,
 }
 
 /// Logged result for `swarm.read` (ADR 0049).

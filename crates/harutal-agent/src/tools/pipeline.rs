@@ -1324,6 +1324,7 @@ fn redact_tool_error(redactor: &SecretRedactor, error: ToolError) -> ToolError {
             path: redact_path(redactor, path),
         },
         ToolError::ToolCallLimit { limit } => ToolError::ToolCallLimit { limit },
+        ToolError::BudgetExceeded { used, limit } => ToolError::BudgetExceeded { used, limit },
         ToolError::Cancelled => ToolError::Cancelled,
         ToolError::Interrupted => ToolError::Interrupted,
         ToolError::Validation { message } => ToolError::Validation {

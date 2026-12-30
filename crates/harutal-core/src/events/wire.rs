@@ -327,6 +327,8 @@ pub(super) mod payload {
         pub(crate) author: SwarmAuthor,
         pub(crate) body: String,
         pub(crate) mentions: Vec<SwarmMention>,
+        #[serde(default)]
+        pub(crate) reply_to: Option<SwarmPostId>,
     }
 
     #[derive(Deserialize)]

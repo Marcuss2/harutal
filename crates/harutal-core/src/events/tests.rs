@@ -1763,6 +1763,50 @@ fn unknown_extra_fields_are_preserved() {
     );
 }
 
+#[test]
+fn swarm_post_reply_to_round_trips_and_omits_none() {
+    use crate::ids::SwarmPostId;
+    use crate::subagent::{SwarmAuthor, SwarmMention};
+
+    let session_id = SESSION_ID.parse().unwrap();
+    let post_id = SwarmPostId::from_u128(10);
+    let root_post_id = SwarmPostId::from_u128(1);
+    let ts = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+    let reply_event = SessionEvent::SwarmPost {
+        post_id,
+        author_session_id: session_id,
+        author: SwarmAuthor::Agent {
+            name: crate::subagent::SubagentName::try_new("impl-1").unwrap(),
+        },
+        body: "@lead fixed".to_owned(),
+        mentions: vec![SwarmMention::Lead],
+        reply_to: Some(root_post_id),
+    };
+    let record = LogRecord::Event(EventEnvelope::new(Seq(9), ts, reply_event.clone()));
+    let encoded = serde_json::to_value(&record).unwrap();
+    assert_eq!(encoded["data"]["reply_to"], serde_json::json!(root_post_id));
+    let LogRecord::Event(decoded) = serde_json::from_value(encoded).unwrap() else {
+        panic!("event record expected");
+    };
+    assert_eq!(decoded.event, reply_event);
+
+    let root_post = SessionEvent::SwarmPost {
+        post_id: root_post_id,
+        author_session_id: session_id,
+        author: SwarmAuthor::Lead,
+        body: "hello".to_owned(),
+        mentions: Vec::new(),
+        reply_to: None,
+    };
+    let root_record = LogRecord::Event(EventEnvelope::new(Seq(10), ts, root_post.clone()));
+    let encoded_root = serde_json::to_value(&root_record).unwrap();
+    assert!(encoded_root["data"].get("reply_to").is_none());
+    let LogRecord::Event(decoded_root) = serde_json::from_value(encoded_root).unwrap() else {
+        panic!("event record expected");
+    };
+    assert_eq!(decoded_root.event, root_post);
+}
+
 fn assert_rejected(name: &str, value: Value) {
     assert!(
         serde_json::from_value::<LogRecord>(value).is_err(),

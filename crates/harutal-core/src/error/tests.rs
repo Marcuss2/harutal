@@ -115,6 +115,10 @@ fn sample_tool_errors() -> Vec<ToolError> {
             summary_chars: 130_000,
             limit: NonZeroU64::new(128_000).unwrap(),
         }),
+        ToolError::BudgetExceeded {
+            used: 1_500,
+            limit: 1_000,
+        },
     ]
 }
 

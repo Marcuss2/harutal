@@ -403,6 +403,8 @@ pub enum SessionEvent {
         body: String,
         /// Parsed `@lead`, `@all`, and `@<name>` mention targets.
         mentions: Vec<SwarmMention>,
+        /// Optional existing `SwarmPostId` this post replies to (ADR 0049 Phase 2b).
+        reply_to: Option<SwarmPostId>,
     },
     /// A reactive runtime notice injected into the model conversation (`runtime/notice`).
     RuntimeNotice {
@@ -884,13 +886,18 @@ impl SessionEvent {
                 author,
                 body,
                 mentions,
-            } => payload_map!(
-                "post_id" => post_id,
-                "author_session_id" => author_session_id,
-                "author" => author,
-                "body" => body,
-                "mentions" => mentions,
-            ),
+                reply_to,
+            } => {
+                let mut data = payload_map!(
+                    "post_id" => post_id,
+                    "author_session_id" => author_session_id,
+                    "author" => author,
+                    "body" => body,
+                    "mentions" => mentions,
+                );
+                insert_opt(&mut data, "reply_to", reply_to)?;
+                data
+            }
             Self::RuntimeNotice { text } => payload_map!("text" => text),
             Self::SessionRoute {
                 provider,
@@ -1312,6 +1319,7 @@ impl SessionEvent {
                     author: payload.author,
                     body: payload.body,
                     mentions: payload.mentions,
+                    reply_to: payload.reply_to,
                 }
             }
             "runtime/notice" => {

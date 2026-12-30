@@ -3317,6 +3317,7 @@ fn top_bar_lineage_breadcrumb_navigates_to_parent_and_root_sessions() {
         parent_session_id: root_id,
         depth: harutal_core::subagent::SubagentDepth::new(std::num::NonZeroU32::new(1).unwrap()),
         name: harutal_core::subagent::SubagentName::try_new("impl-1").unwrap(),
+        role: None,
         workspace: harutal_core::subagent::SubagentWorkspace::Inherit,
         board: harutal_core::subagent::BoardParticipation::Isolated,
     };
@@ -3325,6 +3326,7 @@ fn top_bar_lineage_breadcrumb_navigates_to_parent_and_root_sessions() {
         parent_session_id: child_id,
         depth: harutal_core::subagent::SubagentDepth::new(std::num::NonZeroU32::new(2).unwrap()),
         name: harutal_core::subagent::SubagentName::try_new("test-runner").unwrap(),
+        role: None,
         workspace: harutal_core::subagent::SubagentWorkspace::Inherit,
         board: harutal_core::subagent::BoardParticipation::Isolated,
     };
@@ -3424,6 +3426,7 @@ fn child_lineage(
         parent_session_id: root_id,
         depth: harutal_core::subagent::SubagentDepth::new(std::num::NonZeroU32::new(1).unwrap()),
         name: harutal_core::subagent::SubagentName::try_new(child_id_name).unwrap(),
+        role: None,
         workspace: harutal_core::subagent::SubagentWorkspace::Inherit,
         board: harutal_core::subagent::BoardParticipation::Isolated,
     }

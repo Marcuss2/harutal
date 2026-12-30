@@ -468,6 +468,34 @@ pub struct UsageStats {
     pub cached_input_tokens: Option<u64>,
 }
 
+impl UsageStats {
+    /// Returns total non-cached-adjusted token spend (`input_tokens + output_tokens`), saturating on overflow.
+    #[must_use]
+    pub const fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Returns the saturating sum of two usage records, combining optional telemetry only when
+    /// either side reported it (`None` stays `None` only when both are `None`).
+    #[must_use]
+    pub fn saturating_add(self, other: Self) -> Self {
+        let reasoning_tokens = match (self.reasoning_tokens, other.reasoning_tokens) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+        };
+        let cached_input_tokens = match (self.cached_input_tokens, other.cached_input_tokens) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+        };
+        Self {
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+            reasoning_tokens,
+            cached_input_tokens,
+        }
+    }
+}
+
 /// Terminal finish reason for a completed response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

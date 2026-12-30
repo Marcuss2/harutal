@@ -1031,6 +1031,7 @@ async fn subagents_disabled_omits_sdk_prompt_and_fails_closed() -> TestResult {
             HostToolCall::AgentsSpawnRlm(AgentsSpawnRlmArgs {
                 prompt: "hi".to_owned(),
                 name: None,
+                role: None,
                 context: None,
                 model: None,
                 reasoning: None,
@@ -1065,6 +1066,7 @@ async fn subagents_disabled_omits_sdk_prompt_and_fails_closed() -> TestResult {
             &ctx,
             HostToolCall::SwarmPost(SwarmPostArgs {
                 body: "@lead hi".to_owned(),
+                reply_to: None,
             }),
             CancelToken::new(),
         )

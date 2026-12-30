@@ -73,6 +73,41 @@ fn is_valid_subagent_name(raw: &str) -> bool {
 )]
 pub struct SubagentName(String);
 
+/// Maximum Unicode character count of a [`SubagentRole`].
+pub const MAX_SUBAGENT_ROLE_CHARS: usize = 120;
+
+/// Validates a single-line subagent role after `nutype` `sanitize(trim)`: non-empty,
+/// at most [`MAX_SUBAGENT_ROLE_CHARS`] Unicode characters, no control characters,
+/// and no line/paragraph separators.
+fn is_valid_subagent_role(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.chars().count() <= MAX_SUBAGENT_ROLE_CHARS
+        && !raw
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+}
+
+/// A short, trimmed, single-line role description for a subagent (`<= 120` characters,
+/// no newlines or control characters), advertised to peers on the Swarm Board.
+#[nutype(
+    sanitize(trim),
+    validate(predicate = is_valid_subagent_role),
+    derive(
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Display,
+        AsRef,
+        Serialize,
+        Deserialize
+    )
+)]
+pub struct SubagentRole(String);
+
 /// Validates a safe git branch name (non-empty, ASCII printable, no whitespace, `..`, `@{`,
 /// leading `-`/`/`, trailing `/`/`.`/``.lock``).
 fn is_valid_git_branch_name(raw: &str) -> bool {
@@ -857,6 +892,9 @@ pub struct SubagentLineage {
     pub depth: SubagentDepth,
     /// Validated roster name of this child.
     pub name: SubagentName,
+    /// Optional short role description of what this child owns on the peer roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SubagentRole>,
     /// Workspace binding (`Inherit` or isolated `Worktree`).
     pub workspace: SubagentWorkspace,
     /// Whether this child participates in the root Swarm Board.
@@ -880,6 +918,61 @@ mod tests {
         assert!(SubagentName::try_new("Upper").is_err());
         assert!(SubagentName::try_new("has space").is_err());
         assert!(SubagentName::try_new("a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn subagent_role_trims_caps_length_and_rejects_multiline_or_control() {
+        let role = SubagentRole::try_new("  core runtime / compaction  ").expect("trimmed role");
+        assert_eq!(role.as_ref(), "core runtime / compaction");
+        assert!(SubagentRole::try_new("").is_err());
+        assert!(SubagentRole::try_new("   \t  ").is_err());
+        assert!(SubagentRole::try_new("a\nb").is_err());
+        assert!(SubagentRole::try_new("a\rb").is_err());
+        assert!(SubagentRole::try_new("a\u{2028}b").is_err());
+        assert!(SubagentRole::try_new("a\0b").is_err());
+        assert!(SubagentRole::try_new("a\u{7f}b").is_err());
+        assert!(SubagentRole::try_new("role\twith tab").is_err());
+
+        let exactly_120 = "é".repeat(MAX_SUBAGENT_ROLE_CHARS);
+        let ok = SubagentRole::try_new(format!("  {exactly_120}  ")).expect("120 chars");
+        assert_eq!(ok.as_ref().chars().count(), MAX_SUBAGENT_ROLE_CHARS);
+        assert!(SubagentRole::try_new("é".repeat(MAX_SUBAGENT_ROLE_CHARS + 1)).is_err());
+
+        let lineage = SubagentLineage {
+            root_session_id: SessionId::from_u128(1),
+            parent_session_id: SessionId::from_u128(2),
+            depth: SubagentDepth::next_from(None).unwrap(),
+            name: SubagentName::try_new("impl-1").unwrap(),
+            role: Some(role.clone()),
+            workspace: SubagentWorkspace::Inherit,
+            board: BoardParticipation::Joined,
+        };
+        let encoded = serde_json::to_value(&lineage).expect("serialize lineage");
+        assert_eq!(
+            encoded["role"],
+            serde_json::json!("core runtime / compaction")
+        );
+        let decoded: SubagentLineage =
+            serde_json::from_value(encoded).expect("deserialize lineage");
+        assert_eq!(decoded, lineage);
+
+        let no_role = SubagentLineage {
+            role: None,
+            ..lineage
+        };
+        let encoded_none = serde_json::to_value(&no_role).expect("serialize lineage without role");
+        assert!(encoded_none.get("role").is_none());
+        let legacy_json = serde_json::json!({
+            "root_session_id": no_role.root_session_id,
+            "parent_session_id": no_role.parent_session_id,
+            "depth": no_role.depth,
+            "name": no_role.name,
+            "workspace": no_role.workspace,
+            "board": no_role.board,
+        });
+        let from_legacy: SubagentLineage =
+            serde_json::from_value(legacy_json).expect("legacy lineage without role");
+        assert_eq!(from_legacy.role, None);
     }
 
     #[test]

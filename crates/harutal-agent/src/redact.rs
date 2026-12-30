@@ -635,6 +635,7 @@ fn redact_tool_error(redactor: &SecretRedactor, error: &mut ToolError) {
         }
         ToolError::ApprovalDenied { .. }
         | ToolError::ToolCallLimit { .. }
+        | ToolError::BudgetExceeded { .. }
         | ToolError::Cancelled
         | ToolError::Interrupted
         | ToolError::UnknownSource { .. }

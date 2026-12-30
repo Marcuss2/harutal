@@ -3117,6 +3117,7 @@ mod tests {
                     mentions: vec![SwarmMention::Agent {
                         name: agent.clone(),
                     }],
+                    reply_to: None,
                 },
             ),
             EventEnvelope::new(
@@ -3128,6 +3129,7 @@ mod tests {
                     author: SwarmAuthor::Agent { name: agent },
                     body: "Implementation is green; running review.".to_owned(),
                     mentions: vec![SwarmMention::Lead],
+                    reply_to: None,
                 },
             ),
         ];

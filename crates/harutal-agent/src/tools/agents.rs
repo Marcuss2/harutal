@@ -1261,6 +1261,7 @@ impl SubagentOrchestrator {
             agents.push(RlmAgentEntry {
                 agent_id: child_id,
                 name: record.lineage.name,
+                role: record.lineage.role.clone(),
                 depth: record.lineage.depth,
                 active,
                 status: if active {
@@ -1275,10 +1276,14 @@ impl SubagentOrchestrator {
                 branch,
                 permission_mode,
                 board: record.lineage.board,
+                usage: UsageStats::default(),
                 heartbeat,
             });
         }
-        AgentsListAgentsOutput { agents }
+        AgentsListAgentsOutput {
+            agents,
+            tree_usage: UsageStats::default(),
+        }
     }
 
     fn hydrate_payload(&self, payload: &DataPayloadRef) -> Result<Value, ToolError> {
@@ -1664,6 +1669,7 @@ impl SubagentOrchestrator {
             author: author.clone(),
             body: args.body.clone(),
             mentions: mentions.clone(),
+            reply_to: args.reply_to,
         };
         let seqs = sink.append_batch(std::slice::from_ref(&event))?;
         let seq = seqs.first().copied().ok_or_else(|| ToolError::Io {
@@ -1711,6 +1717,7 @@ impl SubagentOrchestrator {
                 author,
                 body,
                 mentions,
+                reply_to,
             } = &envelope.event
             {
                 posts.push(SwarmPostEntry {
@@ -1720,6 +1727,7 @@ impl SubagentOrchestrator {
                     author: author.clone(),
                     body: body.clone(),
                     mentions: mentions.clone(),
+                    reply_to: *reply_to,
                 });
                 if posts.len() >= limit {
                     break;
@@ -1921,6 +1929,7 @@ impl SubagentOrchestrator {
             return Ok(AgentsSpawnRlmOutput {
                 agent_id: resume_id,
                 name: live.lineage.name.clone(),
+                role: live.lineage.role.clone(),
                 status: AgentRunStatus::Running,
                 model: model_display,
                 reasoning,
@@ -2052,6 +2061,7 @@ impl SubagentOrchestrator {
                     parent_session_id: self.session_id,
                     depth,
                     name: name.clone(),
+                    role: args.role.clone(),
                     workspace: subagent_workspace,
                     board: args.board,
                 };
@@ -2282,6 +2292,7 @@ impl SubagentOrchestrator {
         Ok(AgentsSpawnRlmOutput {
             agent_id: child_session_id,
             name: child_lineage.name,
+            role: child_lineage.role.clone(),
             status: AgentRunStatus::Running,
             model: model_display,
             reasoning,
