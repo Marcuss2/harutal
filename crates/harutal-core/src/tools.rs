@@ -1422,4 +1422,139 @@ mod tests {
             assert_eq!(parsed, output);
         }
     }
+
+    #[test]
+    fn phase2b_role_swarm_and_tree_usage_fields_round_trip_and_default() {
+        use crate::subagent::{
+            BoardParticipation, SubagentDepth, SubagentRole, SwarmAuthor, SwarmMention,
+        };
+
+        let role = SubagentRole::try_new("  swarm runtime  ").expect("valid role");
+        assert_eq!(role.as_ref(), "swarm runtime");
+        let spawn_args = AgentsSpawnRlmArgs {
+            prompt: "own runtime".to_owned(),
+            name: None,
+            role: Some(role.clone()),
+            context: None,
+            model: None,
+            reasoning: None,
+            workspace: crate::subagent::WorkspaceRequest::Inherit,
+            seed: SpawnSeedRequest::Fresh,
+            board: BoardParticipation::Joined,
+            permissions: None,
+            compact_handoff: false,
+            max_steps: None,
+            timeout: None,
+        };
+        let encoded = serde_json::to_value(&spawn_args).unwrap();
+        assert_eq!(encoded["role"], serde_json::json!("swarm runtime"));
+        let decoded: AgentsSpawnRlmArgs = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, spawn_args);
+
+        let session_id = SessionId::from_u128(42);
+        let child_id = SessionId::from_u128(43);
+        let root_post = SwarmPostId::from_u128(100);
+        let reply_post = SwarmPostId::from_u128(101);
+
+        let post_args = SwarmPostArgs {
+            body: "re: plan".to_owned(),
+            reply_to: Some(root_post),
+        };
+        let value = serde_json::to_value(&post_args).unwrap();
+        assert_eq!(value["reply_to"], serde_json::json!(root_post));
+        let decoded_post: SwarmPostArgs = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded_post, post_args);
+        let bare_post = SwarmPostArgs {
+            body: "root".to_owned(),
+            reply_to: None,
+        };
+        let bare_json = serde_json::to_value(&bare_post).unwrap();
+        assert!(bare_json.get("reply_to").is_none());
+
+        let default_read = SwarmReadArgs::default();
+        assert!(!default_read.for_me);
+        assert_eq!(default_read.reply_to, None);
+        let read_args = SwarmReadArgs {
+            since_seq: Some(Seq(3)),
+            limit: NonZeroU32::new(10),
+            for_me: true,
+            reply_to: Some(root_post),
+        };
+        let read_json = serde_json::to_value(read_args).unwrap();
+        let parsed_read: SwarmReadArgs = serde_json::from_value(read_json).unwrap();
+        assert_eq!(parsed_read, read_args);
+        let legacy_read: SwarmReadArgs =
+            serde_json::from_value(serde_json::json!({"limit": 5})).unwrap();
+        assert!(!legacy_read.for_me);
+        assert_eq!(legacy_read.reply_to, None);
+
+        let entry = RlmAgentEntry {
+            agent_id: child_id,
+            name: crate::subagent::SubagentName::try_new("worker-1").unwrap(),
+            role: Some(role),
+            depth: SubagentDepth::next_from(None).unwrap(),
+            active: false,
+            status: Some(crate::subagent::SubagentStatus::Completed),
+            model: Some("mock".to_owned()),
+            model_configured: true,
+            reasoning: None,
+            workspace: crate::subagent::WorkspaceRequest::Inherit,
+            branch: None,
+            permission_mode: None,
+            board: BoardParticipation::Joined,
+            usage: UsageStats {
+                input_tokens: 120,
+                output_tokens: 30,
+                reasoning_tokens: None,
+                cached_input_tokens: Some(40),
+            },
+            heartbeat: SubagentHeartbeat::default(),
+        };
+        let out = AgentsListAgentsOutput {
+            agents: vec![entry],
+            tree_usage: UsageStats {
+                input_tokens: 320,
+                output_tokens: 50,
+                reasoning_tokens: None,
+                cached_input_tokens: None,
+            },
+        };
+        let out_json = serde_json::to_value(&out).unwrap();
+        assert_eq!(out_json["tree_usage"]["input_tokens"], 320);
+        assert_eq!(out_json["agents"][0]["role"], "swarm runtime");
+        assert_eq!(out_json["agents"][0]["usage"]["output_tokens"], 30);
+        let legacy_out: AgentsListAgentsOutput = serde_json::from_value(serde_json::json!({
+            "agents": [{
+                "agent_id": child_id,
+                "name": "worker-1",
+                "depth": 1,
+                "active": false,
+                "model_configured": true,
+                "workspace": "inherit",
+                "board": "joined",
+                "steps": 0,
+                "elapsed_ms": 0
+            }]
+        }))
+        .unwrap();
+        assert_eq!(legacy_out.tree_usage, UsageStats::default());
+        assert_eq!(legacy_out.agents[0].usage, UsageStats::default());
+        assert_eq!(legacy_out.agents[0].role, None);
+
+        let reply_entry = SwarmPostEntry {
+            seq: Seq(2),
+            post_id: reply_post,
+            author_session_id: session_id,
+            author: SwarmAuthor::Agent {
+                name: crate::subagent::SubagentName::try_new("worker-1").unwrap(),
+            },
+            body: "done".to_owned(),
+            mentions: vec![SwarmMention::All],
+            reply_to: Some(root_post),
+        };
+        let reply_json = serde_json::to_value(&reply_entry).unwrap();
+        assert_eq!(reply_json["reply_to"], serde_json::json!(root_post));
+        let parsed_reply: SwarmPostEntry = serde_json::from_value(reply_json).unwrap();
+        assert_eq!(parsed_reply, reply_entry);
+    }
 }

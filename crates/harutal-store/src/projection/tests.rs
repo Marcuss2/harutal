@@ -2416,3 +2416,42 @@ fn checkpoint_events_reconstruct_live_context_after_compaction() {
         Some("agents")
     );
 }
+
+#[test]
+fn swarm_post_reply_to_projects_into_ui_timeline() {
+    use harutal_core::ids::SwarmPostId;
+    use harutal_core::subagent::{SwarmAuthor, SwarmMention};
+
+    let root_id = harutal_core::ids::SessionId::from_u128(500);
+    let post_id = SwarmPostId::from_u128(501);
+    let reply_id = SwarmPostId::from_u128(502);
+    let mut log = LogBuilder::new();
+    log.push(SessionEvent::SwarmPost {
+        post_id,
+        author_session_id: root_id,
+        author: SwarmAuthor::Lead,
+        body: "start".to_owned(),
+        mentions: Vec::new(),
+        reply_to: None,
+    });
+    log.push(SessionEvent::SwarmPost {
+        post_id: reply_id,
+        author_session_id: root_id,
+        author: SwarmAuthor::Lead,
+        body: "reply".to_owned(),
+        mentions: vec![SwarmMention::Lead],
+        reply_to: Some(post_id),
+    });
+    let ui = ProjectionEngine::derive_ui_state(&log.envelopes());
+    let posts: Vec<_> = ui
+        .timeline
+        .iter()
+        .filter_map(|item| match item {
+            UiTimelineItem::SwarmPost {
+                post_id, reply_to, ..
+            } => Some((*post_id, *reply_to)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(posts, vec![(post_id, None), (reply_id, Some(post_id))]);
+}

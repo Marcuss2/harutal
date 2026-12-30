@@ -761,6 +761,10 @@ pub enum PruneAction {
 }
 
 /// The payload of a `tool/call` event.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nested HostToolCall enum size grows with additive typed tool args; boxing would churn wire-facing public APIs"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallPayload {
