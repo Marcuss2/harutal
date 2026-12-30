@@ -560,3 +560,43 @@ fn rebuild_carries_new_loader_warnings_without_duplicating_initial_snapshot() {
     }
     assert!(rebuilt.take_pending_warnings().is_empty());
 }
+
+#[test]
+fn subagent_instructions_cover_phase2b_roles_filters_usage_and_two_mode_rules() {
+    let fixture = Fixture::new();
+    let mut config = test_config("");
+    config.agent.subagents_enabled = true;
+    let prompt = fixture
+        .manager(&config, &test_descriptors())
+        .system_prompt()
+        .to_owned();
+
+    for needle in [
+        "role=None",
+        "reply_to=None",
+        "for_me=False",
+        "tree_usage",
+        "name, role, status, model",
+        "`80` by default",
+        "limits.subagent_tree_max_tokens",
+        "BUDGET_EXCEEDED",
+        "budget_exhausted",
+        "Coupled, exploratory, multi-file work",
+        "Decomposable fan-outs and blind independent reviews",
+        "@<teammate>",
+        "board=False",
+        "`VALIDATION`",
+        "`PERMISSION_DENIED`",
+        "immutable across `resume`",
+    ] {
+        assert!(prompt.contains(needle), "RLM prompt missing `{needle}`");
+    }
+
+    config.agent.subagents_enabled = false;
+    let plain = fixture.manager(&config, &test_descriptors());
+    assert!(
+        !plain
+            .system_prompt()
+            .contains("## RLM subagents and Swarm Board")
+    );
+}

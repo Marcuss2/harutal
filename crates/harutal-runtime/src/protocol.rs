@@ -834,6 +834,25 @@ fn normalize_subagent_kwargs(
             let raw = args.remove("value").unwrap_or(Value::Null);
             args.insert("value".to_owned(), wrap_inline_payload(raw)?);
         }
+        "swarm.read" => {
+            if let Some(for_me) = args.get("for_me")
+                && for_me.is_null()
+            {
+                args.remove("for_me");
+            }
+            if let Some(reply_to) = args.get("reply_to")
+                && reply_to.is_null()
+            {
+                args.remove("reply_to");
+            }
+        }
+        "swarm.post" => {
+            if let Some(reply_to) = args.get("reply_to")
+                && reply_to.is_null()
+            {
+                args.remove("reply_to");
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1258,5 +1277,250 @@ mod tests {
         let exception = tool_error_to_monty_exception(&error);
         assert_eq!(exception.exc_type(), monty_types::ExcType::Exception);
         assert_eq!(exception.message(), Some(message.as_str()));
+    }
+
+    const SWARM_POST_UUID: &str = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11";
+
+    fn phase2b_param(name: &str, ty: ValueType, required: bool) -> ParamSpec {
+        ParamSpec {
+            name: name.to_owned(),
+            ty,
+            required,
+            description: format!("Phase 2b parameter `{name}`."),
+        }
+    }
+
+    fn phase2b_descriptor(name: &str, params: Vec<ParamSpec>) -> ToolDescriptor {
+        ToolDescriptor {
+            name: ToolName::try_new(name.to_owned()).unwrap(),
+            display_name: name.to_owned(),
+            description: format!("Phase 2b descriptor for {name}."),
+            params,
+            returns: ValueType::Any,
+            annotations: ToolAnnotations::default(),
+            version: "1".to_owned(),
+        }
+    }
+
+    fn spawn_rlm_phase2b_descriptor() -> ToolDescriptor {
+        phase2b_descriptor(
+            "agents.spawn_rlm",
+            vec![
+                phase2b_param("prompt", ValueType::Str, true),
+                phase2b_param("name", ValueType::Str, false),
+                phase2b_param("role", ValueType::Str, false),
+                phase2b_param("context", ValueType::Any, false),
+                phase2b_param("fork", ValueType::Bool, false),
+                phase2b_param("board", ValueType::Bool, false),
+                phase2b_param("resume", ValueType::Str, false),
+                phase2b_param("permissions", ValueType::Str, false),
+                phase2b_param("compact_handoff", ValueType::Bool, false),
+                phase2b_param("timeout_ms", ValueType::Int, false),
+            ],
+        )
+    }
+
+    fn swarm_post_phase2b_descriptor() -> ToolDescriptor {
+        phase2b_descriptor(
+            "swarm.post",
+            vec![
+                phase2b_param("body", ValueType::Str, true),
+                phase2b_param("reply_to", ValueType::Str, false),
+            ],
+        )
+    }
+
+    fn swarm_read_phase2b_descriptor() -> ToolDescriptor {
+        phase2b_descriptor(
+            "swarm.read",
+            vec![
+                phase2b_param("since_seq", ValueType::Int, false),
+                phase2b_param("limit", ValueType::Int, false),
+                phase2b_param("for_me", ValueType::Bool, false),
+                phase2b_param("reply_to", ValueType::Str, false),
+            ],
+        )
+    }
+
+    fn decode_monty_call(
+        descriptor: &ToolDescriptor,
+        args: &CallArgs,
+    ) -> Result<HostToolCall, ToolError> {
+        let arguments = call_args_to_json(args, MAX_CONTROL_MESSAGE_BYTES).unwrap();
+        decode_tool_call(descriptor, &arguments)
+    }
+
+    fn spawn_with_kwargs(pairs: &[(&str, MontyObject)]) -> harutal_core::tools::AgentsSpawnRlmArgs {
+        let mut args = CallArgs::new();
+        args.push_kwarg("prompt", MontyObject::string("do the task"));
+        for (key, value) in pairs {
+            args.push_kwarg(key, value.clone());
+        }
+        match decode_monty_call(&spawn_rlm_phase2b_descriptor(), &args).unwrap() {
+            HostToolCall::AgentsSpawnRlm(spawn) => spawn,
+            other => panic!("expected AgentsSpawnRlm call, got {other:?}"),
+        }
+    }
+
+    fn read_swarm_with_kwargs(pairs: &[(&str, MontyObject)]) -> harutal_core::tools::SwarmReadArgs {
+        let mut args = CallArgs::new();
+        for (key, value) in pairs {
+            args.push_kwarg(key, value.clone());
+        }
+        match decode_monty_call(&swarm_read_phase2b_descriptor(), &args).unwrap() {
+            HostToolCall::SwarmRead(read) => read,
+            other => panic!("expected SwarmRead call, got {other:?}"),
+        }
+    }
+
+    fn post_swarm_with_kwargs(pairs: &[(&str, MontyObject)]) -> harutal_core::tools::SwarmPostArgs {
+        let mut args = CallArgs::new();
+        args.push_kwarg("body", MontyObject::string("hello board"));
+        for (key, value) in pairs {
+            args.push_kwarg(key, value.clone());
+        }
+        match decode_monty_call(&swarm_post_phase2b_descriptor(), &args).unwrap() {
+            HostToolCall::SwarmPost(post) => post,
+            other => panic!("expected SwarmPost call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_rlm_role_decodes_trimmed_null_and_omitted() {
+        let trimmed = spawn_with_kwargs(&[("role", MontyObject::string("  ui-shell  "))]);
+        assert_eq!(
+            trimmed.role.as_ref().map(|role| role.as_ref()),
+            Some("ui-shell")
+        );
+
+        let explicit_null = spawn_with_kwargs(&[("role", MontyObject::none())]);
+        assert_eq!(explicit_null.role, None);
+
+        let omitted = spawn_with_kwargs(&[]);
+        assert_eq!(omitted.role, None);
+    }
+
+    #[test]
+    fn spawn_rlm_compact_handoff_null_and_role_left_intact_by_normalizer() {
+        assert!(!spawn_with_kwargs(&[]).compact_handoff);
+        assert!(!spawn_with_kwargs(&[("compact_handoff", MontyObject::none())]).compact_handoff);
+        assert!(spawn_with_kwargs(&[("compact_handoff", MontyObject::bool(true))]).compact_handoff);
+
+        let mut args = Map::new();
+        args.insert("prompt".to_owned(), json!("task"));
+        args.insert("role".to_owned(), Value::Null);
+        args.insert("compact_handoff".to_owned(), Value::Null);
+        normalize_subagent_kwargs("agents.spawn_rlm", &mut args).unwrap();
+        assert_eq!(args.get("role"), Some(&Value::Null));
+        assert!(!args.contains_key("compact_handoff"));
+    }
+
+    #[test]
+    fn spawn_rlm_invalid_role_values_fail_with_validation_error() {
+        let too_long = "x".repeat(121);
+        for invalid in [
+            "a\nb".to_owned(),
+            too_long,
+            String::new(),
+            "a\x01b".to_owned(),
+        ] {
+            let mut args = CallArgs::new();
+            args.push_kwarg("prompt", MontyObject::string("task"));
+            args.push_kwarg("role", MontyObject::string(invalid.clone()));
+            let error = decode_monty_call(&spawn_rlm_phase2b_descriptor(), &args).unwrap_err();
+            assert!(
+                matches!(error, ToolError::Validation { .. }),
+                "expected validation error for {invalid:?}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn swarm_read_for_me_decodes_true_null_and_omitted() {
+        assert!(read_swarm_with_kwargs(&[("for_me", MontyObject::bool(true))]).for_me);
+        assert!(!read_swarm_with_kwargs(&[("for_me", MontyObject::none())]).for_me);
+        assert!(!read_swarm_with_kwargs(&[]).for_me);
+    }
+
+    #[test]
+    fn swarm_read_reply_to_decodes_uuid_null_and_omitted() {
+        let with_id = read_swarm_with_kwargs(&[
+            ("since_seq", MontyObject::int(3)),
+            ("limit", MontyObject::int(10)),
+            ("reply_to", MontyObject::string(SWARM_POST_UUID)),
+        ]);
+        assert_eq!(with_id.since_seq.map(|seq| seq.0), Some(3));
+        assert_eq!(with_id.limit.map(|limit| limit.get()), Some(10));
+        assert_eq!(
+            with_id
+                .reply_to
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some(SWARM_POST_UUID)
+        );
+
+        assert!(
+            read_swarm_with_kwargs(&[("reply_to", MontyObject::none())])
+                .reply_to
+                .is_none()
+        );
+        assert!(read_swarm_with_kwargs(&[]).reply_to.is_none());
+    }
+
+    #[test]
+    fn swarm_post_reply_to_decodes_uuid_null_and_omitted() {
+        let with_id = post_swarm_with_kwargs(&[("reply_to", MontyObject::string(SWARM_POST_UUID))]);
+        assert_eq!(
+            with_id
+                .reply_to
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some(SWARM_POST_UUID)
+        );
+
+        assert!(
+            post_swarm_with_kwargs(&[("reply_to", MontyObject::none())])
+                .reply_to
+                .is_none()
+        );
+        assert!(post_swarm_with_kwargs(&[]).reply_to.is_none());
+    }
+
+    #[test]
+    fn normalize_subagent_kwargs_removes_null_swarm_optional_fields() {
+        let mut read_nulls = Map::from_iter([
+            ("for_me".to_owned(), Value::Null),
+            ("reply_to".to_owned(), Value::Null),
+            ("limit".to_owned(), json!(25)),
+        ]);
+        normalize_subagent_kwargs("swarm.read", &mut read_nulls).unwrap();
+        assert!(!read_nulls.contains_key("for_me"));
+        assert!(!read_nulls.contains_key("reply_to"));
+        assert_eq!(read_nulls.get("limit"), Some(&json!(25)));
+
+        let mut read_values = Map::from_iter([
+            ("for_me".to_owned(), json!(true)),
+            ("reply_to".to_owned(), json!(SWARM_POST_UUID)),
+        ]);
+        normalize_subagent_kwargs("swarm.read", &mut read_values).unwrap();
+        assert_eq!(read_values.get("for_me"), Some(&json!(true)));
+        assert_eq!(read_values.get("reply_to"), Some(&json!(SWARM_POST_UUID)));
+
+        let mut post_null = Map::from_iter([
+            ("body".to_owned(), json!("hi")),
+            ("reply_to".to_owned(), Value::Null),
+        ]);
+        normalize_subagent_kwargs("swarm.post", &mut post_null).unwrap();
+        assert!(!post_null.contains_key("reply_to"));
+        assert_eq!(post_null.get("body"), Some(&json!("hi")));
+
+        let mut post_value = Map::from_iter([
+            ("body".to_owned(), json!("hi")),
+            ("reply_to".to_owned(), json!(SWARM_POST_UUID)),
+        ]);
+        normalize_subagent_kwargs("swarm.post", &mut post_value).unwrap();
+        assert_eq!(post_value.get("reply_to"), Some(&json!(SWARM_POST_UUID)));
     }
 }

@@ -460,7 +460,11 @@ impl SessionActor {
                 ),
                 SessionRole::Root => (
                     None,
-                    Arc::new(SubagentTreeState::new(session_id, workspace.clone())),
+                    Arc::new(SubagentTreeState::new(
+                        session_id,
+                        workspace.clone(),
+                        xdg.sessions_dir(),
+                    )),
                     None,
                     None,
                     Arc::new(Mutex::new(None)),
@@ -601,6 +605,12 @@ impl SessionActor {
     /// Returns the shared reactive endpoint for this session.
     pub(crate) fn endpoint(&self) -> SharedEndpoint {
         Arc::clone(&self.endpoint)
+    }
+
+    /// Returns `(used, limit)` when the subagent tree token budget is exhausted.
+    pub(crate) fn subagent_tree_budget_exceeded(&self) -> Option<(u64, u64)> {
+        let limit = lock(&self.session).settings.limits.subagent_tree_max_tokens;
+        self.deps.tree.budget_exceeded(limit)
     }
 
     /// Takes the reactive wakeup receiver once; drivers select on it to wake idle sessions.
@@ -827,6 +837,24 @@ impl SessionActor {
                     || !self.endpoint.has_pending()
                 {
                     return Ok(Vec::new());
+                }
+                if let Some((used, limit)) = self.subagent_tree_budget_exceeded() {
+                    let _drained = self.endpoint.take_pending();
+                    self.endpoint.mark_idle();
+                    let mut out = Vec::new();
+                    push_live(
+                        &mut out,
+                        self.live_sender.as_ref(),
+                        UiEvent::Warning(format!(
+                            "subagent tree token budget exhausted (used {used} of {limit} tokens; limits.subagent_tree_max_tokens); autonomous inbound wake rejected"
+                        )),
+                    );
+                    push_live(
+                        &mut out,
+                        self.live_sender.as_ref(),
+                        UiEvent::StatusChanged(self.idle_status()),
+                    );
+                    return Ok(out);
                 }
                 let pending = self.endpoint.take_pending();
                 if pending.is_empty() {
@@ -1600,7 +1628,7 @@ fn push_live(
 }
 
 #[derive(Debug, Clone)]
-struct RecordedApprovalRequest {
+pub(crate) struct RecordedApprovalRequest {
     approval_id: ApprovalId,
 }
 
@@ -1625,7 +1653,7 @@ pub(crate) struct ActorApprovals {
 }
 
 impl ActorApprovals {
-    fn new(
+    pub(crate) fn new(
         pending_requests: Arc<Mutex<VecDeque<RecordedApprovalRequest>>>,
         forwarded: Option<ForwardedApprovals>,
     ) -> Self {

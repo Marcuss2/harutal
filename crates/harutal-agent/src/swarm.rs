@@ -104,6 +104,8 @@ pub(crate) enum InboundItem {
         author: SwarmAuthor,
         body: String,
         mentions: Vec<SwarmMention>,
+        /// Post this board post replies to, when threaded.
+        reply_to: Option<SwarmPostId>,
     },
 }
 
@@ -181,6 +183,7 @@ fn format_item(item: &InboundItem) -> String {
             author,
             body,
             mentions,
+            reply_to,
         } => {
             let mention_list = if mentions.is_empty() {
                 "none".to_owned()
@@ -195,10 +198,12 @@ fn format_item(item: &InboundItem) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let reply_to_label = reply_to.map_or_else(|| "none".to_owned(), |id| id.to_string());
             format!(
-                "[swarm board post] seq={} post_id={} from={} mentions={} body={:?}",
+                "[swarm board post] seq={} post_id={} reply_to={} from={} mentions={} body={:?}",
                 seq,
                 post_id,
+                reply_to_label,
                 author_label(author),
                 mention_list,
                 body,

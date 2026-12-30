@@ -1918,3 +1918,246 @@ fn validate_kwargs_accepts_u64_max_for_int_arguments() {
     let args = kwargs(&[("path", json!("a")), ("limit", json!(u64::MAX))]);
     assert!(validate_kwargs(read, &args).is_ok());
 }
+
+fn phase2b_sdk_descriptors() -> Vec<ToolDescriptor> {
+    vec![
+        descriptor(
+            "agents.spawn_rlm",
+            "Spawn a child session with an optional advertised role.",
+            vec![
+                param("prompt", ValueType::Str, true, "Task prompt for the child."),
+                param("name", ValueType::Str, false, "Optional roster name."),
+                param(
+                    "role",
+                    ValueType::Str,
+                    false,
+                    "Optional short role describing what this worker owns.",
+                ),
+                param(
+                    "context",
+                    ValueType::Any,
+                    false,
+                    "Optional context payload.",
+                ),
+                param("fork", ValueType::Bool, false, "Seed from caller history."),
+                param("board", ValueType::Bool, false, "Join the Swarm Board."),
+                param(
+                    "resume",
+                    ValueType::Str,
+                    false,
+                    "Existing child session id.",
+                ),
+                param("permissions", ValueType::Str, false, "Permission mode."),
+                param(
+                    "compact_handoff",
+                    ValueType::Bool,
+                    false,
+                    "Compact prior history on model swap.",
+                ),
+                param(
+                    "timeout_ms",
+                    ValueType::Int,
+                    false,
+                    "Wall-clock timeout in milliseconds.",
+                ),
+            ],
+            object(
+                "SubagentHandle",
+                vec![
+                    field(
+                        "agent_id",
+                        ValueType::Str,
+                        true,
+                        "Durable child session id.",
+                    ),
+                    field("name", ValueType::Str, true, "Resolved roster name."),
+                    field(
+                        "role",
+                        ValueType::Str,
+                        false,
+                        "Optional short role advertised on the peer roster.",
+                    ),
+                    field("status", ValueType::Str, true, "Current execution state."),
+                ],
+            ),
+        ),
+        descriptor(
+            "agents.list_agents",
+            "List child RLM sessions with role and usage metadata.",
+            vec![],
+            object(
+                "AgentChildrenList",
+                vec![
+                    field(
+                        "agents",
+                        list(ValueType::Any),
+                        true,
+                        "Child sessions with `agent_id`, `name`, `role`, `usage`, and status fields.",
+                    ),
+                    field(
+                        "tree_usage",
+                        ValueType::Any,
+                        true,
+                        "Aggregate exact provider usage across the root and all child sessions.",
+                    ),
+                ],
+            ),
+        ),
+        descriptor(
+            "swarm.post",
+            "Append a post to the Swarm Board, optionally setting `reply_to` to thread a reply.",
+            vec![
+                param("body", ValueType::Str, true, "Board post body text."),
+                param(
+                    "reply_to",
+                    ValueType::Str,
+                    false,
+                    "Optional post id this post replies to (`reply_to`).",
+                ),
+            ],
+            object(
+                "SwarmPostAck",
+                vec![
+                    field("post_id", ValueType::Str, true, "Host-generated post id."),
+                    field("seq", ValueType::Int, true, "Assigned sequence number."),
+                ],
+            ),
+        ),
+        descriptor(
+            "swarm.read",
+            "Read Swarm Board history with optional `for_me` and `reply_to` filters.",
+            vec![
+                param(
+                    "since_seq",
+                    ValueType::Int,
+                    false,
+                    "Return posts after this seq.",
+                ),
+                param("limit", ValueType::Int, false, "Maximum posts to return."),
+                param(
+                    "for_me",
+                    ValueType::Bool,
+                    false,
+                    "Return posts authored by, mentioning, or replying to the caller.",
+                ),
+                param(
+                    "reply_to",
+                    ValueType::Str,
+                    false,
+                    "Return the referenced post plus its replies.",
+                ),
+            ],
+            object(
+                "SwarmBoardPage",
+                vec![field(
+                    "posts",
+                    list(ValueType::Any),
+                    true,
+                    "Board posts in sequence order with `seq`, `post_id`, `body`, and `reply_to`.",
+                )],
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn phase2b_sdk_renders_role_reply_and_usage_fields_and_validates_kwargs() {
+    let descriptors = phase2b_sdk_descriptors();
+    let source = generate_sdk(&descriptors).source;
+    let block_containing = |needle: &str| -> &str {
+        source
+            .split("\n\n")
+            .find(|block| block.contains(needle))
+            .unwrap_or_else(|| panic!("missing SDK block containing {needle}"))
+    };
+
+    assert!(block_containing("# tools.agents.spawn_rlm\n").contains("role: str | None = None"));
+    assert!(
+        block_containing("class SubagentHandle(TypedDict):")
+            .contains("    role: NotRequired[str | None]")
+    );
+    assert!(block_containing("# tools.swarm.post\n").contains("reply_to: str | None = None"));
+    assert!(block_containing("# tools.swarm.read\n").contains("reply_to: str | None = None"));
+    assert_eq!(source.matches("reply_to: str | None = None").count(), 2);
+    assert!(block_containing("# tools.swarm.read\n").contains("for_me: bool | None = None"));
+    let agents_list_block = block_containing("class AgentChildrenList(TypedDict):");
+    assert!(agents_list_block.contains("    tree_usage: Any"));
+    assert!(agents_list_block.contains("`role`"));
+    assert!(agents_list_block.contains("`usage`"));
+    assert!(block_containing("class SwarmBoardPage(TypedDict):").contains("`reply_to`"));
+    assert!(block_containing("# tools.swarm.post\n").contains("`reply_to`"));
+
+    let post_uuid = "0190f3a0-7c1e-7b2a-9d55-2f7a5f0b6c11";
+    let spawn = descriptor_by(&descriptors, "agents.spawn_rlm");
+    for role_value in [json!("ui-shell"), Value::Null] {
+        assert!(
+            validate_call(
+                spawn,
+                &[],
+                &kwargs(&[("prompt", json!("task")), ("role", role_value)]),
+            )
+            .is_ok()
+        );
+    }
+    assert!(
+        validate_kwargs(spawn, &kwargs(&[("prompt", json!("task"))])).is_ok(),
+        "omitted role is accepted"
+    );
+    assert!(matches!(
+        validate_kwargs(
+            spawn,
+            &kwargs(&[("prompt", json!("task")), ("role", json!(7))])
+        ),
+        Err(ToolError::Validation { .. })
+    ));
+
+    let read = descriptor_by(&descriptors, "swarm.read");
+    for for_me in [json!(true), Value::Null] {
+        assert!(
+            validate_call(read, &[], &kwargs(&[("for_me", for_me)])).is_ok(),
+            "for_me bool or null is accepted"
+        );
+    }
+    assert!(validate_call(read, &[], &BTreeMap::new()).is_ok());
+    for reply_to in [json!(post_uuid), Value::Null] {
+        assert!(
+            validate_kwargs(read, &kwargs(&[("reply_to", reply_to)])).is_ok(),
+            "reply_to string or null is accepted"
+        );
+    }
+    assert!(matches!(
+        validate_kwargs(read, &kwargs(&[("for_me", json!("yes"))])),
+        Err(ToolError::Validation { .. })
+    ));
+    assert!(matches!(
+        validate_call(read, &[], &kwargs(&[("for_me", json!("yes"))])),
+        Err(ToolError::Validation { .. })
+    ));
+    assert!(matches!(
+        validate_kwargs(read, &kwargs(&[("unknown_kwarg", json!(1))])),
+        Err(ToolError::Validation { .. })
+    ));
+    assert!(matches!(
+        validate_call(read, &[], &kwargs(&[("bogus", json!(true))])),
+        Err(ToolError::Validation { .. })
+    ));
+
+    let post = descriptor_by(&descriptors, "swarm.post");
+    for reply_to in [json!(post_uuid), Value::Null] {
+        assert!(
+            validate_kwargs(
+                post,
+                &kwargs(&[("body", json!("hi")), ("reply_to", reply_to)])
+            )
+            .is_ok()
+        );
+    }
+    assert!(validate_kwargs(post, &kwargs(&[("body", json!("hi"))])).is_ok());
+    assert!(matches!(
+        validate_kwargs(
+            post,
+            &kwargs(&[("body", json!("hi")), ("reply_to", json!(1))])
+        ),
+        Err(ToolError::Validation { .. })
+    ));
+}

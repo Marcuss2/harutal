@@ -245,11 +245,22 @@ async fn drive_child_turn(
     if prompt.is_none() && !live.endpoint.has_pending() {
         return false;
     }
-    if let Some(config) = config_update {
+    let budget_block: Option<(u64, u64)> = if prompt.is_none()
+        && let Some((used, limit)) = actor.subagent_tree_budget_exceeded()
+    {
+        let _drained = live.endpoint.take_pending();
+        live.endpoint.mark_idle();
+        Some((used, limit))
+    } else {
+        None
+    };
+    if budget_block.is_none()
+        && let Some(config) = config_update
+    {
         let _ignored = actor.handle(SessionCommand::UpdateSettings(config)).await;
     }
     let mut swap_error: Option<AgentError> = None;
-    if run_swap_compaction {
+    if run_swap_compaction && budget_block.is_none() {
         match actor.handle(SessionCommand::FullCompaction).await {
             Ok(_) | Err(AgentError::Tool(ToolError::Compaction(CompactionError::Noop { .. }))) => {}
             Err(error) => swap_error = Some(error),
@@ -291,7 +302,9 @@ async fn drive_child_turn(
             while ev_rx.recv().await.is_some() {}
         })),
     };
-    let turn_result: Result<(), AgentError> = if let Some(error) = swap_error {
+    let turn_result: Result<(), AgentError> = if let Some((used, limit)) = budget_block {
+        Err(AgentError::Tool(ToolError::BudgetExceeded { used, limit }))
+    } else if let Some(error) = swap_error {
         Err(error)
     } else if let Some(text) = prompt {
         actor
@@ -301,7 +314,7 @@ async fn drive_child_turn(
                     images: Vec::new(),
                 },
                 Some(turn_cancel.clone()),
-                ev_tx,
+                ev_tx.clone(),
                 None,
             )
             .await
@@ -310,11 +323,13 @@ async fn drive_child_turn(
             .handle_with_cancel(
                 SessionCommand::DeliverInbound,
                 Some(turn_cancel.clone()),
-                ev_tx,
+                ev_tx.clone(),
                 None,
             )
             .await
     };
+    // Release the event sender before awaiting the forwarder (budget/swap short-circuits never pass it).
+    drop(ev_tx);
     if let Some(handle) = timeout_handle {
         handle.abort();
     }
@@ -332,7 +347,12 @@ async fn drive_child_turn(
         &child_events[..]
     };
     let (mut final_text, usage, turn_end_reason) = summarize_child_turn(invocation_events);
-    let status = if was_timed_out {
+    let status = if matches!(
+        &turn_result,
+        Err(AgentError::Tool(ToolError::BudgetExceeded { .. }))
+    ) {
+        SubagentStatus::BudgetExhausted
+    } else if was_timed_out {
         SubagentStatus::TimedOut
     } else if live.cancel_token().is_cancelled() {
         SubagentStatus::Cancelled

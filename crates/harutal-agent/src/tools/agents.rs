@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -97,6 +97,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             params: vec![
                 param("prompt", ValueType::Str, true, "Task prompt delegated to the child session."),
                 param("name", ValueType::Str, false, "Optional roster name (lowercase `[a-z0-9-_]`, 1-32 chars, not `lead` or `all`); collisions auto-deduplicate to `name-2`, `name-3`, ...."),
+                param("role", ValueType::Str, false, "Optional short single-line role describing what this worker owns on the Swarm Board peer roster (trimmed non-empty, <= 120 chars, no newlines or control chars). Included in spawn handle, lineage, and list_agents(); immutable across resume."),
                 param("context", ValueType::Any, false, "Optional JSON-compatible Python value injected as top-level variable `context` in the child worker without dumping it into the child prompt."),
                 param("model", ValueType::Str, false, "Optional RLM-enabled model `selector` from `tools.agents.list_models()`. Omit to use the default RLM model or a resumed child's last model."),
                 param("reasoning", ValueType::Str, false, "Optional reasoning effort level override."),
@@ -128,6 +129,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                 fields: vec![
                     field("agent_id", ValueType::Str, true, "Durable child session id (pass to `resume`, `get_result`, or `cancel`)."),
                     field("name", ValueType::Str, true, "Resolved subagent roster name."),
+                    field("role", ValueType::Str, false, "Short role describing what this worker owns, if set."),
                     field("status", ValueType::Str, true, "Current execution state (`running` immediately after spawn)."),
                     field("model", ValueType::Str, true, "Display name of the resolved model serving the child."),
                     field("reasoning", ValueType::Str, false, "Resolved reasoning effort level, if any."),
@@ -255,16 +257,24 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: canonical_tool_name("agents.list_agents"),
             display_name: "agents.list_agents".to_owned(),
-            description: "List child RLM sessions in the current root session tree with status, model, board participation, and live zero-transcript heartbeat fields.".to_owned(),
+            description: "List child RLM sessions in the current root session tree with role, per-child exact usage, aggregate tree_usage across the root and all descendants, status, model, board participation, and live zero-transcript heartbeat fields.".to_owned(),
             params: vec![],
             returns: ValueType::Object {
                 name: "AgentChildrenList".to_owned(),
-                fields: vec![field(
-                    "agents",
-                    ValueType::List(Box::new(ValueType::Any)),
-                    true,
-                    "Child sessions in this tree with `agent_id`, `name`, `depth`, `active`, `status`, `board`, `model`, `model_configured`, `reasoning`, `workspace`, `branch`, `permission_mode`, `steps`, `elapsed_ms`, and `last_tool`.",
-                )],
+                fields: vec![
+                    field(
+                        "agents",
+                        ValueType::List(Box::new(ValueType::Any)),
+                        true,
+                        "Child sessions in this tree with `agent_id`, `name`, `role`, `depth`, `active`, `status`, `board`, `model`, `model_configured`, `reasoning`, `workspace`, `branch`, `permission_mode`, per-child `usage` (`{input_tokens, output_tokens, reasoning_tokens?, cached_input_tokens?}`), `steps`, `elapsed_ms`, and `last_tool`.",
+                    ),
+                    field(
+                        "tree_usage",
+                        ValueType::Any,
+                        true,
+                        "Aggregate exact UsageStats across the root session plus all descendant child sessions (`input_tokens` + `output_tokens` token total drives budget).",
+                    ),
+                ],
             },
             annotations: ToolAnnotations {
                 read_only: true,
@@ -277,13 +287,21 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: canonical_tool_name("swarm.post"),
             display_name: "swarm.post".to_owned(),
-            description: "Append a post to the root session's durable Swarm Board and dispatch `@lead`, `@all`, and `@<name>` mentions reactively.".to_owned(),
-            params: vec![param(
-                "body",
-                ValueType::Str,
-                true,
-                "Board post body; `@lead`, `@all`, and `@<name>` mentions are parsed and dispatched to joined sessions.",
-            )],
+            description: "Append a post (optionally threaded via `reply_to` to an existing post id) to the root session's durable Swarm Board and dispatch `@lead`, `@all`, and `@<name>` mentions reactively.".to_owned(),
+            params: vec![
+                param(
+                    "body",
+                    ValueType::Str,
+                    true,
+                    "Board post body; `@lead`, `@all`, and `@<name>` mentions are parsed and dispatched to joined sessions.",
+                ),
+                param(
+                    "reply_to",
+                    ValueType::Str,
+                    false,
+                    "Optional SwarmPostId of an existing board post to reply to. Unknown post ids fail with VALIDATION.",
+                ),
+            ],
             returns: ValueType::Object {
                 name: "SwarmPostAck".to_owned(),
                 fields: vec![
@@ -303,10 +321,22 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: canonical_tool_name("swarm.read"),
             display_name: "swarm.read".to_owned(),
-            description: "Read Swarm Board history deterministically from the root session log.".to_owned(),
+            description: "Read Swarm Board history deterministically from the root session log. Supplied `since_seq`, `for_me`, and `reply_to` filters compose (AND); matching posts return in ascending `seq` order up to `limit`.".to_owned(),
             params: vec![
                 param("since_seq", ValueType::Int, false, "Return posts with sequence number greater than `since_seq`."),
                 param("limit", ValueType::Int, false, "Maximum number of posts to return (default 50)."),
+                param(
+                    "for_me",
+                    ValueType::Bool,
+                    false,
+                    "When true, return posts authored by you, mentioning you or `@all`, or replying directly to a post you authored.",
+                ),
+                param(
+                    "reply_to",
+                    ValueType::Str,
+                    false,
+                    "When supplied, return that post plus its replies ordered by seq (empty list if unknown).",
+                ),
             ],
             returns: ValueType::Object {
                 name: "SwarmBoardPage".to_owned(),
@@ -314,7 +344,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                     "posts",
                     ValueType::List(Box::new(ValueType::Any)),
                     true,
-                    "Board posts in sequence order with `seq`, `post_id`, `author_session_id`, `author`, `body`, and `mentions`.",
+                    "Board posts in sequence order with `seq`, `post_id`, `author_session_id`, `author`, `body`, `mentions`, and `reply_to`.",
                 )],
             },
             annotations: ToolAnnotations {
@@ -483,6 +513,7 @@ impl LiveChild {
 pub(crate) struct SubagentTreeState {
     root_session_id: SessionId,
     root_workspace: PathBuf,
+    sessions_dir: PathBuf,
     active_children: AtomicU32,
     child_counter: AtomicU32,
     known_children: Mutex<BTreeMap<SessionId, KnownChild>>,
@@ -496,10 +527,15 @@ pub(crate) struct SubagentTreeState {
 
 impl SubagentTreeState {
     /// Creates fresh root tree state.
-    pub(crate) fn new(root_session_id: SessionId, root_workspace: PathBuf) -> Self {
+    pub(crate) fn new(
+        root_session_id: SessionId,
+        root_workspace: PathBuf,
+        sessions_dir: PathBuf,
+    ) -> Self {
         Self {
             root_session_id,
             root_workspace,
+            sessions_dir,
             active_children: AtomicU32::new(0),
             child_counter: AtomicU32::new(0),
             known_children: Mutex::new(BTreeMap::new()),
@@ -569,6 +605,67 @@ impl SubagentTreeState {
 
     pub(crate) fn live_children_snapshot(&self) -> BTreeMap<SessionId, Arc<LiveChild>> {
         lock(&self.live_children).clone()
+    }
+
+    /// Returns every known, live, or on-disk descendant child session id in this root tree.
+    pub(crate) fn descendant_session_ids(&self) -> BTreeSet<SessionId> {
+        let mut ids: BTreeSet<SessionId> = lock(&self.known_children).keys().copied().collect();
+        ids.extend(lock(&self.live_children).keys().copied());
+        ids.remove(&self.root_session_id);
+        if let Ok(entries) = std::fs::read_dir(&self.sessions_dir) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                    continue;
+                };
+                let Ok(session_id) = name.parse::<SessionId>() else {
+                    continue;
+                };
+                if session_id == self.root_session_id || ids.contains(&session_id) {
+                    continue;
+                }
+                let log = JsonlLog::for_session(&SessionDir::for_session(
+                    &self.sessions_dir,
+                    &session_id,
+                ));
+                if !log.path().exists() {
+                    continue;
+                }
+                let belongs_to_tree = log
+                    .read_header()
+                    .ok()
+                    .and_then(|header| header.lineage().map(|lineage| lineage.root_session_id))
+                    == Some(self.root_session_id);
+                if belongs_to_tree {
+                    ids.insert(session_id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Sums exact provider usage across the root session log and every descendant child log.
+    pub(crate) fn tree_total_usage(&self) -> UsageStats {
+        let root_log = JsonlLog::for_session(&SessionDir::for_session(
+            &self.sessions_dir,
+            &self.root_session_id,
+        ));
+        let mut total = session_log_usage(&root_log);
+        for child_id in self.descendant_session_ids() {
+            let child_log =
+                JsonlLog::for_session(&SessionDir::for_session(&self.sessions_dir, &child_id));
+            total = total.saturating_add(session_log_usage(&child_log));
+        }
+        total
+    }
+
+    /// Returns `Some((used, limit))` when `limit` is set and total tree tokens reach it.
+    pub(crate) fn budget_exceeded(&self, limit: Option<NonZeroU64>) -> Option<(u64, u64)> {
+        let cap = limit?;
+        let used = self.tree_total_usage().total_tokens();
+        (used >= cap.get()).then_some((used, cap.get()))
     }
 
     /// Counts live child sessions in this root tree that are actively executing a turn.
@@ -1219,7 +1316,13 @@ impl SubagentOrchestrator {
         }
 
         let mut agents = Vec::with_capacity(by_id.len());
+        let mut children_usage = UsageStats::default();
         for (child_id, record) in by_id {
+            let usage = session_log_usage(&JsonlLog::for_session(&SessionDir::for_session(
+                &self.xdg.sessions_dir(),
+                &child_id,
+            )));
+            children_usage = children_usage.saturating_add(usage);
             let live = live_snapshot.get(&child_id);
             let (active, live_status) = match live {
                 Some(child) => {
@@ -1276,13 +1379,24 @@ impl SubagentOrchestrator {
                 branch,
                 permission_mode,
                 board: record.lineage.board,
-                usage: UsageStats::default(),
+                usage,
                 heartbeat,
             });
         }
+        let root_log = JsonlLog::for_session(&SessionDir::for_session(
+            &self.xdg.sessions_dir(),
+            &self.tree.root_session_id,
+        ));
+        let root_usage = if root_log.path().exists() {
+            session_log_usage(&root_log)
+        } else if self.lineage.is_none() {
+            session_log_usage(&self.log)
+        } else {
+            UsageStats::default()
+        };
         AgentsListAgentsOutput {
             agents,
-            tree_usage: UsageStats::default(),
+            tree_usage: root_usage.saturating_add(children_usage),
         }
     }
 
@@ -1581,18 +1695,124 @@ impl SubagentOrchestrator {
         Ok(())
     }
 
-    fn dispatch_swarm_post(
+    /// Reads all Swarm Board posts from the root append-only log in ascending `seq` order.
+    fn read_board_posts(&self) -> Result<Vec<SwarmPostEntry>, ToolError> {
+        let root_log = JsonlLog::for_session(&SessionDir::for_session(
+            &self.xdg.sessions_dir(),
+            &self.tree.root_session_id,
+        ));
+        let log = if root_log.path().exists() {
+            root_log
+        } else if self.log.path().exists() {
+            self.log.clone()
+        } else {
+            return Ok(Vec::new());
+        };
+        let prefix = log.read_valid_prefix().map_err(|error| ToolError::Io {
+            message: format!("failed to read Swarm Board log: {error}"),
+        })?;
+        let mut posts: Vec<SwarmPostEntry> = prefix
+            .events
+            .into_iter()
+            .filter_map(|envelope| match envelope.event {
+                SessionEvent::SwarmPost {
+                    post_id,
+                    author_session_id,
+                    author,
+                    body,
+                    mentions,
+                    reply_to,
+                } => Some(SwarmPostEntry {
+                    seq: envelope.seq,
+                    post_id,
+                    author_session_id,
+                    author,
+                    body,
+                    mentions,
+                    reply_to,
+                }),
+                _ => None,
+            })
+            .collect();
+        posts.sort_by_key(|post| post.seq);
+        Ok(posts)
+    }
+
+    /// Formats the active `Joined` peer roster prepended to new board children.
+    fn active_peer_roster_block(
         &self,
-        seq: Seq,
-        post_id: SwarmPostId,
-        author: &SwarmAuthor,
-        author_session_id: SessionId,
-        body: &str,
-        mentions: &[SwarmMention],
-    ) {
+        child_session_id: SessionId,
+        child_lineage: &SubagentLineage,
+    ) -> String {
+        let mut peers: BTreeMap<SessionId, SubagentLineage> = BTreeMap::new();
+        let live_snapshot = self.tree.live_children_snapshot();
+        for (peer_id, peer) in &live_snapshot {
+            if *peer_id == child_session_id
+                || !peer.lineage.board.is_joined()
+                || peer.lineage.name == child_lineage.name
+                || peer.cancel_token().is_cancelled()
+                || self.tree.is_cancelled(*peer_id)
+            {
+                continue;
+            }
+            peers.insert(*peer_id, peer.lineage.clone());
+        }
+        for (peer_id, known) in lock(&self.tree.known_children).iter() {
+            if *peer_id == child_session_id
+                || !known.lineage.board.is_joined()
+                || known.lineage.name == child_lineage.name
+                || self.tree.is_cancelled(*peer_id)
+                || live_snapshot
+                    .get(peer_id)
+                    .is_some_and(|live| live.cancel_token().is_cancelled())
+            {
+                continue;
+            }
+            peers
+                .entry(*peer_id)
+                .or_insert_with(|| known.lineage.clone());
+        }
+        let mut ordered: Vec<&SubagentLineage> = peers.values().collect();
+        ordered.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.parent_session_id.cmp(&right.parent_session_id))
+        });
+        let mut out = String::new();
+        if ordered.is_empty() {
+            out.push_str(
+                "[Active Swarm Board peers: none currently joined. Refresh with tools.agents.list_agents().]\n",
+            );
+        } else {
+            out.push_str(
+                "[Active Swarm Board peer roster (other Joined peers in this root tree; refresh via tools.agents.list_agents(), address via @<name>):]\n",
+            );
+            for lineage in ordered {
+                let role = lineage
+                    .role
+                    .as_ref()
+                    .map_or_else(|| "none set".to_owned(), ToString::to_string);
+                out.push_str(&format!("- {} (role: {role})\n", lineage.name));
+            }
+        }
+        if let Some(role) = &child_lineage.role {
+            out.push_str(&format!("Your roster role: {role}.\n"));
+        }
+        out.push('\n');
+        out
+    }
+
+    fn dispatch_swarm_post(&self, post: &SwarmPostEntry) {
+        if self
+            .tree
+            .budget_exceeded(self.config.limits.subagent_tree_max_tokens)
+            .is_some()
+        {
+            return;
+        }
         let live = self.tree.live_children_snapshot();
         let mut recipients: Vec<(SessionId, bool)> = Vec::new();
-        for mention in mentions {
+        for mention in &post.mentions {
             match mention {
                 SwarmMention::Lead => {
                     recipients.push((self.tree.root_session_id, true));
@@ -1614,27 +1834,28 @@ impl SubagentOrchestrator {
                 }
             }
         }
-        if matches!(author, SwarmAuthor::Lead) {
+        if matches!(&post.author, SwarmAuthor::Lead) {
             self.tree.reset_autonomous_hops();
         }
         let mut seen: BTreeSet<SessionId> = BTreeSet::new();
         let hop_limit = self.config.limits.swarm_max_autonomous_hops.get();
         for (recipient_id, is_root) in recipients {
-            if recipient_id == author_session_id || !seen.insert(recipient_id) {
+            if recipient_id == post.author_session_id || !seen.insert(recipient_id) {
                 continue;
             }
-            if matches!(author, SwarmAuthor::Agent { .. })
+            if matches!(&post.author, SwarmAuthor::Agent { .. })
                 && !is_root
                 && !self.tree.try_autonomous_hop(hop_limit)
             {
                 continue;
             }
             let item = InboundItem::BoardPost {
-                seq,
-                post_id,
-                author: author.clone(),
-                body: body.to_owned(),
-                mentions: mentions.to_vec(),
+                seq: post.seq,
+                post_id: post.post_id,
+                author: post.author.clone(),
+                body: post.body.clone(),
+                mentions: post.mentions.clone(),
+                reply_to: post.reply_to,
             };
             let _ignored = self.tree.deliver_to_session(recipient_id, item);
         }
@@ -1649,6 +1870,14 @@ impl SubagentOrchestrator {
             return Err(ToolError::Cancelled);
         }
         self.ensure_board_joined("swarm.post")?;
+        if let Some(reply_to) = args.reply_to {
+            let existing = self.read_board_posts()?;
+            if !existing.iter().any(|post| post.post_id == reply_to) {
+                return Err(ToolError::Validation {
+                    message: format!("unknown Swarm Board reply_to post id `{reply_to}`"),
+                });
+            }
+        }
         let mentions = self.parse_mentions(&args.body)?;
         let (author, author_session_id) = match &self.lineage {
             None => (SwarmAuthor::Lead, self.tree.root_session_id),
@@ -1675,14 +1904,15 @@ impl SubagentOrchestrator {
         let seq = seqs.first().copied().ok_or_else(|| ToolError::Io {
             message: "Swarm Board append returned no sequence number".to_owned(),
         })?;
-        self.dispatch_swarm_post(
+        self.dispatch_swarm_post(&SwarmPostEntry {
             seq,
             post_id,
-            &author,
             author_session_id,
-            &args.body,
-            &mentions,
-        );
+            author,
+            body: args.body.clone(),
+            mentions: mentions.clone(),
+            reply_to: args.reply_to,
+        });
         Ok(SwarmPostOutput {
             post_id,
             seq,
@@ -1692,46 +1922,79 @@ impl SubagentOrchestrator {
 
     fn execute_swarm_read(&self, args: SwarmReadArgs) -> Result<SwarmReadOutput, ToolError> {
         self.ensure_board_joined("swarm.read")?;
-        let dir = SessionDir::for_session(&self.xdg.sessions_dir(), &self.tree.root_session_id);
-        let log = JsonlLog::for_session(&dir);
-        let events = log
-            .read_valid_prefix()
-            .map(|prefix| prefix.events)
-            .map_err(|error| ToolError::Io {
-                message: format!("failed to read Swarm Board log: {error}"),
-            })?;
-        let expanded = expand_context_checkpoints(&events);
+        let all_posts = self.read_board_posts()?;
         let limit = args.limit.map_or(50_usize, |limit| {
             usize::try_from(limit.get()).unwrap_or(usize::MAX)
         });
+        let caller_session_id = self.session_id;
+        let is_lead = self.lineage.is_none();
+        let caller_name = self.lineage.as_ref().map(|lineage| lineage.name.clone());
+        let is_caller_author = |post: &SwarmPostEntry| {
+            post.author_session_id == caller_session_id
+                || (is_lead
+                    && post.author_session_id == self.tree.root_session_id
+                    && matches!(post.author, SwarmAuthor::Lead))
+        };
+        let caller_post_ids: BTreeSet<SwarmPostId> = all_posts
+            .iter()
+            .filter(|post| is_caller_author(post))
+            .map(|post| post.post_id)
+            .collect();
+        let unknown_thread = args
+            .reply_to
+            .is_some_and(|target_id| !all_posts.iter().any(|post| post.post_id == target_id));
+        if unknown_thread {
+            return Ok(SwarmReadOutput { posts: Vec::new() });
+        }
+        let mut thread_ids: Option<BTreeSet<SwarmPostId>> = args.reply_to.map(|target_id| {
+            let mut ids = BTreeSet::new();
+            ids.insert(target_id);
+            ids
+        });
+        if let Some(ids) = thread_ids.as_mut() {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for post in &all_posts {
+                    if let Some(reply_to) = post.reply_to
+                        && ids.contains(&reply_to)
+                        && ids.insert(post.post_id)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
         let mut posts = Vec::new();
-        for envelope in expanded {
+        for post in &all_posts {
             if let Some(since) = args.since_seq
-                && envelope.seq <= since
+                && post.seq <= since
             {
                 continue;
             }
-            if let SessionEvent::SwarmPost {
-                post_id,
-                author_session_id,
-                author,
-                body,
-                mentions,
-                reply_to,
-            } = &envelope.event
-            {
-                posts.push(SwarmPostEntry {
-                    seq: envelope.seq,
-                    post_id: *post_id,
-                    author_session_id: *author_session_id,
-                    author: author.clone(),
-                    body: body.clone(),
-                    mentions: mentions.clone(),
-                    reply_to: *reply_to,
+            if args.for_me {
+                let mentions_caller = post.mentions.iter().any(|mention| {
+                    matches!(mention, SwarmMention::All)
+                        || (is_lead && matches!(mention, SwarmMention::Lead))
+                        || caller_name
+                            .as_ref()
+                            .is_some_and(|name| mention.target_name() == Some(name))
                 });
-                if posts.len() >= limit {
-                    break;
+                let replies_to_caller = post
+                    .reply_to
+                    .is_some_and(|reply_to| caller_post_ids.contains(&reply_to));
+                if !(is_caller_author(post) || mentions_caller || replies_to_caller) {
+                    continue;
                 }
+            }
+            if let Some(ids) = &thread_ids
+                && !ids.contains(&post.post_id)
+            {
+                continue;
+            }
+            posts.push(post.clone());
+            if posts.len() >= limit {
+                break;
             }
         }
         Ok(SwarmReadOutput { posts })
@@ -1745,6 +2008,12 @@ impl SubagentOrchestrator {
     ) -> Result<AgentsSpawnRlmOutput, ToolError> {
         if cancel.is_cancelled() || self.tree.is_cancelled(self.session_id) {
             return Err(ToolError::Cancelled);
+        }
+        if let Some((used, limit)) = self
+            .tree
+            .budget_exceeded(self.config.limits.subagent_tree_max_tokens)
+        {
+            return Err(ToolError::BudgetExceeded { used, limit });
         }
         let next_depth = match args.seed {
             SpawnSeedRequest::Resume { .. } => None,
@@ -2236,13 +2505,23 @@ impl SubagentOrchestrator {
             append_fork_events(&child_log, &fork_events)?;
         }
 
-        let child_prompt = match &args.context {
+        let base_prompt = match &args.context {
             Some(context_ref) => format!(
                 "[RLM context is available in Python as top-level variable `context`: {}. Inspect it programmatically in `run_code` instead of assuming its contents.]\n\n{}",
                 context_ref.prompt_metadata_summary(),
                 args.prompt
             ),
             None => args.prompt.clone(),
+        };
+        // Role is immutable across resume; live resume above keeps its existing conversation and
+        // does not receive a fresh roster preamble, while cold resume starts a new driver.
+        let child_prompt = if child_lineage.board.is_joined() {
+            format!(
+                "{}{base_prompt}",
+                self.active_peer_roster_block(child_session_id, &child_lineage)
+            )
+        } else {
+            base_prompt
         };
 
         let endpoint = child_actor.endpoint();
@@ -2582,6 +2861,43 @@ fn append_fork_events(child_log: &JsonlLog, events: &[SessionEvent]) -> Result<(
     Ok(())
 }
 
+/// Sums exact provider `Usage` events across all top-level session log entries.
+///
+/// Reads sealed plus active segments via `read_full_history_context_prefix` without expanding
+/// checkpoints (avoiding double-counting embedded events), falling back to the active prefix on
+/// read errors and returning zero usage when the log file does not exist.
+fn session_log_usage(log: &JsonlLog) -> UsageStats {
+    if !log.path().exists() {
+        return UsageStats::default();
+    }
+    let events = log
+        .read_full_history_context_prefix()
+        .map(|context| context.prefix.events)
+        .or_else(|_| log.read_active_prefix().map(|prefix| prefix.events));
+    let Ok(events) = events else {
+        return UsageStats::default();
+    };
+    let mut total = UsageStats::default();
+    for envelope in &events {
+        if let SessionEvent::Usage {
+            input_tokens,
+            output_tokens,
+            reasoning_tokens,
+            cached_input_tokens,
+            ..
+        } = &envelope.event
+        {
+            total = total.saturating_add(UsageStats {
+                input_tokens: *input_tokens,
+                output_tokens: *output_tokens,
+                reasoning_tokens: *reasoning_tokens,
+                cached_input_tokens: *cached_input_tokens,
+            });
+        }
+    }
+    total
+}
+
 pub(crate) fn summarize_child_turn(
     events: &[EventEnvelope],
 ) -> (String, UsageStats, Option<TurnEndReason>) {
@@ -2837,3 +3153,7 @@ fn next_swarm_post_id() -> SwarmPostId {
 pub(crate) fn next_session_id() -> SessionId {
     SessionId::from_u128(next_uuid_v7_bits())
 }
+
+#[cfg(test)]
+#[path = "agents_phase2b_tests.rs"]
+mod phase2b_tests;
