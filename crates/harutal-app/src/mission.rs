@@ -695,105 +695,35 @@ pub fn show_sessions_overview(
 
     let mut next_selected = selected_id;
 
-    // Right-hand Option B Live Triage Inspector when expanded and wide enough.
-    if show_inspector {
-        let inspector_w = (total_avail_w * 0.36).clamp(320.0, 440.0);
-        egui::Panel::right("harutal_triage_inspector")
-            .exact_size(inspector_w)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.win_bg)
-                    .inner_margin(Margin::ZERO),
-            )
-            .show(ui, |ui| {
-                let panel_rect = ui.max_rect();
-                ui.painter().vline(
-                    panel_rect.left() + 0.5,
-                    panel_rect.y_range(),
-                    Stroke::new(1.0, theme.hairline),
-                );
-                if let Some(inspected_id) = selected_id
-                    && let Some(inspected_item) =
-                        app.sessions.iter().find(|s| s.session_id == inspected_id)
-                {
-                    let elapsed = format_updated_at(inspected_item.updated_at, now);
-                    egui::Panel::bottom("harutal_triage_inspector_footer")
-                        .min_size(44.0)
-                        .show_separator_line(false)
-                        .frame(
-                            egui::Frame::new()
-                                .fill(theme.win_alt)
-                                .inner_margin(Margin::ZERO),
-                        )
-                        .show(ui, |ui| {
-                            let frect = ui.max_rect();
-                            ui.painter().hline(
-                                frect.x_range(),
-                                frect.top() + 0.5,
-                                Stroke::new(1.0, theme.hairline),
-                            );
-                            egui::Frame::new()
-                                .inner_margin(Margin::symmetric(14, 8))
-                                .show(ui, |ui| {
-                                    egui::Sides::new().spacing(10.0).shrink_left().show(
-                                        ui,
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!("Updated {elapsed}"))
-                                                    .monospace()
-                                                    .small()
-                                                    .color(theme.fg_muted),
-                                            );
-                                        },
-                                        |ui| {
-                                            if ui
-                                                .add(
-                                                    theme
-                                                        .primary_button("Open session")
-                                                        .with_icon(icon::ARROW_RIGHT)
-                                                        .min_size(egui::vec2(118.0, 28.0)),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions
-                                                    .push(MissionAction::OpenSession(inspected_id));
-                                            }
-                                        },
-                                    );
-                                });
-                        });
+    let body_rect = ui.available_rect_before_wrap();
+    ui.allocate_rect(body_rect, Sense::hover());
 
-                    ScrollArea::vertical()
-                        .id_salt("harutal_triage_inspector_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            render_triage_inspector(
-                                ui,
-                                app,
-                                inspected_item,
-                                theme,
-                                review,
-                                &mut next_selected,
-                                actions,
-                            );
-                        });
-                } else {
-                    egui::Frame::new()
-                        .inner_margin(Margin::symmetric(16, 16))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Select a session to inspect.")
-                                    .small()
-                                    .color(theme.fg_muted),
-                            );
-                        });
-                }
-            });
-    }
+    let (table_rect, inspector_rect) = if show_inspector {
+        let inspector_w = (body_rect.width() * 0.34)
+            .clamp(320.0, 460.0)
+            .min((body_rect.width() - 280.0).max(240.0));
+        let split_x = (body_rect.max.x - inspector_w).round();
+        (
+            egui::Rect::from_min_max(body_rect.min, egui::pos2(split_x, body_rect.max.y)),
+            Some(egui::Rect::from_min_max(
+                egui::pos2(split_x, body_rect.min.y),
+                body_rect.max,
+            )),
+        )
+    } else {
+        (body_rect, None)
+    };
 
-    // Left (or full-width) flat hairline tree-table with independent vertical scroll.
-    let list_w = ui.available_width().max(240.0);
+    // Left (or full-width) flat hairline tree-table strictly bounded and clipped to `table_rect`.
+    let mut table_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("harutal_overview_table_pane")
+            .max_rect(table_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    table_ui.set_clip_rect(table_rect.intersect(ui.clip_rect()));
+
+    let list_w = table_rect.width().max(240.0);
     let show_activity_col = list_w >= SIDEBAR_ACTIVITY_WIDTH;
     let activity_col_w = if show_activity_col {
         if list_w >= 840.0 { 292.0 } else { 236.0 }
@@ -804,7 +734,8 @@ pub fn show_sessions_overview(
     let age_col_w = 56.0;
     let col_gap = 10.0;
     let pad_x = 12.0;
-    let inner_w = (list_w - pad_x * 2.0).max(200.0);
+    let scrollbar_reserve = 8.0;
+    let inner_w = (list_w - pad_x * 2.0 - scrollbar_reserve).max(200.0);
     let fixed_right = activity_col_w
         + ctx_col_w
         + age_col_w
@@ -812,12 +743,18 @@ pub fn show_sessions_overview(
     let session_col_w = (inner_w - fixed_right).max(110.0);
 
     // Sticky column header strip.
-    let header_x = ui.available_rect_before_wrap().x_range();
+    let header_x = table_rect.x_range();
     let header_resp = egui::Frame::new()
         .fill(theme.win_alt)
-        .inner_margin(Margin::symmetric(12, 5))
-        .show(ui, |ui| {
+        .inner_margin(Margin {
+            left: 12,
+            right: 20,
+            top: 5,
+            bottom: 5,
+        })
+        .show(&mut table_ui, |ui| {
             ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = col_gap;
                 fixed_table_cell(
@@ -860,7 +797,7 @@ pub fn show_sessions_overview(
                 );
             });
         });
-    ui.painter().hline(
+    table_ui.painter().hline(
         header_x,
         header_resp.response.rect.bottom() - 0.5,
         Stroke::new(1.0, theme.hairline),
@@ -868,24 +805,26 @@ pub fn show_sessions_overview(
 
     ScrollArea::vertical()
         .id_salt(("harutal_overview_list_scroll", expanded, show_inspector))
+        .max_width(list_w)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show(&mut table_ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (sec_idx, section) in sections.iter().enumerate() {
                 if sec_idx > 0 {
                     ui.add_space(6.0);
                 }
-                let sec_x = ui.available_rect_before_wrap().x_range();
+                let sec_x = table_rect.x_range();
                 let sec_resp = egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin {
                         left: 12,
-                        right: 12,
+                        right: 20,
                         top: 7,
                         bottom: 4,
                     })
                     .show(ui, |ui| {
                         ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
                         ui.label(
                             RichText::new(section.label)
                                 .size(11.0)
@@ -932,16 +871,17 @@ pub fn show_sessions_overview(
                     }
                     if let Some(&hidden) = section.hidden_settled_by_root.get(&row.item.session_id)
                     {
-                        let fold_x = ui.available_rect_before_wrap().x_range();
+                        let fold_x = table_rect.x_range();
                         let fold_resp = egui::Frame::new()
                             .inner_margin(Margin {
                                 left: 34,
-                                right: 12,
+                                right: 20,
                                 top: 3,
                                 bottom: 3,
                             })
                             .show(ui, |ui| {
                                 ui.set_min_width((inner_w - 22.0).max(120.0));
+                                ui.set_max_width((inner_w - 22.0).max(120.0));
                                 if ui
                                     .add(
                                         theme
@@ -967,6 +907,128 @@ pub fn show_sessions_overview(
             }
             ui.add_space(12.0);
         });
+
+    // Right-hand Option B Live Triage Inspector strictly bounded and clipped to `inspector_rect`.
+    if let Some(insp_rect) = inspector_rect {
+        let mut insp_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("harutal_triage_inspector")
+                .max_rect(insp_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        insp_ui.set_clip_rect(insp_rect.intersect(ui.clip_rect()));
+        insp_ui
+            .painter()
+            .rect_filled(insp_rect, CornerRadius::ZERO, theme.win_bg);
+        insp_ui.painter().vline(
+            insp_rect.left() + 0.5,
+            insp_rect.y_range(),
+            Stroke::new(1.0, theme.hairline),
+        );
+
+        let content_left = insp_rect.left() + 1.0;
+        if let Some(inspected_id) = selected_id
+            && let Some(inspected_item) = app.sessions.iter().find(|s| s.session_id == inspected_id)
+        {
+            let elapsed = format_updated_at(inspected_item.updated_at, now);
+            let footer_h = (theme.body_px() + 30.0).max(46.0).min(insp_rect.height());
+            let footer_top = (insp_rect.max.y - footer_h).max(insp_rect.min.y);
+            let scroll_rect = egui::Rect::from_min_max(
+                egui::pos2(content_left, insp_rect.min.y),
+                egui::pos2(insp_rect.max.x, footer_top),
+            );
+            let footer_rect =
+                egui::Rect::from_min_max(egui::pos2(content_left, footer_top), insp_rect.max);
+
+            let mut scroll_ui = insp_ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("harutal_triage_inspector_body")
+                    .max_rect(scroll_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            scroll_ui.set_clip_rect(scroll_rect.intersect(insp_ui.clip_rect()));
+            ScrollArea::vertical()
+                .id_salt("harutal_triage_inspector_scroll")
+                .max_width(scroll_rect.width())
+                .auto_shrink([false, false])
+                .show(&mut scroll_ui, |ui| {
+                    render_triage_inspector(
+                        ui,
+                        scroll_rect.width(),
+                        app,
+                        inspected_item,
+                        theme,
+                        review,
+                        &mut next_selected,
+                        actions,
+                    );
+                });
+
+            let mut footer_ui = insp_ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("harutal_triage_inspector_footer")
+                    .max_rect(footer_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            footer_ui.set_clip_rect(footer_rect.intersect(insp_ui.clip_rect()));
+            footer_ui
+                .painter()
+                .rect_filled(footer_rect, CornerRadius::ZERO, theme.win_alt);
+            footer_ui.painter().hline(
+                footer_rect.x_range(),
+                footer_rect.top() + 0.5,
+                Stroke::new(1.0, theme.hairline),
+            );
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(&mut footer_ui, |ui| {
+                    let f_inner_w = (footer_rect.width() - 28.0).max(80.0);
+                    ui.set_min_width(f_inner_w);
+                    ui.set_max_width(f_inner_w);
+                    egui::Sides::new().spacing(10.0).shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.label(
+                                RichText::new(format!("Updated {elapsed}"))
+                                    .monospace()
+                                    .small()
+                                    .color(theme.fg_muted),
+                            );
+                        },
+                        |ui| {
+                            if ui
+                                .add(
+                                    theme
+                                        .primary_button("Open session")
+                                        .with_icon(icon::ARROW_RIGHT)
+                                        .min_size(egui::vec2(118.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(MissionAction::OpenSession(inspected_id));
+                            }
+                        },
+                    );
+                });
+        } else {
+            let empty_rect =
+                egui::Rect::from_min_max(egui::pos2(content_left, insp_rect.min.y), insp_rect.max);
+            let mut empty_ui = insp_ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(empty_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(16, 16))
+                .show(&mut empty_ui, |ui| {
+                    ui.label(
+                        RichText::new("Select a session to inspect.")
+                            .small()
+                            .color(theme.fg_muted),
+                    );
+                });
+        }
+    }
 
     if let Some(sel) = next_selected {
         ui.ctx().data_mut(|data| data.insert_temp(sel_id, sel));
@@ -1063,7 +1125,12 @@ fn render_tree_table_row(
         .fill(base_fill)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::ZERO)
-        .inner_margin(Margin::symmetric(12, if depth == 0 { 6 } else { 5 }))
+        .inner_margin(Margin {
+            left: 12,
+            right: 20,
+            top: if depth == 0 { 6 } else { 5 },
+            bottom: if depth == 0 { 6 } else { 5 },
+        })
         .begin(ui);
     {
         let content_ui = &mut prepared.content_ui;
@@ -1485,8 +1552,13 @@ fn render_tree_table_row(
 }
 
 /// Renders the Option B right-hand Live Triage Inspector for the currently selected row.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inspector renders lineage, metadata, approvals, activity, changes, and direct children inside a strictly width-bounded pane"
+)]
 fn render_triage_inspector(
     ui: &mut Ui,
+    pane_width: f32,
     app: &AppViewModel,
     item: &SessionListItem,
     theme: &HarutalTheme,
@@ -1500,57 +1572,79 @@ fn render_triage_inspector(
     let sub_meta = subagent_timeline_meta(app, item);
     let title = session_row_title(item);
     let crumb = session_lineage_crumb(app, item);
+    let inner_w = (pane_width - 32.0).max(160.0);
 
     egui::Frame::new()
         .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing.y = 12.0;
 
-            // 1. Lineage breadcrumb + disambiguated bold title + semantic status badge.
+            // 1. Lineage breadcrumb + semantic status badge, followed by wrapped bold title.
             ui.vertical(|ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.spacing_mut().item_spacing.y = 4.0;
-                ui.add(
-                    egui::Label::new(RichText::new(&crumb).monospace().size(11.0).color(theme.fg_muted))
-                        .truncate(),
+                let (badge_label, badge_fg, badge_bg) = status_badge_spec(
+                    is_active_ui,
+                    pending_approval.is_some(),
+                    sub_meta.as_ref(),
+                    theme,
                 );
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    paint_inspector_heading(ui, &title, theme.fg);
-                    let (badge_label, badge_fg, badge_bg) = status_badge_spec(
-                        is_active_ui,
-                        pending_approval.is_some(),
-                        sub_meta.as_ref(),
-                        theme,
-                    );
-                    theme.paint_pill(
-                        ui,
-                        badge_label,
-                        badge_fg,
-                        badge_bg,
-                        if pending_approval.is_some() {
-                            theme.warn_border
-                        } else {
-                            Color32::TRANSPARENT
-                        },
-                    );
-                });
+                egui::Sides::new().spacing(8.0).shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&crumb)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme.fg_muted),
+                            )
+                            .truncate(),
+                        );
+                    },
+                    |ui| {
+                        theme.paint_pill(
+                            ui,
+                            badge_label,
+                            badge_fg,
+                            badge_bg,
+                            if pending_approval.is_some() {
+                                theme.warn_border
+                            } else {
+                                Color32::TRANSPARENT
+                            },
+                        );
+                    },
+                );
+                paint_inspector_heading(ui, &title, inner_w, theme.fg);
             });
 
             // 2. Metadata strip: Model | Context usage | Workspace (plus Permissions when recorded).
             let session_route = loaded.and_then(|s| s.projection.route.as_ref());
-            let model_text = session_route
-                .map(|r| harutal_config::schema::default_model_display_name(&r.model).to_owned())
-                .or_else(|| sub_meta.as_ref().map(|m| m.model.to_owned()))
+            let raw_model = session_route
+                .map(|r| r.model.as_ref())
+                .or_else(|| sub_meta.as_ref().map(|m| m.model))
                 .or_else(|| {
                     app.top_bar
                         .model
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| "—".to_owned());
+                });
+            let model_text = raw_model.map_or_else(
+                || "—".to_owned(),
+                |raw| {
+                    raw.rsplit('/')
+                        .next()
+                        .filter(|tail| !tail.is_empty())
+                        .unwrap_or(raw)
+                        .to_owned()
+                },
+            );
+            let model_hover = raw_model.filter(|raw| *raw != model_text.as_str());
             let ctx_text = loaded
                 .and_then(|s| s.projection.context.last_input_tokens)
                 .map_or_else(
@@ -1574,22 +1668,26 @@ fn render_triage_inspector(
                 workspace_display_name(&item.workspace)
             };
 
+            let meta_inner_w = (inner_w - 22.0).max(120.0);
             egui::Frame::new()
                 .fill(theme.win_alt)
                 .stroke(Stroke::new(1.0, theme.hairline))
                 .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    ui.set_min_width(meta_inner_w);
+                    ui.set_max_width(meta_inner_w);
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    render_meta_kv(ui, "Model", &model_text, true, theme);
-                    render_meta_kv(ui, "Context usage", &ctx_text, true, theme);
-                    render_meta_kv(ui, "Workspace", &ws_text, true, theme);
+                    render_meta_kv(ui, meta_inner_w, "Model", &model_text, model_hover, true, theme);
+                    render_meta_kv(ui, meta_inner_w, "Context usage", &ctx_text, None, true, theme);
+                    render_meta_kv(ui, meta_inner_w, "Workspace", &ws_text, None, true, theme);
                     if let Some(route) = session_route {
                         render_meta_kv(
                             ui,
+                            meta_inner_w,
                             "Permissions",
                             route.permission_mode.as_str(),
+                            None,
                             true,
                             theme,
                         );
@@ -1604,7 +1702,9 @@ fn render_triage_inspector(
                     .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
+                        let callout_w = (inner_w - 26.0).max(120.0);
+                        ui.set_min_width(callout_w);
+                        ui.set_max_width(callout_w);
                         ui.spacing_mut().item_spacing.y = 6.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1912,29 +2012,61 @@ fn render_triage_inspector(
         });
 }
 
-fn paint_inspector_heading(ui: &mut Ui, title: &str, color: Color32) {
+fn paint_inspector_heading(ui: &mut Ui, title: &str, max_width: f32, color: Color32) {
     let font = egui::FontId::proportional(15.0);
-    let galley = ui.painter().layout_no_wrap(title.to_owned(), font, color);
-    let size = galley.size();
+    let galley = ui
+        .painter()
+        .layout(title.to_owned(), font, color, max_width.max(60.0));
+    let size = egui::vec2(galley.size().x.min(max_width.max(60.0)), galley.size().y);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("Inspecting {title}")));
     ui.painter().galley(rect.min, galley, color);
 }
 
-fn render_meta_kv(ui: &mut Ui, key: &str, value: &str, mono: bool, theme: &HarutalTheme) {
-    egui::Sides::new().spacing(10.0).shrink_right().show(
-        ui,
-        |ui| {
-            ui.label(RichText::new(key).size(11.0).color(theme.fg_muted));
-        },
-        |ui| {
-            let mut rt = RichText::new(value).small().color(theme.fg);
-            if mono {
-                rt = rt.monospace();
-            }
-            ui.add(egui::Label::new(rt).truncate());
-        },
-    );
+fn render_meta_kv(
+    ui: &mut Ui,
+    row_width: f32,
+    key: &str,
+    value: &str,
+    hover_full: Option<&str>,
+    mono: bool,
+    theme: &HarutalTheme,
+) {
+    let key_w = 96.0_f32.min(row_width * 0.42);
+    let gap = 10.0;
+    let val_w = (row_width - key_w - gap).max(48.0);
+    let row_h = (theme.meta_px() + 6.0).max(18.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        fixed_table_cell(
+            ui,
+            key_w,
+            row_h,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(key).size(11.0).color(theme.fg_muted))
+                        .truncate(),
+                );
+            },
+        );
+        fixed_table_cell(
+            ui,
+            val_w,
+            row_h,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let mut rt = RichText::new(value).small().color(theme.fg);
+                if mono {
+                    rt = rt.monospace();
+                }
+                let resp = ui.add(egui::Label::new(rt).truncate());
+                if let Some(full) = hover_full {
+                    resp.on_hover_text(full);
+                }
+            },
+        );
+    });
 }
 
 /// Allocates a fixed-width table column cell so right-side columns stay vertically aligned across
@@ -2809,6 +2941,42 @@ mod tests {
         assert_eq!(
             harness.state().actions,
             vec![MissionAction::OpenSession(beta_id)]
+        );
+    }
+
+    #[test]
+    fn master_detail_long_title_and_model_never_overlap_table_columns() {
+        let mut fixture = two_session_app();
+        let long_title =
+            "Fix Long-Session Scroll Lag & Narrow History Column (harutal-app) Two concrete causes";
+        let sanitized_title = sanitize_untrusted_text(long_title, 72);
+        fixture.app.sessions[0].title = Some(long_title.to_owned());
+        fixture.app.top_bar.model =
+            Some("accounts/fireworks/routers/deepseek-v4p1-flash-1214".to_owned());
+
+        let viewport_w = 2000.0;
+        let mut harness = mission_harness(fixture.app, viewport_w, 1080.0);
+        harness.step();
+        harness.step();
+
+        let updated_rect = harness.get_by_label("Updated").rect();
+        let heading_rect = harness
+            .get_by_label(&format!("Inspecting {sanitized_title}"))
+            .rect();
+        let open_btn_rect = harness.get_by_label("Open session").rect();
+
+        assert!(
+            updated_rect.right() + 8.0 < heading_rect.left(),
+            "table Updated column ({updated_rect:?}) must never overlap Triage Inspector heading ({heading_rect:?})"
+        );
+        assert!(
+            heading_rect.right() <= viewport_w - 8.0,
+            "wrapped Triage Inspector heading ({heading_rect:?}) must stay inside viewport width {viewport_w}"
+        );
+        assert!(
+            open_btn_rect.right() <= viewport_w - 8.0
+                && open_btn_rect.left() > updated_rect.right(),
+            "Triage Inspector footer button ({open_btn_rect:?}) must sit inside the right inspector pane"
         );
     }
 }
