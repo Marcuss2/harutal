@@ -600,3 +600,25 @@ fn subagent_instructions_cover_phase2b_roles_filters_usage_and_two_mode_rules() 
             .contains("## RLM subagents and Swarm Board")
     );
 }
+
+#[test]
+fn harness_guidance_prefers_fs_and_git_tools_over_shell_inspection() {
+    let fixture = Fixture::new();
+    let prompt = fixture
+        .manager(&test_config(""), &test_descriptors())
+        .system_prompt()
+        .to_owned();
+
+    for needle in [
+        "`tools.fs.read` (`offset`/`end_line`)",
+        "`tools.fs.grep` (`paths`, `before_context`/`after_context`)",
+        "`tools.git.{status,diff,log,show}`",
+        "`asyncio.gather`",
+        "`grep`/`rg`/`sed`/`cat`",
+        "`git status`/`git diff`/`git log`/`git show`",
+        "Reserve `shell.exec` for builds, tests, formatters, and git mutations.",
+        "allowed with no approval in every mode",
+    ] {
+        assert!(prompt.contains(needle), "harness prompt missing `{needle}`");
+    }
+}
