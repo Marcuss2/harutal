@@ -339,6 +339,43 @@ fn session_total_usage(session: &SessionViewModel) -> UsageStats {
         })
 }
 
+/// Sums recorded `subagent/settled` usage entries for one child from its parent's timeline.
+///
+/// Used as a fallback before a child's own log `Usage` events are loaded (or when a fixture only
+/// carries `subagent/spawned`/`subagent/settled` in the parent log), never summed on top of
+/// non-zero child-log usage so invocations are never double-counted.
+fn child_settled_usage(app: &AppViewModel, item: &SessionListItem) -> UsageStats {
+    let Some(lineage) = &item.lineage else {
+        return UsageStats::default();
+    };
+    let Some(parent) = app.session(lineage.parent_session_id) else {
+        return UsageStats::default();
+    };
+    parent
+        .timeline()
+        .iter()
+        .fold(UsageStats::default(), |acc, entry| match entry {
+            UiTimelineItem::Subagent {
+                child_session_id,
+                usage: Some(usage),
+                ..
+            } if *child_session_id == item.session_id => acc.saturating_add(*usage),
+            _ => acc,
+        })
+}
+
+fn effective_item_usage(app: &AppViewModel, item: &SessionListItem) -> UsageStats {
+    let from_log = app
+        .session(item.session_id)
+        .map(session_total_usage)
+        .unwrap_or_default();
+    if item.lineage.is_none() || from_log.total_tokens() > 0 {
+        from_log
+    } else {
+        child_settled_usage(app, item)
+    }
+}
+
 fn root_tree_total_usage(app: &AppViewModel, root_session_id: SessionId) -> UsageStats {
     let mut seen = BTreeSet::new();
     let mut total = UsageStats::default();
@@ -348,11 +385,8 @@ fn root_tree_total_usage(app: &AppViewModel, root_session_id: SessionId) -> Usag
                 .lineage
                 .as_ref()
                 .is_some_and(|lineage| lineage.root_session_id == root_session_id);
-        if belongs
-            && seen.insert(item.session_id)
-            && let Some(session) = app.session(item.session_id)
-        {
-            total = total.saturating_add(session_total_usage(session));
+        if belongs && seen.insert(item.session_id) {
+            total = total.saturating_add(effective_item_usage(app, item));
         }
     }
     total
@@ -1908,8 +1942,8 @@ fn render_triage_inspector(
                     ui.spacing_mut().item_spacing.y = 6.0;
                     render_meta_kv(ui, meta_inner_w, "Model", &model_text, model_hover, true, theme);
                     render_meta_kv(ui, meta_inner_w, "Context usage", &ctx_text, None, true, theme);
-                    if let Some(session) = loaded {
-                        let usage = session_total_usage(session);
+                    if loaded.is_some() {
+                        let usage = effective_item_usage(app, item);
                         let usage_value =
                             format!("{} tok", format_compact_tokens(usage.total_tokens()));
                         let usage_hover = format!(
@@ -3653,5 +3687,97 @@ mod tests {
             !text_shape_positions(child_shapes, "100k / 1.0M (10%)").is_empty(),
             "selected large child's Inspector Context usage uses 1M window"
         );
+    }
+
+    #[test]
+    fn mission_control_usage_falls_back_to_parent_subagent_settled_events() {
+        let mut fixture = route_tree_fixture();
+        // Replace one child's loaded log with an empty event list while its parent timeline
+        // retains a settled card carrying exact usage; Tree usage must not drop to zero for it.
+        let settled_usage = UsageStats {
+            input_tokens: 7_000,
+            output_tokens: 2_500,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+        };
+        let ts = jiff::Timestamp::from_second(900).unwrap();
+        let parent_events = fixture
+            .app
+            .session(fixture.root_id)
+            .map(|s| s.raw_events().to_vec());
+        if let Some(mut parent_events) = parent_events {
+            let next_seq = parent_events
+                .last()
+                .map_or(100, |env| env.seq.0.saturating_add(1));
+            parent_events.push(EventEnvelope::new(
+                Seq(next_seq),
+                ts,
+                SessionEvent::SubagentSpawned {
+                    child_session_id: fixture.small_id,
+                    lineage: fixture
+                        .app
+                        .sessions
+                        .iter()
+                        .find(|i| i.session_id == fixture.small_id)
+                        .and_then(|i| i.lineage.clone())
+                        .unwrap(),
+                    provider: harutal_core::ids::ProviderId::try_new("mock").unwrap(),
+                    model: harutal_core::ids::ModelId::try_new("small").unwrap(),
+                    reasoning: None,
+                    seed: harutal_core::subagent::SubagentSeed::Fresh,
+                    context_ref: None,
+                    permission_mode: None,
+                },
+            ));
+            parent_events.push(EventEnvelope::new(
+                Seq(next_seq.saturating_add(1)),
+                ts,
+                SessionEvent::SubagentSettled {
+                    child_session_id: fixture.small_id,
+                    name: fixture
+                        .app
+                        .sessions
+                        .iter()
+                        .find(|i| i.session_id == fixture.small_id)
+                        .and_then(|i| i.lineage.as_ref().map(|l| l.name.clone()))
+                        .unwrap(),
+                    status: SubagentStatus::Completed,
+                    usage: settled_usage,
+                    duration: Duration::from_secs(2),
+                    diff_summary: None,
+                    data_ref: None,
+                },
+            ));
+            if let Some(root_item) = fixture
+                .app
+                .sessions
+                .iter()
+                .find(|i| i.session_id == fixture.root_id)
+            {
+                let workspace = root_item.workspace.clone();
+                fixture.app.upsert_session(SessionViewModel::from_events(
+                    fixture.root_id,
+                    workspace,
+                    &parent_events,
+                ));
+            }
+        }
+        if let Some(small_item) = fixture
+            .app
+            .sessions
+            .iter()
+            .find(|i| i.session_id == fixture.small_id)
+            .cloned()
+        {
+            fixture.app.upsert_session(SessionViewModel::from_events(
+                fixture.small_id,
+                small_item.workspace,
+                &[],
+            ));
+        }
+        let tree = root_tree_total_usage(&fixture.app, fixture.root_id);
+        // Root 21k + large 102k + small fallback (7k + 2.5k = 9.5k) = 132.5k.
+        assert_eq!(tree.input_tokens, 20_000 + 100_000 + 7_000);
+        assert_eq!(tree.output_tokens, 1_000 + 2_000 + 2_500);
     }
 }

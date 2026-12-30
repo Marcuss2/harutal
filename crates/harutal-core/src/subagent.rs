@@ -76,7 +76,7 @@ pub struct SubagentName(String);
 /// Maximum Unicode character count of a [`SubagentRole`].
 pub const MAX_SUBAGENT_ROLE_CHARS: usize = 120;
 
-/// Validates a single-line subagent role after `nutype` `sanitize(trim)`: non-empty,
+/// Validates a single-line subagent role after trimming outer spaces: non-empty,
 /// at most [`MAX_SUBAGENT_ROLE_CHARS`] Unicode characters, no control characters,
 /// and no line/paragraph separators.
 fn is_valid_subagent_role(raw: &str) -> bool {
@@ -90,7 +90,8 @@ fn is_valid_subagent_role(raw: &str) -> bool {
 /// A short, trimmed, single-line role description for a subagent (`<= 120` characters,
 /// no newlines or control characters), advertised to peers on the Swarm Board.
 #[nutype(
-    sanitize(trim),
+    // Trim only surrounding ASCII spaces so edge newlines/tabs are never stripped before validation.
+    sanitize(with = |raw: String| raw.trim_matches(' ').to_owned()),
     validate(predicate = is_valid_subagent_role),
     derive(
         Debug,
@@ -927,6 +928,10 @@ mod tests {
         assert!(SubagentRole::try_new("").is_err());
         assert!(SubagentRole::try_new("   \t  ").is_err());
         assert!(SubagentRole::try_new("a\nb").is_err());
+        assert!(SubagentRole::try_new("trailing\n").is_err());
+        assert!(SubagentRole::try_new("\nleading").is_err());
+        assert!(SubagentRole::try_new("\ttabbed").is_err());
+        assert!(SubagentRole::try_new("tabbed\t").is_err());
         assert!(SubagentRole::try_new("a\rb").is_err());
         assert!(SubagentRole::try_new("a\u{2028}b").is_err());
         assert!(SubagentRole::try_new("a\0b").is_err());
