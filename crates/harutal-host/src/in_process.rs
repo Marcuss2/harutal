@@ -1,0 +1,191 @@
+//! In-process [`HostClient`] implementation (default mode, zero daemon, zero sockets).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use harutal_core::ids::{ApprovalId, ProviderId, SessionId};
+use harutal_core::policy::ApprovalDecision;
+use harutal_host_proto::{
+    AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, BoxFuture,
+    ConfigCommitOutcome, ConfigEditRequest, CredentialStatus, HandshakeRequest, HostCapabilities,
+    HostClient, HostError, HostEvent, LoadedConfigView, RepairReportDto, SendAck,
+    SendMessageRequest, SessionListItem, SourcePageOutput, SourcePageRequest, SubscribeAck,
+    SubscribeRequest,
+};
+use secrecy::SecretString;
+use tokio::sync::mpsc;
+
+use crate::service::HostService;
+
+/// Default single-process host adapter calling [`HostService`] directly without IPC.
+#[derive(Clone)]
+pub struct InProcessHost {
+    service: Arc<HostService>,
+}
+
+impl InProcessHost {
+    /// Wraps an existing shared [`HostService`].
+    #[must_use]
+    pub fn new(service: Arc<HostService>) -> Self {
+        Self { service }
+    }
+
+    /// Returns a reference to the underlying [`HostService`].
+    #[must_use]
+    pub const fn service(&self) -> &Arc<HostService> {
+        &self.service
+    }
+}
+
+impl HostClient for InProcessHost {
+    fn handshake(
+        &self,
+        req: HandshakeRequest,
+    ) -> BoxFuture<'_, Result<HostCapabilities, HostError>> {
+        Box::pin(async move { self.service.handshake(&req) })
+    }
+
+    fn open_workspace(
+        &self,
+        path: PathBuf,
+    ) -> BoxFuture<'_, Result<Vec<SessionListItem>, HostError>> {
+        Box::pin(async move { self.service.open_workspace(path).await })
+    }
+
+    fn create_session(
+        &self,
+        workspace: PathBuf,
+    ) -> BoxFuture<'_, Result<SessionListItem, HostError>> {
+        Box::pin(async move { self.service.create_session(workspace) })
+    }
+
+    fn delete_session(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move { self.service.delete_session(session_id).await })
+    }
+
+    fn rename_session(
+        &self,
+        session_id: SessionId,
+        title: String,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move { self.service.rename_session(session_id, title).await })
+    }
+
+    fn repair_session(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<RepairReportDto, HostError>> {
+        Box::pin(async move { self.service.repair_session(session_id).await })
+    }
+
+    fn subscribe_session(
+        &self,
+        req: SubscribeRequest,
+    ) -> BoxFuture<'_, Result<(SubscribeAck, mpsc::Receiver<HostEvent>), HostError>> {
+        Box::pin(async move { self.service.subscribe_session(req).await })
+    }
+
+    fn unsubscribe_session(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.service.unsubscribe_session(session_id);
+            Ok(())
+        })
+    }
+
+    fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendAck, HostError>> {
+        Box::pin(async move { self.service.send_message(req).await })
+    }
+
+    fn stop_session(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move { self.service.stop_session(session_id).await })
+    }
+
+    fn decide_approval(
+        &self,
+        session_id: SessionId,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.service
+                .decide_approval(session_id, approval_id, decision)
+        })
+    }
+
+    fn full_compaction(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move { self.service.full_compaction(session_id).await })
+    }
+
+    fn put_blob_chunk(
+        &self,
+        req: BlobPutChunkRequest,
+    ) -> BoxFuture<'_, Result<BlobPutAck, HostError>> {
+        Box::pin(async move { self.service.put_blob_chunk(&req) })
+    }
+
+    fn get_blob_chunk(
+        &self,
+        req: BlobGetChunkRequest,
+    ) -> BoxFuture<'_, Result<BlobChunk, HostError>> {
+        Box::pin(async move { self.service.get_blob_chunk(req).await })
+    }
+
+    fn fetch_source_page(
+        &self,
+        req: SourcePageRequest,
+    ) -> BoxFuture<'_, Result<SourcePageOutput, HostError>> {
+        Box::pin(async move { self.service.fetch_source_page(&req) })
+    }
+
+    fn get_config(&self) -> BoxFuture<'_, Result<LoadedConfigView, HostError>> {
+        Box::pin(async move { self.service.get_config() })
+    }
+
+    fn apply_config_edit(
+        &self,
+        req: ConfigEditRequest,
+    ) -> BoxFuture<'_, Result<ConfigCommitOutcome, HostError>> {
+        Box::pin(async move { self.service.apply_config_edit(&req) })
+    }
+
+    fn save_credential(
+        &self,
+        provider_id: ProviderId,
+        secret: SecretString,
+    ) -> BoxFuture<'_, Result<CredentialStatus, HostError>> {
+        Box::pin(async move { self.service.save_credential(&provider_id, &secret) })
+    }
+
+    fn delete_credential(
+        &self,
+        provider_id: ProviderId,
+    ) -> BoxFuture<'_, Result<CredentialStatus, HostError>> {
+        Box::pin(async move { self.service.delete_credential(&provider_id) })
+    }
+
+    fn refresh_models(
+        &self,
+        provider_id: ProviderId,
+        generation: u64,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move { self.service.refresh_models(provider_id, generation) })
+    }
+
+    fn cancel_model_refresh(
+        &self,
+        provider_id: ProviderId,
+        generation: u64,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.service.cancel_model_refresh(provider_id, generation);
+            Ok(())
+        })
+    }
+
+    fn about_info(
+        &self,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<AboutInfo, HostError>> {
+        Box::pin(async move { self.service.about_info(workspace).await })
+    }
+}

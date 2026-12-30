@@ -25,7 +25,7 @@ This document describes the **v1** architecture of Harutal. Scope is fixed by [A
   XDG roots (config/data/state/cache)    workspace AGENTS.md + files
 ```
 
-Harutal defaults to a single desktop process with `InProcessHost` (no daemon, no sockets). An opt-in local single-user daemon (`harutald`, default off) over a Unix domain socket using bounded NDJSON JSON-RPC 2.0 is specified in [ADR 0051](adr/0051-local-harutald-daemon.md) and [design/host.md](design/host.md); no internet-facing server or ACP endpoint exists. The only required child process in v1 is the Monty runtime worker. `shell.exec` runs a short-lived process tree under user-visible approval.
+Harutal defaults to a single desktop process with `InProcessHost` (no daemon, no sockets). An opt-in local single-user daemon (`harutald`, default off) over a Unix domain socket using bounded NDJSON JSON-RPC 2.0 is specified in [ADR 0051](adr/0051-local-harutald-daemon.md) and [design/host.md](design/host.md), and an official thin local CLI client (`harutal-cli`) over `HostClient` is specified in [ADR 0052](adr/0052-thin-cli-client.md); no internet-facing server or ACP endpoint exists. The only required child process in v1 is the Monty runtime worker. `shell.exec` runs a short-lived process tree under user-visible approval.
 
 ## Design rules
 

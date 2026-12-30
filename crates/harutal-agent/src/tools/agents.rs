@@ -52,7 +52,7 @@ use crate::actor::{
     ActorApprovals, ChildSessionOptions, ForwardedApprovals, SessionActor, SessionActorConfig,
     SessionEventSink, SessionResetSink, SessionRole,
 };
-use crate::protocol::{SessionCommand, SessionCommandHandler as _, UiEvent};
+use crate::protocol::{ChildSessionObserver, SessionCommand, SessionCommandHandler as _, UiEvent};
 use crate::redact::{SharedRedactor, redact_data_payload_ref, redact_memory_value};
 use crate::tools::pipeline::{EventSink, ProgramClockPause};
 use crate::turn_loop::lock;
@@ -444,6 +444,7 @@ pub(crate) struct SubagentOrchestratorConfig {
     pub(crate) tree: Arc<SubagentTreeState>,
     pub(crate) parent_approvals: Arc<ActorApprovals>,
     pub(crate) result_slot: SubagentResultSlot,
+    pub(crate) child_observer: Option<Arc<dyn ChildSessionObserver>>,
 }
 
 /// Concrete [`AgentToolsHandler`] executing leaf queries and recursive child `SessionActor`s.
@@ -466,6 +467,7 @@ pub(crate) struct SubagentOrchestrator {
     tree: Arc<SubagentTreeState>,
     parent_approvals: Arc<ActorApprovals>,
     result_slot: SubagentResultSlot,
+    child_observer: Option<Arc<dyn ChildSessionObserver>>,
 }
 
 impl SubagentOrchestrator {
@@ -489,6 +491,7 @@ impl SubagentOrchestrator {
             tree: config.tree,
             parent_approvals: config.parent_approvals,
             result_slot: config.result_slot,
+            child_observer: config.child_observer,
         }
     }
 
@@ -1495,12 +1498,14 @@ impl SubagentOrchestrator {
                 sink: child_sink,
                 cancel: Arc::new(Mutex::new(child_cancel.clone())),
                 reset_sink: child_reset_sink,
+                child_observer: self.child_observer.clone(),
             },
             SessionRole::Child(Box::new(ChildSessionOptions {
                 lineage: child_lineage.clone(),
                 tree: Arc::clone(&self.tree),
                 forwarded_approvals: ForwardedApprovals {
                     parent: Arc::clone(&self.parent_approvals),
+                    child_session_id,
                     child_name: child_lineage.name.clone(),
                 },
                 subagent_context: hydrated_context,
@@ -1525,7 +1530,14 @@ impl SubagentOrchestrator {
             None => args.prompt.clone(),
         };
 
-        let (ui_tx, _ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+        let ui_forwarder = self.child_observer.clone().map(|observer| {
+            tokio::spawn(async move {
+                while let Some(event) = ui_rx.recv().await {
+                    observer.on_child_event(child_session_id, event);
+                }
+            })
+        });
         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let timeout_handle = args
             .timeout
@@ -1583,6 +1595,9 @@ impl SubagentOrchestrator {
 
         if let Some(handle) = timeout_handle {
             handle.abort();
+        }
+        if let Some(forwarder) = ui_forwarder {
+            let _join = forwarder.await;
         }
         let _close_result = child_actor.close().await;
         drop(active_guard);

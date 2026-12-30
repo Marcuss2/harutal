@@ -383,8 +383,11 @@ fn assert_turn_complete(events: &[UiEvent], label: &str) {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),

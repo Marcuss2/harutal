@@ -459,8 +459,16 @@ fn live_idle_running_streaming_running_idle_transitions() {
     view.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::RunningTurn));
     assert_eq!(view.status, SessionUiStatus::Running);
 
-    view.apply_ui_event(&UiEvent::EventAppended(turn_start()));
-    view.apply_ui_event(&UiEvent::EventAppended(user_message()));
+    view.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        turn_start(),
+    )));
+    view.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        user_message(),
+    )));
     assert_eq!(view.status, SessionUiStatus::Running);
 
     view.apply_ui_event(&UiEvent::StreamDelta {
@@ -487,12 +495,20 @@ fn live_idle_running_streaming_running_idle_transitions() {
     assert_eq!(view.provisional_reasoning(), "think");
     assert!(!view.is_empty());
 
-    view.apply_ui_event(&UiEvent::EventAppended(assistant_message()));
+    view.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        assistant_message(),
+    )));
     assert!(view.provisional_text().is_empty());
     assert!(view.provisional_reasoning().is_empty());
     assert_eq!(view.status, SessionUiStatus::Running);
 
-    view.apply_ui_event(&UiEvent::EventAppended(turn_end(TurnEndReason::Complete)));
+    view.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        turn_end(TurnEndReason::Complete),
+    )));
     assert_eq!(view.last_turn_end, Some(TurnEndReason::Complete));
     assert!(!view.interrupted);
     view.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::Idle));
@@ -566,40 +582,62 @@ fn approval_state_from_projection_and_live_events() {
 
     let mut live = SessionViewModel::from_events(session_id(), workspace(), &[]);
     live.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::RunningTurn));
-    live.apply_ui_event(&UiEvent::EventAppended(approval_requested()));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        approval_requested(),
+    )));
     assert_eq!(live.status, SessionUiStatus::AwaitingApproval);
     assert_eq!(
         live.pending_approval().unwrap().approval_id,
         Some(approval_id())
     );
-    live.apply_ui_event(&UiEvent::ApprovalRequired(prompt));
+    live.apply_ui_event(&UiEvent::ApprovalRequired {
+        approval_id: approval_id(),
+        prompt,
+        child_session_id: None,
+    });
     assert_eq!(
         live.pending_approval().unwrap().reason.as_deref(),
         Some("shell requires approval")
     );
-    live.apply_ui_event(&UiEvent::EventAppended(SessionEvent::ApprovalDecided {
-        approval_id: approval_id(),
-        decision: ApprovalDecision::Deny,
-        decided_by: harutal_core::events::ApprovalActor::User,
-    }));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        SessionEvent::ApprovalDecided {
+            approval_id: approval_id(),
+            decision: ApprovalDecision::Deny,
+            decided_by: harutal_core::events::ApprovalActor::User,
+        },
+    )));
     assert!(live.pending_approval().is_none());
     assert_eq!(live.status, SessionUiStatus::Running);
 
     let mut prompt_only = SessionViewModel::from_events(session_id(), workspace(), &[]);
-    prompt_only.apply_ui_event(&UiEvent::ApprovalRequired(ApprovalPrompt {
-        tool: ToolName::try_new("shell.exec".to_owned()).unwrap(),
-        call: shell_call(),
-        reason: "needs approval".to_owned(),
-    }));
+    prompt_only.apply_ui_event(&UiEvent::ApprovalRequired {
+        approval_id: approval_id(),
+        prompt: ApprovalPrompt {
+            tool: ToolName::try_new("shell.exec".to_owned()).unwrap(),
+            call: shell_call(),
+            reason: "needs approval".to_owned(),
+        },
+        child_session_id: None,
+    });
     let pending = prompt_only.pending_approval().unwrap();
-    assert!(!pending.is_actionable());
+    // Since Wave 0 (ADR 0050), UiEvent::ApprovalRequired always carries the host-assigned ApprovalId.
+    assert!(pending.is_actionable());
+    assert_eq!(pending.approval_id, Some(approval_id()));
     assert_eq!(pending.reason.as_deref(), Some("needs approval"));
     assert_eq!(prompt_only.status, SessionUiStatus::AwaitingApproval);
-    prompt_only.apply_ui_event(&UiEvent::EventAppended(SessionEvent::ApprovalDecided {
-        approval_id: approval_id(),
-        decision: ApprovalDecision::Deny,
-        decided_by: harutal_core::events::ApprovalActor::User,
-    }));
+    prompt_only.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        SessionEvent::ApprovalDecided {
+            approval_id: approval_id(),
+            decision: ApprovalDecision::Deny,
+            decided_by: harutal_core::events::ApprovalActor::User,
+        },
+    )));
     assert!(prompt_only.pending_approval().is_none());
 }
 
@@ -614,7 +652,7 @@ fn approval_refresh_converges_with_replay() {
     let mut live = SessionViewModel::from_events(session_id(), workspace(), &[]);
     live.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::RunningTurn));
     for envelope in &events {
-        live.apply_ui_event(&UiEvent::EventAppended(envelope.event.clone()));
+        live.apply_ui_event(&UiEvent::EventAppended(envelope.clone()));
     }
     live.apply_events(&events);
     assert!(live.same_projected_state(&replay));
@@ -631,7 +669,11 @@ fn retry_state_enters_and_clears() {
         channel: StreamChannel::Text,
         text: "partial".to_owned(),
     });
-    live.apply_ui_event(&UiEvent::EventAppended(retry_event(2)));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        retry_event(2),
+    )));
     assert_eq!(
         live.status,
         SessionUiStatus::Retrying {
@@ -644,18 +686,30 @@ fn retry_state_enters_and_clears() {
     let retry = live.retry.as_ref().unwrap();
     assert_eq!(retry.headline(), "Retrying request (2/3) in 4s");
     assert_eq!(retry.error.message, "rate limited");
-    live.apply_ui_event(&UiEvent::EventAppended(request_attempt(2)));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        request_attempt(2),
+    )));
     assert!(live.retry.is_none());
     assert_eq!(live.status, SessionUiStatus::Running);
-    live.apply_ui_event(&UiEvent::EventAppended(retry_event(3)));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        retry_event(3),
+    )));
     assert_eq!(live.status.label(), "retrying");
-    live.apply_ui_event(&UiEvent::EventAppended(SessionEvent::RequestFailed {
-        request_id: request_id(),
-        turn_id: turn_id(),
-        step_id: step_id(),
-        attempts: NonZeroU32::new(3).unwrap(),
-        error: provider_error(),
-    }));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        SessionEvent::RequestFailed {
+            request_id: request_id(),
+            turn_id: turn_id(),
+            step_id: step_id(),
+            attempts: NonZeroU32::new(3).unwrap(),
+            error: provider_error(),
+        },
+    )));
     assert!(live.retry.is_none());
     assert_eq!(live.status, SessionUiStatus::Running);
 
@@ -700,7 +754,11 @@ fn live_retry_scheduled_event_sets_retry_status_without_logging() {
     let retry = live.retry.as_ref().unwrap();
     assert_eq!(retry.headline(), "Retrying request (2/3) in 4s");
     assert_eq!(retry.error.message, "rate limited");
-    live.apply_ui_event(&UiEvent::EventAppended(request_attempt(2)));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        request_attempt(2),
+    )));
     assert!(live.retry.is_none());
     assert_eq!(live.status, SessionUiStatus::Running);
 }
@@ -708,15 +766,25 @@ fn live_retry_scheduled_event_sets_retry_status_without_logging() {
 #[test]
 fn compacting_reminder_tier_and_unclosed_transaction() {
     let mut live = SessionViewModel::from_events(session_id(), workspace(), &[]);
-    live.apply_ui_event(&UiEvent::EventAppended(compaction_start()));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_start(),
+    )));
     assert_eq!(live.status, SessionUiStatus::Compacting);
-    live.apply_ui_event(&UiEvent::EventAppended(reminder_event(ReminderTier::Hard)));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        reminder_event(ReminderTier::Hard),
+    )));
     assert_eq!(
         live.projection.context.active_reminder_tier,
         Some(ReminderTier::Hard)
     );
-    live.apply_ui_event(&UiEvent::EventAppended(compaction_end(
-        CompactionStatus::Ok,
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_end(CompactionStatus::Ok),
     )));
     assert_eq!(live.projection.context.active_reminder_tier, None);
     assert_eq!(live.projection.context.last_input_tokens, None);
@@ -724,9 +792,15 @@ fn compacting_reminder_tier_and_unclosed_transaction() {
 
     live.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::Compacting));
     assert_eq!(live.status, SessionUiStatus::Compacting);
-    live.apply_ui_event(&UiEvent::EventAppended(compaction_start()));
-    live.apply_ui_event(&UiEvent::EventAppended(compaction_end(
-        CompactionStatus::Ok,
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_start(),
+    )));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_end(CompactionStatus::Ok),
     )));
     assert_eq!(live.status, SessionUiStatus::Idle);
     live.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::Idle));
@@ -755,10 +829,16 @@ fn compacting_reminder_tier_and_unclosed_transaction() {
 fn auto_compaction_during_turn_returns_to_running() {
     let mut view = SessionViewModel::from_events(session_id(), workspace(), &[]);
     view.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::RunningTurn));
-    view.apply_ui_event(&UiEvent::EventAppended(compaction_start()));
+    view.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_start(),
+    )));
     assert_eq!(view.status, SessionUiStatus::Compacting);
-    view.apply_ui_event(&UiEvent::EventAppended(compaction_end(
-        CompactionStatus::Ok,
+    view.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_end(CompactionStatus::Ok),
     )));
     assert_eq!(view.status, SessionUiStatus::Running);
 }
@@ -818,10 +898,16 @@ fn exact_context_stats_and_budget_warnings() {
     )));
 
     let mut live = SessionViewModel::from_events(session_id(), workspace(), &[]);
-    live.apply_ui_event(&UiEvent::EventAppended(usage_event(123)));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        usage_event(123),
+    )));
     assert_eq!(live.projection.context.last_input_tokens, Some(123));
-    live.apply_ui_event(&UiEvent::EventAppended(compaction_end(
-        CompactionStatus::Ok,
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_end(CompactionStatus::Ok),
     )));
     assert_eq!(live.projection.context.last_input_tokens, None);
     live.apply_ui_event(&UiEvent::CompactionProgress {
@@ -857,14 +943,26 @@ fn instructions_notice_and_stateful_chain_indicator() {
     assert_eq!(view.projection.context.chain_reset_needed, None);
 
     let mut live = SessionViewModel::from_events(session_id(), workspace(), &[]);
-    live.apply_ui_event(&UiEvent::EventAppended(instructions_snapshot()));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        instructions_snapshot(),
+    )));
     assert!(live.instructions().is_some());
-    live.apply_ui_event(&UiEvent::EventAppended(chain_event()));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        chain_event(),
+    )));
     assert!(live.projection.context.chain_tip.is_some());
-    live.apply_ui_event(&UiEvent::EventAppended(SessionEvent::ResponseChainReset {
-        reason: ChainResetReason::ModelChange,
-        previous_response_id: None,
-    }));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        SessionEvent::ResponseChainReset {
+            reason: ChainResetReason::ModelChange,
+            previous_response_id: None,
+        },
+    )));
     assert_eq!(
         live.projection.context.chain_reset_needed,
         Some(ChainResetReason::ModelChange)
@@ -902,27 +1000,51 @@ fn block_summaries_interrupted_turn_and_enforcement_violation() {
     assert_eq!(view.last_turn_end, Some(TurnEndReason::Interrupted));
 
     let mut live = SessionViewModel::from_events(session_id(), workspace(), &[]);
-    live.apply_ui_event(&UiEvent::EventAppended(turn_start()));
-    live.apply_ui_event(&UiEvent::EventAppended(block_completed(BlockId::new(1))));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        turn_start(),
+    )));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        block_completed(BlockId::new(1)),
+    )));
     assert!(live.block_summaries.contains_key(&BlockId::new(1)));
-    live.apply_ui_event(&UiEvent::EventAppended(SessionEvent::CompactionViolation {
-        step_id: step_id(),
-        reason: ViolationReason::InvalidCompaction,
-    }));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        SessionEvent::CompactionViolation {
+            step_id: step_id(),
+            reason: ViolationReason::InvalidCompaction,
+        },
+    )));
     assert_eq!(
         live.enforcement_violation,
         Some(ViolationReason::InvalidCompaction)
     );
-    live.apply_ui_event(&UiEvent::EventAppended(compaction_start()));
-    live.apply_ui_event(&UiEvent::EventAppended(compaction_end(
-        CompactionStatus::Ok,
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_start(),
+    )));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_end(CompactionStatus::Ok),
     )));
     assert_eq!(live.enforcement_violation, None);
-    live.apply_ui_event(&UiEvent::EventAppended(turn_end(
-        TurnEndReason::Interrupted,
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        turn_end(TurnEndReason::Interrupted),
     )));
     assert!(live.interrupted);
-    live.apply_ui_event(&UiEvent::EventAppended(turn_start()));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        turn_start(),
+    )));
     assert!(!live.interrupted);
 }
 
@@ -946,14 +1068,18 @@ fn replay_rebuild_matches_live_state() {
         text: "answer".to_owned(),
     });
     for envelope in &events {
-        live.apply_ui_event(&UiEvent::EventAppended(envelope.event.clone()));
+        live.apply_ui_event(&UiEvent::EventAppended(envelope.clone()));
         if matches!(envelope.event, SessionEvent::ApprovalRequested { .. }) {
             live.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::AwaitingApproval));
-            live.apply_ui_event(&UiEvent::ApprovalRequired(ApprovalPrompt {
-                tool: ToolName::try_new("shell.exec".to_owned()).unwrap(),
-                call: shell_call(),
-                reason: "shell requires approval".to_owned(),
-            }));
+            live.apply_ui_event(&UiEvent::ApprovalRequired {
+                approval_id: approval_id(),
+                prompt: ApprovalPrompt {
+                    tool: ToolName::try_new("shell.exec".to_owned()).unwrap(),
+                    call: shell_call(),
+                    reason: "shell requires approval".to_owned(),
+                },
+                child_session_id: None,
+            });
         }
         if matches!(envelope.event, SessionEvent::ApprovalDecided { .. }) {
             live.apply_ui_event(&UiEvent::StatusChanged(SessionStatus::RunningTurn));
@@ -1001,17 +1127,27 @@ fn live_usage_updates_cache_and_compaction_resets_only_since_epoch() {
     assert_eq!(stats.last_cached_input_tokens, Some(150));
 
     let mut live = SessionViewModel::from_events(session_id(), workspace(), &[]);
-    live.apply_ui_event(&UiEvent::EventAppended(usage_with_cache(100, Some(80))));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        usage_with_cache(100, Some(80)),
+    )));
     assert_eq!(live.projection.context.last_cached_input_tokens, Some(80));
     assert_eq!(
         live.projection.context.session_cache.cached_input_tokens,
         80
     );
     assert_eq!(live.projection.context.since_compaction_cache.requests, 1);
-    live.apply_ui_event(&UiEvent::EventAppended(usage_with_cache(300, Some(300))));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        usage_with_cache(300, Some(300)),
+    )));
     assert_eq!(live.projection.context.session_cache.input_tokens, 400);
-    live.apply_ui_event(&UiEvent::EventAppended(compaction_end(
-        CompactionStatus::Ok,
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        compaction_end(CompactionStatus::Ok),
     )));
     assert_eq!(live.projection.context.last_input_tokens, None);
     assert_eq!(live.projection.context.last_cached_input_tokens, None);
@@ -1020,7 +1156,11 @@ fn live_usage_updates_cache_and_compaction_resets_only_since_epoch() {
         380
     );
     assert_eq!(live.projection.context.since_compaction_cache.requests, 0);
-    live.apply_ui_event(&UiEvent::EventAppended(usage_with_cache(200, Some(150))));
+    live.apply_ui_event(&UiEvent::EventAppended(EventEnvelope::new(
+        Seq(0),
+        Timestamp::UNIX_EPOCH,
+        usage_with_cache(200, Some(150)),
+    )));
     assert_eq!(
         live.projection.context.session_cache.cached_input_tokens,
         530
@@ -1156,7 +1296,14 @@ fn session_list_from_summaries_and_running_markers() {
             .any(|item| item.session_id == session_id() && item.running)
     );
     app.apply_session_events(session_id(), workspace(), &[]);
-    app.apply_ui_event(session_id(), &UiEvent::EventAppended(turn_start()));
+    app.apply_ui_event(
+        session_id(),
+        &UiEvent::EventAppended(EventEnvelope::new(
+            Seq(0),
+            Timestamp::UNIX_EPOCH,
+            turn_start(),
+        )),
+    );
     assert!(
         app.sessions
             .iter()
@@ -1164,7 +1311,11 @@ fn session_list_from_summaries_and_running_markers() {
     );
     app.apply_ui_event(
         session_id(),
-        &UiEvent::EventAppended(turn_end(TurnEndReason::Complete)),
+        &UiEvent::EventAppended(EventEnvelope::new(
+            Seq(0),
+            Timestamp::UNIX_EPOCH,
+            turn_end(TurnEndReason::Complete),
+        )),
     );
     assert!(
         app.sessions

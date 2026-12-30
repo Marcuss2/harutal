@@ -108,8 +108,7 @@ impl StressSession {
 
     async fn full_compaction(&self) -> HarnessResult<Vec<UiEvent>> {
         let mut actor = self.actor.lock().await;
-        let mut events = actor.handle(SessionCommand::FullCompaction).await?;
-        events.extend(actor.handle(SessionCommand::FullCompaction).await?);
+        let events = actor.handle(SessionCommand::FullCompaction).await?;
         Ok(events)
     }
 
@@ -416,8 +415,11 @@ fn assert_turn_complete(events: &[UiEvent], label: &str) {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),

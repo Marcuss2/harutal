@@ -13,7 +13,7 @@ use harutal_config::schema::ShellPriority;
 use harutal_core::compaction::ContextStats;
 use harutal_core::error::{CompactionError, ToolError};
 use harutal_core::events::{
-    ApprovalActor, SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload,
+    ApprovalActor, EventEnvelope, SessionEvent, ToolCallPayload, ToolOutcome, ToolResultPayload,
 };
 use harutal_core::ids::{ApprovalId, CallId, Seq, SessionId, Sha256Digest, StepId, TurnId};
 use harutal_core::policy::{
@@ -63,6 +63,28 @@ pub trait EventSink: Send + Sync {
     ///
     /// Returns a typed error when the batch cannot be appended.
     fn append_batch(&self, events: &[SessionEvent]) -> Result<Vec<Seq>, ToolError>;
+
+    /// Appends one atomic batch and returns the exact envelopes written (assigned `Seq` and
+    /// `Timestamp`).
+    ///
+    /// Implementations that construct [`EventEnvelope`]s internally (such as `SessionEventSink`)
+    /// should override this to return the exact written timestamps without re-sampling the clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error when the batch cannot be appended.
+    fn append_batch_envelopes(
+        &self,
+        events: &[SessionEvent],
+    ) -> Result<Vec<EventEnvelope>, ToolError> {
+        let seqs = self.append_batch(events)?;
+        let ts = jiff::Timestamp::now();
+        Ok(seqs
+            .into_iter()
+            .zip(events.iter().cloned())
+            .map(|(seq, event)| EventEnvelope::new(seq, ts, event))
+            .collect())
+    }
 }
 
 /// Outcome of waiting for a human approval decision.

@@ -270,7 +270,7 @@ pub struct NewProviderDraft {
     /// When `true`, read the API key from the derived `<PROVIDER_ID>_API_KEY` environment variable.
     pub use_env_var: bool,
     /// Optional write-only API key saved directly into the credential store when `use_env_var` is false.
-    pub api_key: String,
+    pub api_key: SecretDraft,
     /// Optional explicit `credential:<name>` or `env:<VAR>` override for programmatic callers.
     pub credential: String,
 }
@@ -300,7 +300,7 @@ impl Default for NewProviderDraft {
             api: "responses".to_owned(),
             response_state: "autodetect".to_owned(),
             use_env_var: false,
-            api_key: String::new(),
+            api_key: SecretDraft::default(),
             credential: String::new(),
         }
     }
@@ -916,7 +916,23 @@ impl DetectedResponseState {
 }
 
 /// Zeroized, Debug-redacted secret text buffer compatible with `egui::TextEdit`.
-pub(super) struct SecretDraft(secrecy::SecretBox<String>);
+pub struct SecretDraft(secrecy::SecretBox<String>);
+
+impl Clone for SecretDraft {
+    fn clone(&self) -> Self {
+        use secrecy::ExposeSecret as _;
+        Self::new(self.0.expose_secret().as_str())
+    }
+}
+
+impl PartialEq for SecretDraft {
+    fn eq(&self, other: &Self) -> bool {
+        use secrecy::ExposeSecret as _;
+        self.0.expose_secret() == other.0.expose_secret()
+    }
+}
+
+impl Eq for SecretDraft {}
 
 impl Default for SecretDraft {
     fn default() -> Self {
@@ -931,24 +947,42 @@ impl fmt::Debug for SecretDraft {
 }
 
 impl SecretDraft {
-    pub(super) fn set(&mut self, value: &str) {
+    /// Creates a new zeroized secret draft initialized with `value`.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(secrecy::SecretBox::new(Box::new(value.into())))
+    }
+
+    /// Replaces the buffered secret value in place.
+    pub fn set(&mut self, value: &str) {
         use secrecy::ExposeSecretMut as _;
         let buf = self.0.expose_secret_mut();
         buf.clear();
         buf.push_str(value);
     }
 
-    pub(super) fn clear(&mut self) {
+    /// Clears the buffered secret value.
+    pub fn clear(&mut self) {
         use secrecy::ExposeSecretMut as _;
         self.0.expose_secret_mut().clear();
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    /// Returns `true` when no secret text is buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         use secrecy::ExposeSecret as _;
         self.0.expose_secret().is_empty()
     }
 
-    pub(super) fn take_secret(&mut self) -> Option<SecretString> {
+    /// Borrows the currently buffered secret text.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        use secrecy::ExposeSecret as _;
+        self.0.expose_secret().as_str()
+    }
+
+    /// Moves out the buffered secret and clears the draft.
+    pub fn take_secret(&mut self) -> Option<SecretString> {
         use secrecy::ExposeSecretMut as _;
         let text = std::mem::take(self.0.expose_secret_mut());
         (!text.is_empty()).then(|| SecretString::from(text))

@@ -806,8 +806,8 @@ impl SessionViewModel {
                     }
                 }
             }
-            UiEvent::EventAppended(event) => {
-                self.apply_session_event(event);
+            UiEvent::EventAppended(envelope) => {
+                self.apply_session_event(&envelope.event);
                 self.durable_revision.bump();
             }
             UiEvent::RetryScheduled {
@@ -826,17 +826,26 @@ impl SessionViewModel {
                 });
                 self.clear_provisional();
             }
-            UiEvent::ApprovalRequired(prompt) => {
-                if let Some(existing) = self
-                    .pending_approvals
-                    .iter_mut()
-                    .find(|pending| pending.tool == prompt.tool && pending.call == prompt.call)
-                {
+            UiEvent::ApprovalRequired {
+                approval_id,
+                prompt,
+                ..
+            } => {
+                if let Some(existing) = self.pending_approvals.iter_mut().find(|pending| {
+                    pending.approval_id == Some(*approval_id)
+                        || (pending.tool == prompt.tool && pending.call == prompt.call)
+                }) {
+                    existing.approval_id = Some(*approval_id);
                     existing.reason = Some(prompt.reason.clone());
                 } else {
-                    self.pending_approvals
-                        .push(PendingApproval::from_prompt(prompt));
+                    let mut pending = PendingApproval::from_prompt(prompt);
+                    pending.approval_id = Some(*approval_id);
+                    self.pending_approvals.push(pending);
                 }
+            }
+            UiEvent::ApprovalDecided { approval_id, .. } => {
+                self.pending_approvals
+                    .retain(|pending| pending.approval_id != Some(*approval_id));
             }
             UiEvent::StatusChanged(status) => {
                 self.live_status = Some(*status);
@@ -2033,10 +2042,12 @@ impl AppViewModel {
         let mut running_update = None;
         if let Some(view) = self.views.get_mut(&session_id) {
             view.apply_ui_event(event);
-            if let UiEvent::EventAppended(SessionEvent::TurnStart { .. }) = event {
-                running_update = Some(true);
-            } else if let UiEvent::EventAppended(SessionEvent::TurnEnd { .. }) = event {
-                running_update = Some(false);
+            if let UiEvent::EventAppended(envelope) = event {
+                if matches!(envelope.event, SessionEvent::TurnStart { .. }) {
+                    running_update = Some(true);
+                } else if matches!(envelope.event, SessionEvent::TurnEnd { .. }) {
+                    running_update = Some(false);
+                }
             }
         }
         if let Some(running) = running_update {

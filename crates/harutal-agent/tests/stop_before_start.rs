@@ -325,6 +325,7 @@ impl TestEnv {
             sink,
             cancel: Arc::clone(&self.cancel),
             reset_sink: Arc::clone(&self.reset_sink),
+            child_observer: None,
         }
     }
 

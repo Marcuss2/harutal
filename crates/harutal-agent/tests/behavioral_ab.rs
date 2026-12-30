@@ -520,8 +520,11 @@ fn assert_turn_complete(events: &[UiEvent], label: &str) {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -1162,8 +1165,11 @@ return res"#,
     assert!(
         turn2.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),
@@ -3598,6 +3604,7 @@ async fn b7_crash_mid_compaction_recovers_failed_and_ignores_partial_summary() -
             sink,
             cancel: Arc::new(Mutex::new(CancelToken::new())),
             reset_sink,
+            child_observer: None,
         };
         let second_config = actor_config.clone();
         let mut actor = SessionActor::new(actor_config)?;
@@ -3729,8 +3736,11 @@ async fn b7_crash_mid_compaction_recovers_failed_and_ignores_partial_summary() -
         assert!(
             ui.iter().any(|event| matches!(
                 event,
-                UiEvent::EventAppended(SessionEvent::TurnEnd {
-                    reason: TurnEndReason::Complete,
+                UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                    event: SessionEvent::TurnEnd {
+                        reason: TurnEndReason::Complete,
+                        ..
+                    },
                     ..
                 })
             )),

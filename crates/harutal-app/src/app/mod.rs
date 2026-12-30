@@ -350,7 +350,6 @@ enum ActiveModal {
 
 struct FullCompactionTracking {
     state: FullCompactionState,
-    drive_sent: bool,
 }
 
 /// Cached sidebar summary plus the log-file identity it was derived from.
@@ -943,6 +942,7 @@ impl HarutalApp {
             sink: sink_trait,
             cancel: Arc::clone(&cancel),
             reset_sink,
+            child_observer: None,
         };
         let actor = SessionActor::new(actor_config).map_err(|error| error.to_string())?;
         let bridge = SessionBridge::spawn(actor, &self.runtime, self.ctx.clone(), cancel);
@@ -1439,7 +1439,6 @@ impl HarutalApp {
             session_id,
             FullCompactionTracking {
                 state: FullCompactionState::InProgress,
-                drive_sent: false,
             },
         );
         self.view.apply_ui_event(
@@ -1458,7 +1457,6 @@ impl HarutalApp {
                         message: "the session actor stopped before compaction could start"
                             .to_owned(),
                     }),
-                    drive_sent: false,
                 },
             );
             self.view
@@ -1776,15 +1774,8 @@ impl HarutalApp {
         }
         let mut durable: BTreeMap<SessionId, bool> = BTreeMap::new();
         let mut refresh_list = false;
-        let mut follow_up: Vec<(SessionId, SessionCommand)> = Vec::new();
         for (session_id, event) in batch {
-            self.handle_ui_event(
-                session_id,
-                &event,
-                &mut durable,
-                &mut refresh_list,
-                &mut follow_up,
-            );
+            self.handle_ui_event(session_id, &event, &mut durable, &mut refresh_list);
         }
         for (session_id, force) in durable {
             self.pending_reloads
@@ -1793,33 +1784,6 @@ impl HarutalApp {
                 .or_insert(force);
         }
         self.flush_pending_reloads(ctx);
-        for (session_id, command) in follow_up {
-            if matches!(command, SessionCommand::FullCompaction)
-                && self
-                    .full_compaction
-                    .get(&session_id)
-                    .is_none_or(|track| !track.state.is_in_progress())
-            {
-                continue;
-            }
-            let failed = self
-                .bridges
-                .get(&session_id)
-                .is_none_or(|bridge| bridge.send(command).is_err());
-            if failed {
-                if let Some(track) = self.full_compaction.get_mut(&session_id) {
-                    track.state = FullCompactionState::Finished(FullCompactionOutcome::Error {
-                        message: "the session actor stopped before compaction could continue"
-                            .to_owned(),
-                    });
-                    track.drive_sent = false;
-                }
-                self.push_session_notice(
-                    session_id,
-                    Notice::error("The session actor stopped before compaction could continue."),
-                );
-            }
-        }
         for session_id in disconnected {
             self.close_session(session_id);
         }
@@ -1862,7 +1826,6 @@ impl HarutalApp {
         event: &UiEvent,
         durable: &mut BTreeMap<SessionId, bool>,
         refresh_list: &mut bool,
-        follow_up: &mut Vec<(SessionId, SessionCommand)>,
     ) {
         self.view.apply_ui_event(session_id, event);
         match event {
@@ -1877,7 +1840,8 @@ impl HarutalApp {
                     let _ignored = text;
                 }
             }
-            UiEvent::EventAppended(session_event) => {
+            UiEvent::EventAppended(envelope) => {
+                let session_event = &envelope.event;
                 if matches!(
                     session_event,
                     SessionEvent::SessionRenamed { .. }
@@ -1896,21 +1860,14 @@ impl HarutalApp {
                 }
             }
             UiEvent::StatusChanged(status) => match status {
-                SessionStatus::Compacting => {
-                    if let Some(track) = self.full_compaction.get_mut(&session_id)
-                        && track.state.is_in_progress()
-                        && !track.drive_sent
-                    {
-                        track.drive_sent = true;
-                        follow_up.push((session_id, SessionCommand::FullCompaction));
-                    }
-                }
                 SessionStatus::Idle | SessionStatus::Closed => {
                     self.view.set_session_running(session_id, false);
                     // An idle session shows its final durable state immediately.
                     durable.insert(session_id, true);
                 }
-                SessionStatus::RunningTurn | SessionStatus::AwaitingApproval => {}
+                SessionStatus::Compacting
+                | SessionStatus::RunningTurn
+                | SessionStatus::AwaitingApproval => {}
             },
             UiEvent::CompactionProgress { status } => {
                 self.full_compaction.insert(
@@ -1919,7 +1876,6 @@ impl HarutalApp {
                         state: FullCompactionState::Finished(FullCompactionOutcome::from_status(
                             status,
                         )),
-                        drive_sent: false,
                     },
                 );
             }
@@ -1933,7 +1889,6 @@ impl HarutalApp {
                     track.state = FullCompactionState::Finished(FullCompactionOutcome::Error {
                         message: message.clone(),
                     });
-                    track.drive_sent = false;
                 }
             }
             UiEvent::CommandError { kind, message } => {
@@ -1958,11 +1913,12 @@ impl HarutalApp {
                             }
                         }
                     });
-                    track.drive_sent = false;
                 }
             }
-            UiEvent::ApprovalRequired(_) | UiEvent::Warning(_) | UiEvent::RetryScheduled { .. } => {
-            }
+            UiEvent::ApprovalRequired { .. }
+            | UiEvent::ApprovalDecided { .. }
+            | UiEvent::Warning(_)
+            | UiEvent::RetryScheduled { .. } => {}
         }
     }
 

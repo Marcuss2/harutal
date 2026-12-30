@@ -1,0 +1,378 @@
+//! Official thin local CLI client (`harutal-cli`) built strictly over [`HostClient`] (ADR 0052).
+//!
+//! Zero `egui`/`eframe` dependencies; all session, config, and event-log work runs through
+//! `harutal-host-proto` and `harutal-host`.
+
+pub mod args;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use harutal_config::xdg::XdgRoots;
+use harutal_core::events::{SessionEvent, TurnEndReason};
+use harutal_core::ids::SessionId;
+use harutal_core::llm::UsageStats;
+use harutal_core::policy::ApprovalDecision;
+use harutal_host::{HostService, HostServiceConfig, InProcessHost};
+use harutal_host_proto::{
+    DEFAULT_MAX_FRAME_BYTES, HandshakeRequest, HostClient, HostEvent, PROTOCOL_VERSION,
+    SendMessageRequest, SessionActivity, StreamChannel, SubscribeRequest,
+};
+use serde::Serialize;
+
+pub use crate::args::{ArgError, CliArgs, HELP_TEXT, parse_args};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Final NDJSON summary emitted on stdout when `--json` is passed.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunSummary {
+    /// Always `"summary"`.
+    pub kind: &'static str,
+    /// Session identifier created or resumed for this run.
+    pub session_id: SessionId,
+    /// Exact path to the append-only session event log.
+    pub log_path: PathBuf,
+    /// Outcome status (`ok`, `timeout`, `interrupted`, or `error`).
+    pub status: &'static str,
+    /// Terminal turn end reason observed from `turn/end`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_end_reason: Option<TurnEndReason>,
+    /// Last reported token usage statistics, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageStats>,
+}
+
+/// Resolves the prompt text from `--prompt`, `--prompt-file`, or stdin.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if reading `--prompt-file` or stdin fails.
+pub fn resolve_prompt(args: &CliArgs, stdin: &mut impl std::io::Read) -> std::io::Result<String> {
+    if let Some(prompt) = &args.prompt {
+        return Ok(prompt.clone());
+    }
+    if let Some(path) = &args.prompt_file {
+        return std::fs::read_to_string(path);
+    }
+    let mut buf = String::new();
+    stdin.read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+/// Runs `harutal-cli` against the default [`InProcessHost`] created from ambient XDG roots.
+pub async fn run_cli(
+    args: &CliArgs,
+    prompt: String,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let xdg = match XdgRoots::from_env() {
+        Ok(xdg) => xdg,
+        Err(error) => {
+            let _ignored = writeln!(stderr, "error: failed to resolve XDG roots: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut host_cfg = HostServiceConfig::new(xdg.clone());
+    host_cfg.overrides = args.overrides.clone();
+    host_cfg.worker_binary = args
+        .worker_bin
+        .clone()
+        .or_else(|| std::env::var_os("HARUTAL_MONTY_WORKER_BIN").map(PathBuf::from));
+    let service = match HostService::new(host_cfg) {
+        Ok(service) => service,
+        Err(error) => {
+            let _ignored = writeln!(stderr, "error: failed to initialize host: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let host: Arc<dyn HostClient> = Arc::new(InProcessHost::new(service));
+    run_with_client(args, prompt, host, &xdg, stdout, stderr).await
+}
+
+/// Executes one CLI run strictly through `host: Arc<dyn HostClient>`.
+///
+/// Separating this entrypoint lets integration tests inject a deterministic fake `LlmClient`
+/// behind `HostService` / `InProcessHost` without touching ambient config or network endpoints.
+pub async fn run_with_client(
+    args: &CliArgs,
+    prompt: String,
+    host: Arc<dyn HostClient>,
+    xdg: &XdgRoots,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let handshake = HandshakeRequest {
+        protocol_version: PROTOCOL_VERSION,
+        harutal_version: APP_VERSION.to_owned(),
+        xdg_data_dir: xdg.data_dir(),
+        xdg_config_dir: xdg.config_dir(),
+        max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+    };
+    if let Err(error) = host.handshake(handshake).await {
+        let _ignored = writeln!(stderr, "error: handshake failed: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    let workspace =
+        std::fs::canonicalize(&args.workspace).unwrap_or_else(|_| args.workspace.clone());
+    let session_id = match args.session {
+        Some(existing) => existing,
+        None => match host.create_session(workspace).await {
+            Ok(item) => item.session_id,
+            Err(error) => {
+                let _ignored = writeln!(stderr, "error: failed to create session: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let log_path = session_log_path(&xdg.sessions_dir(), session_id);
+    if !args.json {
+        let _ignored = writeln!(stderr, "session: {session_id}");
+        let _ignored = writeln!(stderr, "log: {}", log_path.display());
+    }
+
+    let (ack, mut events_rx) = match host
+        .subscribe_session(SubscribeRequest {
+            session_id,
+            since_seq: None,
+            generation: 1,
+            subscribe_tree: true,
+        })
+        .await
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ignored = writeln!(stderr, "error: failed to subscribe to session: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(error) = host
+        .send_message(SendMessageRequest {
+            session_id,
+            expected_last_seq: ack.snapshot_last_seq,
+            text: prompt,
+            attachments: Vec::new(),
+            reattachments: Vec::new(),
+        })
+        .await
+    {
+        let _ignored = writeln!(stderr, "error: failed to send message: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    let timeout_fut = async {
+        match args.timeout_secs {
+            Some(secs) => tokio::time::sleep(Duration::from_secs(secs)).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(timeout_fut);
+
+    let mut turn_end_reason: Option<TurnEndReason> = None;
+    let mut last_usage: Option<UsageStats> = None;
+    let mut saw_stream_text = false;
+    let mut final_assistant_text = String::new();
+    let mut stop_sent = false;
+    let mut timed_out = false;
+    let mut interrupted = false;
+    let mut had_error = false;
+    let mut cancel_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let settle_fut = async {
+            match cancel_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = &mut timeout_fut, if !stop_sent => {
+                timed_out = true;
+                stop_sent = true;
+                cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                let _ignored = writeln!(stderr, "timeout reached; sending out-of-band Stop...");
+                let _ignored = host.stop_session(session_id).await;
+            }
+            ctrl = tokio::signal::ctrl_c(), if !stop_sent => {
+                if ctrl.is_ok() {
+                    interrupted = true;
+                    stop_sent = true;
+                    cancel_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                    let _ignored = writeln!(stderr, "SIGINT received; sending out-of-band Stop...");
+                    let _ignored = host.stop_session(session_id).await;
+                }
+            }
+            () = settle_fut => {
+                break;
+            }
+            maybe_event = events_rx.recv() => {
+                let Some(event) = maybe_event else {
+                    break;
+                };
+                if args.json
+                    && let Ok(line) = serde_json::to_string(&event)
+                {
+                    let _ignored = writeln!(stdout, "{line}");
+                    let _ignored = stdout.flush();
+                }
+                match &event {
+                    HostEvent::StreamDelta {
+                        session_id: ev_sid,
+                        channel: StreamChannel::Text,
+                        text,
+                        ..
+                    } if *ev_sid == session_id => {
+                        if !args.json {
+                            saw_stream_text = true;
+                            let _ignored = write!(stdout, "{text}");
+                            let _ignored = stdout.flush();
+                        }
+                    }
+                    HostEvent::ApprovalRequired {
+                        session_id: ev_sid,
+                        approval_id,
+                        prompt,
+                        ..
+                    } => {
+                        let _ignored = writeln!(
+                            stderr,
+                            "approval required ({}) for `{}` in non-interactive CLI; denying (pass --permission-mode danger-full-access to allow autonomously)",
+                            approval_id,
+                            prompt.tool
+                        );
+                        let _ignored = host
+                            .decide_approval(*ev_sid, *approval_id, ApprovalDecision::Deny)
+                            .await;
+                    }
+                    HostEvent::EventAppended {
+                        session_id: ev_sid,
+                        envelope,
+                    } if *ev_sid == session_id => {
+                        if ack.snapshot_last_seq.is_some_and(|last| envelope.seq <= last) {
+                            continue;
+                        }
+                        match &envelope.event {
+                            SessionEvent::AssistantMessage { content, .. } => {
+                                if let Some(text) = content.iter().find_map(|part| match part {
+                                    harutal_core::content::AssistantPart::Text { text } => {
+                                        Some(text.as_str())
+                                    }
+                                    harutal_core::content::AssistantPart::Reasoning { .. } => None,
+                                }) {
+                                    final_assistant_text = text.to_owned();
+                                }
+                            }
+                            SessionEvent::Usage {
+                                input_tokens,
+                                output_tokens,
+                                reasoning_tokens,
+                                cached_input_tokens,
+                                ..
+                            } => {
+                                last_usage = Some(UsageStats {
+                                    input_tokens: *input_tokens,
+                                    output_tokens: *output_tokens,
+                                    reasoning_tokens: *reasoning_tokens,
+                                    cached_input_tokens: *cached_input_tokens,
+                                });
+                            }
+                            SessionEvent::SubagentSpawned {
+                                lineage,
+                                child_session_id,
+                                ..
+                            } => {
+                                let _ignored = writeln!(
+                                    stderr,
+                                    "subagent spawned: {} ({child_session_id})",
+                                    lineage.name
+                                );
+                            }
+                            SessionEvent::SubagentSettled { name, status, .. } => {
+                                let _ignored = writeln!(
+                                    stderr,
+                                    "subagent settled: {name} ({status:?})"
+                                );
+                            }
+                            SessionEvent::TurnEnd { reason, .. } => {
+                                turn_end_reason = Some(*reason);
+                                if !args.json && !saw_stream_text && !final_assistant_text.is_empty() {
+                                    let _ignored = writeln!(stdout, "{final_assistant_text}");
+                                } else if !args.json && saw_stream_text {
+                                    let _ignored = writeln!(stdout);
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    HostEvent::StatusChanged {
+                        session_id: ev_sid,
+                        activity: SessionActivity::Idle { .. } | SessionActivity::Closed,
+                        compaction: None,
+                    } if *ev_sid == session_id && turn_end_reason.is_some() => {
+                        break;
+                    }
+                    HostEvent::HostError {
+                        session_id: ev_sid,
+                        error,
+                    } if ev_sid.is_none() || *ev_sid == Some(session_id) => {
+                        let _ignored = writeln!(stderr, "host error: {error}");
+                        if !stop_sent {
+                            had_error = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let (status, exit_code) = if timed_out {
+        ("timeout", ExitCode::from(124))
+    } else if interrupted {
+        ("interrupted", ExitCode::from(130))
+    } else if had_error
+        || matches!(turn_end_reason, Some(TurnEndReason::Error))
+        || (turn_end_reason.is_none() && !stop_sent)
+    {
+        ("error", ExitCode::FAILURE)
+    } else {
+        ("ok", ExitCode::SUCCESS)
+    };
+
+    if args.json {
+        let summary = RunSummary {
+            kind: "summary",
+            session_id,
+            log_path,
+            status,
+            turn_end_reason,
+            usage: last_usage,
+        };
+        if let Ok(line) = serde_json::to_string(&summary) {
+            let _ignored = writeln!(stdout, "{line}");
+            let _ignored = stdout.flush();
+        }
+    } else {
+        let _ignored = writeln!(
+            stderr,
+            "done: status={status} session={session_id} log={}",
+            log_path.display()
+        );
+    }
+
+    exit_code
+}
+
+fn session_log_path(sessions_dir: &Path, session_id: SessionId) -> PathBuf {
+    sessions_dir
+        .join(session_id.to_string())
+        .join("events.jsonl")
+}

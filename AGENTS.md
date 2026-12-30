@@ -13,7 +13,7 @@ Harutal is a local-first Rust native desktop coding-agent harness. Models work i
 | An existing decision | [ADR index](docs/adr/README.md) and the owning ADR |
 | User-visible behavior | [design index](docs/design/README.md) and the owning spec |
 | Desktop GUI / `egui` changes | [ui-guidelines.md](docs/design/ui-guidelines.md), [gui.md](docs/design/gui.md), [ADR 0050](docs/adr/0050-mvu-gui-and-host-seam.md) |
-| `HostClient` seam / local `harutald` daemon | [host.md](docs/design/host.md), [ADR 0050](docs/adr/0050-mvu-gui-and-host-seam.md), [ADR 0051](docs/adr/0051-local-harutald-daemon.md) |
+| `HostClient` seam / local `harutald` daemon / `harutal-cli` | [host.md](docs/design/host.md), [ADR 0050](docs/adr/0050-mvu-gui-and-host-seam.md), [ADR 0051](docs/adr/0051-local-harutald-daemon.md), [ADR 0052](docs/adr/0052-thin-cli-client.md) |
 | Event log, checksums, segments, recovery | [sessions.md](docs/design/sessions.md), [ADR 0036](docs/adr/0036-segmented-session-log.md) |
 | Canonical terms | [glossary.md](docs/glossary.md) |
 | An unresolved decision | [open-questions.md](docs/open-questions.md); ask the user before guessing |
@@ -25,7 +25,7 @@ If no ADR or design spec owns the change, write the decision first, then impleme
 
 ## Invariants
 
-- **Desktop GUI default; opt-in local daemon only.** Default mode is single-process `InProcessHost` (no daemon/sockets). An opt-in local single-user `harutald` daemon (default off) over a Unix domain socket using bounded NDJSON JSON-RPC 2.0 is governed by [ADR 0051](docs/adr/0051-local-harutald-daemon.md); no internet-facing server, CLI runner, or ACP server exists.
+- **Desktop GUI default; opt-in local daemon and thin CLI only.** Default mode is single-process `InProcessHost` (no daemon/sockets). An opt-in local single-user `harutald` daemon (default off) over a Unix domain socket using bounded NDJSON JSON-RPC 2.0 is governed by [ADR 0051](docs/adr/0051-local-harutald-daemon.md), and the official thin local CLI client (`harutal-cli`) over `HostClient` is governed by [ADR 0052](docs/adr/0052-thin-cli-client.md); no internet-facing server or ACP server exists.
 - **Code mode only.** The model's only top-level tool is `run_code`, running Python in Monty via the generated host-tool SDK. Every host tool call passes through host policy, approval, and logging.
 - **OpenAI-compatible APIs only.** Chat Completions and Responses through Harutal's own wire crate; no Anthropic API or SDK and no provider-hosted tools.
 - **The session log is the source of truth and append-only.** Compaction and corrections are new events that shadow earlier ones; sealed segments are immutable, and the active segment carries a self-contained context checkpoint (ADR 0036).

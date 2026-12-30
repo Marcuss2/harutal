@@ -744,9 +744,10 @@ async fn run_turn(harness: &ActorHarness<SessionActor>, prompt: &str) -> Harness
         .await?;
     loop {
         let approval_id = events.iter().find_map(|event| match event {
-            UiEvent::EventAppended(SessionEvent::ApprovalRequested { approval_id, .. }) => {
-                Some(*approval_id)
-            }
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::ApprovalRequested { approval_id, .. },
+                ..
+            }) => Some(*approval_id),
             _ => None,
         });
         let Some(approval_id) = approval_id else {
@@ -1801,6 +1802,7 @@ impl LiveEnvironment {
             sink,
             cancel: Arc::clone(&self.cancel),
             reset_sink: Arc::clone(&self.reset_sink),
+            child_observer: None,
         }
     }
 }
@@ -1861,9 +1863,10 @@ async fn live_turn(harness: &mut LiveHarness, prompt: &str) -> HarnessResult<Dur
     let mut events = harness.send_message(prompt).await?;
     loop {
         let approval_id = events.iter().find_map(|event| match event {
-            UiEvent::EventAppended(SessionEvent::ApprovalRequested { approval_id, .. }) => {
-                Some(*approval_id)
-            }
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::ApprovalRequested { approval_id, .. },
+                ..
+            }) => Some(*approval_id),
             _ => None,
         });
         let Some(approval_id) = approval_id else {

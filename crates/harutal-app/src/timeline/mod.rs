@@ -2178,7 +2178,7 @@ fn markdown_cache(ctx: &egui::Context) -> Arc<Mutex<CommonMarkCache>> {
 }
 
 mod cards;
-mod media;
+pub(crate) mod media;
 mod minimap;
 mod program;
 mod raw;

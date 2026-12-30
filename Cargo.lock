@@ -2347,6 +2347,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "harutal-cli"
+version = "0.0.1"
+dependencies = [
+ "harutal-config",
+ "harutal-core",
+ "harutal-host",
+ "harutal-host-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
 name = "harutal-config"
 version = "0.0.1"
 dependencies = [
@@ -2379,6 +2394,42 @@ dependencies = [
  "thiserror 2.0.24",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "harutal-host"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "harutal-agent",
+ "harutal-config",
+ "harutal-core",
+ "harutal-host-proto",
+ "harutal-llm",
+ "harutal-runtime",
+ "harutal-store",
+ "image",
+ "jiff 1.1.1",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml_edit",
+ "uuid",
+]
+
+[[package]]
+name = "harutal-host-proto"
+version = "0.0.1"
+dependencies = [
+ "harutal-core",
+ "jiff 1.1.1",
+ "newtype-uuid",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]

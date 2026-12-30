@@ -12,13 +12,11 @@ use harutal_core::compaction::CompactionWarning;
 use harutal_core::content::UserContentPart;
 use harutal_core::error::{DiagnosticWarning, ImageError, SessionDiagnostic, ToolError};
 use harutal_core::events::{
-    ApprovalActor, CompactionStatus, CompactionTrigger, EventEnvelope, ResetReason, SessionEvent,
-    SessionHeader,
+    CompactionStatus, CompactionTrigger, EventEnvelope, ResetReason, SessionEvent, SessionHeader,
 };
-use harutal_core::ids::{ApprovalId, CallId, Seq, SessionId, Sha256Digest};
-use harutal_core::policy::{ApprovalDecision, ApprovalPrompt, SessionGrantKey};
+use harutal_core::ids::{ApprovalId, Seq, SessionId, Sha256Digest};
+use harutal_core::policy::{ApprovalDecision, ApprovalPrompt};
 use harutal_core::subagent::{SubagentLineage, SubagentName};
-use harutal_core::tools::HostToolCall;
 use harutal_core::traits::{BlobReader, CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::{ProviderResolver, ResponseStateCache};
 use harutal_runtime::ResetSink;
@@ -39,8 +37,8 @@ use crate::compaction::reminders::ReminderState;
 use crate::policy::PolicyEngine;
 use crate::prompt::PromptManager;
 use crate::protocol::{
-    AgentError, SessionCommand, SessionCommandHandler, SessionStatus, SourceReattachment, UiEvent,
-    UserImageAttachment,
+    AgentError, ChildSessionObserver, SessionCommand, SessionCommandHandler, SessionStatus,
+    SourceReattachment, UiEvent, UserImageAttachment,
 };
 use crate::redact::{
     SharedRedactor, redact_event, redact_events, redact_ui_event, replace_redactor, shared_redactor,
@@ -89,6 +87,8 @@ pub struct SessionActorConfig {
     pub cancel: Arc<Mutex<CancelToken>>,
     /// Runtime reset notification sink shared with the Monty worker pool.
     pub reset_sink: Arc<SessionResetSink>,
+    /// Optional observer receiving live [`UiEvent`]s emitted by spawned child subagents.
+    pub child_observer: Option<Arc<dyn ChildSessionObserver>>,
 }
 
 /// Reset notification sink that records `runtime/reset` events through the injected sink.
@@ -140,10 +140,15 @@ impl ResetSink for SessionResetSink {
             let shared = lock(&self.redactor).clone();
             redact_event(&shared, &event)
         };
-        match self.sink.append_batch(std::slice::from_ref(&event)) {
-            Ok(_seqs) => {
+        match self
+            .sink
+            .append_batch_envelopes(std::slice::from_ref(&event))
+        {
+            Ok(envelopes) => {
                 if let Some(buffer) = lock(&self.ui).clone() {
-                    push_ui(&buffer, UiEvent::EventAppended(event));
+                    for envelope in envelopes {
+                        push_ui(&buffer, UiEvent::EventAppended(envelope));
+                    }
                 }
             }
             Err(error) => {
@@ -159,6 +164,7 @@ impl ResetSink for SessionResetSink {
 /// Forwarding handle from a child subagent to its root session's approval queue.
 pub(crate) struct ForwardedApprovals {
     pub(crate) parent: Arc<ActorApprovals>,
+    pub(crate) child_session_id: SessionId,
     pub(crate) child_name: SubagentName,
 }
 
@@ -200,6 +206,7 @@ struct RuntimeDeps {
     tree: Arc<SubagentTreeState>,
     result_slot: SubagentResultSlot,
     cargo_target_dir: Option<PathBuf>,
+    child_observer: Option<Arc<dyn ChildSessionObserver>>,
 }
 
 impl RuntimeDeps {
@@ -269,6 +276,7 @@ impl RuntimeDeps {
                 tree: Arc::clone(&self.tree),
                 parent_approvals: Arc::clone(&self.root_approvals),
                 result_slot: Arc::clone(&self.result_slot),
+                child_observer: self.child_observer.clone(),
             }));
         let pipeline = ToolPipeline::new(ToolPipelineConfig {
             session_id: self.session_id,
@@ -427,6 +435,7 @@ impl SessionActor {
             sink: injected_sink,
             cancel,
             reset_sink,
+            child_observer,
         } = config;
         initial_config.validate()?;
         let dir = SessionDir::for_session(&xdg.sessions_dir(), &session_id);
@@ -515,6 +524,7 @@ impl SessionActor {
             tree,
             result_slot,
             cargo_target_dir,
+            child_observer,
         };
         let session = Arc::new(Mutex::new(deps.build(&initial_config, None)?));
         let prompt = {
@@ -781,16 +791,14 @@ impl SessionActor {
                     ));
                 };
                 if let Some(active) = self.active.as_ref() {
-                    if was_forwarded {
-                        push_ui(
-                            &active.events,
-                            UiEvent::EventAppended(SessionEvent::ApprovalDecided {
-                                approval_id,
-                                decision,
-                                decided_by: ApprovalActor::User,
-                            }),
-                        );
-                    }
+                    let _was_forwarded = was_forwarded;
+                    push_ui(
+                        &active.events,
+                        UiEvent::ApprovalDecided {
+                            approval_id,
+                            decision,
+                        },
+                    );
                     push_ui(
                         &active.events,
                         UiEvent::StatusChanged(SessionStatus::RunningTurn),
@@ -867,6 +875,7 @@ impl SessionActor {
                 let (active, started) = self.start_full_compaction(cancel)?;
                 self.active = Some(active);
                 out.extend(started);
+                self.drive_into(&mut out).await?;
                 Ok(out)
             }
             SessionCommand::RenameSession { title } => {
@@ -877,7 +886,9 @@ impl SessionActor {
                     SessionEvent::SessionRenamed { title } => title.clone(),
                     _ => String::new(),
                 };
-                self.sink.append_batch(std::slice::from_ref(&event))?;
+                let envelopes = self
+                    .sink
+                    .append_batch_envelopes(std::slice::from_ref(&event))?;
                 let dir = SessionDir::new(
                     self.log
                         .path()
@@ -885,7 +896,7 @@ impl SessionActor {
                         .unwrap_or_else(|| std::path::Path::new(".")),
                 );
                 dir.write_title(&redacted_title)?;
-                Ok(vec![UiEvent::EventAppended(event)])
+                Ok(envelopes.into_iter().map(UiEvent::EventAppended).collect())
             }
             SessionCommand::UpdateSettings(config) => self.apply_settings(&config),
             SessionCommand::Close => self.close_command().await,
@@ -1222,10 +1233,15 @@ impl SessionActor {
                     drain_live(events, out, self.live_sender.as_ref());
                     if last_notified.as_ref() != Some(&notice.approval_id) {
                         *last_notified = Some(notice.approval_id);
-                        if let Some(forwarded_event) = notice.forwarded_request {
-                            push_live(out, self.live_sender.as_ref(), UiEvent::EventAppended(forwarded_event));
-                        }
-                        push_live(out, self.live_sender.as_ref(), UiEvent::ApprovalRequired(notice.prompt));
+                        push_live(
+                            out,
+                            self.live_sender.as_ref(),
+                            UiEvent::ApprovalRequired {
+                                approval_id: notice.approval_id,
+                                prompt: notice.prompt,
+                                child_session_id: notice.child_session_id,
+                            },
+                        );
                         return Ok(DriveStatus::AwaitingApproval);
                     }
                 }
@@ -1396,9 +1412,6 @@ fn push_live(
 #[derive(Debug, Clone)]
 struct RecordedApprovalRequest {
     approval_id: ApprovalId,
-    call_id: CallId,
-    call: HostToolCall,
-    grant_key: SessionGrantKey,
 }
 
 struct PendingApproval {
@@ -1409,7 +1422,7 @@ struct PendingApproval {
 struct ApprovalNotice {
     approval_id: ApprovalId,
     prompt: ApprovalPrompt,
-    forwarded_request: Option<SessionEvent>,
+    child_session_id: Option<SessionId>,
 }
 
 pub(crate) struct ActorApprovals {
@@ -1464,10 +1477,10 @@ impl ActorApprovals {
         &self,
         approval_id: ApprovalId,
         prompt: ApprovalPrompt,
-        forwarded_request: Option<SessionEvent>,
+        child_session_id: Option<SessionId>,
         cancel: CancelToken,
     ) -> ApprovalOutcome {
-        let is_forwarded = forwarded_request.is_some();
+        let is_forwarded = child_session_id.is_some();
         let (decision_tx, decision_rx) = oneshot::channel();
         lock(&self.pending).insert(
             approval_id,
@@ -1487,7 +1500,7 @@ impl ActorApprovals {
             .send(ApprovalNotice {
                 approval_id,
                 prompt,
-                forwarded_request,
+                child_session_id,
             })
             .is_err()
         {
@@ -1527,17 +1540,15 @@ impl ApprovalChannel for ActorApprovals {
             if let Some(forwarded) = &self.forwarded {
                 let tagged_reason =
                     format!("[subagent:{}] {}", forwarded.child_name, prompt.reason);
-                prompt.reason = tagged_reason.clone();
-                let forwarded_event = SessionEvent::ApprovalRequested {
-                    approval_id: recorded.approval_id,
-                    call_id: recorded.call_id,
-                    call: recorded.call,
-                    grant_key: recorded.grant_key,
-                    reason: Some(tagged_reason),
-                };
+                prompt.reason = tagged_reason;
                 return forwarded
                     .parent
-                    .await_on_channel(recorded.approval_id, prompt, Some(forwarded_event), cancel)
+                    .await_on_channel(
+                        recorded.approval_id,
+                        prompt,
+                        Some(forwarded.child_session_id),
+                        cancel,
+                    )
                     .await;
             }
             self.await_on_channel(recorded.approval_id, prompt, None, cancel)
@@ -1577,28 +1588,30 @@ impl ActorSink {
 
 impl EventSink for ActorSink {
     fn append_batch(&self, events: &[SessionEvent]) -> Result<Vec<Seq>, ToolError> {
+        Ok(self
+            .append_batch_envelopes(events)?
+            .into_iter()
+            .map(|envelope| envelope.seq)
+            .collect())
+    }
+
+    fn append_batch_envelopes(
+        &self,
+        events: &[SessionEvent],
+    ) -> Result<Vec<EventEnvelope>, ToolError> {
         let events = redact_events(&self.redactor, events);
         let events = lock(&self.watchdog).filter_batch(events);
         if events.is_empty() {
             return Ok(Vec::new());
         }
-        let seqs = self.inner.append_batch(&events)?;
+        let envelopes = self.inner.append_batch_envelopes(&events)?;
         {
             let mut pending = lock(&self.pending_requests);
-            for event in &events {
-                match event {
-                    SessionEvent::ApprovalRequested {
-                        approval_id,
-                        call_id,
-                        call,
-                        grant_key,
-                        ..
-                    } => {
+            for envelope in &envelopes {
+                match &envelope.event {
+                    SessionEvent::ApprovalRequested { approval_id, .. } => {
                         pending.push_back(RecordedApprovalRequest {
                             approval_id: *approval_id,
-                            call_id: call_id.clone(),
-                            call: call.clone(),
-                            grant_key: grant_key.clone(),
                         });
                     }
                     SessionEvent::ApprovalDecided { approval_id, .. } => {
@@ -1611,11 +1624,11 @@ impl EventSink for ActorSink {
         let buffer = lock(&self.ui).clone();
         if let Some(buffer) = buffer {
             let mut guard = lock(&buffer);
-            for event in &events {
-                guard.push(UiEvent::EventAppended(event.clone()));
+            for envelope in &envelopes {
+                guard.push(UiEvent::EventAppended(envelope.clone()));
             }
         }
-        Ok(seqs)
+        Ok(envelopes)
     }
 }
 
@@ -1644,6 +1657,17 @@ impl SessionEventSink {
 
 impl EventSink for SessionEventSink {
     fn append_batch(&self, events: &[SessionEvent]) -> Result<Vec<Seq>, ToolError> {
+        Ok(self
+            .append_batch_envelopes(events)?
+            .into_iter()
+            .map(|envelope| envelope.seq)
+            .collect())
+    }
+
+    fn append_batch_envelopes(
+        &self,
+        events: &[SessionEvent],
+    ) -> Result<Vec<EventEnvelope>, ToolError> {
         if events.is_empty() {
             return Ok(Vec::new());
         }
@@ -1687,7 +1711,7 @@ impl EventSink for SessionEventSink {
                 )
             })
             .collect();
-        let seqs = match cache.append_batch(&envelopes) {
+        let _seqs = match cache.append_batch(&envelopes) {
             Ok(seqs) => seqs,
             Err(error) => {
                 *cached = None;
@@ -1720,7 +1744,7 @@ impl EventSink for SessionEventSink {
                 }
             }
         }
-        Ok(seqs)
+        Ok(envelopes)
     }
 }
 

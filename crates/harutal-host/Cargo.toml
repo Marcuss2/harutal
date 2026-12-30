@@ -1,0 +1,31 @@
+[package]
+name = "harutal-host"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+harutal-agent.workspace = true
+harutal-config.workspace = true
+harutal-core.workspace = true
+harutal-host-proto.workspace = true
+harutal-llm.workspace = true
+harutal-runtime.workspace = true
+harutal-store.workspace = true
+jiff.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml_edit.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

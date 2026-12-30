@@ -71,7 +71,7 @@ Multiple local clients (e.g., two GUI windows) may attach to one `harutald` inst
 
 - Users can opt into `harutald` to keep long-running agent sessions and RLM trees alive across GUI restarts without changing `harutal-app`'s MVU core ([ADR 0050](0050-mvu-gui-and-host-seam.md)).
 - Default desktop execution remains zero-daemon `InProcessHost`, keeping startup, debugging, and packaging simple.
-- [ADR 0009](0009-no-headless-mode.md) is superseded: Harutal now permits an opt-in local daemon socket for the desktop GUI, while still having no public/internet-facing server and no CLI runner/ACP server until a dedicated future ADR decides otherwise.
+- [ADR 0009](0009-no-headless-mode.md) is superseded: Harutal now permits an opt-in local daemon socket for the desktop GUI and an official thin local CLI client (`harutal-cli`, [ADR 0052](0052-thin-cli-client.md)) over `HostClient`. Public/internet-facing servers and ACP endpoints remain out of scope until a dedicated future ADR decides otherwise.
 - Detailed RPC schemas, error codes, and the 4-wave rollout live in [docs/design/host.md](../design/host.md).
 
 ## Alternatives considered

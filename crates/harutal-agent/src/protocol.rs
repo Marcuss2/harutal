@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use harutal_config::schema::{ConfigError, ConfigV1};
 use harutal_core::error::{ImageError, ToolError};
-use harutal_core::events::{CompactionStatus, SessionEvent};
-use harutal_core::ids::{ApprovalId, RequestId, StepId, TurnId, UserMessageRef};
+use harutal_core::events::{CompactionStatus, EventEnvelope};
+use harutal_core::ids::{ApprovalId, RequestId, SessionId, StepId, TurnId, UserMessageRef};
 use harutal_core::llm::{ProviderError, ProviderErrorSummary};
 use harutal_core::policy::{ApprovalDecision, ApprovalPrompt};
 use harutal_core::source::SourceState;
@@ -125,8 +125,8 @@ pub enum UiEvent {
         /// Delta text.
         text: String,
     },
-    /// A durable event was appended.
-    EventAppended(SessionEvent),
+    /// A durable event was appended with its assigned sequence number and timestamp.
+    EventAppended(EventEnvelope),
     /// A transient provider retry was scheduled; live-only and never written to the session log.
     RetryScheduled {
         /// The request identifier.
@@ -141,7 +141,21 @@ pub enum UiEvent {
         error: ProviderErrorSummary,
     },
     /// A host approval card should be shown.
-    ApprovalRequired(ApprovalPrompt),
+    ApprovalRequired {
+        /// Host-assigned identifier bound to this approval request.
+        approval_id: ApprovalId,
+        /// Host-rendered approval card content.
+        prompt: ApprovalPrompt,
+        /// Child subagent session id when the approval was forwarded from a child.
+        child_session_id: Option<SessionId>,
+    },
+    /// A pending host approval was decided.
+    ApprovalDecided {
+        /// Host-assigned identifier of the settled approval.
+        approval_id: ApprovalId,
+        /// User decision that settled the approval.
+        decision: ApprovalDecision,
+    },
     /// Actor status changed.
     StatusChanged(SessionStatus),
     /// Compaction transaction status changed.
@@ -215,6 +229,12 @@ pub enum AgentError {
     /// A command was invalid for the actor's current state.
     #[error("invalid session state: {0}")]
     InvalidState(String),
+}
+
+/// Observer receiving live [`UiEvent`]s emitted by child subagent sessions (ADR 0049 / ADR 0050).
+pub trait ChildSessionObserver: Send + Sync {
+    /// Called when a child subagent emits a live UI event.
+    fn on_child_event(&self, child_session_id: SessionId, event: UiEvent);
 }
 
 /// Async GUI-equivalent command handler implemented by `SessionActor` in Wave 1.

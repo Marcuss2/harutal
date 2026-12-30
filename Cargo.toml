@@ -7,6 +7,9 @@ members = [
     "crates/harutal-llm",
     "crates/harutal-runtime",
     "crates/harutal-agent",
+    "crates/harutal-host-proto",
+    "crates/harutal-host",
+    "crates/harutal-cli",
     "crates/harutal-app",
 ]
 # Post-v1 scaffolds retained for later work; not part of the v1 workspace build (ADR 0017):
@@ -28,6 +31,8 @@ harutal-config = { version = "0.0.1", path = "crates/harutal-config" }
 harutal-llm = { version = "0.0.1", path = "crates/harutal-llm" }
 harutal-store = { version = "0.0.1", path = "crates/harutal-store" }
 harutal-runtime = { version = "0.0.1", path = "crates/harutal-runtime" }
+harutal-host-proto = { version = "0.0.1", path = "crates/harutal-host-proto" }
+harutal-host = { version = "0.0.1", path = "crates/harutal-host" }
 
 aho-corasick = "1.1.5"
 ashpd = { version = "0.11.1", default-features = false, features = ["tokio"] }
@@ -69,7 +74,7 @@ sha2 = "0.11.3"
 similar = "2.7.0"
 tempfile = "3.27.0"
 thiserror = "2.0.24"
-tokio = { version = "1.55.0", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "=1.2.3"
 toml_edit = "=0.25.22"
 tracing = "0.1.44"

@@ -321,8 +321,11 @@ async fn stop_latency_streaming_unblocks_promptly() -> HarnessResult<()> {
     assert!(
         send_result.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),
@@ -398,8 +401,11 @@ async fn stop_latency_retry_backoff_unblocks_promptly() -> HarnessResult<()> {
     assert!(
         send_result.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),
@@ -516,8 +522,11 @@ async fn stop_latency_monty_infinite_loop_kills_worker_promptly() -> HarnessResu
     assert!(
         send_result.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),
@@ -549,9 +558,10 @@ async fn stop_latency_nested_shell_kills_grandchild_process_group() -> HarnessRe
     let approval_id = first_events
         .iter()
         .find_map(|event| match event {
-            UiEvent::EventAppended(SessionEvent::ApprovalRequested { approval_id, .. }) => {
-                Some(*approval_id)
-            }
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::ApprovalRequested { approval_id, .. },
+                ..
+            }) => Some(*approval_id),
             _ => None,
         })
         .ok_or_else(|| io::Error::other("expected shell approval request"))?;
@@ -656,8 +666,11 @@ async fn stop_latency_nested_shell_kills_grandchild_process_group() -> HarnessRe
     assert!(
         approve_result.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),
@@ -695,7 +708,7 @@ async fn stop_latency_approval_wait_unblocks_promptly() -> HarnessResult<()> {
     assert!(
         first_events
             .iter()
-            .any(|event| matches!(event, UiEvent::ApprovalRequired(_))),
+            .any(|event| matches!(event, UiEvent::ApprovalRequired { .. })),
         "approval prompt is delivered"
     );
     let worker_pid = wait_for_worker_pid(harness.environment()).await?;
@@ -1214,6 +1227,7 @@ impl RecoveryResources {
             sink,
             cancel: Arc::new(Mutex::new(CancelToken::new())),
             reset_sink,
+            child_observer: None,
         };
         Ok(Self {
             environment,
@@ -1254,8 +1268,11 @@ async fn accept_next_turn_after_recovery(
     assert!(
         ui.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -1970,7 +1987,6 @@ async fn helper_fault_child() -> HarnessResult<()> {
             })
             .await?;
         gate.arm(window);
-        let _ = actor.handle(SessionCommand::FullCompaction).await?;
         let _ = actor.handle(SessionCommand::FullCompaction).await?;
     } else {
         gate.arm(window);

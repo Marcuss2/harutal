@@ -1162,7 +1162,7 @@ impl SettingsState {
             CredentialRef::KeychainOrFallback(derive_provider_credential_name(id_raw))
         };
         let initial_api_key = if !draft.use_env_var && !draft.api_key.is_empty() {
-            Some(draft.api_key.clone())
+            Some(draft.api_key.expose().to_owned())
         } else {
             None
         };

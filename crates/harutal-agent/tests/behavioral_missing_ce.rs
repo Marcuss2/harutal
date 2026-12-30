@@ -555,8 +555,11 @@ fn assert_turn_complete(events: &[UiEvent], label: &str) {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -697,8 +700,11 @@ async fn c3_stop_command_settles_two_run_code_calls_and_orders_next_request() ->
     assert!(
         stop_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),
@@ -1105,6 +1111,7 @@ async fn child_c5b_crash_worker() -> HarnessResult<()> {
         sink: sink_dyn,
         cancel,
         reset_sink,
+        child_observer: None,
     };
     let mut actor = SessionActor::new(actor_config)?;
     actor
@@ -2000,8 +2007,11 @@ async fn run_e4_cancelled_coalescing(protocol: ApiProtocol) -> HarnessResult<()>
     assert!(
         first_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),

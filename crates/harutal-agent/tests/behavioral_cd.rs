@@ -624,8 +624,11 @@ async fn stateful_continuation_sends_previous_response_id_and_new_delta_only() -
     assert!(
         first.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -635,8 +638,11 @@ async fn stateful_continuation_sends_previous_response_id_and_new_delta_only() -
     assert!(
         second.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -758,8 +764,11 @@ return "compact-done""#;
     assert!(
         ui_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -2135,8 +2144,11 @@ async fn stop_during_probe_cancels_turn_without_real_request() -> HarnessResult<
     assert!(
         send_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),
@@ -2420,8 +2432,11 @@ async fn stop_during_stream_does_not_advance_stateful_chain() -> HarnessResult<(
     assert!(
         send_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),
@@ -2775,8 +2790,11 @@ async fn recovered_block_drops_opaque_provider_items_after_child_crash() -> Harn
     assert!(
         follow_up.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -2891,6 +2909,7 @@ async fn child_crash_recovered_worker() -> HarnessResult<()> {
         sink: sink_dyn,
         cancel,
         reset_sink,
+        child_observer: None,
     };
     let mut actor = SessionActor::new(actor_config)?;
     actor
@@ -3090,8 +3109,11 @@ return "compact-done""#;
     assert!(
         ui_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -3655,8 +3677,11 @@ return "second-output:" + caught"#
     assert!(
         ui_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -4058,8 +4083,11 @@ async fn manual_full_with_no_eligible_content_is_noop_with_no_events() -> Harnes
     assert!(
         ui_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),

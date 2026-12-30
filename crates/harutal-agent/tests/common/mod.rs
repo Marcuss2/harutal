@@ -253,6 +253,7 @@ impl HarnessEnvironment {
             sink,
             cancel: Arc::clone(&self.cancel),
             reset_sink: Arc::clone(&self.reset_sink),
+            child_observer: None,
         }
     }
 
@@ -352,15 +353,10 @@ impl<A: SessionCommandHandler> ActorHarness<A> {
             .await
     }
 
-    /// Runs GUI Full compaction through the command seam.
-    ///
-    /// The first command starts the operation and returns with `Compacting`; the second drives
-    /// it to completion and returns its events.
+    /// Runs GUI Full compaction through the command seam (self-driving inside `SessionActor`).
     pub async fn full_compaction(&self) -> Result<Vec<UiEvent>, AgentError> {
         let mut actor = self.actor.lock().await;
-        let mut events = actor.handle(SessionCommand::FullCompaction).await?;
-        events.extend(actor.handle(SessionCommand::FullCompaction).await?);
-        Ok(events)
+        actor.handle(SessionCommand::FullCompaction).await
     }
 
     /// Sends Stop through the GUI-equivalent command seam.

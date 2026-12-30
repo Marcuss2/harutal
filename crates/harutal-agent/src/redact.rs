@@ -85,12 +85,13 @@ fn redact_ui_event_in_place(mut redacted: UiEvent, redactor: &SecretRedactor) ->
     }
     match &mut redacted {
         UiEvent::StreamDelta { text, .. } => redact_str(redactor, text),
-        UiEvent::EventAppended(inner) => redact_event_in_place(inner, redactor),
+        UiEvent::EventAppended(envelope) => redact_event_in_place(&mut envelope.event, redactor),
         UiEvent::Error(message)
         | UiEvent::Warning(message)
         | UiEvent::CommandError { message, .. } => redact_str(redactor, message),
         UiEvent::RetryScheduled { error, .. } => redact_provider_error_summary(redactor, error),
-        UiEvent::ApprovalRequired(_)
+        UiEvent::ApprovalRequired { .. }
+        | UiEvent::ApprovalDecided { .. }
         | UiEvent::StatusChanged(_)
         | UiEvent::CompactionProgress { .. } => {}
     }

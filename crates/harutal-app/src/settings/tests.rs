@@ -2432,7 +2432,7 @@ fn provider_api_key_ui_hides_raw_env_syntax_and_toggles_derived_env_var() {
         api: "responses".to_owned(),
         response_state: "autodetect".to_owned(),
         use_env_var: false,
-        api_key: "sk-fireworks-test-9999".to_owned(),
+        api_key: SecretDraft::new("sk-fireworks-test-9999"),
         credential: String::new(),
     };
     assert_eq!(state.add_provider(&draft), CommitOutcome::Applied);

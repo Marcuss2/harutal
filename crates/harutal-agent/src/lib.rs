@@ -18,8 +18,8 @@ pub use harutal_core::redactor::{REDACTED, RedactorError, SecretRedactor};
 pub use harutal_runtime::{MontyRuntime, MontyRuntimeConfig};
 pub use policy::{PolicyEngine, PolicyError, ResolvedPath, SessionGrantStore};
 pub use protocol::{
-    SessionCommand, SessionCommandHandler, SessionStatus, SourceReattachment, UiEvent,
-    UserImageAttachment,
+    ChildSessionObserver, SessionCommand, SessionCommandHandler, SessionStatus, SourceReattachment,
+    UiEvent, UserImageAttachment,
 };
 pub use tools::agents::{AgentToolsHandler, descriptors as agent_tool_descriptors};
 pub use tools::context_read::{ContextBudget, ContextTools};

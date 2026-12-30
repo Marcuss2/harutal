@@ -125,8 +125,12 @@ async fn walking_skeleton_runs_code_edit_and_approved_shell_then_replays() -> Ha
     let approval_id = first_events
         .iter()
         .find_map(|event| match event {
-            UiEvent::EventAppended(SessionEvent::ApprovalRequested {
-                approval_id, call, ..
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event:
+                    SessionEvent::ApprovalRequested {
+                        approval_id, call, ..
+                    },
+                ..
             }) => {
                 assert_eq!(call.tool_name().as_ref(), "shell.exec");
                 Some(*approval_id)
@@ -136,7 +140,7 @@ async fn walking_skeleton_runs_code_edit_and_approved_shell_then_replays() -> Ha
         .ok_or("first command result must contain the approval request")?;
     assert!(first_events.iter().any(|event| matches!(
         event,
-        UiEvent::ApprovalRequired(prompt) if prompt.tool.as_ref() == "shell.exec"
+        UiEvent::ApprovalRequired { prompt, .. } if prompt.tool.as_ref() == "shell.exec"
     )));
     assert!(first_events.iter().any(|event| matches!(
         event,
@@ -177,8 +181,11 @@ async fn walking_skeleton_runs_code_edit_and_approved_shell_then_replays() -> Ha
     );
     assert!(second_events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -528,15 +535,21 @@ async fn stop_settles_committed_outer_calls_as_cancelled_and_returns_idle() -> H
     let next_events = harness.send_message("Continue", Vec::new()).await?;
     assert!(next_events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
     assert!(next_events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::RuntimeReset {
-            reason: ResetReason::Stop
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::RuntimeReset {
+                reason: ResetReason::Stop
+            },
+            ..
         })
     )));
     let events_after = harness.events()?;
@@ -625,8 +638,11 @@ async fn stop_mid_stream_discards_partial_output_and_next_turn_uses_a_fresh_toke
     assert!(stop_result?.is_empty());
     assert!(send_events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Cancelled,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Cancelled,
+                ..
+            },
             ..
         })
     )));
@@ -666,8 +682,11 @@ async fn stop_mid_stream_discards_partial_output_and_next_turn_uses_a_fresh_toke
     let next_events = harness.send_message("Continue", Vec::new()).await?;
     assert!(next_events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -701,8 +720,11 @@ async fn resolved_provider_credential_is_redacted_from_tool_output_and_events() 
         .await?;
     assert!(ui_events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -811,8 +833,11 @@ async fn dropping_running_actor_without_close_preserves_writer_lock_and_log() ->
         .await?;
     assert!(second.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));

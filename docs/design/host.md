@@ -156,6 +156,16 @@ No CRDTs and no pessimistic session locks are used. Conflict resolution relies e
 | **Wave 2** (MVU `harutal-app`) | Introduce `DomainState`, `DraftsState`, `UiEphemeral`, `UpdateCtx`, `UiEffect`, unified `Msg`, pure `update()`, read-only-domain `view()`, and thin `HarutalShell` wired to `Arc<dyn HostClient>`. Remove `harutal-agent`/`harutal-llm`/`harutal-runtime`/`harutal-store`/`toml_edit` deps from `harutal-app`. | Unit tests for `update()` (incl. 9-level Escape); `pump_until_idle()` snapshot parity passes; `wgpu` snapshots inspected. |
 | **Wave 3** (opt-in `harutald`) | Implement `HarutaldServer` (`bin: harutald`), `UnixSocketHostClient`, `daemon.lock` + `SO_PEERCRED` (`rustix`) + handshake mismatch checks + chunked blobs + paginated snapshots + out-of-band cancel + idle eviction; add opt-in daemon toggle (default OFF) in Settings. | Same parameterized conformance suite passes against **both** `InProcessHost` and `UnixSocketHostClient` + multi-client CAS tests (stale send, racing approval, out-of-band Stop, slow-subscriber `ResyncRequired`). |
 
+## 9. Official thin CLI client (`harutal-cli`, ADR 0052)
+
+`crates/harutal-cli` builds the official `harutal-cli` binary directly on top of `Arc<dyn HostClient>` (default `InProcessHost`, zero `egui`).
+
+- **Flags:** `--workspace <PATH>` (default `.`), `--prompt <TEXT>` / `--prompt-file <PATH>` (or stdin), `--session <UUID>` (resume), `--permission-mode <read-only|workspace-write|danger-full-access>`, `--provider <ID>`, `--model <ID>`, `--reasoning <LEVEL>`, `--rlm` / `--no-rlm`, `--max-steps <N>`, `--timeout-secs <N>`, `--worker-bin <PATH>`, `--json`.
+- **Non-mutating overrides:** Runtime flags build `SessionOverrides` applied in memory to the host/session instance; `$XDG_CONFIG_HOME/harutal/config.toml` is never modified.
+- **Approvals & cancellation:** Default permission mode is `workspace-write`; non-interactive `ApprovalRequired` events are denied with an error notice pointing to `--permission-mode danger-full-access`. `SIGINT` and `--timeout-secs` invoke out-of-band `HostClient::stop_session`.
+- **Exit codes:** `0` on clean turn completion, `1` on CLI/host/turn error, `124` on timeout, `130` on `SIGINT` interruption.
+- **Output:** Default mode streams assistant text to stdout and status/`session_id`/`events.jsonl` path to stderr. `--json` streams NDJSON `HostEvent`s plus a final `{ "kind": "summary", ... }` line on stdout.
+
 ## References
 
 - [ADR 0050](../adr/0050-mvu-gui-and-host-seam.md) — MVU GUI architecture and `HostClient` seam

@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Clone)]
-pub(super) enum ThumbState {
+pub(crate) enum ThumbState {
     Loaded(egui::TextureHandle),
     Unavailable(String),
 }
@@ -12,10 +12,13 @@ pub(super) type ThumbCache = HashMap<(Sha256Digest, Option<std::path::PathBuf>),
 
 pub(super) const THUMBNAIL_CACHE_LIMIT: usize = 64;
 
-pub(super) fn thumbnail_state(
+/// Loads, validates (symlink, size cap, SHA-256, image format), and caches an image texture for
+/// the timeline or lightbox so rendering never performs uncached per-frame `fs::read`.
+pub(crate) fn validated_image_texture(
     ctx: &egui::Context,
     session_dir: Option<&Path>,
     image: &ImageRef,
+    inline_bytes: Option<&[u8]>,
 ) -> ThumbState {
     let cache_id = egui::Id::unique("harutal_thumbnail_cache");
     let key = (image.sha256, session_dir.map(Path::to_path_buf));
@@ -25,7 +28,32 @@ pub(super) fn thumbnail_state(
     }) {
         return cached;
     }
-    let state = load_thumbnail(ctx, session_dir, image);
+    let state = if let Some(bytes) = inline_bytes {
+        let limits = BlobLimits {
+            max_image_bytes: MAX_THUMBNAIL_BLOB_BYTES,
+            max_pixels: blobs::DEFAULT_MAX_PIXELS,
+        };
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_THUMBNAIL_BLOB_BYTES {
+            ThumbState::Unavailable("image exceeds the preview byte limit".to_owned())
+        } else if Sha256Digest::from_bytes(bytes) != image.sha256 {
+            ThumbState::Unavailable("image content does not match its digest".to_owned())
+        } else if let Err(error) = blobs::validate_image(bytes, &limits) {
+            ThumbState::Unavailable(format!("image is not a valid PNG/JPEG/WebP image: {error}"))
+        } else if let Some(color_image) = crate::composer::decode_preview(bytes) {
+            let texture = ctx.load_texture(
+                format!("harutal-thumb-{}", image.sha256),
+                color_image,
+                egui::TextureOptions::LINEAR,
+            );
+            ThumbState::Loaded(texture)
+        } else {
+            ThumbState::Unavailable(
+                "image could not be decoded within the preview budget".to_owned(),
+            )
+        }
+    } else {
+        load_thumbnail(ctx, session_dir, image)
+    };
     let cached = state.clone();
     ctx.data_mut(|data| {
         let cache = data.get_temp_mut_or_default::<ThumbCache>(cache_id);
@@ -35,6 +63,14 @@ pub(super) fn thumbnail_state(
         cache.insert(key, cached);
     });
     state
+}
+
+pub(super) fn thumbnail_state(
+    ctx: &egui::Context,
+    session_dir: Option<&Path>,
+    image: &ImageRef,
+) -> ThumbState {
+    validated_image_texture(ctx, session_dir, image, None)
 }
 
 pub(super) fn load_thumbnail(

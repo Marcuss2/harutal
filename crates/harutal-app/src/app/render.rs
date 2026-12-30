@@ -914,26 +914,20 @@ pub(super) fn render_image_lightbox(
                 }
             });
         });
-        let decoded = if let Some(bytes) = preview.inline_bytes.as_deref() {
-            crate::composer::decode_preview(bytes)
-        } else if let Some(dir) = session_dir {
-            let blob_path = SessionDir::new(dir).blob_path(&image.sha256);
-            match fs::read(&blob_path) {
-                Ok(bytes) => crate::composer::decode_preview(&bytes),
-                Err(_) => None,
+        match crate::timeline::media::validated_image_texture(
+            ctx,
+            session_dir,
+            image,
+            preview.inline_bytes.as_deref(),
+        ) {
+            crate::timeline::media::ThumbState::Loaded(tex) => {
+                let sz = tex.resolution_vec2();
+                let scale = (680.0 / sz.x.max(1.0)).min(480.0 / sz.y.max(1.0)).min(2.0);
+                ui.add(egui::Image::new((tex.id(), sz * scale)));
             }
-        } else {
-            None
-        };
-        if let Some(decoded) = decoded {
-            let tex = ctx.load_texture(
-                format!("harutal-lightbox-{}", image.sha256),
-                decoded,
-                egui::TextureOptions::LINEAR,
-            );
-            let sz = tex.resolution_vec2();
-            let scale = (680.0 / sz.x.max(1.0)).min(480.0 / sz.y.max(1.0)).min(2.0);
-            ui.add(egui::Image::new((tex.id(), sz * scale)));
+            crate::timeline::media::ThumbState::Unavailable(reason) => {
+                ui.label(RichText::new(format!("Image unavailable: {reason}")).color(theme.warn));
+            }
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;

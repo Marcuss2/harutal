@@ -263,8 +263,11 @@ async fn stateful_delta_continuation_reset_and_one_expiry_recovery() -> HarnessR
         let events = harness.send_message(text, Vec::new()).await?;
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )));
@@ -276,8 +279,11 @@ async fn stateful_delta_continuation_reset_and_one_expiry_recovery() -> HarnessR
     let events = harness.send_message("four", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -452,8 +458,11 @@ async fn overflow_runs_complete_compaction_and_retries_once() -> HarnessResult<(
     let events = harness.send_message("Do two steps", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -563,8 +572,11 @@ async fn second_overflow_fails_the_turn() -> HarnessResult<()> {
     let events = harness.send_message("Do two steps", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Error,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Error,
+                ..
+            },
             ..
         })
     )));
@@ -654,8 +666,11 @@ async fn enforcement_escalates_after_two_failing_steps() -> HarnessResult<()> {
     let events = harness.send_message("Keep working", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -730,8 +745,11 @@ async fn final_text_step_under_enforcement_is_exempt() -> HarnessResult<()> {
     let events = harness.send_message("Finish now", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -840,8 +858,11 @@ async fn manual_full_compaction_while_idle() -> HarnessResult<()> {
     let follow_up = harness.send_message("Continue", Vec::new()).await?;
     assert!(follow_up.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -1037,8 +1058,11 @@ async fn stop_during_in_turn_complete_compaction_cancels_the_turn() -> HarnessRe
     assert!(
         turn_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Cancelled,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Cancelled,
+                    ..
+                },
                 ..
             })
         )),
@@ -1062,8 +1086,11 @@ async fn stop_during_in_turn_complete_compaction_cancels_the_turn() -> HarnessRe
     let follow_up = harness.send_message("Continue", Vec::new()).await?;
     assert!(follow_up.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -1194,8 +1221,11 @@ async fn cancelled_full_compaction_returns_to_idle_and_keeps_the_history() -> Ha
     let follow_up = harness.send_message("Continue", Vec::new()).await?;
     assert!(follow_up.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -1265,8 +1295,11 @@ async fn threshold_complete_compaction_with_a_single_block_continues_the_turn() 
     assert!(
         events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::TurnEnd {
-                reason: TurnEndReason::Complete,
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::TurnEnd {
+                    reason: TurnEndReason::Complete,
+                    ..
+                },
                 ..
             })
         )),
@@ -1347,8 +1380,11 @@ async fn stateful_tool_step_continuation_sends_function_call_output_delta() -> H
     let events = harness.send_message("Run a tool", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -1433,8 +1469,11 @@ async fn transient_retry_stays_live_only_and_logs_attempts_and_usage() -> Harnes
     let ui_events = harness.send_message("Retry me", Vec::new()).await?;
     assert!(ui_events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -1467,7 +1506,10 @@ async fn transient_retry_stays_live_only_and_logs_attempts_and_usage() -> Harnes
     assert!(
         !ui_events.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::RequestRetry { .. })
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::RequestRetry { .. },
+                ..
+            })
         )),
         "transient retry is never appended as a durable event"
     );
@@ -1551,8 +1593,11 @@ async fn exhausted_transient_retry_reports_final_attempt_count() -> HarnessResul
     let events = harness.send_message("Retry me", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Error,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Error,
+                ..
+            },
             ..
         })
     )));
@@ -2144,9 +2189,10 @@ async fn update_settings_mid_turn_keeps_log_gap_free() -> HarnessResult<()> {
     let approval_id = first
         .iter()
         .find_map(|event| match event {
-            UiEvent::EventAppended(SessionEvent::ApprovalRequested { approval_id, .. }) => {
-                Some(*approval_id)
-            }
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::ApprovalRequested { approval_id, .. },
+                ..
+            }) => Some(*approval_id),
             _ => None,
         })
         .ok_or("approval request present")?;
@@ -2164,8 +2210,11 @@ async fn update_settings_mid_turn_keeps_log_gap_free() -> HarnessResult<()> {
         .await?;
     assert!(resumed.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -2197,8 +2246,11 @@ async fn agents_change_before_first_block_refreshes_before_next_request() -> Har
     let first = harness.send_message("First", Vec::new()).await?;
     assert!(first.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Error,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Error,
+                ..
+            },
             ..
         })
     )));
@@ -2215,8 +2267,11 @@ async fn agents_change_before_first_block_refreshes_before_next_request() -> Har
     let second = harness.send_message("Second", Vec::new()).await?;
     assert!(second.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -2274,8 +2329,11 @@ async fn agents_refresh_before_first_block_after_update_settings_uses_old_pin() 
     let events = harness.send_message("Run", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -2355,8 +2413,11 @@ async fn request_reminder_between_violations_still_triggers_complete() -> Harnes
     let events = harness.send_message("Keep working", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -2455,8 +2516,11 @@ async fn cancelled_step_with_committed_compaction_resets_enforcement() -> Harnes
     let next = harness.send_message("Continue", Vec::new()).await?;
     assert!(next.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));
@@ -2693,7 +2757,7 @@ async fn event_aware_handle_forwards_awaiting_approval_status() -> HarnessResult
             .await
             .map_err(|error| AgentError::InvalidState(format!("approval event timeout: {error}")))?
             .ok_or_else(|| AgentError::InvalidState("approval event channel closed".to_owned()))?;
-        saw_prompt |= matches!(event, UiEvent::ApprovalRequired(_));
+        saw_prompt |= matches!(event, UiEvent::ApprovalRequired { .. });
         saw_status |= matches!(
             event,
             UiEvent::StatusChanged(SessionStatus::AwaitingApproval)
@@ -2876,8 +2940,11 @@ async fn stateful_continuation_missing_model_404_recovers_once_with_full_history
     let events = harness.send_message("run tool", Vec::new()).await?;
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::EventAppended(SessionEvent::TurnEnd {
-            reason: TurnEndReason::Complete,
+        UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::TurnEnd {
+                reason: TurnEndReason::Complete,
+                ..
+            },
             ..
         })
     )));

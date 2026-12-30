@@ -133,7 +133,7 @@ fn event_streams(events: &[UiEvent]) -> Vec<SessionEvent> {
     events
         .iter()
         .filter_map(|event| match event {
-            UiEvent::EventAppended(inner) => Some(inner.clone()),
+            UiEvent::EventAppended(inner) => Some(inner.event.clone()),
             _ => None,
         })
         .collect()
@@ -231,7 +231,10 @@ async fn live_program_output_streams_before_approval_and_is_not_duplicated_in_pr
     assert!(
         live.iter().any(|event| matches!(
             event,
-            UiEvent::EventAppended(SessionEvent::ApprovalRequested { .. })
+            UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+                event: SessionEvent::ApprovalRequested { .. },
+                ..
+            })
         )),
         "approval request is delivered after live output"
     );
@@ -549,7 +552,10 @@ async fn crashed_worker_output_is_durable_and_reported_as_worker_exit() -> Harne
             .await
             .map_err(|error| std::io::Error::other(format!("crash marker timeout: {error}")))?
             .ok_or_else(|| std::io::Error::other("event channel closed before marker"))?;
-        if let UiEvent::EventAppended(SessionEvent::ProgramOutput { text, .. }) = &event
+        if let UiEvent::EventAppended(harutal_core::events::EventEnvelope {
+            event: SessionEvent::ProgramOutput { text, .. },
+            ..
+        }) = &event
             && text.contains("CRASH-MARKER")
         {
             break;

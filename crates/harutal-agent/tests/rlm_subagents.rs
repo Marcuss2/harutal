@@ -335,6 +335,7 @@ impl RlmTestFixture {
             sink,
             cancel: Arc::new(Mutex::new(CancelToken::new())),
             reset_sink,
+            child_observer: None,
         })?;
         Ok((actor, log))
     }
@@ -1178,26 +1179,20 @@ await tools.agents.set_result(value={"out": sh["stdout"].strip()})
     let mut approval_id: Option<ApprovalId> = None;
     let mut saw_tagged_reason = false;
     for event in &paused_events {
-        match event {
-            UiEvent::EventAppended(SessionEvent::ApprovalRequested {
-                approval_id: id,
-                reason,
-                ..
-            }) => {
-                approval_id = Some(*id);
-                if reason
-                    .as_deref()
-                    .is_some_and(|r| r.contains("[subagent:shell-child]"))
-                {
-                    saw_tagged_reason = true;
-                }
-            }
-            UiEvent::ApprovalRequired(prompt)
-                if prompt.reason.contains("[subagent:shell-child]") =>
-            {
+        if let UiEvent::ApprovalRequired {
+            approval_id: id,
+            prompt,
+            child_session_id,
+        } = event
+        {
+            assert!(
+                child_session_id.is_some(),
+                "expected forwarded child_session_id"
+            );
+            approval_id = Some(*id);
+            if prompt.reason.contains("[subagent:shell-child]") {
                 saw_tagged_reason = true;
             }
-            _ => {}
         }
     }
     let approval_id = approval_id.expect("forwarded child approval_id");

@@ -1,0 +1,620 @@
+//! Reusable `HostClient` conformance test suite (Wave 1: `InProcessHost`; Wave 3 will run the
+//! same `run_conformance_suite` against `UnixSocketHostClient`).
+
+#![expect(
+    clippy::missing_assert_message,
+    reason = "conformance helper asserts are self-describing by line and section"
+)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "integration test helpers panic on setup/assertion failure"
+)]
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use harutal_config::credentials::CredentialStore;
+use harutal_config::xdg::XdgRoots;
+use harutal_core::ids::{CallId, ModelId, ProviderId, Seq, Sha256Digest};
+use harutal_core::llm::{
+    DiscoveredModel, EventStream, FinishReason, GenerateRequest, ModelDiscoveryRequest,
+    ProviderError, StreamEvent,
+};
+use harutal_core::policy::ApprovalDecision;
+use harutal_core::tools::RunCodeArgs;
+use harutal_core::traits::{BlobReader, CancelToken, LlmClient};
+use harutal_host::{HostService, HostServiceConfig, InProcessHost};
+use harutal_host_proto::{
+    BlobGetChunkRequest, BlobPutChunkRequest, ConfigCommitOutcome, ConfigEditOp, ConfigEditRequest,
+    DEFAULT_MAX_FRAME_BYTES, HandshakeRequest, HostClient, HostError, HostEvent, PROTOCOL_VERSION,
+    SendMessageRequest, SubscribeRequest, UploadId,
+};
+use image::{ImageFormat, RgbImage};
+use tempfile::TempDir;
+
+const BASE_CONFIG: &str = r#"# User header comment — must survive config.apply_edit!
+version = 1
+
+[agent]
+provider = "fake"
+model = "fake-model"
+system_prompt = "You are a test harness."
+output_limit_tokens = 4096
+max_steps_per_turn = 10
+
+[permissions]
+mode = "workspace-write"
+
+[providers.fake]
+base_url = "https://example.invalid/v1"
+api = "responses"
+response_state = "stateless"
+credential = "credential:fake"
+
+[providers.fake.models.fake-model]
+context_window = 128000
+max_output_tokens = 4096
+tool_calling = true
+image_input = true
+"#;
+
+enum ScriptedReply {
+    Text(String),
+    RunCode(String),
+    BlockUntilCancelled,
+}
+
+struct ScriptedLlm {
+    replies: Mutex<VecDeque<ScriptedReply>>,
+}
+
+impl ScriptedLlm {
+    fn new(replies: Vec<ScriptedReply>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(VecDeque::from(replies)),
+        })
+    }
+}
+
+struct VecStream {
+    items: VecDeque<StreamEvent>,
+    block_on: Option<CancelToken>,
+}
+
+impl EventStream for VecStream {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<StreamEvent>> {
+        if let Some(item) = self.items.pop_front() {
+            return Poll::Ready(Some(item));
+        }
+        if let Some(cancel) = &self.block_on {
+            if cancel.is_cancelled() {
+                self.block_on = None;
+                return Poll::Ready(Some(StreamEvent::Incomplete {
+                    reason: "cancelled".to_owned(),
+                }));
+            }
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(None)
+    }
+}
+
+impl LlmClient for ScriptedLlm {
+    fn stream<'a>(
+        &'a self,
+        _request: GenerateRequest,
+        _blobs: &'a dyn BlobReader,
+        cancel: CancelToken,
+    ) -> Pin<Box<dyn EventStream + 'a>> {
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| ScriptedReply::Text("done".to_owned()));
+        match reply {
+            ScriptedReply::Text(text) => Box::pin(VecStream {
+                items: VecDeque::from([
+                    StreamEvent::TextDelta(text),
+                    StreamEvent::Completed {
+                        finish_reason: FinishReason::Stop,
+                        response_id: None,
+                    },
+                ]),
+                block_on: None,
+            }),
+            ScriptedReply::RunCode(code) => Box::pin(VecStream {
+                items: VecDeque::from([
+                    StreamEvent::ToolCallDone {
+                        id: CallId::try_new("call_1".to_owned()).unwrap(),
+                        args: RunCodeArgs {
+                            code,
+                            timeout: None,
+                        },
+                    },
+                    StreamEvent::Completed {
+                        finish_reason: FinishReason::ToolCalls,
+                        response_id: None,
+                    },
+                ]),
+                block_on: None,
+            }),
+            ScriptedReply::BlockUntilCancelled => Box::pin(VecStream {
+                items: VecDeque::new(),
+                block_on: Some(cancel),
+            }),
+        }
+    }
+
+    fn discover_models<'a>(
+        &'a self,
+        _request: &ModelDiscoveryRequest,
+        _cancel: CancelToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<DiscoveredModel>, ProviderError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+fn make_png_bytes() -> Vec<u8> {
+    let img = RgbImage::from_fn(2, 2, |x, y| {
+        image::Rgb([(x * 80) as u8, (y * 80) as u8, 120])
+    });
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    img.write_to(&mut cursor, ImageFormat::Png).unwrap();
+    out
+}
+
+struct StaticKeychain;
+
+impl harutal_config::credentials::KeychainBackend for StaticKeychain {
+    fn get(
+        &self,
+        _name: &harutal_config::credentials::CredentialName,
+    ) -> Result<harutal_core::ids::SecretString, harutal_config::credentials::KeychainError> {
+        Ok(harutal_core::ids::SecretString::from("fake-key"))
+    }
+    fn set(
+        &self,
+        _name: &harutal_config::credentials::CredentialName,
+        _secret: &harutal_core::ids::SecretString,
+    ) -> Result<(), harutal_config::credentials::KeychainError> {
+        Ok(())
+    }
+    fn delete(
+        &self,
+        _name: &harutal_config::credentials::CredentialName,
+    ) -> Result<(), harutal_config::credentials::KeychainError> {
+        Ok(())
+    }
+}
+
+fn make_env(
+    replies: Vec<ScriptedReply>,
+    subscriber_capacity: usize,
+) -> (TempDir, XdgRoots, Arc<HostService>, InProcessHost) {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let cfg_home = root.join("config");
+    let data_home = root.join("data");
+    let state_home = root.join("state");
+    let cache_home = root.join("cache");
+    let xdg = XdgRoots::from_paths(
+        Some(root),
+        Some(&cfg_home),
+        Some(&data_home),
+        Some(&state_home),
+        Some(&cache_home),
+    )
+    .unwrap();
+    std::fs::create_dir_all(xdg.config_dir()).unwrap();
+    std::fs::create_dir_all(xdg.data_dir()).unwrap();
+    std::fs::create_dir_all(xdg.state_dir()).unwrap();
+    std::fs::create_dir_all(xdg.cache_dir()).unwrap();
+    std::fs::write(xdg.config_file(), BASE_CONFIG).unwrap();
+
+    let mut cfg = HostServiceConfig::new(xdg.clone());
+    cfg.subscriber_capacity = subscriber_capacity;
+    let llm = ScriptedLlm::new(replies);
+    let creds = CredentialStore::new(xdg.credentials_file(), Box::new(StaticKeychain));
+    let resolver_creds = CredentialStore::new(xdg.credentials_file(), Box::new(StaticKeychain));
+    let service = HostService::with_llm(cfg, llm, creds, resolver_creds).unwrap();
+    let client = InProcessHost::new(Arc::clone(&service));
+    (tmp, xdg, service, client)
+}
+
+async fn run_conformance_suite<C: HostClient + ?Sized>(
+    client: &C,
+    service: &HostService,
+    xdg: &XdgRoots,
+    workspace: &std::path::Path,
+) {
+    // 1. Handshake & about_info
+    let caps = client
+        .handshake(HandshakeRequest {
+            protocol_version: PROTOCOL_VERSION,
+            harutal_version: "0.0.1".to_owned(),
+            xdg_data_dir: xdg.data_dir(),
+            xdg_config_dir: xdg.config_dir(),
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+        })
+        .await
+        .unwrap();
+    assert_eq!(caps.protocol_version, PROTOCOL_VERSION);
+    let about = client
+        .about_info(Some(workspace.to_path_buf()))
+        .await
+        .unwrap();
+    assert_eq!(about.license, "MITNC-1.1");
+
+    // 2. Create, list, rename, delete session
+    let created = client
+        .create_session(workspace.to_path_buf())
+        .await
+        .unwrap();
+    let list = client
+        .open_workspace(workspace.to_path_buf())
+        .await
+        .unwrap();
+    assert!(list.iter().any(|s| s.session_id == created.session_id));
+    client
+        .rename_session(created.session_id, "Conformance title".to_owned())
+        .await
+        .unwrap();
+    let listed = client
+        .open_workspace(workspace.to_path_buf())
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|s| s.session_id == created.session_id)
+            .and_then(|s| s.title.as_deref()),
+        Some("Conformance title")
+    );
+
+    // 3. Subscribe-before-snapshot receives renamed event
+    let (ack, mut rx) = client
+        .subscribe_session(SubscribeRequest {
+            session_id: created.session_id,
+            since_seq: None,
+            generation: 1,
+            subscribe_tree: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack.snapshot_last_seq, Some(Seq(0)));
+    assert_eq!(ack.chunk_count, 1);
+    let snap = rx.recv().await.unwrap();
+    assert!(matches!(snap, HostEvent::SnapshotChunk(c) if c.envelopes.len() == 1 && c.done));
+
+    // 4. Stale expected_last_seq CAS rejects with StaleSession
+    let stale = client
+        .send_message(SendMessageRequest {
+            session_id: created.session_id,
+            expected_last_seq: None,
+            text: "should fail".to_owned(),
+            attachments: Vec::new(),
+            reattachments: Vec::new(),
+        })
+        .await;
+    assert_eq!(
+        stale,
+        Err(HostError::StaleSession {
+            expected: None,
+            actual: Some(Seq(0)),
+        })
+    );
+
+    // 5. Idempotent Stop when idle
+    client.stop_session(created.session_id).await.unwrap();
+
+    // 6. Chunked blob upload / download round-trip + SHA-256 mismatch rejection
+    let png = make_png_bytes();
+    let digest = Sha256Digest::from_bytes(&png);
+    let upload_id = UploadId::new_v7(uuid::Timestamp::now(uuid::NoContext));
+    let mid = png.len() / 2;
+    let first = client
+        .put_blob_chunk(BlobPutChunkRequest {
+            session_id: created.session_id,
+            upload_id,
+            offset: 0,
+            total_bytes: png.len() as u64,
+            sha256: digest,
+            name: Some("test.png".to_owned()),
+            data_b64: BASE64.encode(&png[..mid]),
+        })
+        .await
+        .unwrap();
+    assert!(first.staged_ref.is_none());
+    let second = client
+        .put_blob_chunk(BlobPutChunkRequest {
+            session_id: created.session_id,
+            upload_id,
+            offset: mid as u64,
+            total_bytes: png.len() as u64,
+            sha256: digest,
+            name: Some("test.png".to_owned()),
+            data_b64: BASE64.encode(&png[mid..]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.staged_ref.unwrap().sha256, digest);
+    let downloaded = client
+        .get_blob_chunk(BlobGetChunkRequest {
+            session_id: created.session_id,
+            sha256: digest,
+            offset: 0,
+            limit: 65_536,
+        })
+        .await
+        .unwrap();
+    assert!(downloaded.eof);
+    assert_eq!(BASE64.decode(downloaded.data_b64).unwrap(), png);
+
+    let bad_digest = Sha256Digest::from_bytes(b"wrong");
+    let bad_upload = UploadId::new_v7(uuid::Timestamp::now(uuid::NoContext));
+    let err = client
+        .put_blob_chunk(BlobPutChunkRequest {
+            session_id: created.session_id,
+            upload_id: bad_upload,
+            offset: 0,
+            total_bytes: png.len() as u64,
+            sha256: bad_digest,
+            name: None,
+            data_b64: BASE64.encode(&png),
+        })
+        .await;
+    assert!(matches!(err, Err(HostError::BlobIntegrity(_))));
+
+    // 7. apply_config_edit preserves TOML comments + enforces ConfigRevision CAS
+    let cfg_before = client.get_config().await.unwrap();
+    let applied = client
+        .apply_config_edit(ConfigEditRequest {
+            base_revision: cfg_before.revision,
+            ops: vec![ConfigEditOp::SetKey {
+                path: vec!["agent".to_owned(), "max_steps_per_turn".to_owned()],
+                value: serde_json::json!(25),
+            }],
+            confirmed: true,
+        })
+        .await
+        .unwrap();
+    let ConfigCommitOutcome::Applied(cfg_after) = applied else {
+        panic!("expected Applied, got {applied:?}");
+    };
+    assert!(cfg_after.revision > cfg_before.revision);
+    let raw_toml = std::fs::read_to_string(xdg.config_file()).unwrap();
+    assert!(
+        raw_toml.contains("# User header comment"),
+        "toml_edit comment preservation failed"
+    );
+    let stale_cfg = client
+        .apply_config_edit(ConfigEditRequest {
+            base_revision: cfg_before.revision,
+            ops: vec![ConfigEditOp::SetKey {
+                path: vec!["agent".to_owned(), "max_steps_per_turn".to_owned()],
+                value: serde_json::json!(30),
+            }],
+            confirmed: true,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale_cfg,
+        ConfigCommitOutcome::StaleRevision { .. }
+    ));
+
+    // 8. Slow-subscriber bounded mpsc overflow emits ResyncRequired
+    let (_slow_ack, mut slow_rx) = client
+        .subscribe_session(SubscribeRequest {
+            session_id: created.session_id,
+            since_seq: Some(Seq(0)),
+            generation: 2,
+            subscribe_tree: false,
+        })
+        .await
+        .unwrap();
+    for seq in 1..=20 {
+        let env = harutal_core::events::EventEnvelope::new(
+            Seq(seq),
+            jiff::Timestamp::now(),
+            harutal_core::events::SessionEvent::SessionRenamed {
+                title: format!("t{seq}"),
+            },
+        );
+        service.publish_event_for_session(
+            created.session_id,
+            &HostEvent::EventAppended {
+                session_id: created.session_id,
+                envelope: env,
+            },
+            true,
+            Some(Seq(seq)),
+        );
+    }
+    let mut saw_resync = false;
+    while let Ok(ev) = slow_rx.try_recv() {
+        if matches!(ev, HostEvent::ResyncRequired { .. }) {
+            saw_resync = true;
+            break;
+        }
+    }
+    assert!(
+        saw_resync,
+        "expected ResyncRequired on slow subscriber overflow"
+    );
+
+    // 9. subscribe_tree forwards child session events to subscribed root
+    let child_id = harutal_core::ids::SessionId::new_v7(uuid::Timestamp::now(uuid::NoContext));
+    let (_tree_ack, mut tree_rx) = client
+        .subscribe_session(SubscribeRequest {
+            session_id: created.session_id,
+            since_seq: Some(Seq(0)),
+            generation: 3,
+            subscribe_tree: true,
+        })
+        .await
+        .unwrap();
+    service.register_child_session(child_id, created.session_id);
+    let child_env = harutal_core::events::EventEnvelope::new(
+        Seq(0),
+        jiff::Timestamp::now(),
+        harutal_core::events::SessionEvent::SessionRenamed {
+            title: "child-event".to_owned(),
+        },
+    );
+    service.publish_event_for_session(
+        child_id,
+        &HostEvent::EventAppended {
+            session_id: child_id,
+            envelope: child_env,
+        },
+        true,
+        Some(Seq(0)),
+    );
+    let mut saw_child_event = false;
+    while let Ok(ev) = tree_rx.try_recv() {
+        if matches!(ev, HostEvent::EventAppended { session_id, .. } if session_id == child_id) {
+            saw_child_event = true;
+            break;
+        }
+    }
+    assert!(
+        saw_child_event,
+        "expected subscribe_tree root to receive child event"
+    );
+
+    // Delete session succeeds cleanly
+    client.delete_session(created.session_id).await.unwrap();
+    assert!(matches!(
+        client.delete_session(created.session_id).await,
+        Err(HostError::SessionNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn in_process_host_passes_core_conformance_suite() {
+    let (tmp, xdg, service, client) = make_env(vec![ScriptedReply::Text("ok".to_owned())], 2);
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    run_conformance_suite(&client, &service, &xdg, &workspace).await;
+}
+
+#[tokio::test]
+async fn in_process_host_handles_turn_stop_approval_race_and_provider_sanity() {
+    let (tmp, _xdg, _service, client) = make_env(
+        vec![
+            ScriptedReply::BlockUntilCancelled,
+            ScriptedReply::RunCode("await tools.shell.exec(command='echo hi')".to_owned()),
+            ScriptedReply::Text("after-approval".to_owned()),
+        ],
+        64,
+    );
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let item = client.create_session(workspace).await.unwrap();
+    let (ack, mut rx) = client
+        .subscribe_session(SubscribeRequest {
+            session_id: item.session_id,
+            since_seq: None,
+            generation: 1,
+            subscribe_tree: true,
+        })
+        .await
+        .unwrap();
+
+    // Out-of-band Stop cancels a blocked turn
+    client
+        .send_message(SendMessageRequest {
+            session_id: item.session_id,
+            expected_last_seq: ack.snapshot_last_seq,
+            text: "block".to_owned(),
+            attachments: Vec::new(),
+            reattachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    client.stop_session(item.session_id).await.unwrap();
+
+    let mut last_seq = ack.snapshot_last_seq;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_turn_end = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            Ok(Some(HostEvent::EventAppended { envelope, .. })) => {
+                last_seq = Some(envelope.seq);
+                if matches!(
+                    envelope.event,
+                    harutal_core::events::SessionEvent::TurnEnd { .. }
+                ) {
+                    saw_turn_end = true;
+                    break;
+                }
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(saw_turn_end, "expected TurnEnd after out-of-band Stop");
+
+    // Approval first-wins + racing second caller receives ApprovalAlreadyResolved
+    client
+        .send_message(SendMessageRequest {
+            session_id: item.session_id,
+            expected_last_seq: last_seq,
+            text: "run shell".to_owned(),
+            attachments: Vec::new(),
+            reattachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let mut approval_id = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(HostEvent::ApprovalRequired {
+            approval_id: id, ..
+        })) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+        {
+            approval_id = Some(id);
+            break;
+        }
+    }
+    let approval_id = approval_id.expect("expected ApprovalRequired");
+    client
+        .decide_approval(item.session_id, approval_id, ApprovalDecision::Deny)
+        .await
+        .unwrap();
+    let second = client
+        .decide_approval(item.session_id, approval_id, ApprovalDecision::Once)
+        .await;
+    assert_eq!(
+        second,
+        Err(HostError::ApprovalAlreadyResolved { approval_id })
+    );
+
+    // Single-call self-driving full_compaction returns cleanly (Ok or noop error, never hangs)
+    let compact_res = client.full_compaction(item.session_id).await;
+    match compact_res {
+        Ok(()) => {}
+        Err(HostError::Internal(msg))
+            if msg.to_lowercase().contains("nothing")
+                || msg.to_lowercase().contains("noop")
+                || msg.to_lowercase().contains("no ") => {}
+        Err(other) => panic!("unexpected full_compaction error: {other:?}"),
+    }
+
+    // Confirm invalid provider/model identifiers are rejected cleanly
+    assert!(ProviderId::try_new(String::new()).is_err());
+    assert!(ModelId::try_new(String::new()).is_err());
+}

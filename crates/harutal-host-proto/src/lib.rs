@@ -1,0 +1,28 @@
+//! Protocol DTOs, dyn-compatible [`HostClient`] trait, and bounded NDJSON JSON-RPC 2.0 codec.
+//!
+//! This crate is strictly free of `egui`, `eframe`, `harutal-config`, `harutal-agent`,
+//! `harutal-llm`, `harutal-runtime`, `harutal-store`, `toml_edit`, and `keyring` so GUI and CLI
+//! clients share a narrow wire-ready seam (ADRs 0050, 0051, 0052).
+
+pub mod client;
+pub mod codec;
+pub mod error;
+pub mod ids;
+pub mod types;
+
+pub use client::{BoxFuture, HostClient};
+pub use codec::{
+    BoundedNdjsonCodec, JsonRpcErrorObject, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse,
+};
+pub use error::{FieldError, HostError};
+pub use ids::{ConfigRevision, ConfirmationId, ConfirmationIdKind, UploadId, UploadIdKind};
+pub use types::{
+    AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, CompactionState,
+    ConfigCommitOutcome, ConfigEditOp, ConfigEditRequest, ConfirmationReason, CredentialStatus,
+    DEFAULT_MAX_FRAME_BYTES, HARD_MAX_FRAME_BYTES, HandshakeRequest, HostCapabilities, HostEvent,
+    LoadedConfigView, PROTOCOL_VERSION, RepairReportDto, RetryViewDto, SendAck, SendMessageRequest,
+    SessionActivity, SessionListItem, SessionOverrides, SessionStatusKind, SnapshotChunk,
+    SourcePageOutput, SourcePageRequest, SourceReattachmentDto, StagedBlobRef, StreamChannel,
+    SubscribeAck, SubscribeRequest, TurnPhase,
+};
