@@ -92,18 +92,13 @@ pub fn install_fonts_for_theme(ctx: &Context, theme: &HarutalTheme) {
         "harutal_mono_fallback".to_owned(),
         Arc::new(FontData::from_static(BUNDLED_MONO_REGULAR)),
     );
-    // Phosphor regular icons with baseline vertical centering (`y_offset_factor: 0.1`), placed
-    // AFTER both OS and bundled text fonts so Phosphor's ligature stubs never shadow Latin text.
+    // Phosphor regular icons without artificial downward y_offset, placed AFTER both OS and
+    // bundled text fonts so Phosphor's ligature stubs never shadow Latin text.
     defs.font_data.insert(
         "harutal_phosphor".to_owned(),
-        Arc::new(
-            FontData::from_static(egui_phosphor::Variant::Regular.font_bytes()).tweak(
-                egui::FontTweak {
-                    y_offset_factor: 0.1,
-                    ..Default::default()
-                },
-            ),
-        ),
+        Arc::new(FontData::from_static(
+            egui_phosphor::Variant::Regular.font_bytes(),
+        )),
     );
 
     let mut prop_chain = Vec::new();

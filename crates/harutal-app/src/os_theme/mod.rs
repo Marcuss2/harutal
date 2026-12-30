@@ -1480,4 +1480,68 @@ ForegroundNormal=29,32,33
         assert_eq!(fonts_only.ui_font_label, "Inter 11 pt");
         assert_eq!(fonts_only.mono_font_label, "JetBrains Mono 10 pt");
     }
+
+    #[test]
+    fn themed_button_phosphor_icon_is_vertically_centered_with_label() {
+        let theme = HarutalTheme::breeze_dark();
+        let setup_theme = theme.clone();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(240.0, 80.0))
+            .with_context_setup(move |ctx| {
+                install_fonts_for_theme(ctx, &setup_theme);
+                setup_theme.apply_to_ctx(ctx);
+            })
+            .build_ui(|ui| {
+                let _ = ui.add(
+                    theme
+                        .danger_outline_button("Deny")
+                        .with_icon(egui_phosphor::regular::X)
+                        .min_size(egui::vec2(0.0, 26.0)),
+                );
+            });
+        harness.step();
+        harness.step();
+
+        let mut btn_rect = None;
+        let mut icon_center_y = None;
+        let mut text_center_y = None;
+        for clipped in &harness.output().shapes {
+            match &clipped.shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.rect.width() > 40.0 && r.rect.height() >= 24.0 =>
+                {
+                    btn_rect = Some(r.rect);
+                }
+                egui::epaint::Shape::Text(text) => {
+                    if let Some(row) = text.galley.rows.first() {
+                        for glyph in &row.glyphs {
+                            let y_center = text.pos.y
+                                + glyph.pos.y
+                                + glyph.uv_rect.offset.y
+                                + glyph.uv_rect.size.y * 0.5;
+                            if glyph.chr == egui_phosphor::regular::X.chars().next().unwrap_or('x')
+                            {
+                                icon_center_y = Some(y_center);
+                            } else if glyph.chr == 'D' {
+                                text_center_y = Some(y_center);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let btn_rect = btn_rect.expect("rendered button rect");
+        let icon_y = icon_center_y.expect("rendered phosphor X glyph");
+        let text_y = text_center_y.expect("rendered label glyph D");
+        assert!(
+            (icon_y - text_y).abs() <= 1.5,
+            "button icon center_y ({icon_y:.2}) must align optically with label cap center_y ({text_y:.2})"
+        );
+        assert!(
+            (icon_y - btn_rect.center().y).abs() <= 1.5,
+            "button icon center_y ({icon_y:.2}) must be vertically centered in button ({:.2})",
+            btn_rect.center().y
+        );
+    }
 }

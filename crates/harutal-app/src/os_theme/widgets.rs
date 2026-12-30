@@ -370,6 +370,7 @@ impl Widget for ThemedButton {
                     egui::TextFormat {
                         font_id: icon_font,
                         color: fg_override,
+                        valign: egui::Align::Center,
                         ..Default::default()
                     },
                 );
@@ -383,6 +384,7 @@ impl Widget for ThemedButton {
                     egui::TextFormat {
                         font_id: icon_font,
                         color: fg_override,
+                        valign: egui::Align::Center,
                         ..Default::default()
                     },
                 );
@@ -392,6 +394,7 @@ impl Widget for ThemedButton {
                     egui::TextFormat {
                         font_id: button_font,
                         color: fg_override,
+                        valign: egui::Align::Center,
                         ..Default::default()
                     },
                 );
@@ -405,6 +408,7 @@ impl Widget for ThemedButton {
                     egui::TextFormat {
                         font_id: button_font,
                         color: fg_override,
+                        valign: egui::Align::Center,
                         ..Default::default()
                     },
                 );
@@ -414,6 +418,7 @@ impl Widget for ThemedButton {
                     egui::TextFormat {
                         font_id: icon_font,
                         color: fg_override,
+                        valign: egui::Align::Center,
                         ..Default::default()
                     },
                 );
