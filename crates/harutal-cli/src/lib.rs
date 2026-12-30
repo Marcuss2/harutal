@@ -136,11 +136,12 @@ pub async fn run_with_client(
         let _ignored = writeln!(stderr, "log: {}", log_path.display());
     }
 
+    let mut sub_gen: u64 = 1;
     let (ack, mut events_rx) = match host
         .subscribe_session(SubscribeRequest {
             session_id,
             since_seq: None,
-            generation: 1,
+            generation: sub_gen,
             subscribe_tree: true,
         })
         .await
@@ -151,6 +152,7 @@ pub async fn run_with_client(
             return ExitCode::FAILURE;
         }
     };
+    let mut last_seen_seq = ack.snapshot_last_seq;
 
     if let Err(error) = host
         .send_message(SendMessageRequest {
@@ -223,6 +225,81 @@ pub async fn run_with_client(
                     let _ignored = stdout.flush();
                 }
                 match &event {
+                    HostEvent::ResyncRequired {
+                        session_id: ev_sid,
+                        last_seq,
+                    } if *ev_sid == session_id => {
+                        let since = last_seen_seq.or(*last_seq);
+                        sub_gen = sub_gen.saturating_add(1);
+                        let _ignored = writeln!(
+                            stderr,
+                            "event stream overflow; resyncing session {session_id} from {since:?}..."
+                        );
+                        match host
+                            .subscribe_session(SubscribeRequest {
+                                session_id,
+                                since_seq: since,
+                                generation: sub_gen,
+                                subscribe_tree: true,
+                            })
+                            .await
+                        {
+                            Ok((new_ack, new_rx)) => {
+                                events_rx = new_rx;
+                                if let Some(seq) = new_ack.snapshot_last_seq {
+                                    last_seen_seq = Some(last_seen_seq.map_or(seq, |prev| prev.max(seq)));
+                                }
+                            }
+                            Err(error) => {
+                                let _ignored = writeln!(stderr, "error: resync failed: {error}");
+                                had_error = true;
+                                break;
+                            }
+                        }
+                    }
+                    HostEvent::SnapshotChunk(chunk) if chunk.session_id == session_id && chunk.generation == sub_gen && sub_gen > 1 => {
+                        for envelope in &chunk.envelopes {
+                            if last_seen_seq.is_none_or(|prev| envelope.seq > prev) {
+                                last_seen_seq = Some(envelope.seq);
+                            }
+                            match &envelope.event {
+                                SessionEvent::AssistantMessage { content, .. } => {
+                                    if let Some(text) = content.iter().find_map(|part| match part {
+                                        harutal_core::content::AssistantPart::Text { text } => {
+                                            Some(text.as_str())
+                                        }
+                                        harutal_core::content::AssistantPart::Reasoning { .. } => None,
+                                    }) {
+                                        final_assistant_text = text.to_owned();
+                                    }
+                                }
+                                SessionEvent::Usage {
+                                    input_tokens,
+                                    output_tokens,
+                                    reasoning_tokens,
+                                    cached_input_tokens,
+                                    ..
+                                } => {
+                                    last_usage = Some(UsageStats {
+                                        input_tokens: *input_tokens,
+                                        output_tokens: *output_tokens,
+                                        reasoning_tokens: *reasoning_tokens,
+                                        cached_input_tokens: *cached_input_tokens,
+                                    });
+                                }
+                                SessionEvent::TurnEnd { reason, .. } => {
+                                    turn_end_reason = Some(*reason);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if chunk.done && turn_end_reason.is_some() {
+                            if !args.json && !saw_stream_text && !final_assistant_text.is_empty() {
+                                let _ignored = writeln!(stdout, "{final_assistant_text}");
+                            }
+                            break;
+                        }
+                    }
                     HostEvent::StreamDelta {
                         session_id: ev_sid,
                         channel: StreamChannel::Text,
@@ -258,7 +335,34 @@ pub async fn run_with_client(
                         if ack.snapshot_last_seq.is_some_and(|last| envelope.seq <= last) {
                             continue;
                         }
+                        if last_seen_seq.is_none_or(|prev| envelope.seq > prev) {
+                            last_seen_seq = Some(envelope.seq);
+                        }
                         match &envelope.event {
+                            SessionEvent::ToolCall { payload, .. } => {
+                                if !args.json {
+                                    let label = match payload {
+                                        harutal_core::events::ToolCallPayload::RunCode(_) => {
+                                            "run_code".to_owned()
+                                        }
+                                        harutal_core::events::ToolCallPayload::HostTool {
+                                            call,
+                                            ..
+                                        } => call.tool_name().to_string(),
+                                    };
+                                    let _ignored = writeln!(stderr, "tool call: {label}");
+                                    let _ignored = stderr.flush();
+                                }
+                            }
+                            SessionEvent::CompactionEnd { status, .. } => {
+                                if !args.json {
+                                    let _ignored = writeln!(
+                                        stderr,
+                                        "compaction finished: {status:?}"
+                                    );
+                                    let _ignored = stderr.flush();
+                                }
+                            }
                             SessionEvent::AssistantMessage { content, .. } => {
                                 if let Some(text) = content.iter().find_map(|part| match part {
                                     harutal_core::content::AssistantPart::Text { text } => {
@@ -316,7 +420,7 @@ pub async fn run_with_client(
                         session_id: ev_sid,
                         activity: SessionActivity::Idle { .. } | SessionActivity::Closed,
                         compaction: None,
-                    } if *ev_sid == session_id && turn_end_reason.is_some() => {
+                    } if *ev_sid == session_id && (turn_end_reason.is_some() || had_error) => {
                         break;
                     }
                     HostEvent::HostError {

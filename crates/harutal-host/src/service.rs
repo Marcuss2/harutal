@@ -50,7 +50,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::resolver::{HostProviderResolver, resolve_worker_binary};
 
-const DEFAULT_SUBSCRIBER_CAPACITY: usize = 256;
+const DEFAULT_SUBSCRIBER_CAPACITY: usize = 4096;
 const SNAPSHOT_CHUNK_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const LICENSE_NAME: &str = "MITNC-1.1";
@@ -275,6 +275,9 @@ struct HostChildObserver {
 
 impl ChildSessionObserver for HostChildObserver {
     fn on_child_event(&self, child_session_id: SessionId, event: UiEvent) {
+        if matches!(event, UiEvent::Warning(_)) {
+            return;
+        }
         let mut registry = lock_unpoison(&self.subscribers);
         registry.record_child_root(child_session_id, self.root_session_id);
         let (host_event, durable, last_seq) = translate_ui_event(child_session_id, event);
@@ -1298,6 +1301,9 @@ impl HostService {
                         let forward = tokio::spawn(async move {
                             while let Some(ui_event) = ev_rx.recv().await {
                                 update_live_state(&live_state, &ui_event);
+                                if matches!(ui_event, UiEvent::Warning(_)) {
+                                    continue;
+                                }
                                 let (host_event, durable, last_seq) =
                                     translate_ui_event(session_id, ui_event);
                                 lock_unpoison(&subs).emit(
