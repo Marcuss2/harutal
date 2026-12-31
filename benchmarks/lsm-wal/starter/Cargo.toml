@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "lsm_wal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"

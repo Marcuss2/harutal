@@ -17,3 +17,7 @@ Thumbs.db
 # Local test/output artifacts
 /tmp/
 /out/
+
+# Benchmark build and run artifacts
+benchmarks/**/target/
+benchmarks/**/runs/
