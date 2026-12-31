@@ -1456,12 +1456,8 @@ impl HostService {
         let sink = Arc::new(SessionEventSink::new(log));
         let sink_trait: Arc<dyn EventSink> = Arc::clone(&sink) as Arc<dyn EventSink>;
         let reset_sink = Arc::new(SessionResetSink::new(session_id, Arc::clone(&sink_trait)));
-        let mut tools = harutal_agent::tools::fs::descriptors();
-        tools.push(harutal_agent::tools::shell::shell_descriptor());
-        tools.extend(harutal_agent::tools::context_read::descriptors());
-        if config.agent.subagents_enabled {
-            tools.extend(harutal_agent::tools::agents::descriptors());
-        }
+        let tools =
+            harutal_agent::tools::active_descriptors(&workspace, config.agent.subagents_enabled);
         let reset_sink_trait: Arc<dyn harutal_runtime::ResetSink> =
             Arc::<SessionResetSink>::clone(&reset_sink) as Arc<dyn harutal_runtime::ResetSink>;
         let runtime = Arc::new(

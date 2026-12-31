@@ -31,8 +31,10 @@ pub struct CliArgs {
     pub daemon: bool,
     /// Explicit daemon Unix socket path (defaults to the ambient `harutald` socket).
     pub socket: Option<PathBuf>,
-    /// Emit NDJSON `HostEvent`s + final `summary` JSON line on stdout.
+    /// Emit NDJSON `HostEvent`s + final `summary` JSON line on stdout (or JSON for `--list-models`).
     pub json: bool,
+    /// List configured models across providers and exit without running a prompt.
+    pub list_models: bool,
     /// Print help text and exit `0`.
     pub help: bool,
     /// Print version text and exit `0`.
@@ -52,6 +54,7 @@ impl Default for CliArgs {
             daemon: false,
             socket: None,
             json: false,
+            list_models: false,
             help: false,
             version: false,
         }
@@ -100,7 +103,8 @@ Options:
   --worker-bin <PATH>         Override harutal-monty-worker executable path
   --daemon                    Connect to an opt-in harutald daemon instead of in-process
   --socket <PATH>             Daemon Unix socket path (default: resolved harutald socket)
-  --json                      Emit NDJSON HostEvents + final summary record on stdout
+  --json                      Emit NDJSON HostEvents + final summary (or JSON list with --list-models)
+  --list-models               List configured models across providers and exit (no prompt needed)
   -h, --help                  Show this help text
   -V, --version               Show version
 ";
@@ -130,6 +134,7 @@ where
                 return Ok(args);
             }
             "--json" => args.json = true,
+            "--list-models" => args.list_models = true,
             "--daemon" => args.daemon = true,
             "--rlm" => args.overrides.subagents_enabled = Some(true),
             "--no-rlm" => args.overrides.subagents_enabled = Some(false),

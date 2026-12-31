@@ -7,13 +7,14 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
-use harutal_cli::{parse_args, run_with_client};
+use harutal_cli::{parse_args, resolve_prompt, run_with_client};
 use harutal_config::credentials::CredentialStore;
 use harutal_config::xdg::XdgRoots;
 use harutal_core::content::UserContentPart;
@@ -24,9 +25,13 @@ use harutal_core::llm::{
 };
 use harutal_core::tools::RunCodeArgs;
 use harutal_core::traits::{BlobReader, CancelToken, LlmClient};
-use harutal_host::{HostService, HostServiceConfig, InProcessHost};
+use harutal_host::{
+    DaemonConfig, HarutaldServer, HostService, HostServiceConfig, InProcessHost,
+    UnixSocketHostClient,
+};
 use harutal_host_proto::HostClient;
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 
 const TEST_CONFIG: &str = r#"version = 1
 
@@ -514,4 +519,469 @@ async fn non_interactive_approval_under_workspace_write_denies_cleanly() {
         err.contains("danger-full-access"),
         "expected actionable permission notice in stderr: {err}"
     );
+}
+
+const LIST_MODELS_CONFIG: &str = r#"version = 1
+
+[agent]
+provider = "alpha"
+model = "alpha-default"
+reasoning = "high"
+system_prompt = "You are a CLI test harness."
+output_limit_tokens = 4096
+max_steps_per_turn = 10
+
+[permissions]
+mode = "workspace-write"
+
+[providers.alpha]
+base_url = "https://alpha.example.invalid/v1"
+api = "responses"
+response_state = "stateless"
+credential = "env:LIST_MODELS_SECRET_CANARY_ENV"
+
+[providers.alpha.models.alpha-default]
+display_name = "Alpha Default"
+context_window = 128000
+max_output_tokens = 4096
+tool_calling = true
+
+[providers.alpha.models.alpha-default.reasoning]
+supported = true
+levels = ["low", "medium", "high"]
+default = "medium"
+
+[providers.alpha.models.alpha-extra]
+display_name = "Alpha Extra"
+tool_calling = true
+
+[providers.beta]
+base_url = "https://beta.example.invalid/v1"
+api = "chat_completions"
+credential = "credential:beta-secret-canary"
+
+[providers.beta.models.beta-model]
+tool_calling = true
+
+[providers.beta.models.beta-model.reasoning]
+supported = true
+levels = ["low", "high"]
+default = "low"
+"#;
+
+struct MultiModelEnv {
+    _tmp: TempDir,
+    xdg: XdgRoots,
+    home: PathBuf,
+    config_home: PathBuf,
+    data_home: PathBuf,
+    state_home: PathBuf,
+    cache_home: PathBuf,
+    workspace: PathBuf,
+    service: Arc<HostService>,
+}
+
+impl MultiModelEnv {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let config_home = root.join("config");
+        let data_home = root.join("data");
+        let state_home = root.join("state");
+        let cache_home = root.join("cache");
+        let workspace = root.join("ws");
+        let xdg = XdgRoots::from_paths(
+            Some(&home),
+            Some(&config_home),
+            Some(&data_home),
+            Some(&state_home),
+            Some(&cache_home),
+        )
+        .unwrap();
+        std::fs::create_dir_all(xdg.config_dir()).unwrap();
+        std::fs::create_dir_all(xdg.data_dir()).unwrap();
+        std::fs::create_dir_all(xdg.state_dir()).unwrap();
+        std::fs::create_dir_all(xdg.cache_dir()).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(xdg.config_file(), LIST_MODELS_CONFIG).unwrap();
+
+        let cfg = HostServiceConfig::new(xdg.clone());
+        let service = HostService::with_llm(
+            cfg,
+            Arc::new(FakeLlm {
+                replies: Mutex::new(VecDeque::new()),
+            }),
+            CredentialStore::new(xdg.credentials_file(), Box::new(StaticKeychain)),
+            CredentialStore::new(xdg.credentials_file(), Box::new(StaticKeychain)),
+        )
+        .unwrap();
+        Self {
+            _tmp: tmp,
+            xdg,
+            home,
+            config_home,
+            data_home,
+            state_home,
+            cache_home,
+            workspace,
+            service,
+        }
+    }
+
+    fn bin_command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_harutal-cli"));
+        cmd.env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env("XDG_STATE_HOME", &self.state_home)
+            .env("XDG_CACHE_HOME", &self.cache_home)
+            .stdin(std::process::Stdio::null());
+        cmd
+    }
+}
+
+fn assert_no_credential_leak(text: &str) {
+    for secret in [
+        "LIST_MODELS_SECRET_CANARY_ENV",
+        "beta-secret-canary",
+        "credential:",
+        "fake-key",
+        "credential =",
+        "\"credential\"",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "model list output leaked `{secret}`: {text}"
+        );
+    }
+}
+
+fn parse_listed_models_json(out: &str) -> harutal_cli::ListModelsOutput {
+    let parsed: serde_json::Value = serde_json::from_str(out).unwrap();
+    let arr = parsed["models"].as_array().unwrap();
+    assert_eq!(arr.len(), 3, "expected three configured models: {out}");
+    for entry in arr {
+        for field in [
+            "provider",
+            "model",
+            "display_name",
+            "default",
+            "reasoning_levels",
+            "default_reasoning",
+        ] {
+            assert!(
+                entry.get(field).is_some(),
+                "model entry missing field `{field}`: {entry}"
+            );
+        }
+        assert!(entry["provider"].is_string(), "provider string: {entry}");
+        assert!(entry["model"].is_string(), "model string: {entry}");
+        assert!(entry["default"].is_boolean(), "default bool: {entry}");
+        assert!(
+            entry["reasoning_levels"].is_array(),
+            "reasoning_levels array: {entry}"
+        );
+        assert!(
+            entry["default_reasoning"].is_string() || entry["default_reasoning"].is_null(),
+            "default_reasoning string or null: {entry}"
+        );
+    }
+    serde_json::from_str(out).unwrap()
+}
+
+fn assert_expected_plain_models(out: &str) {
+    assert_no_credential_leak(out);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "expected one line per model: {out}");
+    assert!(
+        lines[0].contains("alpha/alpha-default")
+            && lines[0].contains("display_name=Alpha Default")
+            && lines[0].contains("default=true")
+            && lines[0].contains("reasoning_levels=[low,medium,high]")
+            && lines[0].contains("default_reasoning=high"),
+        "unexpected default model line: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("alpha/alpha-extra")
+            && lines[1].contains("display_name=Alpha Extra")
+            && lines[1].contains("default=false")
+            && lines[1].contains("reasoning_levels=[]")
+            && lines[1].contains("default_reasoning=-"),
+        "unexpected non-reasoning model line: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("beta/beta-model")
+            && lines[2].contains("default=false")
+            && lines[2].contains("reasoning_levels=[low,high]")
+            && lines[2].contains("default_reasoning=low"),
+        "unexpected second provider line: {}",
+        lines[2]
+    );
+}
+
+fn assert_expected_json_models(out: &str) -> harutal_cli::ListModelsOutput {
+    assert_no_credential_leak(out);
+    let typed = parse_listed_models_json(out);
+    assert_eq!(typed.models.len(), 3, "expected three typed models");
+    assert!(
+        typed.models[0].default
+            && typed.models[0].provider.as_ref() == "alpha"
+            && typed.models[0].model.as_ref() == "alpha-default"
+            && typed.models[0].display_name == "Alpha Default",
+        "unexpected first model: {:?}",
+        typed.models[0]
+    );
+    assert_eq!(
+        typed.models[0]
+            .default_reasoning
+            .as_ref()
+            .map(|r| r.as_ref()),
+        Some("high"),
+        "agent reasoning overrides default model reasoning"
+    );
+    assert!(
+        !typed.models[1].default && typed.models[1].default_reasoning.is_none(),
+        "non-default reasoning-unsupported model fields: {:?}",
+        typed.models[1]
+    );
+    assert!(
+        !typed.models[2].default && typed.models[2].model.as_ref() == "beta-model",
+        "third model should be beta/beta-model: {:?}",
+        typed.models[2]
+    );
+    typed
+}
+
+fn assert_no_sessions_created(env: &MultiModelEnv) {
+    let dir = env.xdg.sessions_dir();
+    if dir.exists() {
+        assert_eq!(
+            std::fs::read_dir(dir).unwrap().count(),
+            0,
+            "--list-models must not create session directories"
+        );
+    }
+}
+
+#[test]
+fn list_models_parses_without_prompt_and_never_reads_stdin() {
+    struct PanicReader;
+    impl std::io::Read for PanicReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            panic!("--list-models must never read stdin");
+        }
+    }
+
+    let args = parse_args(std::iter::once("--list-models").map(std::ffi::OsString::from)).unwrap();
+    assert!(args.list_models, "--list-models flag must be set");
+    assert!(args.prompt.is_none(), "no prompt supplied");
+    assert!(resolve_prompt(&args, &mut PanicReader).unwrap().is_empty());
+
+    let json_args = parse_args(
+        ["--list-models", "--json", "--daemon"]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+    )
+    .unwrap();
+    assert!(json_args.list_models && json_args.json && json_args.daemon);
+    assert!(harutal_cli::HELP_TEXT.contains("--list-models"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_models_over_in_process_host_plain_and_json() {
+    let env = MultiModelEnv::new();
+    for json in [false, true] {
+        let raw: Vec<&str> = if json {
+            vec!["--list-models", "--json"]
+        } else {
+            vec!["--list-models"]
+        };
+        let args = parse_args(raw.into_iter().map(std::ffi::OsString::from)).unwrap();
+        let host: Arc<dyn HostClient> = Arc::new(InProcessHost::new(Arc::clone(&env.service)));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_with_client(
+            &args,
+            String::new(),
+            host,
+            &env.xdg,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            stderr.is_empty(),
+            "stderr should be empty: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let out = String::from_utf8(stdout).unwrap();
+        if json {
+            assert_expected_json_models(&out);
+        } else {
+            assert_expected_plain_models(&out);
+        }
+    }
+    assert_no_sessions_created(&env);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_models_binary_and_daemon_match_host_client_outputs() {
+    let env = MultiModelEnv::new();
+    let ws = env.workspace.display().to_string();
+
+    let plain_args = parse_args(
+        ["--workspace", ws.as_str(), "--list-models"]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+    )
+    .unwrap();
+    let json_args = parse_args(
+        ["--workspace", ws.as_str(), "--list-models", "--json"]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+    )
+    .unwrap();
+
+    let inproc_plain = {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let host: Arc<dyn HostClient> = Arc::new(InProcessHost::new(Arc::clone(&env.service)));
+        let code = run_with_client(
+            &plain_args,
+            String::new(),
+            host,
+            &env.xdg,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        String::from_utf8(out).unwrap()
+    };
+    let inproc_json = {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let host: Arc<dyn HostClient> = Arc::new(InProcessHost::new(Arc::clone(&env.service)));
+        let code = run_with_client(
+            &json_args,
+            String::new(),
+            host,
+            &env.xdg,
+            &mut out,
+            &mut err,
+        )
+        .await;
+        assert_eq!(code, ExitCode::SUCCESS);
+        String::from_utf8(out).unwrap()
+    };
+
+    // Real binary in default in-process mode with no prompt and null stdin.
+    for (extra, expected) in [
+        (Vec::<&str>::new(), &inproc_plain),
+        (vec!["--json"], &inproc_json),
+    ] {
+        let mut cmd = env.bin_command();
+        cmd.args(["--list-models"]).args(&extra);
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "binary failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), *expected);
+        assert!(
+            output.stderr.is_empty(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Real Unix-socket daemon exercised through UnixSocketHostClient and `--daemon` binary flag.
+    let socket_path = env.home.join("run").join("daemon.sock");
+    let server = HarutaldServer::bind(
+        Arc::clone(&env.service),
+        DaemonConfig {
+            socket_path: socket_path.clone(),
+            idle_actor_ttl: None,
+        },
+    )
+    .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run(async move {
+                let _ignored = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let client = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_with_client(
+        &plain_args,
+        String::new(),
+        Arc::new(client),
+        &env.xdg,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "unix client stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), inproc_plain);
+
+    let client_json = UnixSocketHostClient::connect(&socket_path).await.unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_with_client(
+        &json_args,
+        String::new(),
+        Arc::new(client_json),
+        &env.xdg,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(String::from_utf8(out).unwrap(), inproc_json);
+
+    for (extra, expected) in [
+        (Vec::<&str>::new(), &inproc_plain),
+        (vec!["--json"], &inproc_json),
+    ] {
+        let mut cmd = env.bin_command();
+        let socket_str = socket_path.display().to_string();
+        cmd.args(["--daemon", "--socket", socket_str.as_str(), "--list-models"])
+            .args(&extra);
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "daemon binary failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), *expected);
+        assert!(
+            output.stderr.is_empty(),
+            "daemon stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    assert_no_sessions_created(&env);
+    let _ignored = shutdown_tx.send(());
+    let _ignored = server_task.await;
 }

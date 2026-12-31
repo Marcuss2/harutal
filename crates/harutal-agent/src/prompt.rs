@@ -37,8 +37,7 @@ You are a coding agent running inside Harutal, a single-agent Linux desktop harn
 - `memory.session` is a session-scoped JSON dict persisted in the session log and restored in every program and after resets/restarts: free to read and write inside a program (synchronous, no host-tool calls), committed when the program ends `Ok`, and discarded if the program fails. JSON values only (`None`, `bool`, `int`, `float`, `str`, `list`, `dict` with `str` keys; no tuples, sets, bytes, cycles, or `NaN`/`Infinity`); top-level keys must be non-empty strings; use `.pop()`/`.clear()` because Monty has no `del`; secrets written into it are redacted in place. The dict is not injected into the prompt, so only values you pull into program output cost tokens.
 - Several host calls in one program form one block. Batch independent reads and searches into a single program instead of one call per program.
 - Tool failures raise `Exception` whose message starts with `TOOL_ERROR <json>`; parse it with `tools.parse_tool_error(str(err))` (see the SDK header below).
-- In `workspace-write`, `tools.shell.exec` waits for user approval, and in `read-only` it is denied: inspect with `tools.fs.read` (`offset`/`end_line` for exact 1-based inclusive line ranges), `tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context` for surrounding lines), `tools.fs.glob`, and `tools.git.{status,diff,log,show}` (allowed with no approval in every mode), and change files with `fs.edit` and `fs.write`, instead of `cat`, `find`, or `sed`.
-- Prefer `tools.fs.read` (`offset`/`end_line`), `tools.fs.grep` (`paths`, `before_context`/`after_context`), and `tools.git.{status,diff,log,show}` — batched in Python inside `run_code` (for example with `asyncio.gather`) — over shelling out to `grep`/`rg`/`sed`/`cat` or `git status`/`git diff`/`git log`/`git show`. Reserve `shell.exec` for builds, tests, formatters, and git mutations.
+{{GIT_TOOL_GUIDANCE}}
 - Read a file before editing it, and inspect command results before assuming success.
 - Return a final assistant text answer when the task is done; do not call `run_code` on the final answer step.
 
@@ -52,6 +51,21 @@ You are a coding agent running inside Harutal, a single-agent Linux desktop harn
 - **Protected content can never be compacted:** the system prompt, the in-flight step, and the current user message. A summary span may not cross them — issue separate non-overlapping ranges on each side instead.
 - A `remove_block` range with `from == "block 0"` also folds the leading non-active user messages and runtime resets before it into the same summary. `drop_tool_results` replaces each selected block's outer result with a placeholder naming the block id, call id, and original seq; `tools.context.recall` still returns the original content.
 - `tools.context.stats(range=...)` returns exact provider-reported token counts, exact per-block characters, and the live summaries in that range; use it to pick compaction ranges. `AGENTS.md` is pinned at session start and re-read only after a compaction that replaces `block 0`, so editing it on disk does not change the current request."#;
+
+const GIT_TOOL_GUIDANCE: &str = r#"- In `workspace-write`, `tools.shell.exec` waits for user approval, and in `read-only` it is denied: inspect with `tools.fs.read` (`offset`/`end_line` for exact 1-based inclusive line ranges), `tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context` for surrounding lines), `tools.fs.glob`, and `tools.git.{status,diff,log,show}` (allowed with no approval in every mode), and change files with `fs.edit` and `fs.write`, instead of `cat`, `find`, or `sed`.
+- Prefer `tools.fs.read` (`offset`/`end_line`), `tools.fs.grep` (`paths`, `before_context`/`after_context`), and `tools.git.{status,diff,log,show}` — batched in Python inside `run_code` (for example with `asyncio.gather`) — over shelling out to `grep`/`rg`/`sed`/`cat` or `git status`/`git diff`/`git log`/`git show`. Reserve `shell.exec` for builds, tests, formatters, and git mutations."#;
+
+const NO_GIT_TOOL_GUIDANCE: &str = r#"- In `workspace-write`, `tools.shell.exec` waits for user approval, and in `read-only` it is denied: inspect with `tools.fs.read` (`offset`/`end_line` for exact 1-based inclusive line ranges), `tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context` for surrounding lines), and `tools.fs.glob`, and change files with `fs.edit` and `fs.write`, instead of `cat`, `find`, or `sed`.
+- Prefer `tools.fs.read` (`offset`/`end_line`) and `tools.fs.grep` (`paths`, `before_context`/`after_context`) — batched in Python inside `run_code` (for example with `asyncio.gather`) — over shelling out to `grep`/`rg`/`sed`/`cat`. Reserve `shell.exec` for builds, tests, formatters, and other commands."#;
+
+fn harness_instructions(git_tools_enabled: bool) -> String {
+    let guidance = if git_tools_enabled {
+        GIT_TOOL_GUIDANCE
+    } else {
+        NO_GIT_TOOL_GUIDANCE
+    };
+    HARNESS_INSTRUCTIONS.replace("{{GIT_TOOL_GUIDANCE}}", guidance)
+}
 
 /// Runtime notes placed directly above the generated Python SDK source.
 ///
@@ -113,8 +127,9 @@ fn render_system_prompt(
     sdk_source: &str,
     workspace: &Path,
     subagents_enabled: bool,
+    git_tools_enabled: bool,
 ) -> String {
-    let mut sections: Vec<String> = vec![HARNESS_INSTRUCTIONS.to_owned()];
+    let mut sections: Vec<String> = vec![harness_instructions(git_tools_enabled)];
     if subagents_enabled {
         sections.push(RLM_SUBAGENT_INSTRUCTIONS.to_owned());
     }
@@ -180,11 +195,15 @@ impl PromptManager {
             )
         })?;
         let sdk = generate_sdk(descriptors);
+        let git_tools_enabled = descriptors
+            .iter()
+            .any(|d| d.name.as_ref().starts_with("git."));
         let system_prompt = render_system_prompt(
             &config.agent.system_prompt,
             &sdk.source,
             workspace,
             config.agent.subagents_enabled,
+            git_tools_enabled,
         );
         let prompt_sha256 = Sha256Digest::from_bytes(system_prompt.as_bytes());
         let sdk_sha256 = sdk.sha256;

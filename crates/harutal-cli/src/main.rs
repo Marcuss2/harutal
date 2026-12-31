@@ -22,6 +22,9 @@ async fn main() -> ExitCode {
         let _ignored = writeln!(stdout, "harutal-cli {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if args.list_models {
+        return harutal_cli::run_cli(&args, String::new(), &mut stdout, &mut stderr).await;
+    }
     let mut stdin = io::stdin().lock();
     let prompt = match harutal_cli::resolve_prompt(&args, &mut stdin) {
         Ok(text) if !text.trim().is_empty() => text,

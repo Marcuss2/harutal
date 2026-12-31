@@ -80,7 +80,16 @@ All parameters are keyword-only; strong serde structs/enums live in `harutal_cor
 
 ### 7. Harness prompt guidance
 
-`HARNESS_INSTRUCTIONS` in `crates/harutal-agent/src/prompt.rs` explicitly directs models to prefer `tools.fs.read` (`offset`/`end_line`), `tools.fs.grep` (`paths`, `before_context`/`after_context`), and `tools.git.{status,diff,log,show}` (batched in Python inside `run_code`) over shelling out to `grep`/`rg`/`sed`/`cat`/`git status`/`git diff`/`git log`/`git show`, reserving `shell.exec` for builds, tests, formatters, and git mutations (still approval-gated as before).
+`crates/harutal-agent/src/prompt.rs` gates `tools.git.*` guidance on the active tool descriptors (`PromptManager::new` computes `git_tools_enabled = descriptors.iter().any(|d| d.name.as_ref().starts_with("git."))`). When `git_tools_enabled` is true, `HARNESS_INSTRUCTIONS` directs models to prefer `tools.fs.read` (`offset`/`end_line`), `tools.fs.grep` (`paths`, `before_context`/`after_context`), and `tools.git.{status,diff,log,show}` (batched in Python inside `run_code`) over shelling out to `grep`/`rg`/`sed`/`cat`/`git status`/`git diff`/`git log`/`git show`, reserving `shell.exec` for builds, tests, formatters, and git mutations (still approval-gated as before). When `git_tools_enabled` is false, the prompt emits only the `fs.read`/`fs.grep`/`fs.glob`/`fs.edit`/`fs.write`/`shell.exec` guidance with zero `tools.git.*` or git-command mentions. `prompt_sha256` and `sdk_sha256` remain deterministic functions of the active descriptor set and configuration.
+
+### 8. Workspace-root descriptor and runtime wiring (H1 Option A)
+
+`harutal_agent::tools` exposes one source of truth for active built-in descriptors:
+
+- `workspace_has_git(workspace)` returns `workspace.join(".git").exists()` — `true` for git repository roots (`.git` directory) and linked `git worktree`s (`.git` file), `false` for non-git directories and plain subdirectories inside an outer repository.
+- `active_descriptors(workspace, subagents_enabled)` returns `fs::descriptors()`, `shell::shell_descriptor()`, `git::descriptors()` (only when `workspace_has_git`), `context_read::descriptors()`, and `agents::descriptors()` (only when `subagents_enabled`).
+
+`ToolPipeline::new` gates `git::descriptors()` with `workspace_has_git(config.policy.workspace_root())` while preserving `config.fs.descriptors()` (so injected test fakes still work) and `with_subagents_enabled` (which appends `agents`/`swarm` descriptors in the same order). Monty runtime construction in `HostService::ensure_actor` and the GUI bridge (`ensure_bridge` and `apply_config_snapshot`, using each session's workspace) uses `active_descriptors`, so the Monty worker SDK, `ToolPipeline` validation/dispatch, and `PromptManager` prompt/SDK can never drift on git or subagent tool availability.
 
 ## Consequences
 

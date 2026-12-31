@@ -971,12 +971,8 @@ impl HarutalApp {
         let sink = Arc::new(SessionEventSink::new(log));
         let sink_trait: Arc<dyn EventSink> = Arc::clone(&sink) as Arc<dyn EventSink>;
         let reset_sink = Arc::new(SessionResetSink::new(session_id, Arc::clone(&sink_trait)));
-        let mut tools = harutal_agent::tools::fs::descriptors();
-        tools.push(harutal_agent::tools::shell::shell_descriptor());
-        tools.extend(harutal_agent::tools::context_read::descriptors());
-        if config.agent.subagents_enabled {
-            tools.extend(harutal_agent::tools::agents::descriptors());
-        }
+        let tools =
+            harutal_agent::tools::active_descriptors(&workspace, config.agent.subagents_enabled);
         let worker_binary = self.worker_binary.clone();
         let runtime_handle = self.runtime.clone();
         let reset_sink_for_runtime = Arc::clone(&reset_sink);
@@ -1726,14 +1722,19 @@ impl HarutalApp {
         self.resolver.set_config(config.clone());
         self.concurrency_gate
             .apply_limits(&model_concurrency_limits(config));
-        let mut runtime_tools = harutal_agent::tools::fs::descriptors();
-        runtime_tools.push(harutal_agent::tools::shell::shell_descriptor());
-        runtime_tools.extend(harutal_agent::tools::context_read::descriptors());
-        if config.agent.subagents_enabled {
-            runtime_tools.extend(harutal_agent::tools::agents::descriptors());
-        }
-        for runtime in self.session_runtimes.values() {
-            runtime.set_tools(runtime_tools.clone());
+        for (session_id, runtime) in &self.session_runtimes {
+            let workspace = self
+                .view
+                .session(*session_id)
+                .map(|session| &session.workspace)
+                .or(self.view.workspace.as_ref());
+            if let Some(workspace) = workspace {
+                let runtime_tools = harutal_agent::tools::active_descriptors(
+                    workspace,
+                    config.agent.subagents_enabled,
+                );
+                runtime.set_tools(runtime_tools);
+            }
         }
         self.config_revision = self.config_revision.saturating_add(1);
         self.cached_reasoning_levels = None;

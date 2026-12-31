@@ -349,7 +349,9 @@ impl ToolPipeline {
     pub fn new(config: ToolPipelineConfig) -> Self {
         let mut descriptors = config.fs.descriptors().to_vec();
         descriptors.push(shell::shell_descriptor());
-        descriptors.extend(git::descriptors());
+        if crate::tools::workspace_has_git(config.policy.workspace_root()) {
+            descriptors.extend(git::descriptors());
+        }
         descriptors.extend(context_read::descriptors());
         let shell =
             ShellExecutor::new(config.redactor.clone()).with_priority(config.shell_priority);

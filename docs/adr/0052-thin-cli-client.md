@@ -22,6 +22,7 @@ Harutal ships an **official thin local CLI client (`crates/harutal-cli`, binary 
    - Default (human-readable): streams assistant text to stdout; writes concise status lines, tool/subagent notices, `session_id`, and the exact `events.jsonl` path to stderr.
    - `--json`: emits one NDJSON JSON object per `HostEvent` on stdout followed by a final `summary` record (`session_id`, `log_path`, `status`, `turn_end_reason`, `usage`).
 7. **Self-hosting safety:** `--worker-bin <PATH>` (or `HARUTAL_MONTY_WORKER_BIN`) lets callers pin a frozen `harutal-monty-worker` binary so a delegated session building the repo does not overwrite its own live worker.
+8. **Model listing (`--list-models`):** performs only `host.handshake(...)` and `host.get_config()` (no prompt, session creation, or turn) and lists configured models across providers (`provider`, `model`, `display_name`, `default`, `reasoning_levels`, `default_reasoning`) as plain text or a single `{ "models": [...] }` JSON object under `--json`, never emitting credential references or secret values. Works in both default `InProcessHost` and `--daemon` `UnixSocketHostClient` modes.
 
 Remote TCP/HTTP/TLS servers and ACP adapters remain out of scope unless added by a dedicated future ADR.
 

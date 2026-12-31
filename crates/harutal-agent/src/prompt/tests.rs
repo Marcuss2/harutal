@@ -604,14 +604,18 @@ fn subagent_instructions_cover_phase2b_roles_filters_usage_and_two_mode_rules() 
 #[test]
 fn harness_guidance_prefers_fs_and_git_tools_over_shell_inspection() {
     let fixture = Fixture::new();
-    let prompt = fixture
-        .manager(&test_config(""), &test_descriptors())
-        .system_prompt()
-        .to_owned();
+    let mut descriptors = test_descriptors();
+    descriptors.extend(crate::tools::git::descriptors());
+    let first = fixture.manager(&test_config(""), &descriptors);
+    let second = fixture.manager(&test_config(""), &descriptors);
+    let prompt = first.system_prompt();
 
     for needle in [
         "`tools.fs.read` (`offset`/`end_line`)",
         "`tools.fs.grep` (`paths`, `before_context`/`after_context`)",
+        "`tools.fs.glob`",
+        "`fs.edit`",
+        "`fs.write`",
         "`tools.git.{status,diff,log,show}`",
         "`asyncio.gather`",
         "`grep`/`rg`/`sed`/`cat`",
@@ -621,4 +625,54 @@ fn harness_guidance_prefers_fs_and_git_tools_over_shell_inspection() {
     ] {
         assert!(prompt.contains(needle), "harness prompt missing `{needle}`");
     }
+    assert_eq!(first.prompt_sha256(), second.prompt_sha256());
+    assert_eq!(first.sdk_sha256(), second.sdk_sha256());
+}
+
+#[test]
+fn harness_guidance_omits_git_tools_when_git_descriptors_absent() {
+    let fixture = Fixture::new();
+    let descriptors = test_descriptors();
+    let first = fixture.manager(&test_config(""), &descriptors);
+    let second = fixture.manager(&test_config(""), &descriptors);
+    let prompt = first.system_prompt();
+
+    for forbidden in [
+        "tools.git",
+        "`git.status`",
+        "`git.diff`",
+        "`git.log`",
+        "`git.show`",
+        "git status",
+        "git diff",
+        "git log",
+        "git show",
+        "git mutations",
+        "{{GIT_TOOL_GUIDANCE}}",
+    ] {
+        assert!(
+            !prompt.contains(forbidden),
+            "non-git harness prompt must not mention `{forbidden}`"
+        );
+    }
+    for needle in [
+        "`tools.fs.read` (`offset`/`end_line`)",
+        "`tools.fs.grep` (`paths`, `before_context`/`after_context`)",
+        "`tools.fs.glob`",
+        "`fs.edit`",
+        "`fs.write`",
+        "`tools.shell.exec`",
+        "Reserve `shell.exec` for builds, tests, formatters",
+    ] {
+        assert!(prompt.contains(needle), "harness prompt missing `{needle}`");
+    }
+    assert_eq!(first.prompt_sha256(), second.prompt_sha256());
+    assert_eq!(first.sdk_sha256(), second.sdk_sha256());
+    assert_eq!(first.sdk_sha256(), generate_sdk(&descriptors).sha256);
+
+    let mut with_git = descriptors;
+    with_git.push(crate::tools::git::descriptors().remove(0));
+    let git_prompt = fixture.manager(&test_config(""), &with_git);
+    assert!(git_prompt.system_prompt().contains("tools.git."));
+    assert_ne!(first.prompt_sha256(), git_prompt.prompt_sha256());
 }

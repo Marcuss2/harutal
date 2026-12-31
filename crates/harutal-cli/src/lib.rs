@@ -5,23 +5,25 @@
 
 pub mod args;
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use harutal_config::schema::ConfigV1;
 use harutal_config::xdg::XdgRoots;
 use harutal_core::events::{SessionEvent, TurnEndReason};
-use harutal_core::ids::SessionId;
-use harutal_core::llm::UsageStats;
+use harutal_core::ids::{ModelId, ProviderId, ReasoningLevel, SessionId};
+use harutal_core::llm::{ReasoningCapability, UsageStats};
 use harutal_core::policy::ApprovalDecision;
 use harutal_host::{HostService, HostServiceConfig, InProcessHost, UnixSocketHostClient};
 use harutal_host_proto::{
     DEFAULT_MAX_FRAME_BYTES, HandshakeRequest, HostClient, HostEvent, PROTOCOL_VERSION,
     SendMessageRequest, SessionActivity, StreamChannel, SubscribeRequest, build_version,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub use crate::args::{ArgError, CliArgs, HELP_TEXT, parse_args};
 
@@ -44,12 +46,43 @@ pub struct RunSummary {
     pub usage: Option<UsageStats>,
 }
 
+/// One configured model reported by `harutal-cli --list-models` (ADR 0052).
+///
+/// Deliberately carries no base URLs, credential references, or secret material.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedModel {
+    /// Provider configuration key (for example `"openai"`).
+    pub provider: ProviderId,
+    /// Wire model identifier sent to the provider.
+    pub model: ModelId,
+    /// Effective display name (user alias or compact wire-id tail).
+    pub display_name: String,
+    /// Whether this model is the configured default `agent.provider`/`agent.model` pair.
+    pub default: bool,
+    /// Supported reasoning effort levels from configured model capability metadata.
+    pub reasoning_levels: Vec<ReasoningLevel>,
+    /// Default reasoning effort level when known.
+    pub default_reasoning: Option<ReasoningLevel>,
+}
+
+/// Structured `--json` payload for `harutal-cli --list-models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListModelsOutput {
+    /// Configured models in deterministic `(provider, model)` order.
+    pub models: Vec<ListedModel>,
+}
+
 /// Resolves the prompt text from `--prompt`, `--prompt-file`, or stdin.
+///
+/// `--list-models` never reads a prompt and returns an empty string immediately.
 ///
 /// # Errors
 ///
 /// Returns an `io::Error` if reading `--prompt-file` or stdin fails.
 pub fn resolve_prompt(args: &CliArgs, stdin: &mut impl std::io::Read) -> std::io::Result<String> {
+    if args.list_models {
+        return Ok(String::new());
+    }
     if let Some(prompt) = &args.prompt {
         return Ok(prompt.clone());
     }
@@ -76,8 +109,9 @@ pub async fn run_cli(
         }
     };
     if args.daemon {
-        if args.overrides != harutal_host_proto::SessionOverrides::default()
-            || args.worker_bin.is_some()
+        if !args.list_models
+            && (args.overrides != harutal_host_proto::SessionOverrides::default()
+                || args.worker_bin.is_some())
         {
             let _ignored = writeln!(
                 stderr,
@@ -146,6 +180,9 @@ pub async fn run_with_client(
     if let Err(error) = host.handshake(handshake).await {
         let _ignored = writeln!(stderr, "error: handshake failed: {error}");
         return ExitCode::FAILURE;
+    }
+    if args.list_models {
+        return run_list_models(args, host.as_ref(), stdout, stderr).await;
     }
 
     let workspace =
@@ -528,8 +565,208 @@ pub async fn run_with_client(
     exit_code
 }
 
+async fn run_list_models(
+    args: &CliArgs,
+    host: &dyn HostClient,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let view = match host.get_config().await {
+        Ok(view) => view,
+        Err(error) => {
+            let _ignored = writeln!(stderr, "error: failed to get host config: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config: ConfigV1 = match serde_json::from_value(view.config) {
+        Ok(config) => config,
+        Err(error) => {
+            let _ignored = writeln!(stderr, "error: failed to decode host config: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let output = ListModelsOutput {
+        models: configured_models_from_config(&config),
+    };
+
+    if args.json {
+        match serde_json::to_string(&output) {
+            Ok(line) => {
+                let _ignored = writeln!(stdout, "{line}");
+                let _ignored = stdout.flush();
+            }
+            Err(error) => {
+                let _ignored = writeln!(stderr, "error: failed to encode model list: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        for entry in &output.models {
+            let levels = entry
+                .reasoning_levels
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let default_reasoning = entry
+                .default_reasoning
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), ToString::to_string);
+            let _ignored = writeln!(
+                stdout,
+                "{}/{}  display_name={}  default={}  reasoning_levels=[{levels}]  default_reasoning={default_reasoning}",
+                entry.provider.as_ref(),
+                entry.model.as_ref(),
+                entry.display_name,
+                entry.default,
+            );
+        }
+        let _ignored = stdout.flush();
+    }
+    ExitCode::SUCCESS
+}
+
+fn configured_models_from_config(config: &ConfigV1) -> Vec<ListedModel> {
+    let mut listed = Vec::new();
+    for (provider_id, provider) in &config.providers {
+        let mut model_ids: BTreeSet<ModelId> = provider.models.keys().cloned().collect();
+        if config.agent.provider == *provider_id
+            && let Some(active_model) = &config.agent.model
+        {
+            model_ids.insert(active_model.clone());
+        }
+        for model_id in model_ids {
+            let default = config.agent.provider == *provider_id
+                && config.agent.model.as_ref() == Some(&model_id);
+            let (reasoning_levels, capability_default_reasoning) = match provider
+                .models
+                .get(&model_id)
+                .and_then(|model| model.reasoning.as_ref())
+            {
+                Some(ReasoningCapability::Supported { levels, default }) => {
+                    (levels.clone(), default.clone())
+                }
+                Some(ReasoningCapability::Unsupported) | None => (Vec::new(), None),
+            };
+            let default_reasoning = if default {
+                config
+                    .agent
+                    .reasoning
+                    .clone()
+                    .or(capability_default_reasoning)
+            } else {
+                capability_default_reasoning
+            };
+            listed.push(ListedModel {
+                provider: provider_id.clone(),
+                model: model_id.clone(),
+                display_name: config.model_display_name(provider_id, &model_id),
+                default,
+                reasoning_levels,
+                default_reasoning,
+            });
+        }
+    }
+    listed
+}
+
 fn session_log_path(sessions_dir: &Path, session_id: SessionId) -> PathBuf {
     sessions_dir
         .join(session_id.to_string())
         .join("events.jsonl")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use harutal_config::credentials::CredentialRef;
+    use harutal_config::schema::{ModelConfig, ProviderConfig, ResponseState};
+    use harutal_core::ids::{ApiProtocol, BaseUrl};
+
+    use super::*;
+
+    fn provider(models: BTreeMap<ModelId, ModelConfig>) -> ProviderConfig {
+        ProviderConfig {
+            display_name: String::new(),
+            base_url: BaseUrl::parse("https://example.invalid/v1").unwrap(),
+            api: ApiProtocol::Responses,
+            response_state: ResponseState::Stateless,
+            credential: CredentialRef::parse("env:UNIT_TEST_UNUSED_KEY").unwrap(),
+            timeout_ms: 1_000,
+            max_retries: 0,
+            prompt_cache_key: false,
+            models,
+        }
+    }
+
+    #[test]
+    fn configured_models_include_active_unlisted_model_and_mark_only_active_default() {
+        let shared = ModelId::try_new("shared-model").unwrap();
+        let levels = ReasoningLevel::try_new("medium").unwrap();
+        let mut alpha_model = ModelConfig {
+            display_name: "Shared Alpha".to_owned(),
+            ..ModelConfig::default()
+        };
+        alpha_model.reasoning = Some(
+            ReasoningCapability::supported(
+                vec![ReasoningLevel::try_new("low").unwrap(), levels],
+                Some(ReasoningLevel::try_new("medium").unwrap()),
+            )
+            .unwrap(),
+        );
+
+        let mut config = ConfigV1::default();
+        let alpha_id = ProviderId::try_new("alpha").unwrap();
+        let zeta_id = ProviderId::try_new("zeta").unwrap();
+        config.providers.insert(
+            zeta_id.clone(),
+            provider(BTreeMap::from([
+                (shared.clone(), ModelConfig::default()),
+                (ModelId::try_new("z-model").unwrap(), ModelConfig::default()),
+            ])),
+        );
+        config.providers.insert(
+            alpha_id,
+            provider(BTreeMap::from([(shared.clone(), alpha_model)])),
+        );
+        config.agent.provider = zeta_id;
+        config.agent.model = Some(ModelId::try_new("zeta-active-only").unwrap());
+
+        let listed = configured_models_from_config(&config);
+        let keys: Vec<(String, String)> = listed
+            .iter()
+            .map(|m| (m.provider.as_ref().to_owned(), m.model.as_ref().to_owned()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("alpha".to_owned(), "shared-model".to_owned()),
+                ("zeta".to_owned(), "shared-model".to_owned()),
+                ("zeta".to_owned(), "z-model".to_owned()),
+                ("zeta".to_owned(), "zeta-active-only".to_owned()),
+            ],
+            "deterministic sorted order including active model not in provider.models"
+        );
+        assert_eq!(listed[0].display_name, "Shared Alpha", "user display alias");
+        assert_eq!(
+            listed[0].reasoning_levels.len(),
+            2,
+            "configured reasoning levels"
+        );
+        assert_eq!(
+            listed[0].default_reasoning.as_ref().map(|r| r.as_ref()),
+            Some("medium"),
+            "capability default reasoning for non-default model"
+        );
+        assert!(!listed[0].default, "alpha model is not the default");
+        assert!(
+            !listed[1].default,
+            "shared id on another provider is not default"
+        );
+        assert!(
+            listed[3].default && listed[3].display_name == "zeta-active-only",
+            "active model on zeta is default with fallback display name"
+        );
+    }
 }

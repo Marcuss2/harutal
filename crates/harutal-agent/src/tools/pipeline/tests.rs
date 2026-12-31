@@ -1588,3 +1588,72 @@ async fn code_mode_grep_completes_normally_without_cancel() {
     }
     runtime.close().await;
 }
+
+#[test]
+fn pipeline_descriptors_match_active_descriptors_and_keep_fake_fs() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions_root = tempfile::tempdir().unwrap();
+    let outer = root.path().join("outer");
+    let subdir = outer.join("sub");
+    let worktree = root.path().join("worktree");
+    let plain = root.path().join("plain");
+    std::fs::create_dir_all(outer.join(".git")).unwrap();
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".git"), "gitdir: elsewhere\n").unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+
+    for workspace in [&outer, &worktree, &plain, &subdir] {
+        for subagents_enabled in [false, true] {
+            let policy =
+                PolicyEngine::with_protected_paths(workspace, Vec::<PathBuf>::new()).unwrap();
+            let fs: Arc<dyn FsToolHandler> = Arc::new(FsExecutor::new(policy.clone()));
+            let pipeline = ToolPipeline::new(ToolPipelineConfig {
+                session_id: session_id(),
+                policy,
+                redactor: SecretRedactor::empty(),
+                sessions_root: sessions_root.path().to_path_buf(),
+                budget: ContextBudget::default(),
+                fs,
+                sink: Arc::new(RecordingSink::default()),
+                approvals: Arc::new(MockApprovals::new(vec![])),
+                permission_mode: PermissionMode::WorkspaceWrite,
+                shell_priority: ShellPriority::Low,
+            })
+            .with_subagents_enabled(subagents_enabled);
+            assert_eq!(
+                pipeline.descriptors(),
+                crate::tools::active_descriptors(workspace, subagents_enabled).as_slice(),
+                "pipeline descriptors must match active_descriptors for {} (subagents={subagents_enabled})",
+                workspace.display()
+            );
+        }
+    }
+
+    let policy = PolicyEngine::with_protected_paths(&plain, Vec::<PathBuf>::new()).unwrap();
+    let fake_fs = Arc::new(FakeFs::new());
+    let pipeline = ToolPipeline::new(ToolPipelineConfig {
+        session_id: session_id(),
+        policy,
+        redactor: SecretRedactor::empty(),
+        sessions_root: sessions_root.path().to_path_buf(),
+        budget: ContextBudget::default(),
+        fs: shared_fs(&fake_fs),
+        sink: Arc::new(RecordingSink::default()),
+        approvals: Arc::new(MockApprovals::new(vec![])),
+        permission_mode: PermissionMode::WorkspaceWrite,
+        shell_priority: ShellPriority::Low,
+    });
+    assert_eq!(
+        &pipeline.descriptors()[..2],
+        fake_fs_descriptors().as_slice(),
+        "pipeline must keep config.fs.descriptors() from injected fakes"
+    );
+    assert!(
+        pipeline
+            .descriptors()
+            .iter()
+            .all(|d| !d.name.as_ref().starts_with("git.")),
+        "non-git workspace must not advertise git.* in ToolPipeline"
+    );
+}
