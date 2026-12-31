@@ -8,6 +8,7 @@ pub mod args;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -618,24 +619,36 @@ async fn run_export(
 
 /// Writes `bytes` to `path` via a same-directory temp file, fsync, and atomic rename.
 fn write_export_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let raw_name = path
+        .file_name()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "export output path must name a file",
+            )
+        })?
+        .to_string_lossy();
+    if raw_name.is_empty() || raw_name == "." || raw_name == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "export output path must name a file",
+        ));
+    }
+    let stem = truncate_utf8_bytes(&raw_name, 64);
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let stem = path
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_default();
     let pid = std::process::id();
 
     for attempt in 0u32..1024 {
         let temp_path = parent.join(format!(".{stem}.tmp-{pid}-{attempt}"));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp_path);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&temp_path);
         let mut temp = match file {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -659,6 +672,17 @@ fn write_export_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         io::ErrorKind::AlreadyExists,
         "could not allocate a unique temporary file for export output",
     ))
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
 }
 
 async fn run_list_models(

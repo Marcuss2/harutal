@@ -708,6 +708,20 @@ fn include_children_exports_root_and_descendants_in_deterministic_lineage_order(
     )
     .unwrap();
     assert!(md.content.contains("## Session tree"));
+    let expected_tree = format!(
+        "## Session tree\n\n\
+         - {root}\n  \
+         - alpha (`{alpha}`)\n    \
+         - zeta (`{zeta}`)\n  \
+         - beta (`{beta}`)\n    \
+         - aardvark (`{aardvark}`)\n  \
+         - gamma (`{gamma}`)\n\n"
+    );
+    assert!(
+        md.content.contains(&expected_tree),
+        "expected DFS parent-child Markdown tree:\n{expected_tree}\ngot:\n{}",
+        md.content
+    );
     assert!(md.content.contains(&format!("- Parent session: `{beta}`")));
     assert!(md.content.contains(&format!("- Root session: `{root}`")));
     assert!(md.content.contains("aardvark note"));
@@ -780,6 +794,176 @@ fn export_redacts_secrets_in_all_string_fields_and_keeps_json_valid() {
     let doc: harutal_core::export::SessionExportDocument =
         serde_json::from_str(&json.content).unwrap();
     assert!(serde_json::to_string(&doc).unwrap().contains("[REDACTED]"));
+}
+
+#[test]
+fn include_children_reports_corrupt_header_directory_in_notice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions_root = tmp.path().join("sessions");
+    let root = sid(40);
+    let corrupt_id = sid(41);
+    write_session(&sessions_root, root, 0, None, vec![]);
+    let corrupt_dir = SessionDir::for_session(&sessions_root, &corrupt_id);
+    corrupt_dir.ensure_layout().unwrap();
+    fs::write(corrupt_dir.events_path(), b"{not valid json\n").unwrap();
+
+    let json = export_session(
+        &sessions_root,
+        &request(root, ExportFormat::Json, true),
+        &SecretRedactor::empty(),
+    )
+    .unwrap();
+    let doc: harutal_core::export::SessionExportDocument =
+        serde_json::from_str(&json.content).unwrap();
+    let expected = format!(
+        "Session {corrupt_id} header could not be read and could not be checked for descendant lineage"
+    );
+    assert_eq!(json.notice.as_deref(), Some(expected.as_str()));
+    assert_eq!(doc.notice.as_deref(), Some(expected.as_str()));
+    assert!(!json.content.contains(&sessions_root.display().to_string()));
+
+    let md = export_session(
+        &sessions_root,
+        &request(root, ExportFormat::Markdown, true),
+        &SecretRedactor::empty(),
+    )
+    .unwrap();
+    assert!(md.content.contains(&expected));
+    assert!(md.content.contains("> **Warning:**"));
+}
+
+#[test]
+fn export_redacts_map_keys_nested_fields_children_and_survives_schema_keyword_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions_root = tmp.path().join("sessions");
+    let root_id = sid(60);
+    let child_id = sid(61);
+    let key_canary = "secret-map-key-a1b2c3";
+    let val_canary = "secret-map-val-d4e5f6";
+    let call_canary = "secret-host-call-7g8h9i";
+    let out_canary = "secret-prog-out-0j1k2l";
+    let sum_canary = "secret-summary-3m4n5o";
+    let child_canary = "secret-child-6p7q8r";
+
+    let t1 = tid(6001);
+    let step = harutal_core::ids::StepId::from_u128(6002);
+    let call_outer = CallId::try_new("call_outer_sec").unwrap();
+    let call_host = CallId::try_new("call_host_sec").unwrap();
+    let compaction_id = CompactionId::from_u128(6003);
+
+    write_session(
+        &sessions_root,
+        root_id,
+        0,
+        None,
+        vec![
+            SessionEvent::TurnStart { turn_id: t1 },
+            SessionEvent::ToolCall {
+                call_id: call_host,
+                turn_id: t1,
+                step_id: step,
+                payload: ToolCallPayload::HostTool {
+                    parent_call_id: call_outer.clone(),
+                    call: HostToolCall::FsList(FsListArgs {
+                        path: Some(format!("dir/{call_canary}")),
+                    }),
+                },
+            },
+            SessionEvent::ProgramOutput {
+                call_id: call_outer.clone(),
+                stream: OutputStream::Stdout,
+                text: format!("stdout {out_canary}"),
+            },
+            SessionEvent::ProgramEnd {
+                call_id: call_outer,
+                outcome: ProgramOutcome::Ok {
+                    value: Some(ProgramValue::Map(BTreeMap::from([(
+                        key_canary.to_owned(),
+                        ProgramValue::Str(val_canary.to_owned()),
+                    )]))),
+                },
+                duration: Duration::from_millis(5),
+            },
+            SessionEvent::CompactionSummary {
+                compaction_id,
+                block_range: BlockRange {
+                    from: BlockId::new(0),
+                    to: BlockId::new(0),
+                },
+                anchor_seq: Seq(0),
+                shadowed_seqs: Vec::new(),
+                text: format!("summary {sum_canary}"),
+                chars: 29,
+                chars_freed: None,
+                model: None,
+            },
+            SessionEvent::TurnEnd {
+                turn_id: t1,
+                reason: TurnEndReason::Complete,
+            },
+        ],
+    );
+    write_session(
+        &sessions_root,
+        child_id,
+        5,
+        Some(lineage(root_id, root_id, 1, "child")),
+        vec![SessionEvent::RuntimeNotice {
+            text: format!("child note {child_canary}"),
+        }],
+    );
+
+    // Include schema keywords ("complete", "text") in the redactor to prove structural redaction
+    // leaves enum discriminants and JSON keys intact.
+    let redactor = SecretRedactor::new([
+        key_canary,
+        val_canary,
+        call_canary,
+        out_canary,
+        sum_canary,
+        child_canary,
+        "complete",
+        "text",
+    ])
+    .unwrap();
+    let json = export_session(
+        &sessions_root,
+        &request(root_id, ExportFormat::Json, true),
+        &redactor,
+    )
+    .unwrap();
+    let doc: harutal_core::export::SessionExportDocument =
+        serde_json::from_str(&json.content).unwrap();
+    assert_eq!(doc.sessions.len(), 2);
+    for canary in [
+        key_canary,
+        val_canary,
+        call_canary,
+        out_canary,
+        sum_canary,
+        child_canary,
+    ] {
+        assert!(!json.content.contains(canary), "JSON leaked `{canary}`");
+    }
+    assert!(json.content.contains("\"[REDACTED]\""));
+    assert!(json.content.contains("\"reason\": \"complete\""));
+
+    let md = export_session(
+        &sessions_root,
+        &request(root_id, ExportFormat::Markdown, true),
+        &redactor,
+    )
+    .unwrap();
+    for canary in [
+        key_canary,
+        val_canary,
+        call_canary,
+        out_canary,
+        sum_canary,
+        child_canary,
+    ] {
+        assert!(!md.content.contains(canary), "Markdown leaked `{canary}`");
+    }
 }
 
 #[test]

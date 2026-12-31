@@ -168,10 +168,6 @@ where
             args.help = true;
             return Ok(args);
         }
-        if s == "-V" || s == "--version" {
-            args.version = true;
-            return Ok(args);
-        }
 
         if let Some(draft) = export_draft.as_mut() {
             match s {
@@ -218,6 +214,11 @@ where
                 }
             }
             continue;
+        }
+
+        if s == "-V" || s == "--version" {
+            args.version = true;
+            return Ok(args);
         }
 
         match s {

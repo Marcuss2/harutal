@@ -746,6 +746,7 @@ async fn export_real_binary_in_process_and_over_daemon() {
         vec!["export"],
         vec!["export", root_str.as_str(), "--format", "yaml"],
         vec!["export", root_str.as_str(), "--format", "json", "--json"],
+        vec!["export", root_str.as_str(), "--version"],
     ] {
         let out = env.bin_command().args(&bad).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "args {bad:?}");
@@ -759,6 +760,69 @@ async fn export_real_binary_in_process_and_over_daemon() {
     let help = env.bin_command().args(["--help"]).output().unwrap();
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("harutal-cli export <SESSION_ID>"));
+
+    // 4. Degraded sealed history emits warning on stderr and exits 0.
+    let degraded = sid(555);
+    let degraded_dir = env.xdg.sessions_dir().join(degraded.to_string());
+    let degraded_seg_dir = degraded_dir.join("segments");
+    std::fs::create_dir_all(&degraded_seg_dir).unwrap();
+    let created = "2026-03-01T12:00:00.000Z".parse::<Timestamp>().unwrap();
+    let missing_digest = harutal_core::ids::Sha256Digest::from_bytes(b"missing-segment");
+    let header = SessionHeader::with_format(
+        SessionHeader::SEGMENTED_FORMAT,
+        degraded,
+        created,
+        PathBuf::from("/workspace"),
+        "0.0.1",
+    )
+    .with_segment(Some(harutal_core::events::SegmentInfo {
+        index: 1,
+        first_seq: Seq(1),
+        previous: Some(harutal_core::events::SegmentReference {
+            path: "segments/000000-000000-missing.jsonl.zst".to_owned(),
+            first_seq: Seq(0),
+            last_seq: Seq(0),
+            event_count: 1,
+            sha256: missing_digest,
+            uncompressed_sha256: missing_digest,
+        }),
+    }));
+    let checkpoint = SessionEvent::ContextCheckpoint {
+        source_seq: Seq(0),
+        events: Vec::new(),
+        memory: None,
+    };
+    let mut degraded_log = serde_json::to_string(&LogRecord::Header(header)).unwrap();
+    degraded_log.push('\n');
+    degraded_log.push_str(
+        &serde_json::to_string(&LogRecord::Event(EventEnvelope::new(
+            Seq(1),
+            created,
+            checkpoint,
+        )))
+        .unwrap(),
+    );
+    degraded_log.push('\n');
+    std::fs::write(degraded_dir.join("events.jsonl"), degraded_log).unwrap();
+    let degraded_out = env
+        .bin_command()
+        .args(["export", &degraded.to_string(), "--format", "markdown"])
+        .output()
+        .unwrap();
+    assert!(
+        degraded_out.status.success(),
+        "degraded stderr: {}",
+        String::from_utf8_lossy(&degraded_out.stderr)
+    );
+    let degraded_stderr = String::from_utf8_lossy(&degraded_out.stderr);
+    assert!(
+        degraded_stderr.contains("warning:"),
+        "expected warning on stderr, got: {degraded_stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&degraded_out.stdout)
+            .contains("Sealed session history is missing or corrupt")
+    );
 
     let _ignored = shutdown_tx.send(());
     let _ignored = server_task.await;

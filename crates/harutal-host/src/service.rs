@@ -1201,10 +1201,6 @@ impl HostService {
         req: &ExportSessionRequest,
     ) -> Result<ExportSessionResponse, HostError> {
         let sessions_root = self.xdg.sessions_dir();
-        let dir = SessionDir::for_session(&sessions_root, &req.session_id);
-        if !dir.events_path().is_file() {
-            return Err(HostError::SessionNotFound(req.session_id));
-        }
         let redactor = self.resolver.resolved_redactor()?;
         let req = *req;
         tokio::task::spawn_blocking(move || {

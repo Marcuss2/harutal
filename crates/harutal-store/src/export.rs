@@ -27,6 +27,8 @@ use serde::Serialize;
 use crate::fs::{SessionDir, StoreError};
 use crate::jsonl::JsonlLog;
 
+mod redact;
+
 /// Builds a complete deterministic export response for `req` from `sessions_root`.
 ///
 /// Sessions live at `sessions_root/<session-id>/events.jsonl`. The requested session is always
@@ -75,9 +77,11 @@ pub fn export_session(
         let root_tree_id = root_header
             .lineage()
             .map_or(req.session_id, |lineage| lineage.root_session_id);
-        let candidates = scan_tree_candidates(sessions_root, root_tree_id);
+        let scan = scan_tree_candidates(sessions_root, root_tree_id);
+        child_load_notes.extend(scan.unreadable_notes);
         let requested_is_tree_root = root_header.lineage().is_none();
-        let mut descendants: Vec<&SessionCandidate> = candidates
+        let mut descendants: Vec<&SessionCandidate> = scan
+            .candidates
             .values()
             .filter(|candidate| {
                 if candidate.session_id == req.session_id {
@@ -86,7 +90,7 @@ pub fn export_session(
                 if requested_is_tree_root {
                     true
                 } else {
-                    is_descendant_of(candidate.session_id, req.session_id, &candidates)
+                    is_descendant_of(candidate.session_id, req.session_id, &scan.candidates)
                 }
             })
             .collect();
@@ -142,7 +146,7 @@ pub fn export_session(
         notice: combined_notice,
         sessions: exported_sessions,
     };
-    redact_document(&mut document, redactor)?;
+    redact::redact_document(&mut document, redactor);
 
     let content = match req.format {
         ExportFormat::Markdown => redactor.redact(&render_markdown(&document)),
@@ -152,7 +156,7 @@ pub fn export_session(
                     reason: format!("failed to serialize export document: {error}"),
                 })?;
             json.push('\n');
-            redactor.redact(&json)
+            json
         }
     };
 
@@ -173,13 +177,19 @@ struct SessionCandidate {
     parent_session_id: Option<SessionId>,
 }
 
-fn scan_tree_candidates(
-    sessions_root: &Path,
-    root_tree_id: SessionId,
-) -> BTreeMap<SessionId, SessionCandidate> {
+struct TreeScanResult {
+    candidates: BTreeMap<SessionId, SessionCandidate>,
+    unreadable_notes: Vec<String>,
+}
+
+fn scan_tree_candidates(sessions_root: &Path, root_tree_id: SessionId) -> TreeScanResult {
     let mut candidates = BTreeMap::new();
+    let mut unreadable_notes = Vec::new();
     let Ok(entries) = fs::read_dir(sessions_root) else {
-        return candidates;
+        return TreeScanResult {
+            candidates,
+            unreadable_notes,
+        };
     };
     for entry in entries.filter_map(Result::ok) {
         if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
@@ -194,6 +204,9 @@ fn scan_tree_candidates(
         }
         let log = JsonlLog::for_session(&dir);
         let Ok(header) = log.read_header() else {
+            unreadable_notes.push(format!(
+                "Session {session_id} header could not be read and could not be checked for descendant lineage"
+            ));
             continue;
         };
         if header.session_id != session_id {
@@ -217,7 +230,11 @@ fn scan_tree_candidates(
             },
         );
     }
-    candidates
+    unreadable_notes.sort();
+    TreeScanResult {
+        candidates,
+        unreadable_notes,
+    }
 }
 
 fn is_descendant_of(
@@ -643,42 +660,6 @@ fn map_transcript_item(event: &SessionEvent) -> Option<TranscriptItem> {
     }
 }
 
-fn redact_document(
-    document: &mut SessionExportDocument,
-    redactor: &SecretRedactor,
-) -> Result<(), StoreError> {
-    if redactor.is_empty() {
-        return Ok(());
-    }
-    let mut value = serde_json::to_value(&*document).map_err(|error| StoreError::Serialize {
-        reason: format!("failed to encode export document for redaction: {error}"),
-    })?;
-    redact_value_strings(&mut value, redactor);
-    *document = serde_json::from_value(value).map_err(|error| StoreError::Serialize {
-        reason: format!("failed to decode redacted export document: {error}"),
-    })?;
-    Ok(())
-}
-
-fn redact_value_strings(value: &mut serde_json::Value, redactor: &SecretRedactor) {
-    match value {
-        serde_json::Value::String(text) => {
-            *text = redactor.redact(text);
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                redact_value_strings(item, redactor);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for field_value in map.values_mut() {
-                redact_value_strings(field_value, redactor);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Renders `document` deterministically as Markdown (without applying secret redaction itself).
 ///
 /// [`export_session`] already applies the host redactor before rendering; this pure renderer is
@@ -700,23 +681,37 @@ pub fn render_markdown(document: &SessionExportDocument) -> String {
 
     if document.sessions.len() > 1 {
         out.push_str("## Session tree\n\n");
-        let base_depth = document.sessions[0]
-            .lineage
-            .as_ref()
-            .map_or(0, |lineage| lineage.depth.get());
-        for session in &document.sessions {
-            let depth = session
-                .lineage
-                .as_ref()
-                .map_or(0, |lineage| lineage.depth.get());
-            let indent_width = usize::try_from(depth.saturating_sub(base_depth)).unwrap_or(0);
-            let indent = "  ".repeat(indent_width);
-            let label = session.lineage.as_ref().map_or_else(
-                || session.session_id.to_string(),
-                |lineage| format!("{} (`{}`)", lineage.name, session.session_id),
-            );
-            out.push_str(&format!("{indent}- {label}\n"));
+        let root_id = document.sessions[0].session_id;
+        let by_id: BTreeMap<SessionId, &ExportedSession> = document
+            .sessions
+            .iter()
+            .map(|session| (session.session_id, session))
+            .collect();
+        let mut children_by_parent: BTreeMap<SessionId, Vec<&ExportedSession>> = BTreeMap::new();
+        for session in &document.sessions[1..] {
+            let parent_id = session
+                .parent_session_id
+                .filter(|parent| *parent != session.session_id && by_id.contains_key(parent))
+                .unwrap_or(root_id);
+            children_by_parent
+                .entry(parent_id)
+                .or_default()
+                .push(session);
         }
+        for siblings in children_by_parent.values_mut() {
+            siblings.sort_by_key(|session| {
+                let name = session.lineage.as_ref().map(|lineage| lineage.name.clone());
+                (name, session.created_at, session.session_id)
+            });
+        }
+        let mut visited = BTreeSet::new();
+        render_session_tree_dfs(
+            &mut out,
+            &document.sessions[0],
+            0,
+            &children_by_parent,
+            &mut visited,
+        );
         out.push('\n');
     }
 
@@ -724,6 +719,29 @@ pub fn render_markdown(document: &SessionExportDocument) -> String {
         render_session_markdown(&mut out, session);
     }
     out
+}
+
+fn render_session_tree_dfs(
+    out: &mut String,
+    session: &ExportedSession,
+    indent_depth: usize,
+    children_by_parent: &BTreeMap<SessionId, Vec<&ExportedSession>>,
+    visited: &mut BTreeSet<SessionId>,
+) {
+    if !visited.insert(session.session_id) {
+        return;
+    }
+    let indent = "  ".repeat(indent_depth);
+    let label = session.lineage.as_ref().map_or_else(
+        || session.session_id.to_string(),
+        |lineage| format!("{} (`{}`)", lineage.name, session.session_id),
+    );
+    out.push_str(&format!("{indent}- {label}\n"));
+    if let Some(children) = children_by_parent.get(&session.session_id) {
+        for child in children {
+            render_session_tree_dfs(out, child, indent_depth + 1, children_by_parent, visited);
+        }
+    }
 }
 
 fn render_session_markdown(out: &mut String, session: &ExportedSession) {

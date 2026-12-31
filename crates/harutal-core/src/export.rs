@@ -170,7 +170,7 @@ pub struct SessionExportTotals {
     pub source_events: u64,
     /// Number of rendered transcript items in `items`.
     pub entries: u32,
-    /// Number of `turn/start` events observed.
+    /// Number of distinct turns observed (`turn/start` or orphaned `turn/end`).
     pub turns: u32,
     /// Number of exported `user/message` items.
     pub user_messages: u32,
