@@ -10,3 +10,5 @@ unparseable = "unparseable"
 tou = "tou"
 # Linux/rustix write-only open flag; this is an external API identifier.
 WRONLY = "WRONLY"
+# Microsoft Magentic-One multi-agent system name (arXiv:2411.04468), not "Magnetic".
+Magentic = "Magentic"
