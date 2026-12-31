@@ -32,17 +32,19 @@ use harutal_host_proto::types::MAX_BLOB_CHUNK_RAW_BYTES;
 use harutal_host_proto::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, CompactionState,
     ConfigCommitOutcome, ConfigEditOp, ConfigEditRequest, ConfigRevision, CredentialStatus,
-    DEFAULT_MAX_FRAME_BYTES, FieldError, HARD_MAX_FRAME_BYTES, HandshakeRequest, HostCapabilities,
-    HostError, HostEvent, LoadedConfigView, PROTOCOL_VERSION, RepairReportDto, RetryViewDto,
-    SendAck, SendMessageRequest, SessionActivity, SessionListItem, SessionOverrides,
-    SessionStatusKind, SnapshotChunk, SourcePageOutput, SourcePageRequest, StagedBlobRef,
-    StreamChannel, SubscribeAck, SubscribeRequest, TurnPhase, UploadId, build_version,
+    DEFAULT_MAX_FRAME_BYTES, ExportSessionRequest, ExportSessionResponse, FieldError,
+    HARD_MAX_FRAME_BYTES, HandshakeRequest, HostCapabilities, HostError, HostEvent,
+    LoadedConfigView, PROTOCOL_VERSION, RepairReportDto, RetryViewDto, SendAck, SendMessageRequest,
+    SessionActivity, SessionListItem, SessionOverrides, SessionStatusKind, SnapshotChunk,
+    SourcePageOutput, SourcePageRequest, StagedBlobRef, StreamChannel, SubscribeAck,
+    SubscribeRequest, TurnPhase, UploadId, build_version,
 };
 use harutal_llm::{
     ConcurrencyLimitedLlmClient, HttpLlmClient, ModelConcurrencyGate, ProviderResolver,
     cached_resolved_response_states,
 };
 use harutal_store::blobs::{self, BlobLimits, BlobStore};
+use harutal_store::export::export_session as build_store_export;
 use harutal_store::fs::SessionDir;
 use harutal_store::jsonl::JsonlLog;
 use harutal_store::lock::SessionLock;
@@ -1183,6 +1185,44 @@ impl HostService {
             )
             .map_err(|error| HostError::Internal(error.to_string()))?;
         Ok(SourcePageOutput { page })
+    }
+
+    /// Exports a deterministic session transcript without creating or owning a session actor.
+    ///
+    /// Runs store reads, checkpoint deduplication, lineage discovery, formatting, and resolved
+    /// secret redaction inside the host (`spawn_blocking`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::SessionNotFound`] when `req.session_id` has no session log on disk,
+    /// or [`HostError::Internal`] for active-log corruption, redactor, or worker task failures.
+    pub async fn export_session(
+        &self,
+        req: &ExportSessionRequest,
+    ) -> Result<ExportSessionResponse, HostError> {
+        let sessions_root = self.xdg.sessions_dir();
+        let dir = SessionDir::for_session(&sessions_root, &req.session_id);
+        if !dir.events_path().is_file() {
+            return Err(HostError::SessionNotFound(req.session_id));
+        }
+        let redactor = self.resolver.resolved_redactor()?;
+        let req = *req;
+        tokio::task::spawn_blocking(move || {
+            build_store_export(&sessions_root, &req, &redactor).map_err(|error| {
+                let is_not_found = matches!(
+                    &error,
+                    harutal_store::StoreError::Io { source, .. }
+                        if source.kind() == std::io::ErrorKind::NotFound
+                );
+                if is_not_found {
+                    HostError::SessionNotFound(req.session_id)
+                } else {
+                    HostError::Internal(format!("session export failed: {error}"))
+                }
+            })
+        })
+        .await
+        .map_err(|error| HostError::Internal(format!("session export join failed: {error}")))?
     }
 
     /// Returns the host's current loaded configuration view, revision, and provenance.

@@ -12,9 +12,10 @@ use tokio::sync::mpsc;
 use crate::error::HostError;
 use crate::types::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest,
-    ConfigCommitOutcome, ConfigEditRequest, CredentialStatus, HandshakeRequest, HostCapabilities,
-    HostEvent, LoadedConfigView, RepairReportDto, SendAck, SendMessageRequest, SessionListItem,
-    SourcePageOutput, SourcePageRequest, SubscribeAck, SubscribeRequest,
+    ConfigCommitOutcome, ConfigEditRequest, CredentialStatus, ExportSessionRequest,
+    ExportSessionResponse, HandshakeRequest, HostCapabilities, HostEvent, LoadedConfigView,
+    RepairReportDto, SendAck, SendMessageRequest, SessionListItem, SourcePageOutput,
+    SourcePageRequest, SubscribeAck, SubscribeRequest,
 };
 
 /// Boxed `Send` future alias keeping [`HostClient`] dyn-compatible (`Arc<dyn HostClient>`).
@@ -139,4 +140,11 @@ pub trait HostClient: Send + Sync {
     /// Returns resolved XDG directories and asynchronous session counts.
     fn about_info(&self, workspace: Option<PathBuf>)
     -> BoxFuture<'_, Result<AboutInfo, HostError>>;
+
+    /// Exports a deterministic Markdown or typed JSON transcript of a session (and optionally its
+    /// descendant RLM subagent tree) entirely behind `HostClient`.
+    fn export_session(
+        &self,
+        req: ExportSessionRequest,
+    ) -> BoxFuture<'_, Result<ExportSessionResponse, HostError>>;
 }

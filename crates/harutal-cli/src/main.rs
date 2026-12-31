@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
         let _ignored = writeln!(stdout, "harutal-cli {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    if args.list_models {
+    if args.list_models || args.export.is_some() {
         return harutal_cli::run_cli(&args, String::new(), &mut stdout, &mut stderr).await;
     }
     let mut stdin = io::stdin().lock();

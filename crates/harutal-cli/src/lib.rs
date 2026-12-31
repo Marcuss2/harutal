@@ -6,7 +6,9 @@
 pub mod args;
 
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -20,12 +22,13 @@ use harutal_core::llm::{ReasoningCapability, UsageStats};
 use harutal_core::policy::ApprovalDecision;
 use harutal_host::{HostService, HostServiceConfig, InProcessHost, UnixSocketHostClient};
 use harutal_host_proto::{
-    DEFAULT_MAX_FRAME_BYTES, HandshakeRequest, HostClient, HostEvent, PROTOCOL_VERSION,
-    SendMessageRequest, SessionActivity, StreamChannel, SubscribeRequest, build_version,
+    DEFAULT_MAX_FRAME_BYTES, ExportSessionRequest, HandshakeRequest, HostClient, HostEvent,
+    PROTOCOL_VERSION, SendMessageRequest, SessionActivity, StreamChannel, SubscribeRequest,
+    build_version,
 };
 use serde::{Deserialize, Serialize};
 
-pub use crate::args::{ArgError, CliArgs, HELP_TEXT, parse_args};
+pub use crate::args::{ArgError, CliArgs, ExportArgs, HELP_TEXT, parse_args};
 
 /// Final NDJSON summary emitted on stdout when `--json` is passed.
 #[derive(Debug, Clone, Serialize)]
@@ -74,13 +77,13 @@ pub struct ListModelsOutput {
 
 /// Resolves the prompt text from `--prompt`, `--prompt-file`, or stdin.
 ///
-/// `--list-models` never reads a prompt and returns an empty string immediately.
+/// `--list-models` and `export` never read a prompt and return an empty string immediately.
 ///
 /// # Errors
 ///
 /// Returns an `io::Error` if reading `--prompt-file` or stdin fails.
 pub fn resolve_prompt(args: &CliArgs, stdin: &mut impl std::io::Read) -> std::io::Result<String> {
-    if args.list_models {
+    if args.list_models || args.export.is_some() {
         return Ok(String::new());
     }
     if let Some(prompt) = &args.prompt {
@@ -110,6 +113,7 @@ pub async fn run_cli(
     };
     if args.daemon {
         if !args.list_models
+            && args.export.is_none()
             && (args.overrides != harutal_host_proto::SessionOverrides::default()
                 || args.worker_bin.is_some())
         {
@@ -183,6 +187,9 @@ pub async fn run_with_client(
     }
     if args.list_models {
         return run_list_models(args, host.as_ref(), stdout, stderr).await;
+    }
+    if let Some(export) = &args.export {
+        return run_export(export, host.as_ref(), stdout, stderr).await;
     }
 
     let workspace =
@@ -563,6 +570,95 @@ pub async fn run_with_client(
     }
 
     exit_code
+}
+
+async fn run_export(
+    export: &ExportArgs,
+    host: &dyn HostClient,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let request = ExportSessionRequest {
+        session_id: export.session_id,
+        format: export.format,
+        include_children: export.include_children,
+    };
+    let response = match host.export_session(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            let _ignored = writeln!(
+                stderr,
+                "error: failed to export session {}: {error}",
+                export.session_id
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(path) = &export.output {
+        if let Err(error) = write_export_file_atomic(path, response.content.as_bytes()) {
+            let _ignored = writeln!(
+                stderr,
+                "error: failed to write export to {}: {error}",
+                path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    } else if let Err(error) = write!(stdout, "{}", response.content).and_then(|()| stdout.flush())
+    {
+        let _ignored = writeln!(stderr, "error: failed to write export to stdout: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(notice) = &response.notice {
+        let _ignored = writeln!(stderr, "warning: {notice}");
+    }
+    ExitCode::SUCCESS
+}
+
+/// Writes `bytes` to `path` via a same-directory temp file, fsync, and atomic rename.
+fn write_export_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let stem = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    let pid = std::process::id();
+
+    for attempt in 0u32..1024 {
+        let temp_path = parent.join(format!(".{stem}.tmp-{pid}-{attempt}"));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path);
+        let mut temp = match file {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let write_result = (|| -> io::Result<()> {
+            temp.write_all(bytes)?;
+            temp.sync_all()?;
+            std::fs::rename(&temp_path, path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ignored = std::fs::remove_file(&temp_path);
+        } else if let Ok(dir_file) = std::fs::File::open(parent) {
+            let _ignored = dir_file.sync_all();
+        }
+        return write_result;
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary file for export output",
+    ))
 }
 
 async fn run_list_models(

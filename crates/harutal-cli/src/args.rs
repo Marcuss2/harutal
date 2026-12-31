@@ -5,10 +5,24 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::str::FromStr as _;
 
+use harutal_core::export::ExportFormat;
 use harutal_core::ids::{ModelId, ProviderId, ReasoningLevel, SessionId};
 use harutal_core::policy::PermissionMode;
 use harutal_host_proto::SessionOverrides;
 use thiserror::Error;
+
+/// Parsed `export` subcommand arguments (`harutal-cli export <SESSION_ID> ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportArgs {
+    /// Session identifier to export (positional `<SESSION_ID>`).
+    pub session_id: SessionId,
+    /// Export format (`markdown` or `json`).
+    pub format: ExportFormat,
+    /// Whether to include descendant RLM child sessions of the root tree.
+    pub include_children: bool,
+    /// Optional output path; stdout is used when omitted.
+    pub output: Option<PathBuf>,
+}
 
 /// Parsed CLI invocation for `harutal-cli`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +49,8 @@ pub struct CliArgs {
     pub json: bool,
     /// List configured models across providers and exit without running a prompt.
     pub list_models: bool,
+    /// Export a session transcript and exit without running a prompt.
+    pub export: Option<ExportArgs>,
     /// Print help text and exit `0`.
     pub help: bool,
     /// Print version text and exit `0`.
@@ -55,6 +71,7 @@ impl Default for CliArgs {
             socket: None,
             json: false,
             list_models: false,
+            export: None,
             help: false,
             version: false,
         }
@@ -78,6 +95,9 @@ pub enum ArgError {
     /// An unrecognized flag or positional argument was passed.
     #[error("unexpected argument: `{0}`")]
     UnexpectedArg(String),
+    /// Flags or subcommands were combined in an unsupported way or required fields were missing.
+    #[error("invalid command usage: {0}")]
+    InvalidUsage(String),
 }
 
 /// Usage text printed for `--help`.
@@ -85,7 +105,8 @@ pub const HELP_TEXT: &str = "\
 harutal-cli — official thin CLI client over HostClient (ADR 0052)
 
 Usage:
-  harutal-cli [OPTIONS]
+  harutal-cli [OPTIONS]                      Run one prompt turn, resume, or --list-models
+  harutal-cli export <SESSION_ID> --format <markdown|json> [EXPORT OPTIONS]
 
 Options:
   --workspace <PATH>          Workspace directory (default: .)
@@ -101,44 +122,112 @@ Options:
   --max-steps <N>             Override max steps per turn (in-memory)
   --timeout-secs <N>          Wall-clock timeout; calls out-of-band Stop (exit 124)
   --worker-bin <PATH>         Override harutal-monty-worker executable path
-  --daemon                    Connect to an opt-in harutald daemon instead of in-process
+  --daemon                    Connect to an opt-in harutald daemon instead of in-process (run, --list-models, export)
   --socket <PATH>             Daemon Unix socket path (default: resolved harutald socket)
-  --json                      Emit NDJSON HostEvents + final summary (or JSON list with --list-models)
+  --json                      Emit NDJSON HostEvents + final summary (or JSON with --list-models)
   --list-models               List configured models across providers and exit (no prompt needed)
+  --format <FORMAT>           Export format: markdown | json (required with `export`)
+  --include-children          Include descendant RLM child sessions (with `export`)
+  --output <PATH>             Write exported transcript atomically to PATH instead of stdout
   -h, --help                  Show this help text
   -V, --version               Show version
+
+Export:
+  harutal-cli export <SESSION_ID> --format markdown|json [--include-children] [--output <PATH>]
+  Supports --daemon / --socket on either side of `export` and never reads stdin or creates sessions.
+  --json and runtime override flags cannot be combined with `export` (use `--format json` instead).
 ";
+
+#[derive(Default)]
+struct ExportDraft {
+    session_id: Option<SessionId>,
+    format: Option<ExportFormat>,
+    include_children: bool,
+    output: Option<PathBuf>,
+}
 
 /// Parses CLI arguments (excluding `argv[0]`).
 ///
 /// # Errors
 ///
-/// Returns [`ArgError`] on unknown flags, missing values, or invalid domain values.
+/// Returns [`ArgError`] on unknown flags, missing values, invalid domain values, missing
+/// `export` arguments, or incompatible flag/subcommand combinations.
 pub fn parse_args<I>(iter: I) -> Result<CliArgs, ArgError>
 where
     I: IntoIterator<Item = OsString>,
 {
     let mut args = CliArgs::default();
+    let mut export_draft: Option<ExportDraft> = None;
+    let mut workspace_seen = false;
     let mut it = iter.into_iter();
     while let Some(raw) = it.next() {
         let s = raw
             .to_str()
             .ok_or_else(|| ArgError::UnexpectedArg(raw.to_string_lossy().into_owned()))?;
+        if s == "-h" || s == "--help" {
+            args.help = true;
+            return Ok(args);
+        }
+        if s == "-V" || s == "--version" {
+            args.version = true;
+            return Ok(args);
+        }
+
+        if let Some(draft) = export_draft.as_mut() {
+            match s {
+                "--format" => {
+                    let raw_format = next_str(&mut it, "--format")?;
+                    draft.format = Some(ExportFormat::from_str(&raw_format).map_err(|error| {
+                        ArgError::InvalidValue {
+                            flag: "--format",
+                            reason: error.to_string(),
+                        }
+                    })?);
+                }
+                "--include-children" => draft.include_children = true,
+                "--output" => {
+                    draft.output = Some(PathBuf::from(next_os(&mut it, "--output")?));
+                }
+                "--daemon" => args.daemon = true,
+                "--socket" => {
+                    args.socket = Some(PathBuf::from(next_os(&mut it, "--socket")?));
+                }
+                "export" => {
+                    return Err(ArgError::InvalidUsage(
+                        "`export` subcommand specified more than once".to_owned(),
+                    ));
+                }
+                other if other.starts_with('-') => {
+                    if is_known_non_export_flag(other) {
+                        return Err(ArgError::InvalidUsage(format!(
+                            "flag `{other}` cannot be used with `export`"
+                        )));
+                    }
+                    return Err(ArgError::UnexpectedArg(other.to_owned()));
+                }
+                positional => {
+                    if draft.session_id.is_some() {
+                        return Err(ArgError::UnexpectedArg(positional.to_owned()));
+                    }
+                    draft.session_id = Some(SessionId::from_str(positional).map_err(|error| {
+                        ArgError::InvalidValue {
+                            flag: "<SESSION_ID>",
+                            reason: error.to_string(),
+                        }
+                    })?);
+                }
+            }
+            continue;
+        }
+
         match s {
-            "-h" | "--help" => {
-                args.help = true;
-                return Ok(args);
-            }
-            "-V" | "--version" => {
-                args.version = true;
-                return Ok(args);
-            }
             "--json" => args.json = true,
             "--list-models" => args.list_models = true,
             "--daemon" => args.daemon = true,
             "--rlm" => args.overrides.subagents_enabled = Some(true),
             "--no-rlm" => args.overrides.subagents_enabled = Some(false),
             "--workspace" => {
+                workspace_seen = true;
                 args.workspace = PathBuf::from(next_os(&mut it, "--workspace")?);
             }
             "--prompt" => {
@@ -220,10 +309,72 @@ where
                 })?;
                 args.timeout_secs = Some(secs);
             }
+            "export" => export_draft = Some(ExportDraft::default()),
+            "--format" | "--include-children" | "--output" => {
+                return Err(ArgError::InvalidUsage(format!(
+                    "`{s}` requires the `export` subcommand"
+                )));
+            }
             other => return Err(ArgError::UnexpectedArg(other.to_owned())),
         }
     }
+
+    if let Some(draft) = export_draft {
+        if args.prompt.is_some()
+            || args.prompt_file.is_some()
+            || args.session.is_some()
+            || args.list_models
+            || args.json
+            || args.worker_bin.is_some()
+            || args.timeout_secs.is_some()
+            || args.overrides != SessionOverrides::default()
+            || workspace_seen
+        {
+            return Err(ArgError::InvalidUsage(
+                "run-only flags (--prompt, --prompt-file, --session, --list-models, --json, \
+                 --workspace, runtime overrides, --timeout-secs, --worker-bin) cannot be combined \
+                 with `export`"
+                    .to_owned(),
+            ));
+        }
+        let session_id = draft
+            .session_id
+            .ok_or_else(|| ArgError::InvalidUsage("export requires `<SESSION_ID>`".to_owned()))?;
+        let format = draft.format.ok_or_else(|| {
+            ArgError::InvalidUsage("export requires `--format <markdown|json>`".to_owned())
+        })?;
+        args.export = Some(ExportArgs {
+            session_id,
+            format,
+            include_children: draft.include_children,
+            output: draft.output,
+        });
+    }
+
     Ok(args)
+}
+
+fn is_known_non_export_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--workspace"
+            | "--prompt"
+            | "--prompt-file"
+            | "--session"
+            | "--permission-mode"
+            | "--provider"
+            | "--model"
+            | "--reasoning"
+            | "--rlm"
+            | "--no-rlm"
+            | "--max-steps"
+            | "--timeout-secs"
+            | "--worker-bin"
+            | "--json"
+            | "--list-models"
+            | "-V"
+            | "--version"
+    )
 }
 
 fn next_os(

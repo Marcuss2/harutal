@@ -22,6 +22,12 @@ use serde_json::Value;
 use crate::error::{FieldError, HostError};
 use crate::ids::{ConfigRevision, ConfirmationId, UploadId};
 
+pub use harutal_core::export::{
+    ExportFormat, ExportSessionRequest, ExportSessionResponse, ExportToolCallPayload,
+    ExportTurnSummary, ExportedSession, SESSION_EXPORT_SCHEMA_VERSION, SessionExportDocument,
+    SessionExportTotals, TranscriptEntry, TranscriptItem,
+};
+
 /// Current `harutal-host-proto` wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Default negotiated maximum NDJSON frame size (4 MiB).

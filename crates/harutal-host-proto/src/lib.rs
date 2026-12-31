@@ -16,6 +16,11 @@ pub use codec::{
     JsonRpcResponse,
 };
 pub use error::{FieldError, HostError};
+pub use harutal_core::export::{
+    ExportFormat, ExportSessionRequest, ExportSessionResponse, ExportToolCallPayload,
+    ExportTurnSummary, ExportedSession, SESSION_EXPORT_SCHEMA_VERSION, SessionExportDocument,
+    SessionExportTotals, TranscriptEntry, TranscriptItem,
+};
 pub use ids::{ConfigRevision, ConfirmationId, ConfirmationIdKind, UploadId, UploadIdKind};
 pub use types::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, CompactionState,

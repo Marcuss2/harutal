@@ -4,6 +4,7 @@ pub mod compaction;
 pub mod content;
 pub mod error;
 pub mod events;
+pub mod export;
 pub mod ids;
 pub mod llm;
 pub mod memory;

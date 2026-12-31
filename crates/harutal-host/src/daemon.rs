@@ -25,8 +25,9 @@ use harutal_core::ids::{ApprovalId, ProviderId, SessionId};
 use harutal_core::policy::ApprovalDecision;
 use harutal_host_proto::{
     BlobGetChunkRequest, BlobPutChunkRequest, BoundedNdjsonCodec, ConfigEditRequest,
-    HandshakeRequest, HostCapabilities, HostError, HostEvent, JsonRpcErrorObject, JsonRpcMessage,
-    JsonRpcNotification, JsonRpcResponse, SendMessageRequest, SourcePageRequest, SubscribeRequest,
+    ExportSessionRequest, HandshakeRequest, HostCapabilities, HostError, HostEvent,
+    JsonRpcErrorObject, JsonRpcMessage, JsonRpcNotification, JsonRpcResponse, SendMessageRequest,
+    SourcePageRequest, SubscribeRequest,
 };
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
@@ -735,6 +736,11 @@ async fn dispatch_request(
             let params: SessionIdParams = parse_params(params)?;
             service.full_compaction(params.session_id).await?;
             Ok(Value::Null)
+        }
+        "session.export" => {
+            let req: ExportSessionRequest = parse_params(params)?;
+            let response = service.export_session(&req).await?;
+            to_value(response)
         }
         "blob.put_chunk" => {
             let req: BlobPutChunkRequest = parse_params(params)?;

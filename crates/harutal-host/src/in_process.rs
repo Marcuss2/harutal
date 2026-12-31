@@ -7,10 +7,10 @@ use harutal_core::ids::{ApprovalId, ProviderId, SessionId};
 use harutal_core::policy::ApprovalDecision;
 use harutal_host_proto::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, BoxFuture,
-    ConfigCommitOutcome, ConfigEditRequest, CredentialStatus, HandshakeRequest, HostCapabilities,
-    HostClient, HostError, HostEvent, LoadedConfigView, RepairReportDto, SendAck,
-    SendMessageRequest, SessionListItem, SourcePageOutput, SourcePageRequest, SubscribeAck,
-    SubscribeRequest,
+    ConfigCommitOutcome, ConfigEditRequest, CredentialStatus, ExportSessionRequest,
+    ExportSessionResponse, HandshakeRequest, HostCapabilities, HostClient, HostError, HostEvent,
+    LoadedConfigView, RepairReportDto, SendAck, SendMessageRequest, SessionListItem,
+    SourcePageOutput, SourcePageRequest, SubscribeAck, SubscribeRequest,
 };
 use secrecy::SecretString;
 use tokio::sync::mpsc;
@@ -188,5 +188,12 @@ impl HostClient for InProcessHost {
         workspace: Option<PathBuf>,
     ) -> BoxFuture<'_, Result<AboutInfo, HostError>> {
         Box::pin(async move { self.service.about_info(workspace).await })
+    }
+
+    fn export_session(
+        &self,
+        req: ExportSessionRequest,
+    ) -> BoxFuture<'_, Result<ExportSessionResponse, HostError>> {
+        Box::pin(async move { self.service.export_session(&req).await })
     }
 }

@@ -15,11 +15,11 @@ use harutal_core::ids::{ApprovalId, ProviderId, Seq, SessionId};
 use harutal_core::policy::ApprovalDecision;
 use harutal_host_proto::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, BoundedNdjsonCodec,
-    BoxFuture, ConfigCommitOutcome, ConfigEditRequest, CredentialStatus, HandshakeRequest,
-    HostCapabilities, HostClient, HostError, HostEvent, JsonRpcMessage, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, LoadedConfigView, RepairReportDto, SendAck,
-    SendMessageRequest, SessionListItem, SourcePageOutput, SourcePageRequest, SubscribeAck,
-    SubscribeRequest, build_version,
+    BoxFuture, ConfigCommitOutcome, ConfigEditRequest, CredentialStatus, ExportSessionRequest,
+    ExportSessionResponse, HandshakeRequest, HostCapabilities, HostClient, HostError, HostEvent,
+    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, LoadedConfigView,
+    RepairReportDto, SendAck, SendMessageRequest, SessionListItem, SourcePageOutput,
+    SourcePageRequest, SubscribeAck, SubscribeRequest, build_version,
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Serialize;
@@ -447,6 +447,16 @@ impl HostClient for UnixSocketHostClient {
         Box::pin(async move {
             let params = params_value(&AboutInfoParams { workspace })?;
             self.call("host.about_info", Some(params), false).await
+        })
+    }
+
+    fn export_session(
+        &self,
+        req: ExportSessionRequest,
+    ) -> BoxFuture<'_, Result<ExportSessionResponse, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&req)?;
+            self.call("session.export", Some(params), false).await
         })
     }
 }
