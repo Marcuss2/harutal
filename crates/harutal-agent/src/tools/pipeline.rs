@@ -468,6 +468,13 @@ impl ToolPipeline {
         self
     }
 
+    /// Sets an optional `RUSTC_WRAPPER` (`sccache`) exported by `shell.exec` (ADR 0049).
+    #[must_use]
+    pub fn with_rustc_wrapper(mut self, rustc_wrapper: Option<PathBuf>) -> Self {
+        self.shell = self.shell.with_rustc_wrapper(rustc_wrapper);
+        self
+    }
+
     /// Returns the canonical tool descriptors for this pipeline.
     #[must_use]
     pub fn descriptors(&self) -> &[ToolDescriptor] {

@@ -185,6 +185,7 @@ pub(crate) struct ChildSessionOptions {
     pub(crate) subagent_context: Option<Value>,
     pub(crate) result_slot: SubagentResultSlot,
     pub(crate) cargo_target_dir: Option<PathBuf>,
+    pub(crate) rustc_wrapper: Option<PathBuf>,
 }
 
 struct RuntimeDeps {
@@ -207,6 +208,7 @@ struct RuntimeDeps {
     tree: Arc<SubagentTreeState>,
     result_slot: SubagentResultSlot,
     cargo_target_dir: Option<PathBuf>,
+    rustc_wrapper: Option<PathBuf>,
     child_observer: Option<Arc<dyn ChildSessionObserver>>,
     endpoint: SharedEndpoint,
 }
@@ -263,6 +265,7 @@ impl RuntimeDeps {
                 lineage: self.lineage.clone(),
                 workspace: self.workspace.clone(),
                 cargo_target_dir: self.cargo_target_dir.clone(),
+                rustc_wrapper: self.rustc_wrapper.clone(),
                 xdg: self.xdg.clone(),
                 config: config.clone(),
                 worker_binary: self.worker_binary.clone(),
@@ -295,6 +298,7 @@ impl RuntimeDeps {
         .with_blobs(Arc::clone(&blobs))
         .with_max_data_bytes(config.limits.subagent_max_data_bytes)
         .with_cargo_target_dir(self.cargo_target_dir.clone())
+        .with_rustc_wrapper(self.rustc_wrapper.clone())
         .with_subagents_enabled(config.agent.subagents_enabled)
         .with_endpoint(Arc::clone(&self.endpoint))
         .with_agents_handler(agents_handler);
@@ -448,29 +452,38 @@ impl SessionActor {
         let policy = PolicyEngine::with_xdg_roots(&configured_workspace, &xdg)
             .map_err(|error| ConfigError::validation("workspace", error.to_string()))?;
         let workspace = policy.workspace_root().to_path_buf();
-        let (lineage, tree, forwarded_approvals, subagent_context, result_slot, cargo_target_dir) =
-            match role {
-                SessionRole::Child(options) => (
-                    Some(options.lineage),
-                    options.tree,
-                    Some(options.forwarded_approvals),
-                    options.subagent_context,
-                    options.result_slot,
-                    options.cargo_target_dir,
-                ),
-                SessionRole::Root => (
-                    None,
-                    Arc::new(SubagentTreeState::new(
-                        session_id,
-                        workspace.clone(),
-                        xdg.sessions_dir(),
-                    )),
-                    None,
-                    None,
-                    Arc::new(Mutex::new(None)),
-                    None,
-                ),
-            };
+        let (
+            lineage,
+            tree,
+            forwarded_approvals,
+            subagent_context,
+            result_slot,
+            cargo_target_dir,
+            rustc_wrapper,
+        ) = match role {
+            SessionRole::Child(options) => (
+                Some(options.lineage),
+                options.tree,
+                Some(options.forwarded_approvals),
+                options.subagent_context,
+                options.result_slot,
+                options.cargo_target_dir,
+                options.rustc_wrapper,
+            ),
+            SessionRole::Root => (
+                None,
+                Arc::new(SubagentTreeState::new(
+                    session_id,
+                    workspace.clone(),
+                    xdg.sessions_dir(),
+                )),
+                None,
+                None,
+                Arc::new(Mutex::new(None)),
+                None,
+                None,
+            ),
+        };
         let (endpoint, wake_rx) = tree.register_endpoint(session_id);
         let log = JsonlLog::for_session(&dir);
         if log.path().exists() {
@@ -535,6 +548,7 @@ impl SessionActor {
             tree,
             result_slot,
             cargo_target_dir,
+            rustc_wrapper,
             child_observer,
             endpoint: Arc::clone(&endpoint),
         };

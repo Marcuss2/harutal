@@ -571,11 +571,13 @@ pub fn deduplicate_subagent_name(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeCargoTarget {
-    /// Share `<root_workspace>/target` across worktrees (default: fast incremental builds,
-    /// lower disk/RAM usage, serialized via Cargo's lock).
-    #[default]
+    /// Share `<root_workspace>/target` across worktrees (opt-in only for non-overlapping crates
+    /// or serial builds; concurrent edits to the same crate can cross-link stale `.rmeta` files).
     Shared,
-    /// Let each worktree use its own local `target/` directory.
+    /// Give each worktree its own `CARGO_TARGET_DIR=<worktree>/target` (default: prevents
+    /// cross-worktree `.rmeta`/`.rlib` clobbering and stale `CARGO_MANIFEST_DIR` paths in test
+    /// binaries; pairs automatically with `RUSTC_WRAPPER=<sccache>` when `sccache` is on `PATH`).
+    #[default]
     Isolated,
 }
 

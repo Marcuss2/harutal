@@ -263,13 +263,13 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
                     "before_context",
                     ValueType::Int,
                     false,
-                    "Number of preceding context lines to attach to each match (0..=20, default 0).",
+                    "Number of preceding context lines to attach to each match (0..=100, default 0).",
                 ),
                 param(
                     "after_context",
                     ValueType::Int,
                     false,
-                    "Number of following context lines to attach to each match (0..=20, default 0).",
+                    "Number of following context lines to attach to each match (0..=100, default 0).",
                 ),
             ],
             object(

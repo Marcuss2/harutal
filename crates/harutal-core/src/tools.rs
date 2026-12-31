@@ -186,7 +186,7 @@ pub struct FsGlobArgs {
 /// Maximum number of entries accepted in `fs.grep` `paths`.
 pub const FS_GREP_MAX_PATHS: usize = 64;
 /// Maximum `before_context` / `after_context` lines accepted in `fs.grep`.
-pub const FS_GREP_MAX_CONTEXT_LINES: u64 = 20;
+pub const FS_GREP_MAX_CONTEXT_LINES: u64 = 100;
 
 /// Arguments for `fs.grep`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,10 +208,10 @@ pub struct FsGrepArgs {
     /// Whether to include `.gitignore`d paths (still pruning `.git/`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_ignored: Option<bool>,
-    /// Optional number of preceding lines attached to each match (`0..=20`, default `0`).
+    /// Optional number of preceding lines attached to each match (`0..=100`, default `0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_context: Option<u64>,
-    /// Optional number of following lines attached to each match (`0..=20`, default `0`).
+    /// Optional number of following lines attached to each match (`0..=100`, default `0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_context: Option<u64>,
 }

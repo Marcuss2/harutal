@@ -759,6 +759,104 @@ await tools.agents.set_result(value={"cargo_target_dir": sh["stdout"]})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spawn_rlm_worktree_default_isolated_cargo_target() -> TestResult {
+    let fixture = RlmTestFixture::new(|config| {
+        config.permissions.mode = PermissionMode::DangerFullAccess;
+    })
+    .await?;
+    assert_eq!(
+        fixture.config.limits.worktree_cargo_target,
+        WorktreeCargoTarget::Isolated
+    );
+
+    run_git(&fixture.workspace, &["init"])?;
+    run_git(
+        &fixture.workspace,
+        &["config", "user.email", "test@harutal.local"],
+    )?;
+    run_git(&fixture.workspace, &["config", "user.name", "Harutal Test"])?;
+    std::fs::write(
+        fixture.workspace.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )?;
+    std::fs::write(fixture.workspace.join("README.md"), "initial\n")?;
+    run_git(&fixture.workspace, &["add", "."])?;
+    run_git(&fixture.workspace, &["commit", "-m", "init"])?;
+
+    let root_id = fixture.root_session_id;
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        if req.session_id == Some(root_id) {
+            if count_tool_results(&req) == 0 {
+                let code = r#"
+import asyncio
+res = await tools.agents.spawn_rlm(
+    name="iso-1",
+    prompt="check cargo target dir",
+    workspace="worktree",
+    board=False,
+)
+for _ in range(400):
+    r = await tools.agents.get_result(agent_id=res["agent_id"])
+    if r["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+r["status"]
+"#;
+                code_step_events("root_wt_iso", code, 100)
+            } else {
+                text_step_events("wt-iso-done", 120)
+            }
+        } else if count_tool_results(&req) == 0 {
+            let code = r#"
+sh = await tools.shell.exec(command="printf '%s' \"$CARGO_TARGET_DIR\"")
+await tools.agents.set_result(value={"cargo_target_dir": sh["stdout"]})
+"checked"
+"#;
+            code_step_events("child_wt_iso", code, 60)
+        } else {
+            text_step_events("child-wt-iso-done", 80)
+        }
+    });
+
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("isolated worktree test").await?;
+    driver.close().await?;
+
+    let events = log.read_active_prefix()?.events;
+    let (child_session_id, status, data_ref) = events
+        .iter()
+        .find_map(|e| match &e.event {
+            SessionEvent::SubagentSettled {
+                child_session_id,
+                status,
+                data_ref,
+                ..
+            } => Some((*child_session_id, *status, data_ref.clone())),
+            _ => None,
+        })
+        .expect("subagent/settled event");
+    assert_eq!(status, SubagentStatus::Completed);
+    let expected_worktree_target = fixture
+        .xdg
+        .state_dir()
+        .join("worktrees")
+        .join(child_session_id.to_string())
+        .join("target");
+    let root_target = std::fs::canonicalize(&fixture.workspace)?.join("target");
+    assert_ne!(expected_worktree_target, root_target);
+    if let Some(DataPayloadRef::Inline(inline)) = data_ref {
+        assert_eq!(
+            inline.value()["cargo_target_dir"],
+            Value::String(expected_worktree_target.display().to_string())
+        );
+    } else {
+        panic!("expected inline cargo_target_dir data");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spawn_rlm_fork_resume_and_mutual_exclusion() -> TestResult {
     let fixture = RlmTestFixture::new(|_| {}).await?;
     let root_id = fixture.root_session_id;

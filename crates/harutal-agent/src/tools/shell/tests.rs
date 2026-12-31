@@ -779,3 +779,24 @@ fn environment_lookup_ignores_arbitrary_variables() {
         "arbitrary host variables are never exported"
     );
 }
+
+#[test]
+fn environment_exports_rustc_wrapper_only_when_configured_and_keeps_secrets_out() {
+    let base = ShellEnvironment::from_lookup(|name| match name {
+        "PATH" => Some(OsString::from("/bin")),
+        "AWS_SECRET_ACCESS_KEY" => Some(OsString::from("canary")),
+        _ => None,
+    });
+    assert!(
+        base.variables()
+            .iter()
+            .all(|(name, _)| *name != "RUSTC_WRAPPER")
+    );
+    let wrapped = base.with_rustc_wrapper(Some(PathBuf::from("/usr/bin/sccache")));
+    let vars = wrapped.variables();
+    assert!(
+        vars.iter()
+            .any(|(name, value)| *name == "RUSTC_WRAPPER" && value == "/usr/bin/sccache")
+    );
+    assert!(vars.iter().all(|(_, value)| value != "canary"));
+}

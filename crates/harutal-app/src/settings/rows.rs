@@ -1117,7 +1117,7 @@ impl SettingsState {
             let selected = config.limits.worktree_cargo_target.as_str().to_owned();
             return (
                 RowControl::Enum {
-                    options: vec!["shared".to_owned(), "isolated".to_owned()],
+                    options: vec!["isolated".to_owned(), "shared".to_owned()],
                     selected: selected.clone(),
                 },
                 selected,

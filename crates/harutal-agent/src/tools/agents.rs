@@ -452,6 +452,7 @@ struct KnownChild {
     lineage: SubagentLineage,
     workspace_path: PathBuf,
     cargo_target_dir: Option<PathBuf>,
+    rustc_wrapper: Option<PathBuf>,
 }
 
 /// Last settled turn snapshot cached for live `agents.get_result` reads.
@@ -940,6 +941,7 @@ pub(crate) struct SubagentOrchestratorConfig {
     pub(crate) lineage: Option<SubagentLineage>,
     pub(crate) workspace: PathBuf,
     pub(crate) cargo_target_dir: Option<PathBuf>,
+    pub(crate) rustc_wrapper: Option<PathBuf>,
     pub(crate) xdg: XdgRoots,
     pub(crate) config: ConfigV1,
     pub(crate) worker_binary: PathBuf,
@@ -963,6 +965,7 @@ pub(crate) struct SubagentOrchestrator {
     lineage: Option<SubagentLineage>,
     workspace: PathBuf,
     cargo_target_dir: Option<PathBuf>,
+    rustc_wrapper: Option<PathBuf>,
     xdg: XdgRoots,
     config: ConfigV1,
     worker_binary: PathBuf,
@@ -987,6 +990,7 @@ impl SubagentOrchestrator {
             lineage: config.lineage,
             workspace: config.workspace,
             cargo_target_dir: config.cargo_target_dir,
+            rustc_wrapper: config.rustc_wrapper,
             xdg: config.xdg,
             config: config.config,
             worker_binary: config.worker_binary,
@@ -2323,6 +2327,7 @@ impl SubagentOrchestrator {
             child_lineage,
             child_workspace_path,
             child_cargo_target_dir,
+            child_rustc_wrapper,
             seed,
             fork_events,
             hydrated_context,
@@ -2347,21 +2352,18 @@ impl SubagentOrchestrator {
                     .map(|child| child.workspace_path.clone())
                     .or_else(|| disk.as_ref().map(|record| record.workspace_path.clone()))
                     .unwrap_or_else(|| self.workspace.clone());
-                let cargo_target_dir = known
+                let (cargo_target_dir, rustc_wrapper) = known
                     .as_ref()
-                    .and_then(|child| child.cargo_target_dir.clone())
-                    .or_else(|| match lineage.workspace {
-                        SubagentWorkspace::Inherit => self.cargo_target_dir.clone(),
-                        SubagentWorkspace::Worktree { .. } => {
-                            if self.config.limits.worktree_cargo_target
-                                == WorktreeCargoTarget::Shared
-                                && self.tree.root_workspace.join("Cargo.toml").is_file()
-                            {
-                                Some(self.tree.root_workspace.join("target"))
-                            } else {
-                                None
-                            }
+                    .map(|child| (child.cargo_target_dir.clone(), child.rustc_wrapper.clone()))
+                    .unwrap_or_else(|| match lineage.workspace {
+                        SubagentWorkspace::Inherit => {
+                            (self.cargo_target_dir.clone(), self.rustc_wrapper.clone())
                         }
+                        SubagentWorkspace::Worktree { .. } => resolve_worktree_cargo_env(
+                            &self.tree.root_workspace,
+                            &workspace_path,
+                            self.config.limits.worktree_cargo_target,
+                        ),
                     });
                 let context_ref = self.find_spawn_context_ref(resume_id);
                 let hydrated = match &context_ref {
@@ -2380,6 +2382,7 @@ impl SubagentOrchestrator {
                         lineage: lineage.clone(),
                         workspace_path: workspace_path.clone(),
                         cargo_target_dir: cargo_target_dir.clone(),
+                        rustc_wrapper: rustc_wrapper.clone(),
                     },
                 );
                 (
@@ -2387,6 +2390,7 @@ impl SubagentOrchestrator {
                     lineage,
                     workspace_path,
                     cargo_target_dir,
+                    rustc_wrapper,
                     SubagentSeed::Resume {
                         child_session_id: resume_id,
                     },
@@ -2413,6 +2417,7 @@ impl SubagentOrchestrator {
                         SubagentWorkspace::Inherit,
                         self.workspace.clone(),
                         self.cargo_target_dir.clone(),
+                        self.rustc_wrapper.clone(),
                     )),
                     WorkspaceRequest::Worktree => {
                         create_git_worktree(
@@ -2426,13 +2431,14 @@ impl SubagentOrchestrator {
                         .await
                     }
                 };
-                let (subagent_workspace, workspace_path, cargo_target_dir) = match workspace_setup {
-                    Ok(setup) => setup,
-                    Err(error) => {
-                        self.tree.release_name(&name);
-                        return Err(error);
-                    }
-                };
+                let (subagent_workspace, workspace_path, cargo_target_dir, rustc_wrapper) =
+                    match workspace_setup {
+                        Ok(setup) => setup,
+                        Err(error) => {
+                            self.tree.release_name(&name);
+                            return Err(error);
+                        }
+                    };
                 let mut redacted_role = args.role.clone();
                 if let Some(role) = &mut redacted_role {
                     redact_subagent_role(&lock(&self.redactor), role);
@@ -2466,6 +2472,7 @@ impl SubagentOrchestrator {
                         lineage: lineage.clone(),
                         workspace_path: workspace_path.clone(),
                         cargo_target_dir: cargo_target_dir.clone(),
+                        rustc_wrapper: rustc_wrapper.clone(),
                     },
                 );
                 (
@@ -2473,6 +2480,7 @@ impl SubagentOrchestrator {
                     lineage,
                     workspace_path,
                     cargo_target_dir,
+                    rustc_wrapper,
                     seed,
                     fork_events,
                     hydrated,
@@ -2607,6 +2615,7 @@ impl SubagentOrchestrator {
                 subagent_context: hydrated_context,
                 result_slot: Arc::clone(&child_result_slot),
                 cargo_target_dir: child_cargo_target_dir,
+                rustc_wrapper: child_rustc_wrapper,
             })),
         )
         .map_err(|error| ToolError::Io {
@@ -3061,6 +3070,51 @@ pub(crate) fn summarize_child_turn(
     (last_assistant_text, usage, turn_end_reason)
 }
 
+fn detect_sccache_in_path(path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join("sccache");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_worktree_cargo_env(
+    root_workspace: &Path,
+    worktree_path: &Path,
+    cargo_target_mode: WorktreeCargoTarget,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    if !root_workspace.join("Cargo.toml").is_file() {
+        return (None, None);
+    }
+    let cargo_target_dir = match cargo_target_mode {
+        WorktreeCargoTarget::Isolated => worktree_path.join("target"),
+        WorktreeCargoTarget::Shared => root_workspace.join("target"),
+    };
+    let rustc_wrapper = detect_sccache_in_path(std::env::var_os("PATH").as_deref());
+    (Some(cargo_target_dir), rustc_wrapper)
+}
+
 async fn create_git_worktree(
     root_workspace: &Path,
     xdg: &XdgRoots,
@@ -3068,7 +3122,7 @@ async fn create_git_worktree(
     child_session_id: SessionId,
     name: &SubagentName,
     cargo_target_mode: WorktreeCargoTarget,
-) -> Result<(SubagentWorkspace, PathBuf, Option<PathBuf>), ToolError> {
+) -> Result<(SubagentWorkspace, PathBuf, Option<PathBuf>, Option<PathBuf>), ToolError> {
     let head_output = Command::new("git")
         .arg("-C")
         .arg(root_workspace)
@@ -3133,12 +3187,8 @@ async fn create_git_worktree(
         });
     }
 
-    let cargo_target_dir = match cargo_target_mode {
-        WorktreeCargoTarget::Shared if root_workspace.join("Cargo.toml").is_file() => {
-            Some(root_workspace.join("target"))
-        }
-        WorktreeCargoTarget::Shared | WorktreeCargoTarget::Isolated => None,
-    };
+    let (cargo_target_dir, rustc_wrapper) =
+        resolve_worktree_cargo_env(root_workspace, &worktree_path, cargo_target_mode);
 
     Ok((
         SubagentWorkspace::Worktree {
@@ -3147,6 +3197,7 @@ async fn create_git_worktree(
         },
         worktree_path,
         cargo_target_dir,
+        rustc_wrapper,
     ))
 }
 
@@ -3261,6 +3312,76 @@ fn next_swarm_post_id() -> SwarmPostId {
 
 pub(crate) fn next_session_id() -> SessionId {
     SessionId::from_u128(next_uuid_v7_bits())
+}
+
+#[cfg(test)]
+mod cargo_env_tests {
+    use super::*;
+
+    #[test]
+    fn detect_sccache_finds_executable_and_skips_non_executable() {
+        let dir_empty = tempfile::tempdir().unwrap();
+        let dir_nonexec = tempfile::tempdir().unwrap();
+        let dir_exec = tempfile::tempdir().unwrap();
+
+        let nonexec = dir_nonexec.path().join("sccache");
+        std::fs::write(&nonexec, b"not executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let exec = dir_exec.path().join("sccache");
+        std::fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let path_empty = std::env::join_paths([dir_empty.path()]).unwrap();
+        assert_eq!(detect_sccache_in_path(Some(path_empty.as_os_str())), None);
+        assert_eq!(detect_sccache_in_path(None), None);
+
+        #[cfg(unix)]
+        {
+            let path_nonexec = std::env::join_paths([dir_nonexec.path()]).unwrap();
+            assert_eq!(detect_sccache_in_path(Some(path_nonexec.as_os_str())), None);
+        }
+
+        let path_with_exec =
+            std::env::join_paths([dir_empty.path(), dir_nonexec.path(), dir_exec.path()]).unwrap();
+        assert_eq!(
+            detect_sccache_in_path(Some(path_with_exec.as_os_str())),
+            Some(exec)
+        );
+    }
+
+    #[test]
+    fn resolve_worktree_cargo_env_selects_isolated_or_shared_when_cargo_toml_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+
+        // Without Cargo.toml, neither mode injects Cargo env vars.
+        assert_eq!(
+            resolve_worktree_cargo_env(root.path(), wt.path(), WorktreeCargoTarget::Isolated),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_worktree_cargo_env(root.path(), wt.path(), WorktreeCargoTarget::Shared),
+            (None, None)
+        );
+
+        std::fs::write(root.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let (isolated_dir, _) =
+            resolve_worktree_cargo_env(root.path(), wt.path(), WorktreeCargoTarget::Isolated);
+        assert_eq!(isolated_dir, Some(wt.path().join("target")));
+
+        let (shared_dir, _) =
+            resolve_worktree_cargo_env(root.path(), wt.path(), WorktreeCargoTarget::Shared);
+        assert_eq!(shared_dir, Some(root.path().join("target")));
+    }
 }
 
 #[cfg(test)]

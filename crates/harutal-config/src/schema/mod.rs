@@ -862,7 +862,7 @@ pub struct LimitsConfig {
     /// Default maximum steps per `tools.agents.spawn_rlm` invocation (default 80, ADR 0049).
     #[serde(default = "default_subagent_default_max_steps")]
     pub subagent_default_max_steps: NonZeroU32,
-    /// Whether worktree subagents share `<root_workspace>/target` via `CARGO_TARGET_DIR` (default `shared`).
+    /// Strategy for `CARGO_TARGET_DIR` inside worktree subagents (default `isolated`).
     #[serde(default)]
     pub worktree_cargo_target: WorktreeCargoTarget,
 }
@@ -887,7 +887,7 @@ impl Default for LimitsConfig {
             subagent_max_data_bytes: default_subagent_max_data_bytes(),
             subagent_tree_max_tokens: None,
             subagent_default_max_steps: default_subagent_default_max_steps(),
-            worktree_cargo_target: WorktreeCargoTarget::Shared,
+            worktree_cargo_target: WorktreeCargoTarget::Isolated,
         }
     }
 }

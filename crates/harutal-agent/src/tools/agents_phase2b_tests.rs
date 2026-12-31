@@ -232,6 +232,7 @@ impl BoardFixture {
             lineage,
             workspace: self.workspace.clone(),
             cargo_target_dir: None,
+            rustc_wrapper: None,
             xdg: self.xdg.clone(),
             config: self.config.clone(),
             worker_binary: PathBuf::from("unused-worker"),
@@ -280,6 +281,7 @@ impl BoardFixture {
                 lineage: child_lineage.clone(),
                 workspace_path: self.workspace.clone(),
                 cargo_target_dir: None,
+                rustc_wrapper: None,
             },
         );
         session_id
@@ -662,6 +664,7 @@ fn active_peer_roster_dedup_sort_and_board_filtering() {
             lineage: known_only,
             workspace_path: fx.workspace.clone(),
             cargo_target_dir: None,
+            rustc_wrapper: None,
         },
     );
 
@@ -959,6 +962,7 @@ async fn child_run_inbound_budget_settles_budget_exhausted_without_llm() {
             subagent_context: None,
             result_slot: Arc::new(Mutex::new(None)),
             cargo_target_dir: None,
+            rustc_wrapper: None,
         })),
     )
     .unwrap();

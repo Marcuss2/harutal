@@ -59,8 +59,9 @@ const DEFAULT_TMPDIR: &str = "/tmp";
 ///
 /// Only the named variables required by the v1 security specification are ever exported:
 /// `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR`, `SHELL`, `TERM=dumb`, `NO_COLOR=1`, `PAGER=cat`,
-/// `GIT_PAGER=cat`, `GIT_EDITOR=true`, and `GIT_TERMINAL_PROMPT=0`, plus an optional
-/// `CARGO_TARGET_DIR` injected by Harutal for isolated git worktree subagents (ADR 0049).
+/// `GIT_PAGER=cat`, `GIT_EDITOR=true`, and `GIT_TERMINAL_PROMPT=0`, plus optional
+/// `CARGO_TARGET_DIR` and `RUSTC_WRAPPER` (`sccache`) injected by Harutal for isolated git
+/// worktree subagents (ADR 0049).
 /// No other host environment variable (in particular credentials) is inherited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellEnvironment {
@@ -70,6 +71,7 @@ pub struct ShellEnvironment {
     lang: OsString,
     tmpdir: OsString,
     cargo_target_dir: Option<PathBuf>,
+    rustc_wrapper: Option<PathBuf>,
 }
 
 impl ShellEnvironment {
@@ -94,6 +96,7 @@ impl ShellEnvironment {
             lang: get("LANG", DEFAULT_LANG),
             tmpdir: get("TMPDIR", DEFAULT_TMPDIR),
             cargo_target_dir: None,
+            rustc_wrapper: None,
         }
     }
 
@@ -108,6 +111,20 @@ impl ShellEnvironment {
     #[must_use]
     pub fn cargo_target_dir(&self) -> Option<&Path> {
         self.cargo_target_dir.as_deref()
+    }
+
+    /// Sets an optional `RUSTC_WRAPPER` (for example detected `sccache`) exported to child shells
+    /// (ADR 0049).
+    #[must_use]
+    pub fn with_rustc_wrapper(mut self, rustc_wrapper: Option<PathBuf>) -> Self {
+        self.rustc_wrapper = rustc_wrapper;
+        self
+    }
+
+    /// Returns the configured `RUSTC_WRAPPER` override, if any.
+    #[must_use]
+    pub fn rustc_wrapper(&self) -> Option<&Path> {
+        self.rustc_wrapper.as_deref()
     }
 
     /// Returns the exact ordered `(name, value)` pairs exported to the child process.
@@ -129,6 +146,9 @@ impl ShellEnvironment {
         ];
         if let Some(target_dir) = &self.cargo_target_dir {
             vars.push(("CARGO_TARGET_DIR", target_dir.clone().into_os_string()));
+        }
+        if let Some(wrapper) = &self.rustc_wrapper {
+            vars.push(("RUSTC_WRAPPER", wrapper.clone().into_os_string()));
         }
         vars
     }
@@ -284,6 +304,13 @@ impl ShellExecutor {
     #[must_use]
     pub fn with_cargo_target_dir(mut self, cargo_target_dir: Option<PathBuf>) -> Self {
         self.environment = self.environment.with_cargo_target_dir(cargo_target_dir);
+        self
+    }
+
+    /// Sets an optional `RUSTC_WRAPPER` (`sccache`) exported to child shells (ADR 0049).
+    #[must_use]
+    pub fn with_rustc_wrapper(mut self, rustc_wrapper: Option<PathBuf>) -> Self {
+        self.environment = self.environment.with_rustc_wrapper(rustc_wrapper);
         self
     }
 

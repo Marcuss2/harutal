@@ -172,7 +172,7 @@ pub(super) const RESPONSE_STATE_VALUES: &[&str] = &["autodetect", "stateless", "
 pub(super) const REASONING_REPLAY_REQUIREMENT_VALUES: &[&str] =
     &["none", "reasoning_content", "tool_call_signature"];
 pub(super) const SHELL_PRIORITY_VALUES: &[&str] = &["low", "normal"];
-pub(super) const WORKTREE_CARGO_TARGET_VALUES: &[&str] = &["shared", "isolated"];
+pub(super) const WORKTREE_CARGO_TARGET_VALUES: &[&str] = &["isolated", "shared"];
 pub(super) const ORDERED_RATIOS: &[&str] = &[
     "thresholds accept % (or 0..1 ratio) of native context W or an exact token count, and must satisfy reminder < hard_push < enforce < complete",
 ];
@@ -795,12 +795,12 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         key: "worktree_cargo_target",
         label: "Worktree Cargo target",
         value_type: SettingType::Enum(WORKTREE_CARGO_TARGET_VALUES),
-        default: SettingDefault::Enum("shared"),
-        help: "Cargo target strategy for worktree subagents: shared exports CARGO_TARGET_DIR=<root>/target for fast incremental builds and lower RAM/disk usage; isolated keeps per-worktree target dirs.",
+        default: SettingDefault::Enum("isolated"),
+        help: "Cargo target strategy for worktree subagents: isolated (default) sets per-worktree CARGO_TARGET_DIR=<worktree>/target and automatically sets RUSTC_WRAPPER=<sccache> when sccache is on PATH (preventing cross-worktree .rmeta clobbering and stale CARGO_MANIFEST_DIR); shared exports CARGO_TARGET_DIR=<root>/target (opt-in only for non-overlapping crates).",
         validation: SettingValidation {
             min: None,
             max: None,
-            rules: &["must be shared or isolated"],
+            rules: &["must be isolated or shared"],
         },
         restart: SettingRestart::Live,
         user_editable: true,

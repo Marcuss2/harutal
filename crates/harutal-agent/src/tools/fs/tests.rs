@@ -2365,32 +2365,32 @@ fn grep_context_optional_fields_and_legacy_json_shape() {
 #[test]
 fn grep_context_bounds_line_cap_and_file_cap() {
     let (dir, executor) = workspace();
-    let fixture: String = (1..=50).map(|n| format!("line{n}\n")).collect();
-    write_text(dir.path(), "fifty.txt", &fixture);
+    let fixture: String = (1..=250).map(|n| format!("line{n}\n")).collect();
+    write_text(dir.path(), "many.txt", &fixture);
 
     let max_ctx = harutal_core::tools::FS_GREP_MAX_CONTEXT_LINES;
-    let mut too_many_before = grep_args_paths("line25", Some(strings(&["fifty.txt"])));
+    let mut too_many_before = grep_args_paths("line125", Some(strings(&["many.txt"])));
     too_many_before.before_context = Some(max_ctx + 1);
     assert!(is_validation(&run(
         &executor,
         HostToolCall::FsGrep(too_many_before)
     )));
 
-    let mut too_many_after = grep_args_paths("line25", Some(strings(&["fifty.txt"])));
+    let mut too_many_after = grep_args_paths("line125", Some(strings(&["many.txt"])));
     too_many_after.after_context = Some(max_ctx + 1);
     assert!(is_validation(&run(
         &executor,
         HostToolCall::FsGrep(too_many_after)
     )));
 
-    let mut max_args = grep_args_paths("line25", Some(strings(&["fifty.txt"])));
+    let mut max_args = grep_args_paths("line125", Some(strings(&["many.txt"])));
     max_args.before_context = Some(max_ctx);
     max_args.after_context = Some(max_ctx);
     let output = grep_ok(run(&executor, HostToolCall::FsGrep(max_args)));
-    assert_eq!(opt_lines(&output.matches[0].before).unwrap().len(), 20);
-    assert_eq!(opt_lines(&output.matches[0].after).unwrap().len(), 20);
+    assert_eq!(opt_lines(&output.matches[0].before).unwrap().len(), 100);
+    assert_eq!(opt_lines(&output.matches[0].after).unwrap().len(), 100);
 
-    let mut limit_args = grep_args_paths("^line", Some(strings(&["fifty.txt"])));
+    let mut limit_args = grep_args_paths("^line", Some(strings(&["many.txt"])));
     limit_args.limit = Some(2);
     limit_args.before_context = Some(1);
     limit_args.after_context = Some(3);
