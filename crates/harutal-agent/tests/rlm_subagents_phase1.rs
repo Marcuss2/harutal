@@ -908,7 +908,9 @@ except Exception as err:
                 }
                 if notices
                     .iter()
-                    .any(|notice| notice.contains("subagent settled"))
+                    .filter(|notice| notice.contains("subagent settled"))
+                    .count()
+                    >= 2
                 {
                     let code = r#"
 r = await tools.agents.get_result(agent_id=memory.session["fork_id"])
