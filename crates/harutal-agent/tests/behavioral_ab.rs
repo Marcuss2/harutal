@@ -673,8 +673,23 @@ return res"#
     for block_id in 3..=6 {
         let (first, last) = blocks[&BlockId::new(block_id)];
         for value in first.0..=last.0 {
+            let seq = Seq(value);
+            if events.iter().any(|env| {
+                env.seq == seq
+                    && matches!(
+                        env.event,
+                        SessionEvent::CompactionStart { .. }
+                            | SessionEvent::CompactionPrune { .. }
+                            | SessionEvent::CompactionSummary { .. }
+                            | SessionEvent::CompactionEnd { .. }
+                            | SessionEvent::CompactionSummarizer { .. }
+                            | SessionEvent::InstructionsSnapshot { .. }
+                    )
+            }) {
+                continue;
+            }
             assert!(
-                s2.shadowed_seqs.contains(&Seq(value)),
+                s2.shadowed_seqs.contains(&seq),
                 "merged summary closure contains block b{block_id} seq {value}"
             );
         }

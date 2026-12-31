@@ -399,13 +399,29 @@ fn assert_block_shadowed(
     block_id: BlockId,
     shadowed: &[Seq],
     blocks: &BTreeMap<BlockId, BlockRow>,
+    events: &[EventEnvelope],
 ) {
     let Some(row) = blocks.get(&block_id) else {
         panic!("block {block_id} was not completed");
     };
     for value in row.first_seq.0..=row.last_seq.0 {
+        let seq = Seq(value);
+        if events.iter().any(|env| {
+            env.seq == seq
+                && matches!(
+                    env.event,
+                    SessionEvent::CompactionStart { .. }
+                        | SessionEvent::CompactionPrune { .. }
+                        | SessionEvent::CompactionSummary { .. }
+                        | SessionEvent::CompactionEnd { .. }
+                        | SessionEvent::CompactionSummarizer { .. }
+                        | SessionEvent::InstructionsSnapshot { .. }
+                )
+        }) {
+            continue;
+        }
         assert!(
-            shadowed.contains(&Seq(value)),
+            shadowed.contains(&seq),
             "shadow closure must include block {block_id} seq {value}"
         );
     }
@@ -1489,7 +1505,23 @@ return res"#,
         new_a.anchor_seq, u1,
         "first new summary absorbs U1 and anchors at it"
     );
-    let mut expected_a = block_seq_set(&[0, 1, 2, 3], &blocks);
+    let mut expected_a: BTreeSet<Seq> = block_seq_set(&[0, 1, 2, 3], &blocks)
+        .into_iter()
+        .filter(|seq| {
+            !events.iter().any(|env| {
+                env.seq == *seq
+                    && matches!(
+                        env.event,
+                        SessionEvent::CompactionStart { .. }
+                            | SessionEvent::CompactionPrune { .. }
+                            | SessionEvent::CompactionSummary { .. }
+                            | SessionEvent::CompactionEnd { .. }
+                            | SessionEvent::CompactionSummarizer { .. }
+                            | SessionEvent::InstructionsSnapshot { .. }
+                    )
+            })
+        })
+        .collect();
     expected_a.insert(u1);
     expected_a.insert(old.event_seq);
     expected_a.insert(old.anchor_seq);
@@ -1525,12 +1557,12 @@ return res"#,
         "second new summary does not shadow the current prompt U2"
     );
     assert_block_unshadowed(BlockId::new(6), &new_b.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(0), &new_a.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(1), &new_a.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(2), &new_a.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(3), &new_a.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(4), &new_b.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(5), &new_b.shadowed_seqs, &blocks);
+    assert_block_shadowed(BlockId::new(0), &new_a.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(1), &new_a.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(2), &new_a.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(3), &new_a.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(4), &new_b.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(5), &new_b.shadowed_seqs, &blocks, &events);
     let first_summary_body = bodies[7].to_string();
     assert!(
         first_summary_body.contains("A7-U1-MARKER"),

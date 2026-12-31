@@ -1214,6 +1214,7 @@ async fn context_compact_delegates_to_the_injected_handler() {
                 compactable: harutal_core::compaction::CompactableAggregate::default(),
                 summaries: harutal_core::compaction::SummaryAggregate::default(),
                 memory: None,
+                user_sources: None,
                 range: Some(RangeStats {
                     from: BlockId::new(0),
                     to: BlockId::new(0),

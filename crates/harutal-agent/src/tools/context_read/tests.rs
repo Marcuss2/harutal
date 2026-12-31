@@ -1869,3 +1869,174 @@ fn source_reads_archived_user_message_and_reports_unavailable_sealed_history() {
         "{unavailable}"
     );
 }
+
+#[test]
+fn source_resolves_through_transitive_summary_absorption_and_ui_exposes_closure() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(31);
+    let c1 = compaction_id();
+    let c2 = CompactionId::from_u128(0x0190_f3a0_7c1e_7b2a_9d55_0000_0000_c002);
+    let events = vec![
+        SessionEvent::TurnStart { turn_id: turn_id() },
+        SessionEvent::UserMessage {
+            turn_id: turn_id(),
+            content: vec![UserContentPart::Text {
+                text: "turn one original requirement".to_owned(),
+            }],
+        },
+        assistant("b0"),
+        block_completed(0, 2, 2, 0, "b0"),
+        SessionEvent::CompactionStart {
+            compaction_id: c1,
+            trigger: CompactionTrigger::ModelBlocks,
+        },
+        SessionEvent::CompactionSummary {
+            compaction_id: c1,
+            block_range: BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+            anchor_seq: Seq(1),
+            shadowed_seqs: vec![Seq(1), Seq(2)],
+            text: "summary one".to_owned(),
+            chars: 11,
+            chars_freed: None,
+            model: None,
+        },
+        SessionEvent::CompactionEnd {
+            compaction_id: c1,
+            status: CompactionStatus::Ok,
+        },
+        assistant("b1"),
+        block_completed(1, 7, 7, 0, "b1"),
+        SessionEvent::CompactionStart {
+            compaction_id: c2,
+            trigger: CompactionTrigger::ModelBlocks,
+        },
+        // Raw shadowed_seqs references seq 5 (the first summary's event_seq), NOT seq 1 directly.
+        SessionEvent::CompactionSummary {
+            compaction_id: c2,
+            block_range: BlockRange::new(BlockId::new(0), BlockId::new(1)).unwrap(),
+            anchor_seq: Seq(7),
+            shadowed_seqs: vec![Seq(5), Seq(7)],
+            text: "summary two".to_owned(),
+            chars: 11,
+            chars_freed: None,
+            model: None,
+        },
+        SessionEvent::CompactionEnd {
+            compaction_id: c2,
+            status: CompactionStatus::Ok,
+        },
+    ];
+    write_session(root.path(), session_id, events);
+    let context = tools(&root, SecretRedactor::empty());
+    let src = context
+        .source(
+            &tool_context(session_id),
+            &ContextSourceArgs {
+                seq: Seq(1),
+                offset: None,
+                limit: None,
+            },
+        )
+        .expect("transitive absorption must not return SOURCE_UNAVAILABLE");
+    assert_eq!(
+        src.state,
+        SourceState::Summarized {
+            summary_seq: Seq(10),
+            block_range: BlockRange::new(BlockId::new(0), BlockId::new(1)).unwrap(),
+        }
+    );
+    assert_eq!(src.text, "turn one original requirement");
+
+    let dir = SessionDir::for_session(root.path(), &session_id);
+    let prefix = JsonlLog::for_session(&dir).read_active_prefix().unwrap();
+    let ui = ProjectionEngine::derive_ui_state(&prefix.events);
+    let active_summary = ui
+        .timeline
+        .iter()
+        .find_map(|item| match item {
+            harutal_store::projection::UiTimelineItem::Compaction(card) => {
+                card.summaries.iter().find(|s| s.active)
+            }
+            _ => None,
+        })
+        .expect("active summary card");
+    assert_eq!(active_summary.seq, Seq(10));
+    assert!(
+        active_summary.shadowed_seqs.contains(&Seq(1)),
+        "UI summary card must expose transitive shadowed_seqs"
+    );
+}
+
+#[test]
+fn bare_stats_lists_live_summarized_and_archived_user_sources_and_degrades_gracefully() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(32);
+    let paths =
+        write_segmented_user_source_session(root.path(), session_id, "old secret-canary CRLF");
+    let context = tools(&root, SecretRedactor::new(["secret-canary"]).unwrap());
+    let stats = context
+        .stats(&tool_context(session_id), &ContextStatsArgs::default())
+        .unwrap();
+    let manifest = stats.user_sources.expect("top-level user_sources present");
+    assert_eq!(manifest.count, 2);
+    assert!(!manifest.truncated);
+    assert_eq!(manifest.sources[0].seq, Seq(2));
+    assert_eq!(manifest.sources[0].state, SourceState::Archived);
+    assert_eq!(manifest.sources[0].chars, None);
+    assert_eq!(manifest.sources[1].state, SourceState::Live);
+    assert_eq!(
+        manifest.sources[1].chars,
+        Some(u64::try_from("live correction".chars().count()).unwrap())
+    );
+
+    // Remove the sealed segment: bare context.stats() must still succeed without error.
+    let dir = SessionDir::for_session(root.path(), &session_id);
+    std::fs::remove_file(dir.events_path().parent().unwrap().join(&paths[0])).unwrap();
+    let degraded = context
+        .stats(&tool_context(session_id), &ContextStatsArgs::default())
+        .expect("bare stats degrades gracefully when sealed segment is missing");
+    let degraded_manifest = degraded
+        .user_sources
+        .expect("live user source still listed");
+    assert_eq!(degraded_manifest.count, 1);
+    assert_eq!(degraded_manifest.sources[0].state, SourceState::Live);
+
+    // Redacted chars and 64-entry cap on active user sources.
+    let many_id = session(33);
+    let mut events = Vec::new();
+    for i in 0..70u32 {
+        events.push(SessionEvent::UserMessage {
+            turn_id: turn_id(),
+            content: vec![UserContentPart::Text {
+                text: format!("msg {i} secret-canary\nline2"),
+            }],
+        });
+    }
+    write_session(root.path(), many_id, events);
+    let many_stats = context
+        .stats(&tool_context(many_id), &ContextStatsArgs::default())
+        .unwrap();
+    let many = many_stats.user_sources.expect("manifest present");
+    assert_eq!(many.count, 70);
+    assert!(many.truncated);
+    assert_eq!(many.sources.len(), 64);
+    assert_eq!(
+        many.sources[0].chars,
+        Some(u64::try_from("msg 0 [REDACTED]\nline2".chars().count()).unwrap()),
+        "chars must reflect the redacted text length"
+    );
+
+    // Error hints point to tools.context.stats() / user_sources.
+    let err = context
+        .source(
+            &tool_context(many_id),
+            &ContextSourceArgs {
+                seq: Seq(999),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("context.stats()"), "{err}");
+    assert!(err.to_string().contains("user_sources"), "{err}");
+}

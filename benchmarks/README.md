@@ -29,7 +29,7 @@ On a 1M context window, a single run may finish below the 40% soft reminder thre
 
 [providers.<id>.models.<model-key>]
 context_window = 200_000
-output_limit_tokens = 32_768
+max_output_tokens = 32_768
 ```
 
 ## Artifacts & Scoring

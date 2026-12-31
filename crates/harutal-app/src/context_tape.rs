@@ -1431,6 +1431,7 @@ mod tests {
                 compactable: CompactableAggregate::default(),
                 summaries: SummaryAggregate::default(),
                 memory: None,
+                user_sources: None,
                 range: None,
                 chars_freed: None,
             },

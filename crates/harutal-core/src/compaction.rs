@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::error::CoreError;
 use crate::ids::{BlockId, BlockRange, Seq, ToolName, TurnId};
 use crate::memory::MemoryManifest;
+use crate::source::SourceState;
 
 /// Baseline context window for unknown models: 1,000,000 tokens (ADR 0024).
 pub const CONTEXT_WINDOW_BASELINE: u64 = 1_000_000;
@@ -997,6 +998,29 @@ impl CacheUsage {
     }
 }
 
+/// One original `user/message` entry surfaced by `context.stats` for `context.source` discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSourceRow {
+    /// 0-based event sequence number of the `user/message`.
+    pub seq: Seq,
+    /// Visibility/storage state (`live`, `summarized`, or `archived`).
+    pub state: SourceState,
+    /// Exact Unicode character count of the rendered redacted message when in active history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars: Option<u64>,
+}
+
+/// Bounded manifest of original `user/message` sources returned on `context.stats`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSourcesManifest {
+    /// Ascending user-message source rows, capped at [`MAX_SUMMARY_USER_SOURCES`].
+    pub sources: Vec<UserSourceRow>,
+    /// Exact total number of known user-message sources before capping.
+    pub count: u32,
+    /// Whether `sources` omitted entries beyond [`MAX_SUMMARY_USER_SOURCES`].
+    pub truncated: bool,
+}
+
 /// Exact context statistics returned by `context.stats` and `context.compact`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextStats {
@@ -1045,6 +1069,9 @@ pub struct ContextStats {
     /// Capped, value-free `memory.session` key manifest; `None` when the dict is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryManifest>,
+    /// Bounded manifest of original `user/message` sources for `context.source(seq=...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_sources: Option<UserSourcesManifest>,
     /// Optional per-block and per-summary detail for a requested range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<RangeStats>,
@@ -1510,6 +1537,7 @@ mod tests {
                 chars: 7_200,
             },
             memory: None,
+            user_sources: None,
             range: None,
             chars_freed: None,
         };
@@ -1611,6 +1639,7 @@ mod tests {
             compactable: CompactableAggregate::default(),
             summaries: SummaryAggregate::default(),
             memory: None,
+            user_sources: None,
             range: None,
             chars_freed: None,
         };

@@ -1575,6 +1575,7 @@ mod tests {
             compactable: Default::default(),
             summaries: Default::default(),
             memory: None,
+            user_sources: None,
             range: None,
             chars_freed: None,
         };

@@ -521,8 +521,23 @@ fn assert_shadowed_contains_blocks(
     record: &SummaryRecord,
     block_ids: &[u64],
     blocks: &BTreeMap<BlockId, (Seq, Seq)>,
+    events: &[EventEnvelope],
 ) {
     for seq in block_seq_set(block_ids, blocks) {
+        if events.iter().any(|env| {
+            env.seq == seq
+                && matches!(
+                    env.event,
+                    SessionEvent::CompactionStart { .. }
+                        | SessionEvent::CompactionPrune { .. }
+                        | SessionEvent::CompactionSummary { .. }
+                        | SessionEvent::CompactionEnd { .. }
+                        | SessionEvent::CompactionSummarizer { .. }
+                        | SessionEvent::InstructionsSnapshot { .. }
+                )
+        }) {
+            continue;
+        }
         assert!(
             record.shadowed.contains(&seq),
             "summary {} shadows block seq {}",
@@ -1217,14 +1232,14 @@ async fn run_long_session_stress(
         .ok_or_else(|| io::Error::other("U3 present"))?;
     let u4 = user_message_seq(&events, "USER-FOUR-MARKER")
         .ok_or_else(|| io::Error::other("U4 present"))?;
-    assert_shadowed_contains_blocks(&summaries[0], &[0, 1, 2, 3], &blocks);
+    assert_shadowed_contains_blocks(&summaries[0], &[0, 1, 2, 3], &blocks, &events);
     assert!(
         !summaries[0].shadowed.contains(&u1),
         "S0 cannot absorb protected U1"
     );
-    assert_shadowed_contains_blocks(&summaries[1], &[4], &blocks);
+    assert_shadowed_contains_blocks(&summaries[1], &[4], &blocks, &events);
     assert_shadowed_contains_closure(&summaries[1], &summaries[0], "C0");
-    assert_shadowed_contains_blocks(&summaries[2], &[5, 6], &blocks);
+    assert_shadowed_contains_blocks(&summaries[2], &[5, 6], &blocks, &events);
     assert!(
         !summaries[2].shadowed.contains(&summaries[1].event_seq)
             && !summaries[2].shadowed.contains(&summaries[1].anchor_seq),
@@ -1234,7 +1249,7 @@ async fn run_long_session_stress(
         !summaries[2].shadowed.contains(&u1),
         "S1 must not swallow U1"
     );
-    assert_shadowed_contains_blocks(&summaries[3], &[0, 1, 2, 3, 4, 5, 6, 7], &blocks);
+    assert_shadowed_contains_blocks(&summaries[3], &[0, 1, 2, 3, 4, 5, 6, 7], &blocks, &events);
     assert_shadowed_contains_closure(&summaries[3], &summaries[1], "M1");
     assert_shadowed_contains_closure(&summaries[3], &summaries[2], "M1");
     assert!(summaries[3].shadowed.contains(&u1), "M1 head-absorbs U1");
@@ -1242,13 +1257,13 @@ async fn run_long_session_stress(
     assert_eq!(summaries[3].anchor_seq, u1, "M1 anchors at absorbed U1");
     assert!(!summaries[3].shadowed.contains(&u3), "M1 leaves active U3");
     let blocks_8_to_57: Vec<u64> = (8..=57).collect();
-    assert_shadowed_contains_blocks(&summaries[4], &blocks_8_to_57, &blocks);
+    assert_shadowed_contains_blocks(&summaries[4], &blocks_8_to_57, &blocks, &events);
     assert_shadowed_contains_closure(&summaries[4], &summaries[3], "M2");
     assert!(summaries[4].shadowed.contains(&u3), "M2 folds interior U3");
     assert_eq!(summaries[4].anchor_seq, u1, "M2 keeps the head anchor");
     assert!(!summaries[4].shadowed.contains(&u4), "M2 leaves active U4");
     let blocks_58_to_126: Vec<u64> = (58..=126).collect();
-    assert_shadowed_contains_blocks(&summaries[5], &blocks_58_to_126, &blocks);
+    assert_shadowed_contains_blocks(&summaries[5], &blocks_58_to_126, &blocks, &events);
     assert_shadowed_contains_closure(&summaries[5], &summaries[4], "F1");
     assert!(summaries[5].shadowed.contains(&u3), "F1 covers folded U3");
     assert_eq!(summaries[5].anchor_seq, u1, "F1 keeps the head anchor");
@@ -1257,7 +1272,7 @@ async fn run_long_session_stress(
         "F1 leaves protected U4"
     );
     let blocks_127_to_198: Vec<u64> = (127..=198).collect();
-    assert_shadowed_contains_blocks(&summaries[6], &blocks_127_to_198, &blocks);
+    assert_shadowed_contains_blocks(&summaries[6], &blocks_127_to_198, &blocks, &events);
     assert_eq!(
         summaries[6].anchor_seq,
         blocks[&BlockId::new(127)].0,
@@ -1558,6 +1573,140 @@ async fn defect_summary_merge_drops_creating_block_outside_range() -> HarnessRes
     assert!(
         bodies[4].to_string().contains("B2-MARKER"),
         "b2's tool result must remain visible in the next request"
+    );
+    session.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn defect_compacting_creating_block_preserves_earlier_summary_and_user_source()
+-> HarnessResult<()> {
+    let environment = HarnessEnvironment::new(HarnessOptions::default()).await?;
+    let session = StressSession::new(environment)?;
+    let mut script = Script::new(ApiProtocol::Responses);
+    script.push_tool(session.server(), "return \"B0-MARKER\"", 1_000);
+    script.push_tool(session.server(), "return \"B1-MARKER\"", 1_000);
+    script.push_tool(
+        session.server(),
+        "res = await tools.context.compact(ranges=[{\"from\": \"block 0\", \"to\": \"block 1\", \"remove_block\": True, \"summary\": \"SUMMARY-ONE\"}])\nreturn \"B2-MARKER\"",
+        1_000,
+    );
+    script.push_tool(session.server(), "return \"B3-MARKER\"", 1_000);
+    script.push_tool(
+        session.server(),
+        "res = await tools.context.compact(ranges=[{\"from\": \"block 2\", \"to\": \"block 3\", \"remove_block\": True, \"summary\": \"SUMMARY-TWO\"}])\nreturn \"B4-MARKER\"",
+        1_000,
+    );
+    script.push_final(session.server(), "Both summaries preserved", 1_000);
+    let ui = session.send("USER-ONE-MARKER", Vec::new()).await?;
+    assert_turn_complete(&ui, "turn 1");
+    script.push_final(session.server(), "Turn 2 complete", 1_000);
+    let ui2 = session.send("USER-TWO-MARKER", Vec::new()).await?;
+    assert_turn_complete(&ui2, "turn 2");
+
+    session.assert_gap_free()?;
+    let events = session.events()?;
+    let origin = origin_of(&events)?;
+    let projected = ProjectionEngine::derive_model_history(&events, &origin, None);
+    let ranges: Vec<BlockRange> = projected
+        .live_summaries
+        .iter()
+        .map(|s| s.block_range)
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![
+            BlockRange::new(BlockId::new(0), BlockId::new(1)).unwrap(),
+            BlockRange::new(BlockId::new(2), BlockId::new(3)).unwrap(),
+        ],
+        "both disjoint summaries must remain live"
+    );
+
+    let bodies = session.request_json()?;
+    let last_body = bodies.last().expect("final request body").to_string();
+    assert!(
+        last_body.contains("SUMMARY-ONE"),
+        "SUMMARY-ONE missing from request"
+    );
+    assert!(
+        last_body.contains("SUMMARY-TWO"),
+        "SUMMARY-TWO missing from request"
+    );
+
+    let sessions_root = session
+        .environment()
+        .session_dir
+        .events_path()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let session_id = session.environment().session_id;
+    let ctx_tools = harutal_agent::tools::context_read::ContextTools::new(
+        sessions_root,
+        harutal_agent::redactor::SecretRedactor::empty(),
+        harutal_agent::tools::context_read::ContextBudget::default(),
+    );
+    let user_one_seq = events
+        .iter()
+        .find_map(|env| match &env.event {
+            SessionEvent::UserMessage { content, .. }
+                if content.iter().any(|part| {
+                    matches!(part, UserContentPart::Text { text } if text.contains("USER-ONE-MARKER"))
+                }) =>
+            {
+                Some(env.seq)
+            }
+            _ => None,
+        })
+        .expect("turn 1 user seq");
+    // In turn 1 while USER-ONE-MARKER was active it was protected so it remained Live.
+    let src = ctx_tools
+        .source_for_session(
+            session_id,
+            &harutal_core::tools::ContextSourceArgs {
+                seq: user_one_seq,
+                offset: None,
+                limit: None,
+            },
+        )
+        .expect("context.source must succeed without SOURCE_UNAVAILABLE");
+    assert_eq!(
+        src.state,
+        harutal_core::source::SourceState::Live,
+        "protected turn 1 user message stays live"
+    );
+    assert!(src.text.contains("USER-ONE-MARKER"));
+
+    // Now compact block 0..1 again in turn 2 (when turn 1 user is no longer protected)
+    // and confirm context.source returns Summarized for block 0..1 (never SOURCE_UNAVAILABLE).
+    script.push_tool(
+        session.server(),
+        "res = await tools.context.compact(ranges=[{\"from\": \"block 0\", \"to\": \"block 1\", \"remove_block\": True, \"summary\": \"S1-T3\"}])\nreturn \"ok\"",
+        1_000,
+    );
+    script.push_final(session.server(), "Turn 3 complete", 1_000);
+    let ui3 = session.send("USER-THREE-MARKER", Vec::new()).await?;
+    assert_turn_complete(&ui3, "turn 3");
+    let src2 = ctx_tools
+        .source_for_session(
+            session_id,
+            &harutal_core::tools::ContextSourceArgs {
+                seq: user_one_seq,
+                offset: None,
+                limit: None,
+            },
+        )
+        .expect("summarized source must resolve cleanly");
+    assert!(
+        matches!(
+            src2.state,
+            harutal_core::source::SourceState::Summarized { block_range, .. }
+                if block_range == BlockRange::new(BlockId::new(0), BlockId::new(1)).unwrap()
+        ),
+        "unexpected state: {:?}",
+        src2.state
     );
     session.shutdown().await?;
     Ok(())

@@ -130,6 +130,7 @@ impl ContextCompactHandler {
             compactable: history.compactable_aggregate(),
             summaries: history.summary_aggregate(),
             memory: history.memory_manifest(),
+            user_sources: None,
             range: None,
             chars_freed: None,
         }

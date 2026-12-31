@@ -111,6 +111,50 @@ pub fn dropped_image_replacement(content: &[UserContentPart]) -> Vec<UserContent
         .collect()
 }
 
+/// Inserts block-owned event sequences from `first_seq..=last_seq` into `shadowed`, excluding
+/// compaction transaction events and `instructions/snapshot` events that happened to be emitted
+/// inside the block (and any active summary's own `event_seq`).
+///
+/// Unrelated earlier summaries are only consolidated when explicitly selected through
+/// `selected_summaries`, never accidentally swallowed because their creating `context.compact`
+/// call ran inside this block.
+pub(crate) fn insert_block_shadowed_seqs(
+    events: &[EventEnvelope],
+    compaction: &ActiveCompactionMap,
+    first_seq: Seq,
+    last_seq: Seq,
+    shadowed: &mut BTreeSet<Seq>,
+) {
+    let active_summary_event_seqs: BTreeSet<Seq> = compaction
+        .active_summaries
+        .values()
+        .map(|summary| summary.event_seq)
+        .collect();
+    let excluded_event_seqs: BTreeSet<Seq> = events
+        .iter()
+        .filter(|env| env.seq >= first_seq && env.seq <= last_seq)
+        .filter(|env| {
+            matches!(
+                env.event,
+                SessionEvent::CompactionStart { .. }
+                    | SessionEvent::CompactionPrune { .. }
+                    | SessionEvent::CompactionSummary { .. }
+                    | SessionEvent::CompactionEnd { .. }
+                    | SessionEvent::CompactionSummarizer { .. }
+                    | SessionEvent::InstructionsSnapshot { .. }
+            )
+        })
+        .map(|env| env.seq)
+        .collect();
+    for value in first_seq.0..=last_seq.0 {
+        let seq = Seq(value);
+        if active_summary_event_seqs.contains(&seq) || excluded_event_seqs.contains(&seq) {
+            continue;
+        }
+        shadowed.insert(seq);
+    }
+}
+
 /// Builds the exact span for one `remove_block` summary.
 ///
 /// The span covers every sequence in the selected live blocks, each selected live summary's
@@ -162,9 +206,13 @@ pub fn build_summary_span(
                 "{block_id} has no block/completed record"
             )));
         };
-        for value in record.first_seq.0..=record.last_seq.0 {
-            shadowed.insert(Seq(value));
-        }
+        insert_block_shadowed_seqs(
+            events,
+            compaction,
+            record.first_seq,
+            record.last_seq,
+            &mut shadowed,
+        );
         removed_chars = removed_chars.saturating_add(block.chars);
         widen_range(&mut range_from, &mut range_to, *block_id, *block_id);
         span_start =

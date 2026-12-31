@@ -638,9 +638,13 @@ fn build_complete_span(
     let mut range_from: Option<BlockId> = None;
     let mut range_to: Option<BlockId> = None;
     for block in selected_blocks {
-        for value in block.first_seq.0..=block.last_seq.0 {
-            shadowed.insert(Seq(value));
-        }
+        crate::compaction::validate::insert_block_shadowed_seqs(
+            events,
+            compaction,
+            block.first_seq,
+            block.last_seq,
+            &mut shadowed,
+        );
         removed_chars = removed_chars.saturating_add(block.chars);
         widen_range(
             &mut range_from,

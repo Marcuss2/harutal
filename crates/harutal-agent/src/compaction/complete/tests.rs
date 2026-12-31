@@ -1210,3 +1210,137 @@ async fn failed_complete_compaction_does_not_refresh_or_emit_warnings() {
             .is_empty()
     );
 }
+
+#[test]
+fn complete_span_excludes_compaction_events_emitted_inside_selected_block() {
+    let ts: jiff::Timestamp = "2026-01-02T03:04:05.006Z".parse().unwrap();
+    let t1 = turn_id();
+    let cid1 = CompactionId::from_u128(9_100);
+    let s1 = step_id();
+    let s2 = step_id();
+    let events = vec![
+        EventEnvelope::new(Seq(0), ts, SessionEvent::TurnStart { turn_id: t1 }),
+        EventEnvelope::new(
+            Seq(1),
+            ts,
+            SessionEvent::UserMessage {
+                turn_id: t1,
+                content: vec![harutal_core::content::UserContentPart::Text {
+                    text: "prompt".to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            ts,
+            SessionEvent::AssistantMessage {
+                turn_id: t1,
+                step_id: s1,
+                content: vec![harutal_core::content::AssistantPart::Text {
+                    text: "b0".to_owned(),
+                }],
+                finish_reason: Some(FinishReason::Stop),
+                provider_items: Vec::new(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            ts,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(0),
+                first_seq: Seq(2),
+                last_seq: Seq(2),
+                chars: 2,
+                tool_results: 0,
+                tools: std::collections::BTreeMap::new(),
+                preview: "b0".to_owned(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(4),
+            ts,
+            SessionEvent::AssistantMessage {
+                turn_id: t1,
+                step_id: s2,
+                content: vec![harutal_core::content::AssistantPart::Text {
+                    text: "compacting b0".to_owned(),
+                }],
+                finish_reason: Some(FinishReason::ToolCalls),
+                provider_items: Vec::new(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(5),
+            ts,
+            SessionEvent::CompactionStart {
+                compaction_id: cid1,
+                trigger: CompactionTrigger::ModelBlocks,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(6),
+            ts,
+            SessionEvent::CompactionSummary {
+                compaction_id: cid1,
+                block_range: BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+                anchor_seq: Seq(2),
+                shadowed_seqs: vec![Seq(2)],
+                text: "S0".to_owned(),
+                chars: 2,
+                chars_freed: Some(1),
+                model: None,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(7),
+            ts,
+            SessionEvent::CompactionEnd {
+                compaction_id: cid1,
+                status: CompactionStatus::Ok,
+            },
+        ),
+        EventEnvelope::new(
+            Seq(8),
+            ts,
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(1),
+                first_seq: Seq(4),
+                last_seq: Seq(7),
+                chars: 13,
+                tool_results: 0,
+                tools: std::collections::BTreeMap::new(),
+                preview: "b1".to_owned(),
+            },
+        ),
+    ];
+    let origin = harutal_core::content::OriginIdentity {
+        provider: harutal_core::ids::ProviderId::try_new("test".to_owned()).unwrap(),
+        base_url: harutal_core::ids::BaseUrl::parse("http://localhost").unwrap(),
+        model: harutal_core::ids::ModelId::try_new("test".to_owned()).unwrap(),
+        api: harutal_core::ids::ApiProtocol::ChatCompletions,
+        prompt_sha256: harutal_core::ids::Sha256Digest::from_bytes(b""),
+        sdk_sha256: harutal_core::ids::Sha256Digest::from_bytes(b""),
+    };
+    let history = ProjectionEngine::derive_model_history(&events, &origin, None);
+    let compaction = crate::compaction::validate::derive_active_compaction_map(&events);
+    let b1 = history
+        .live_blocks
+        .iter()
+        .find(|b| b.block_id == BlockId::new(1))
+        .unwrap()
+        .clone();
+    let span = super::build_complete_span(
+        &events,
+        &history,
+        &compaction,
+        &[b1],
+        &[],
+        Some(Seq(2)),
+        Seq(8),
+    )
+    .unwrap();
+    assert!(!span.shadowed_seqs.contains(&Seq(5)));
+    assert!(!span.shadowed_seqs.contains(&Seq(6)));
+    assert!(!span.shadowed_seqs.contains(&Seq(7)));
+    assert!(span.shadowed_seqs.contains(&Seq(4)));
+}

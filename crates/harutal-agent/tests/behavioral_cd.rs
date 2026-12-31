@@ -535,13 +535,29 @@ fn assert_block_shadowed(
     block_id: BlockId,
     shadowed: &[Seq],
     blocks: &BTreeMap<BlockId, BlockRow>,
+    events: &[EventEnvelope],
 ) {
     let Some(row) = blocks.get(&block_id) else {
         panic!("block b{block_id} was not completed");
     };
     for value in row.first_seq.0..=row.last_seq.0 {
+        let seq = Seq(value);
+        if events.iter().any(|env| {
+            env.seq == seq
+                && matches!(
+                    env.event,
+                    SessionEvent::CompactionStart { .. }
+                        | SessionEvent::CompactionPrune { .. }
+                        | SessionEvent::CompactionSummary { .. }
+                        | SessionEvent::CompactionEnd { .. }
+                        | SessionEvent::CompactionSummarizer { .. }
+                        | SessionEvent::InstructionsSnapshot { .. }
+                )
+        }) {
+            continue;
+        }
         assert!(
-            shadowed.contains(&Seq(value)),
+            shadowed.contains(&seq),
             "shadow closure must include block b{block_id} seq {value}"
         );
     }
@@ -793,7 +809,7 @@ return "compact-done""#;
         panic!("b0 must be completed");
     };
     assert_eq!(rows[0].anchor_seq, b0.first_seq);
-    assert_block_shadowed(BlockId::new(0), &rows[0].shadowed_seqs, &blocks);
+    assert_block_shadowed(BlockId::new(0), &rows[0].shadowed_seqs, &blocks, &events);
     let resets = chain_resets(&events);
     assert_eq!(resets.len(), 1);
     assert_eq!(resets[0].0, ChainResetReason::Compaction);
@@ -3183,9 +3199,9 @@ return "compact-done""#;
         new_row.chars_freed,
         Some(b0.chars + rows[0].chars + b2.chars - new_row.chars)
     );
-    assert_block_shadowed(BlockId::new(0), &new_row.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(1), &new_row.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(2), &new_row.shadowed_seqs, &blocks);
+    assert_block_shadowed(BlockId::new(0), &new_row.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(1), &new_row.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(2), &new_row.shadowed_seqs, &blocks, &events);
     assert_block_unshadowed(BlockId::new(3), &new_row.shadowed_seqs, &blocks);
     assert!(
         new_row.shadowed_seqs.contains(&rows[0].event_seq),
@@ -3342,7 +3358,7 @@ return "compact-done""#;
     );
     assert_eq!(new_row.anchor_seq, b0.first_seq);
     assert_eq!(new_row.chars_freed, Some(b0.chars - new_row.chars));
-    assert_block_shadowed(BlockId::new(0), &new_row.shadowed_seqs, &blocks);
+    assert_block_shadowed(BlockId::new(0), &new_row.shadowed_seqs, &blocks, &events);
     assert!(
         !new_row.shadowed_seqs.contains(&rows[0].event_seq),
         "retained live summary is not shadowed"
@@ -3438,7 +3454,7 @@ async fn overflow_runs_complete_compaction_then_one_full_history_retry() -> Harn
         panic!("b0 must be completed");
     };
     assert_eq!(rows[0].anchor_seq, b0.first_seq);
-    assert_block_shadowed(BlockId::new(0), &rows[0].shadowed_seqs, &blocks);
+    assert_block_shadowed(BlockId::new(0), &rows[0].shadowed_seqs, &blocks, &events);
     assert_block_unshadowed(BlockId::new(1), &rows[0].shadowed_seqs, &blocks);
     let resets = chain_resets(&events);
     assert_eq!(resets.len(), 1);
@@ -3972,11 +3988,11 @@ return "compact-done""#;
         BlockRange::new(BlockId::new(0), BlockId::new(4))?
     );
     assert_eq!(s1.anchor_seq, first_prompt_seq);
-    assert_block_shadowed(BlockId::new(0), &s1.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(1), &s1.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(2), &s1.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(3), &s1.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(4), &s1.shadowed_seqs, &blocks);
+    assert_block_shadowed(BlockId::new(0), &s1.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(1), &s1.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(2), &s1.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(3), &s1.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(4), &s1.shadowed_seqs, &blocks, &events);
     assert_block_unshadowed(BlockId::new(5), &s1.shadowed_seqs, &blocks);
     assert_block_unshadowed(BlockId::new(6), &s1.shadowed_seqs, &blocks);
     assert_block_unshadowed(BlockId::new(7), &s1.shadowed_seqs, &blocks);
@@ -3998,8 +4014,8 @@ return "compact-done""#;
         s2.anchor_seq > second_prompt_seq,
         "second span anchors after the current prompt"
     );
-    assert_block_shadowed(BlockId::new(5), &s2.shadowed_seqs, &blocks);
-    assert_block_shadowed(BlockId::new(6), &s2.shadowed_seqs, &blocks);
+    assert_block_shadowed(BlockId::new(5), &s2.shadowed_seqs, &blocks, &events);
+    assert_block_shadowed(BlockId::new(6), &s2.shadowed_seqs, &blocks, &events);
     assert_block_unshadowed(BlockId::new(0), &s2.shadowed_seqs, &blocks);
     assert_block_unshadowed(BlockId::new(4), &s2.shadowed_seqs, &blocks);
     assert_block_unshadowed(BlockId::new(7), &s2.shadowed_seqs, &blocks);

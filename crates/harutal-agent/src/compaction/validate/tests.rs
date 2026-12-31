@@ -1613,3 +1613,120 @@ fn summary_span_counts_interior_user_reset_and_block_chars() {
         assert!(span.shadowed_seqs.contains(&seq));
     }
 }
+
+#[test]
+fn compacting_block_that_ran_compact_preserves_unrelated_earlier_summary() {
+    let mut log = Log::new();
+    let t1 = turn(1);
+    log.turn_start(t1);
+    let u1 = log.user(t1, "initial prompt with requirement");
+    let (_b0, b0_first, b0_last) = log.tool_block(t1, "a", "print(0)", "result zero padding");
+    let (_b1, b1_first, b1_last) = log.tool_block(t1, "b", "print(1)", "result one padding");
+    // Simulate block 2 invoking context.compact(b0..b1): the compaction/* events sit inside b2's seq span.
+    let b2_first = log.push(SessionEvent::AssistantMessage {
+        turn_id: t1,
+        step_id: step(2),
+        content: vec![AssistantPart::Text {
+            text: "compacting b0..b1".to_owned(),
+        }],
+        finish_reason: None,
+        provider_items: Vec::new(),
+    });
+    let cid1 = compaction(1);
+    let c_start = log.push(SessionEvent::CompactionStart {
+        compaction_id: cid1,
+        trigger: CompactionTrigger::ModelBlocks,
+    });
+    let s1_shadowed: Vec<Seq> = (b0_first.0..=b0_last.0)
+        .chain(b1_first.0..=b1_last.0)
+        .map(Seq)
+        .collect();
+    let s1_event = log.push(SessionEvent::CompactionSummary {
+        compaction_id: cid1,
+        block_range: BlockRange::new(BlockId::new(0), BlockId::new(1)).unwrap(),
+        anchor_seq: b0_first,
+        shadowed_seqs: s1_shadowed,
+        text: "SUMMARY-ONE".to_owned(),
+        chars: 11,
+        chars_freed: Some(50),
+        model: None,
+    });
+    let c_end = log.push(SessionEvent::CompactionEnd {
+        compaction_id: cid1,
+        status: CompactionStatus::Ok,
+    });
+    let b2_id = log.next_block_id();
+    let b2_last = log.push(SessionEvent::BlockCompleted {
+        block_id: b2_id,
+        first_seq: b2_first,
+        last_seq: c_end,
+        chars: 40,
+        tool_results: 0,
+        tools: BTreeMap::new(),
+        preview: "compact b0..b1".to_owned(),
+    });
+    assert!(b2_first < s1_event && s1_event < b2_last);
+    let (_b3, _b3_first, _b3_last) = log.tool_block(t1, "c", "print(3)", "result three padding");
+    log.turn_end(t1, TurnEndReason::Complete);
+    let t2 = turn(2);
+    log.turn_start(t2);
+    let _u2 = log.user(t2, "active prompt");
+
+    let events = log.events;
+    let origin = projection_origin();
+    let history = ProjectionEngine::derive_model_history(&events, &origin, None);
+    let compaction_map = derive_active_compaction_map(&events);
+    let span = build_summary_span(
+        &events,
+        &history,
+        &compaction_map,
+        &[BlockId::new(2), BlockId::new(3)],
+        &[],
+        false,
+    )
+    .unwrap();
+    assert!(!span.shadowed_seqs.contains(&c_start));
+    assert!(!span.shadowed_seqs.contains(&s1_event));
+    assert!(!span.shadowed_seqs.contains(&c_end));
+    assert!(!span.shadowed_seqs.contains(&u1));
+
+    // Commit the second summary and verify BOTH summaries remain active.
+    let mut after = events;
+    let cid2 = compaction(2);
+    let base = after.last().map_or(0, |env| env.seq.0 + 1);
+    let ts = "2026-01-02T03:04:05.006Z".parse().unwrap();
+    after.push(EventEnvelope::new(
+        Seq(base),
+        ts,
+        SessionEvent::CompactionStart {
+            compaction_id: cid2,
+            trigger: CompactionTrigger::ModelBlocks,
+        },
+    ));
+    after.push(EventEnvelope::new(
+        Seq(base + 1),
+        ts,
+        SessionEvent::CompactionSummary {
+            compaction_id: cid2,
+            block_range: span.block_range,
+            anchor_seq: span.anchor_seq,
+            shadowed_seqs: span.shadowed_seqs,
+            text: "SUMMARY-TWO".to_owned(),
+            chars: 11,
+            chars_freed: Some(40),
+            model: None,
+        },
+    ));
+    after.push(EventEnvelope::new(
+        Seq(base + 2),
+        ts,
+        SessionEvent::CompactionEnd {
+            compaction_id: cid2,
+            status: CompactionStatus::Ok,
+        },
+    ));
+    let final_map = derive_active_compaction_map(&after);
+    assert_eq!(final_map.active_summaries.len(), 2);
+    assert!(final_map.active_summaries.contains_key(&b0_first));
+    assert!(final_map.active_summaries.contains_key(&b2_first));
+}

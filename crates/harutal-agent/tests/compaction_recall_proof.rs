@@ -129,11 +129,27 @@ fn assert_shadowed_contains_block(
     block_id: u64,
     shadowed: &[Seq],
     blocks: &BTreeMap<BlockId, (Seq, Seq)>,
+    events: &[EventEnvelope],
 ) {
     let (first, last) = blocks[&BlockId::new(block_id)];
     for value in first.0..=last.0 {
+        let seq = Seq(value);
+        if events.iter().any(|env| {
+            env.seq == seq
+                && matches!(
+                    env.event,
+                    SessionEvent::CompactionStart { .. }
+                        | SessionEvent::CompactionPrune { .. }
+                        | SessionEvent::CompactionSummary { .. }
+                        | SessionEvent::CompactionEnd { .. }
+                        | SessionEvent::CompactionSummarizer { .. }
+                        | SessionEvent::InstructionsSnapshot { .. }
+                )
+        }) {
+            continue;
+        }
         assert!(
-            shadowed.contains(&Seq(value)),
+            shadowed.contains(&seq),
             "summary shadow closure must contain block b{block_id} seq {value}"
         );
     }
@@ -299,7 +315,7 @@ async fn compaction_recall_and_merge_loop_keeps_strict_http_200() -> HarnessResu
         u64::try_from(FIRST_SUMMARY.chars().count()).unwrap()
     );
     for block_id in 0..=4 {
-        assert_shadowed_contains_block(block_id, s1_shadowed, &blocks);
+        assert_shadowed_contains_block(block_id, s1_shadowed, &blocks, &events);
     }
     let (s2_event_seq, s2_range, s2_anchor, s2_shadowed, s2_text, s2_chars) = &summaries[1];
     assert_eq!(
@@ -325,7 +341,7 @@ async fn compaction_recall_and_merge_loop_keeps_strict_http_200() -> HarnessResu
         );
     }
     for block_id in 5..=9 {
-        assert_shadowed_contains_block(block_id, s2_shadowed, &blocks);
+        assert_shadowed_contains_block(block_id, s2_shadowed, &blocks, &events);
     }
     assert!(
         s2_event_seq.0 > s1_event_seq.0,

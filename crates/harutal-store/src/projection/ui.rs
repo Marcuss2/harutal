@@ -447,10 +447,10 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
     let block_aux = build_block_aux(events, &blocks, &compaction);
     let open_turn = derive_open_turn(events);
     let protected = protected_user_seq(events, open_turn);
-    let active_summary_events: BTreeSet<Seq> = compaction
+    let active_summary_by_event: BTreeMap<Seq, &ActiveSummary> = compaction
         .active_summaries
         .values()
-        .map(|summary| summary.event_seq)
+        .map(|summary| (summary.event_seq, summary))
         .collect();
     let history = project(events, None, open_turn, None);
 
@@ -727,16 +727,20 @@ pub(super) fn derive_ui_projection(events: &[EventEnvelope]) -> UiProjection {
                 if let Some(&index) = compaction_index.get(compaction_id)
                     && let UiTimelineItem::Compaction(card) = &mut timeline[index]
                 {
+                    let resolved_shadowed = active_summary_by_event.get(&seq).map_or_else(
+                        || shadowed_seqs.clone(),
+                        |active| active.shadowed_seqs.iter().copied().collect(),
+                    );
                     card.summaries.push(UiCompactionSummary {
                         seq,
                         block_range: *block_range,
                         anchor_seq: *anchor_seq,
-                        shadowed_seqs: shadowed_seqs.clone(),
+                        shadowed_seqs: resolved_shadowed,
                         text: text.clone(),
                         chars: *chars,
                         chars_freed: *chars_freed,
                         model: model.clone(),
-                        active: active_summary_events.contains(&seq),
+                        active: active_summary_by_event.contains_key(&seq),
                         tag: summary_tag(*block_range),
                     });
                 }

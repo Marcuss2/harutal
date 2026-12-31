@@ -464,13 +464,17 @@ pub enum ToolError {
     #[error(transparent)]
     Compaction(#[from] CompactionError),
     /// A source lookup named an unknown event sequence.
-    #[error("unknown source event seq {seq:?}")]
+    #[error(
+        "unknown source event seq {seq:?}; call tools.context.stats() and read user_sources for valid user-message seqs"
+    )]
     UnknownSource {
         /// The rejected event sequence.
         seq: Seq,
     },
     /// A source lookup named a non-user event sequence.
-    #[error("event seq {seq:?} is not a user message")]
+    #[error(
+        "event seq {seq:?} is not a user message; call tools.context.stats() and read user_sources for valid user-message seqs"
+    )]
     SourceKindMismatch {
         /// The non-user event sequence.
         seq: Seq,
