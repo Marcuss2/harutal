@@ -588,9 +588,11 @@ fn subagent_instructions_cover_phase2b_roles_filters_usage_and_two_mode_rules() 
         "`VALIDATION`",
         "`PERMISSION_DENIED`",
         "immutable across `resume`",
+        "isolated per-worktree Cargo `target/` by default",
     ] {
         assert!(prompt.contains(needle), "RLM prompt missing `{needle}`");
     }
+    assert!(!prompt.contains("sharing the root Cargo"));
 
     config.agent.subagents_enabled = false;
     let plain = fixture.manager(&config, &test_descriptors());
@@ -611,17 +613,18 @@ fn harness_guidance_prefers_fs_and_git_tools_over_shell_inspection() {
     let prompt = first.system_prompt();
 
     for needle in [
-        "`tools.fs.read` (`offset`/`end_line`)",
-        "`tools.fs.grep` (`paths`, `before_context`/`after_context`)",
+        "`tools.fs.read` (`offset`/`end_line`",
+        "`tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context`)",
         "`tools.fs.glob`",
         "`fs.edit`",
         "`fs.write`",
         "`tools.git.{status,diff,log,show}`",
-        "`asyncio.gather`",
-        "`grep`/`rg`/`sed`/`cat`",
+        "`grep`/`rg`/`sed`/`cat`/`find`",
         "`git status`/`git diff`/`git log`/`git show`",
-        "Reserve `shell.exec` for builds, tests, formatters, and git mutations.",
+        "Reserve `tools.shell.exec`",
         "allowed with no approval in every mode",
+        "import asyncio",
+        "status, files = await asyncio.gather(tools.git.status(), tools.fs.glob(pattern=\"**/*\"))",
     ] {
         assert!(prompt.contains(needle), "harness prompt missing `{needle}`");
     }
@@ -656,13 +659,14 @@ fn harness_guidance_omits_git_tools_when_git_descriptors_absent() {
         );
     }
     for needle in [
-        "`tools.fs.read` (`offset`/`end_line`)",
-        "`tools.fs.grep` (`paths`, `before_context`/`after_context`)",
+        "`tools.fs.read` (`offset`/`end_line`",
+        "`tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context`)",
         "`tools.fs.glob`",
         "`fs.edit`",
         "`fs.write`",
-        "`tools.shell.exec`",
-        "Reserve `shell.exec` for builds, tests, formatters",
+        "Reserve `tools.shell.exec`",
+        "import asyncio",
+        "files, hits = await asyncio.gather(tools.fs.glob(pattern=\"**/*\"), tools.fs.grep(pattern=\"TODO\"))",
     ] {
         assert!(prompt.contains(needle), "harness prompt missing `{needle}`");
     }

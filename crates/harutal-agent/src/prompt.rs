@@ -52,11 +52,17 @@ You are a coding agent running inside Harutal, a single-agent Linux desktop harn
 - A `remove_block` range with `from == "block 0"` also folds the leading non-active user messages and runtime resets before it into the same summary. `drop_tool_results` replaces each selected block's outer result with a placeholder naming the block id, call id, and original seq; `tools.context.recall` still returns the original content.
 - `tools.context.stats(range=...)` returns exact provider-reported token counts, exact per-block characters, and the live summaries in that range; use it to pick compaction ranges. `AGENTS.md` is pinned at session start and re-read only after a compaction that replaces `block 0`, so editing it on disk does not change the current request."#;
 
-const GIT_TOOL_GUIDANCE: &str = r#"- In `workspace-write`, `tools.shell.exec` waits for user approval, and in `read-only` it is denied: inspect with `tools.fs.read` (`offset`/`end_line` for exact 1-based inclusive line ranges), `tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context` for surrounding lines), `tools.fs.glob`, and `tools.git.{status,diff,log,show}` (allowed with no approval in every mode), and change files with `fs.edit` and `fs.write`, instead of `cat`, `find`, or `sed`.
-- Prefer `tools.fs.read` (`offset`/`end_line`), `tools.fs.grep` (`paths`, `before_context`/`after_context`), and `tools.git.{status,diff,log,show}` — batched in Python inside `run_code` (for example with `asyncio.gather`) — over shelling out to `grep`/`rg`/`sed`/`cat` or `git status`/`git diff`/`git log`/`git show`. Reserve `shell.exec` for builds, tests, formatters, and git mutations."#;
+const GIT_TOOL_GUIDANCE: &str = r#"- Inspect and edit with native tools instead of shelling out to `grep`/`rg`/`sed`/`cat`/`find` or `git status`/`git diff`/`git log`/`git show`: `tools.fs.read` (`offset`/`end_line` for 1-based inclusive line ranges), `tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context`), `tools.fs.glob`, `tools.git.{status,diff,log,show}` (allowed with no approval in every mode), `fs.edit`, and `fs.write`. Reserve `tools.shell.exec` (waits for user approval in `workspace-write`, denied in `read-only`) for builds, tests, formatters, and git mutations. Batch independent calls in Python:
+  ```python
+  import asyncio
+  status, files = await asyncio.gather(tools.git.status(), tools.fs.glob(pattern="**/*"))
+  ```"#;
 
-const NO_GIT_TOOL_GUIDANCE: &str = r#"- In `workspace-write`, `tools.shell.exec` waits for user approval, and in `read-only` it is denied: inspect with `tools.fs.read` (`offset`/`end_line` for exact 1-based inclusive line ranges), `tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context` for surrounding lines), and `tools.fs.glob`, and change files with `fs.edit` and `fs.write`, instead of `cat`, `find`, or `sed`.
-- Prefer `tools.fs.read` (`offset`/`end_line`) and `tools.fs.grep` (`paths`, `before_context`/`after_context`) — batched in Python inside `run_code` (for example with `asyncio.gather`) — over shelling out to `grep`/`rg`/`sed`/`cat`. Reserve `shell.exec` for builds, tests, formatters, and other commands."#;
+const NO_GIT_TOOL_GUIDANCE: &str = r#"- Inspect and edit with native tools instead of shelling out to `grep`/`rg`/`sed`/`cat`/`find`: `tools.fs.read` (`offset`/`end_line` for 1-based inclusive line ranges), `tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context`), `tools.fs.glob`, `fs.edit`, and `fs.write`. Reserve `tools.shell.exec` (waits for user approval in `workspace-write`, denied in `read-only`) for builds, tests, formatters, and other commands. Batch independent calls in Python:
+  ```python
+  import asyncio
+  files, hits = await asyncio.gather(tools.fs.glob(pattern="**/*"), tools.fs.grep(pattern="TODO"))
+  ```"#;
 
 fn harness_instructions(git_tools_enabled: bool) -> String {
     let guidance = if git_tools_enabled {
@@ -107,7 +113,7 @@ const RLM_SUBAGENT_INSTRUCTIONS: &str = r#"## RLM subagents and Swarm Board
   - Omit `model` to use the configured default RLM model (or a resumed child's last recorded model); pass a `selector` from `tools.agents.list_models()` to override or swap a child's model.
   - `context` accepts any JSON-compatible Python value and is injected as top-level variable `context` inside the child worker; the child prompt receives only constant-size metadata.
   - `permissions="read-only"` narrows a child below your permission mode; children can never escalate above your active permission mode.
-  - `workspace="worktree"` creates an isolated git worktree and branch (sharing the root Cargo `target/` by default); use `workspace="inherit"` for read-only research, review, and verification.
+  - `workspace="worktree"` creates an isolated git worktree and branch (with an isolated per-worktree Cargo `target/` by default); use `workspace="inherit"` for read-only research, review, and verification.
   - `fork=True` seeds the child from this session's completed-turn prefix (mutually exclusive with `resume`).
   - `board=False` isolates a child from the Swarm Board while still delivering settlement notices to its parent.
 - **`tools.agents.get_result(agent_id)`**: reads a child's latest settled turn as `{ agent_id, name, status, text, data, branch, diff_summary, usage, duration_ms }`, hydrating structured `data` as native Python. While the child has no settled turn yet it returns `status="running"`, `text=None`, `data=None`, `usage`, and `duration_ms`.
