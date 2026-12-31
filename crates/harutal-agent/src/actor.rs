@@ -381,6 +381,7 @@ pub struct SessionActor {
     reset_sink: Arc<SessionResetSink>,
     reminders: Arc<Mutex<ReminderState>>,
     memory_reminders: Arc<Mutex<crate::memory::MemoryReminderState>>,
+    permission_notices: Arc<Mutex<crate::notices::PermissionNoticeState>>,
     diagnosed_provider_drops: Arc<Mutex<BTreeSet<Seq>>>,
     warning_watchdog: Arc<Mutex<WarningWatchdog>>,
     live_sender: Option<mpsc::UnboundedSender<UiEvent>>,
@@ -604,6 +605,9 @@ impl SessionActor {
             reset_sink,
             reminders: Arc::new(Mutex::new(ReminderState::new())),
             memory_reminders: Arc::new(Mutex::new(crate::memory::MemoryReminderState::default())),
+            permission_notices: Arc::new(Mutex::new(
+                crate::notices::PermissionNoticeState::default(),
+            )),
             diagnosed_provider_drops,
             warning_watchdog,
             live_sender: None,
@@ -802,6 +806,7 @@ impl SessionActor {
             resolver: Arc::clone(&self.resolver),
             reminders: Arc::clone(&self.reminders),
             memory_reminders: Arc::clone(&self.memory_reminders),
+            permission_notices: Arc::clone(&self.permission_notices),
             diagnosed_provider_drops: Arc::clone(&self.diagnosed_provider_drops),
             warning_watchdog: Arc::clone(&self.warning_watchdog),
             _writer_lock: self.lock.as_ref().map(Arc::clone).ok_or_else(|| {
@@ -1245,6 +1250,7 @@ impl SessionActor {
         let llm = Arc::clone(&self.llm);
         let log = self.log.clone();
         let reminders = Arc::clone(&self.reminders);
+        let permission_notices = Arc::clone(&self.permission_notices);
         let diagnosed = Arc::clone(&self.diagnosed_provider_drops);
         let warning_watchdog = Arc::clone(&self.warning_watchdog);
         let max_output_tokens = capabilities.max_output_tokens.value;
@@ -1297,6 +1303,7 @@ impl SessionActor {
                             );
                         } else {
                             lock(&reminders).reset();
+                            lock(&permission_notices).reset();
                             push_ui(
                                 &task_events,
                                 UiEvent::CompactionProgress {

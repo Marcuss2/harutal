@@ -122,13 +122,13 @@ pub(crate) fn tool_call_extras_item(
 ///
 /// The returned history contains only [`HistoryItem::User`], [`HistoryItem::Assistant`], and
 /// [`HistoryItem::ToolResult`] items. Image parts remain [`UserContentPart::Image`] references;
-/// callers resolve them to typed base64 data URLs with [`image_data_url`] when serializing.
+/// callers resolve them to typed base64 data URLs with `image_data_url` when serializing.
 ///
 /// # Errors
 ///
 /// Returns [`ProviderErrorKind::CapabilityMismatch`] when any image is present and `image_input`
 /// is false, and [`ProviderErrorKind::InvalidRequest`] when an image blob cannot be read.
-pub(crate) fn prepare_history(
+pub fn prepare_history(
     history: &[HistoryItem],
     image_input: bool,
     blobs: &dyn BlobReader,

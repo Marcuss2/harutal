@@ -48,11 +48,13 @@ use crate::compaction::complete::{CompleteCompactionConfig, CompleteCompactionDr
 use crate::compaction::pending::rebase_taken;
 use crate::compaction::reminders::{
     AfterStepContext, ReminderDecision, ReminderState, StepCompactionOutcome, evaluate_after_step,
-    evaluate_request_reminder,
 };
 use crate::memory::{
     MemoryCommitDecision, MemoryReminderState, append_notice, decide_commit, failed_program_notice,
     failed_program_notice_for_code, redaction_notice, rejection_notice,
+};
+use crate::notices::{
+    PermissionNoticeState, TurnNoticeInputs, TurnNoticePipeline, TurnNoticeStates,
 };
 use crate::prompt::PromptManager;
 use crate::protocol::{AgentError, StreamChannel, UiEvent};
@@ -153,6 +155,7 @@ pub(crate) struct TurnContext {
     pub(crate) resolver: Arc<dyn ProviderResolver>,
     pub(crate) reminders: Arc<Mutex<ReminderState>>,
     pub(crate) memory_reminders: Arc<Mutex<MemoryReminderState>>,
+    pub(crate) permission_notices: Arc<Mutex<PermissionNoticeState>>,
     pub(crate) diagnosed_provider_drops: Arc<Mutex<BTreeSet<Seq>>>,
     pub(crate) warning_watchdog: Arc<Mutex<WarningWatchdog>>,
     pub(crate) _writer_lock: Arc<SessionLock>,
@@ -1349,24 +1352,6 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                         }
                     }
                 );
-            if first_request_of_turn || starts_new_chain {
-                let decision = {
-                    let mut state = lock(&ctx.reminders);
-                    evaluate_request_reminder(
-                        &projected,
-                        &step_config.policy,
-                        step_config.context_window,
-                        step_config.effective_input_tokens,
-                        stateful,
-                        &mut state,
-                    )
-                };
-                if !decision.events.is_empty() {
-                    emitter.append(&decision.events)?;
-                }
-                pending_tail = decision.tail;
-                first_request_of_turn = false;
-            }
             let memory_limits = settings.session_memory.limits()?;
             let current_usage_seq = events.iter().rev().find_map(|envelope| {
                 if matches!(envelope.event, SessionEvent::Usage { .. }) {
@@ -1375,23 +1360,36 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                     None
                 }
             });
-            let memory_reminder = {
-                let mut state = lock(&ctx.memory_reminders);
-                state.evaluate(
-                    &projected,
-                    &memory_limits,
-                    stateful,
-                    step_config.policy.reminder_interval_tokens,
+            let batch = TurnNoticePipeline::collect(
+                &TurnNoticeInputs {
+                    events: events.as_slice(),
+                    provider: &origin.provider,
+                    model: &origin.model,
+                    reasoning: reasoning.clone(),
+                    permission_mode: settings.permission_mode(),
+                    projected: &projected,
+                    policy: &step_config.policy,
+                    memory_limits: &memory_limits,
                     current_usage_seq,
-                )
-            };
-            if let Some(tail) = pending_tail.take() {
-                history.push(tail);
+                    context_window: step_config.context_window,
+                    effective_input_tokens: step_config.effective_input_tokens,
+                    stateful,
+                    first_request_of_turn,
+                    starts_new_chain,
+                },
+                &TurnNoticeStates {
+                    permission_notices: &ctx.permission_notices,
+                    reminders: &ctx.reminders,
+                    memory_reminders: &ctx.memory_reminders,
+                },
+                &mut pending_tail,
+            );
+            first_request_of_turn = false;
+            if !batch.events.is_empty() {
+                emitter.append(&batch.events)?;
             }
-            if let Some(reminder) = memory_reminder {
-                let message = reminder.message.clone();
-                emitter.append(&[SessionEvent::MemoryReminder(reminder)])?;
-                history.push(HistoryItem::RuntimeNotice { text: message });
+            if let Some(tail) = batch.into_history_item() {
+                history.push(tail);
             }
             let request_id = next_request_id();
             let previous_request_origin = events.iter().rev().find_map(|envelope| {
@@ -1502,6 +1500,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                         {
                             Ok(()) => {
                                 lock(&ctx.reminders).reset();
+                                lock(&ctx.permission_notices).reset();
                                 pending_tail = None;
                                 overflow_retried = true;
                                 force_full_history = true;
@@ -1997,7 +1996,10 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             )
             .await
             {
-                Ok(()) => lock(&ctx.reminders).reset(),
+                Ok(()) => {
+                    lock(&ctx.reminders).reset();
+                    lock(&ctx.permission_notices).reset();
+                }
                 // A threshold trigger that finds nothing eligible to summarize (only the newest
                 // block exists, and it is always retained) is not a turn failure: the host records
                 // the failed transaction, keeps the reminder state, and lets the turn continue so

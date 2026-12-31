@@ -931,7 +931,13 @@ b = await tools.agents.spawn_rlm(name="beta", prompt="you are beta")
                         &format!("await tools.swarm.post(body=\"@{other} ping\")"),
                         50,
                     )
-                } else if matches!(req.history.last(), Some(HistoryItem::ToolResult { .. })) {
+                } else if matches!(
+                    req.history
+                        .iter()
+                        .rev()
+                        .find(|item| !matches!(item, HistoryItem::RuntimeNotice { .. })),
+                    Some(HistoryItem::ToolResult { .. })
+                ) {
                     text_step_events(&format!("{identity}-posted"), 70)
                 } else {
                     text_step_events("ready", 40)

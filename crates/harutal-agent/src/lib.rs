@@ -5,6 +5,7 @@
 pub mod actor;
 pub mod compaction;
 pub(crate) mod memory;
+pub(crate) mod notices;
 pub mod policy;
 pub mod prompt;
 pub mod protocol;

@@ -59,6 +59,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0052](0052-thin-cli-client.md) | Official thin CLI client (`harutal-cli`) over `HostClient` | Accepted (amends ADR 0051) | Post-v1 (`harutal-cli`, default `InProcessHost`) |
 | [0053](0053-gpl-3-0-license-and-ai-contribution-disclosure.md) | GNU GPL v3 license and AI-authorship contribution disclosure | Accepted (amends ADR 0001) | Core (`LICENSE`, `Cargo.toml`, `CONTRIBUTING.md`) |
 | [0054](0054-readonly-git-tools-and-fs-read-grep-ergonomics.md) | Read-only `tools.git.*` tools and `fs.read`/`fs.grep` ergonomics | Accepted (amends ADR 0017 and ADR 0028 tool surface) | Post-v1 (`git.status`/`diff`/`log`/`show`, `fs.grep` `paths`/context, `fs.read` `end_line`) |
+| [0055](0055-turn-notice-pipeline-and-permission-notices.md) | Universal Turn Notice Pipeline and Permission Mode Notices | Accepted (amends ADR 0025/0027 delivery mechanism and ADR 0049 `session/route` scope) | Core (`notices.rs` tail notice coalescing, `PermissionMode` notices, root `session/route`) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

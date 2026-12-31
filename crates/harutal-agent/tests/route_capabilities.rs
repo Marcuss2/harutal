@@ -368,7 +368,25 @@ fn collect_text(value: &Value, out: &mut Vec<String>) {
             for (key, value) in fields {
                 if key == "text" {
                     if let Some(text) = value.as_str() {
-                        out.push(text.to_owned());
+                        if text.contains("<harutal-runtime>") {
+                            // Ephemeral tail notices (ADR 0055) ride in `<harutal-runtime>`
+                            // tags and are not user route markers; strip them before matching.
+                            let mut cleaned = text.to_owned();
+                            while let Some(start) = cleaned.find("<harutal-runtime>") {
+                                let Some(rel_end) = cleaned[start..].find("</harutal-runtime>")
+                                else {
+                                    break;
+                                };
+                                let end = start + rel_end + "</harutal-runtime>".len();
+                                cleaned.replace_range(start..end, "");
+                            }
+                            let cleaned = cleaned.trim();
+                            if !cleaned.is_empty() {
+                                out.push(cleaned.to_owned());
+                            }
+                        } else {
+                            out.push(text.to_owned());
+                        }
                     }
                 } else {
                     collect_text(value, out);

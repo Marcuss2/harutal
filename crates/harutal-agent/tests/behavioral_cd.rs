@@ -2990,10 +2990,21 @@ async fn stateful_new_input_images_only_on_new_messages() -> HarnessResult<()> {
     let first_content = first_input[0]["content"]
         .as_array()
         .ok_or("first content")?;
-    assert_eq!(first_content.len(), 2);
+    assert_eq!(first_content.len(), 3);
     assert_eq!(first_content[0]["type"], json!("input_text"));
     assert_eq!(first_content[0]["text"], json!("describe image one"));
     assert_eq!(first_content[1]["type"], json!("input_image"));
+    assert_eq!(
+        first_content[2]["type"],
+        json!("input_text"),
+        "permission notice is an input_text part"
+    );
+    assert!(
+        first_content[2]["text"].as_str().is_some_and(|text| text
+            .starts_with("<harutal-runtime>\nActive permission mode: workspace-write",)
+            && text.ends_with("\n</harutal-runtime>")),
+        "chain start delivers the steady permission mode notice after user content"
+    );
     let first_url = first_content[1]["image_url"]
         .as_str()
         .ok_or("first image url")?

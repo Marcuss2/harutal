@@ -1190,16 +1190,25 @@ return "E1-RETURN""#;
     assert_eq!(outputs.len(), 1, "one replayed outer result");
     assert_eq!(outputs[0].0, "call_e1", "replayed call id");
     let output = &outputs[0].1;
+    let footered = if let Some((before, suffix)) = output.split_once("\n<harutal-runtime>\n") {
+        assert!(
+            suffix.contains("Active permission mode:") && suffix.ends_with("\n</harutal-runtime>"),
+            "permission mode notice follows the footer in one runtime block"
+        );
+        before
+    } else {
+        output.as_str()
+    };
     assert!(
-        output.ends_with("\n[block 0]"),
-        "bare footer at the very end"
+        footered.ends_with("\n[block 0]"),
+        "bare footer at the end of result content before any runtime suffix"
     );
     assert_eq!(
-        output.matches("[block 0]").count(),
+        footered.matches("[block 0]").count(),
         1,
         "footer appears once"
     );
-    let truncated = output
+    let truncated = footered
         .strip_suffix("\n[block 0]")
         .ok_or_else(|| io::Error::other("footer suffix"))?;
     assert!(
@@ -1462,8 +1471,12 @@ async fn run_e3_multi_call(protocol: ApiProtocol) -> HarnessResult<()> {
                 !outputs[0].1.contains("[block 0]"),
                 "first outer result has no footer"
             );
+            let last_body = outputs[1]
+                .1
+                .split_once("\n<harutal-runtime>\n")
+                .map_or(outputs[1].1.as_str(), |(before, _)| before);
             assert!(
-                outputs[1].1.ends_with("\n[block 0]"),
+                last_body.ends_with("\n[block 0]"),
                 "only the last outer result has the footer"
             );
         }
@@ -1490,8 +1503,12 @@ async fn run_e3_multi_call(protocol: ApiProtocol) -> HarnessResult<()> {
                 !outputs[0].1.contains("[block 0]"),
                 "first outer result has no footer"
             );
+            let last_body = outputs[1]
+                .1
+                .split_once("\n<harutal-runtime>\n")
+                .map_or(outputs[1].1.as_str(), |(before, _)| before);
             assert!(
-                outputs[1].1.ends_with("\n[block 0]"),
+                last_body.ends_with("\n[block 0]"),
                 "only the last outer result has the footer"
             );
         }
@@ -2065,7 +2082,11 @@ async fn run_e4_cancelled_coalescing(protocol: ApiProtocol) -> HarnessResult<()>
             let content = user_messages[0]["content"]
                 .as_array()
                 .ok_or_else(|| io::Error::other("multimodal user content"))?;
-            assert_eq!(content.len(), 3, "two user texts then image");
+            assert_eq!(
+                content.len(),
+                4,
+                "two user texts then image then runtime notice"
+            );
             assert!(
                 content[0]["text"]
                     .as_str()
@@ -2089,6 +2110,18 @@ async fn run_e4_cancelled_coalescing(protocol: ApiProtocol) -> HarnessResult<()>
                     .is_some_and(|url| url.starts_with("data:image/png;base64,")),
                 "inline image data URL"
             );
+            assert_eq!(
+                content[3]["type"],
+                json!("text"),
+                "trailing runtime notice is a text part"
+            );
+            assert!(
+                content[3]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<harutal-runtime>")
+                        && text.contains("Active permission mode:")),
+                "trailing permission mode notice part"
+            );
         }
         ApiProtocol::Responses => {
             let input = responses_input(&bodies[1])?;
@@ -2100,7 +2133,11 @@ async fn run_e4_cancelled_coalescing(protocol: ApiProtocol) -> HarnessResult<()>
             let content = user_messages[0]["content"]
                 .as_array()
                 .ok_or_else(|| io::Error::other("multimodal user content"))?;
-            assert_eq!(content.len(), 3, "two user texts then image");
+            assert_eq!(
+                content.len(),
+                4,
+                "two user texts then image then runtime notice"
+            );
             assert_eq!(content[0]["type"], json!("input_text"), "first text part");
             assert!(
                 content[0]["text"]
@@ -2125,6 +2162,18 @@ async fn run_e4_cancelled_coalescing(protocol: ApiProtocol) -> HarnessResult<()>
                     .as_str()
                     .is_some_and(|url| url.starts_with("data:image/png;base64,")),
                 "inline image data URL"
+            );
+            assert_eq!(
+                content[3]["type"],
+                json!("input_text"),
+                "trailing runtime notice is input_text"
+            );
+            assert!(
+                content[3]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<harutal-runtime>")
+                        && text.contains("Active permission mode:")),
+                "trailing permission mode notice part"
             );
         }
     }
