@@ -913,3 +913,26 @@ async fn http_error_body_reader_preserves_cancellation() {
         .expect_err("pre-cancelled token must not read the body");
     assert_eq!(error.kind, ProviderErrorKind::Cancelled);
 }
+
+#[test]
+fn streamed_timeout_errors_classify_as_transient_timeout() {
+    let by_code = normalize_stream_error(
+        r#"{"error":{"code":"timeout","message":"upstream stream ended"}}"#,
+        &[],
+    );
+    assert_eq!(by_code.kind, ProviderErrorKind::Timeout);
+    assert!(
+        crate::retry::is_transient_provider_error(&by_code),
+        "streamed timeout by code must be transient"
+    );
+
+    let by_message = normalize_stream_error(
+        r#"{"error":{"code":"request_failed","message":"upstream request timed out"}}"#,
+        &[],
+    );
+    assert_eq!(by_message.kind, ProviderErrorKind::Timeout);
+    assert!(
+        crate::retry::is_transient_provider_error(&by_message),
+        "streamed timeout by message must be transient"
+    );
+}

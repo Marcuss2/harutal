@@ -922,6 +922,29 @@ fn classify_http_kind(
     }
 }
 
+fn is_timeout(fields: &ErrorFields) -> bool {
+    let code_type = code_type_signal(fields);
+    let message = lowercase(fields.message.as_deref());
+    contains_any(
+        &code_type,
+        &[
+            "timeout",
+            "timed_out",
+            "request_timeout",
+            "gateway_timeout",
+            "deadline_exceeded",
+        ],
+    ) || contains_any(
+        &message,
+        &[
+            "timed out",
+            "request timeout",
+            "gateway timeout",
+            "deadline exceeded",
+        ],
+    )
+}
+
 fn classify_stream_kind(fields: &ErrorFields) -> ProviderErrorKind {
     if is_stateful_unsupported_fields(fields) {
         ProviderErrorKind::StatefulUnsupported
@@ -941,6 +964,8 @@ fn classify_stream_kind(fields: &ErrorFields) -> ProviderErrorKind {
         ProviderErrorKind::NotFound
     } else if is_overload(fields) {
         ProviderErrorKind::Overload
+    } else if is_timeout(fields) {
+        ProviderErrorKind::Timeout
     } else if is_server(fields) {
         ProviderErrorKind::Server
     } else {

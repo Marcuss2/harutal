@@ -1306,3 +1306,31 @@ async fn memory_capture_rejects_tuples_cycles_nonfinite_and_non_string_keys() {
     );
     runtime.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_triple_quoted_rust_banner_parses_in_monty() {
+    let runtime = new_runtime(test_tools(), None).await;
+    let session_id = session(72);
+    let host = TestHost::new(session_id);
+    let banner = "-".repeat(75);
+    let padding = "fn helper() { let _ = 1; }\n".repeat(170);
+    let program = format!(
+        "part = '''\n// {banner}\n// Seeded differential oracle\n// {banner}\nlet a = b\"\\x00\";\nlet b = b'X';\n{padding}'''\nlen(part) > 4096"
+    );
+    let outcome = runtime
+        .run(
+            spec(session_id, &program, 5_000, RunLimits::default()),
+            &host,
+            CancelToken::new(),
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Bool(true)),
+            logs: String::new(),
+        },
+        "triple-quoted Rust banner >4 KiB must not trip debug MAX_NESTING_DEPTH"
+    );
+    runtime.close().await;
+}

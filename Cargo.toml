@@ -89,6 +89,15 @@ zstd = { version = "0.14.6", default-features = false }
 [profile.dev]
 debug = 1
 
+# Keep Monty's parser at release optimization and nesting budget (MAX_NESTING_DEPTH = 200
+# instead of debug's 30) so >4 KiB triple-quoted strings with comment dividers don't fail.
+[profile.dev.package.monty]
+opt-level = 2
+debug-assertions = false
+
+[profile.dev.package.ruff_python_parser]
+opt-level = 2
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 

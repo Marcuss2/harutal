@@ -154,6 +154,7 @@ async fn run_request(
         capabilities,
         test_client(),
         SecretString::from(TEST_CREDENTIAL),
+        Duration::from_secs(30),
         blobs,
         CancelToken::new(),
     );
@@ -210,6 +211,13 @@ fn opencode_inference_base_url_sends_session_and_user_agent() {
             .get(reqwest::header::USER_AGENT)
             .and_then(|value| value.to_str().ok()),
         Some(concat!("harutal/", env!("CARGO_PKG_VERSION")))
+    );
+    assert_eq!(
+        request
+            .headers()
+            .get(reqwest::header::ACCEPT)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
     );
 }
 
@@ -1266,6 +1274,7 @@ async fn cancellation_before_request_emits_cancelled_without_http() {
         ModelCapabilities::conservative_fallback(),
         test_client(),
         SecretString::from(TEST_CREDENTIAL),
+        Duration::from_secs(30),
         &blobs,
         cancel,
     );
@@ -1297,6 +1306,7 @@ async fn cancellation_mid_stream_emits_cancelled_without_response_id() {
         ModelCapabilities::conservative_fallback(),
         test_client(),
         SecretString::from(TEST_CREDENTIAL),
+        Duration::from_secs(30),
         &blobs,
         cancel.clone(),
     );
@@ -1847,6 +1857,7 @@ async fn responses_function_call_extras_are_captured_and_replayed() {
         capabilities.clone(),
         test_client(),
         SecretString::from(TEST_CREDENTIAL.to_owned()),
+        Duration::from_secs(30),
         &FakeBlobs { bytes: Vec::new() },
         CancelToken::new(),
     ))
@@ -1886,6 +1897,7 @@ async fn responses_function_call_extras_are_captured_and_replayed() {
         capabilities,
         test_client(),
         SecretString::from(TEST_CREDENTIAL.to_owned()),
+        Duration::from_secs(30),
         &FakeBlobs { bytes: Vec::new() },
         CancelToken::new(),
     ))

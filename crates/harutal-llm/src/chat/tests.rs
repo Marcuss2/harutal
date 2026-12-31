@@ -92,6 +92,7 @@ async fn run_stream(request: GenerateRequest, capabilities: ModelCapabilities) -
         capabilities,
         http,
         credential,
+        Duration::from_secs(30),
         &blobs,
         CancelToken::new(),
     );
@@ -936,6 +937,7 @@ async fn cancellation_aborts_promptly() {
         capabilities,
         http,
         SecretString::from(SECRET_CANARY.to_owned()),
+        Duration::from_secs(30),
         &blobs,
         cancel.clone(),
     );

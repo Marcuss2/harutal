@@ -931,3 +931,100 @@ async fn stream_invalid_provider_timeout_surfaces_retried_timeout_without_http()
         "a rejected timeout must not send an HTTP request"
     );
 }
+
+#[tokio::test]
+async fn stream_reuses_pooled_http_connection_across_requests() {
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicU32::new(0));
+    let accepted_task = Arc::clone(&accepted);
+    let sse = include_str!("../../tests/fixtures/chat_text.sse");
+    let response_bytes = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{sse}",
+        sse.len()
+    )
+    .into_bytes();
+
+    let server_task = tokio::spawn(async move {
+        let mut requests_served = 0_u32;
+        while requests_served < 2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            accepted_task.fetch_add(1, Ordering::SeqCst);
+            loop {
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        }
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body_read = buf.len() - header_end;
+                while body_read < content_length {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => body_read += n,
+                    }
+                }
+                if socket.write_all(&response_bytes).await.is_err() {
+                    return;
+                }
+                requests_served += 1;
+                if requests_served >= 2 {
+                    break;
+                }
+            }
+        }
+    });
+
+    let temp = TempDir::new("pooled-http");
+    let client = HttpLlmClient::new(Arc::new(TestResolver::new()), temp.path());
+    let base_url = format!("http://{addr}/v1");
+    let blobs = NoBlobs;
+
+    for _ in 0..2 {
+        let stream = client.stream(
+            generate_request(&base_url, RequestProtocol::ChatCompletions),
+            &blobs,
+            CancelToken::new(),
+        );
+        let events = tokio::time::timeout(Duration::from_secs(5), collect_events(stream))
+            .await
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Completed { .. })),
+            "events: {events:?}"
+        );
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "sequential requests must reuse a single pooled TCP connection"
+    );
+}

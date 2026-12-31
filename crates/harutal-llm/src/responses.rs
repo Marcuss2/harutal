@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use harutal_core::content::{OpaqueProviderPayload, ProviderItem};
 use harutal_core::ids::{BaseUrl, CallId, ResponseId, SessionId};
@@ -51,6 +52,7 @@ pub(crate) fn stream_responses(
     capabilities: ModelCapabilities,
     http: reqwest::Client,
     credential: SecretString,
+    timeout: Duration,
     blobs: &dyn BlobReader,
     cancel: CancelToken,
 ) -> Pin<Box<dyn EventStream + '_>> {
@@ -181,6 +183,7 @@ pub(crate) fn stream_responses(
         http,
         url,
         credential,
+        timeout,
         body: Value::Object(body),
         origin: request.origin,
         session_id,
@@ -249,6 +252,7 @@ struct StreamTask {
     http: reqwest::Client,
     url: String,
     credential: SecretString,
+    timeout: Duration,
     body: Value,
     origin: harutal_core::content::OriginIdentity,
     session_id: Option<SessionId>,
@@ -256,7 +260,7 @@ struct StreamTask {
     tx: mpsc::UnboundedSender<StreamEvent>,
 }
 
-/// Builds the Responses HTTP request with auth, JSON body, and any base-URL override.
+/// Builds the Responses HTTP request with auth, SSE headers, JSON body, and any base-URL override.
 fn build_responses_http_request(
     http: &reqwest::Client,
     url: &str,
@@ -268,6 +272,7 @@ fn build_responses_http_request(
     let builder = http
         .post(url)
         .header("authorization", format!("Bearer {secret}"))
+        .header(reqwest::header::ACCEPT, "text/event-stream")
         .json(body);
     crate::overrides::apply(builder, base_url, session_id)
 }
@@ -278,6 +283,7 @@ impl StreamTask {
             http,
             url,
             credential,
+            timeout,
             body,
             origin,
             session_id,
@@ -299,7 +305,8 @@ impl StreamTask {
             &body,
             &origin.base_url,
             session_id.as_ref(),
-        );
+        )
+        .timeout(timeout);
         let response_result = tokio::select! {
             biased;
             () = &mut cancel_fut => {

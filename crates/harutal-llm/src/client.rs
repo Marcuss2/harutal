@@ -59,6 +59,7 @@ pub trait ProviderResolver: Send + Sync {
 /// expired-chain recovery to the session actor (it only propagates the typed error).
 pub struct HttpLlmClient {
     resolver: Arc<dyn ProviderResolver>,
+    generation_http: reqwest::Client,
     retry: RetryPolicy,
     jitter: Arc<dyn Jitter>,
     sleeper: Arc<dyn RetrySleeper>,
@@ -75,6 +76,7 @@ impl HttpLlmClient {
         let discovery_http = reqwest::Client::new();
         Self {
             resolver,
+            generation_http: build_pooled_generation_client(),
             retry: RetryPolicy::default(),
             jitter: Arc::new(DeterministicJitter),
             sleeper: Arc::new(TokioRetrySleeper),
@@ -111,22 +113,15 @@ impl HttpLlmClient {
     }
 }
 
-/// Builds the per-stream generation HTTP client with the configured total and connect timeouts.
-fn build_generation_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    if timeout.is_zero() {
-        return Err("provider timeout must be greater than zero".to_owned());
-    }
-    let connect_timeout = PROVIDER_CONNECT_TIMEOUT.min(timeout);
+/// Builds the pooled generation HTTP client shared across requests.
+///
+/// Per-provider total request timeouts are applied on each `RequestBuilder`, so connections
+/// remain reusable across steps while every request keeps its configured deadline.
+fn build_pooled_generation_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(connect_timeout)
+        .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
         .build()
-        .map_err(|error| {
-            format!(
-                "failed to build provider HTTP client: {}",
-                error.without_url()
-            )
-        })
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 impl LlmClient for HttpLlmClient {
@@ -156,7 +151,7 @@ impl LlmClient for HttpLlmClient {
         let mut policy = self.retry.clone();
         policy.max_retries = self.resolver.max_retries(&provider);
         let timeout = self.resolver.timeout(&provider);
-        let generation_http = build_generation_client(timeout);
+        let generation_http = self.generation_http.clone();
         let jitter = Arc::clone(&self.jitter);
         let sleeper = Arc::clone(&self.sleeper);
         let attempt_cancel = cancel.clone();
@@ -166,22 +161,32 @@ impl LlmClient for HttpLlmClient {
             let capabilities = capabilities.clone();
             let credential = credential.clone();
             let cancel = attempt_cancel.clone();
-            let http = match &generation_http {
-                Ok(http) => http.clone(),
-                Err(message) => {
-                    let secrets = [credential.expose_secret()];
-                    return Box::pin(FailedStream::new(crate::error::timeout(message, &secrets)));
-                }
-            };
+            if timeout.is_zero() {
+                let secrets = [credential.expose_secret()];
+                return Box::pin(FailedStream::new(crate::error::timeout(
+                    "provider timeout must be greater than zero",
+                    &secrets,
+                )));
+            }
+            let http = generation_http.clone();
             let is_chat = matches!(&request.protocol, RequestProtocol::ChatCompletions);
             if is_chat {
-                crate::chat::stream_chat(request, capabilities, http, credential, blobs, cancel)
+                crate::chat::stream_chat(
+                    request,
+                    capabilities,
+                    http,
+                    credential,
+                    timeout,
+                    blobs,
+                    cancel,
+                )
             } else {
                 crate::responses::stream_responses(
                     request,
                     capabilities,
                     http,
                     credential,
+                    timeout,
                     blobs,
                     cancel,
                 )

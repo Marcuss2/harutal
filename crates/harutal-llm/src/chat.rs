@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use harutal_core::content::{OpaqueProviderPayload, OriginIdentity, ProviderItem};
 use harutal_core::ids::{CallId, SessionId};
@@ -49,6 +50,7 @@ pub(crate) fn stream_chat(
     capabilities: ModelCapabilities,
     http: reqwest::Client,
     credential: SecretString,
+    timeout: Duration,
     blobs: &dyn BlobReader,
     cancel: CancelToken,
 ) -> Pin<Box<dyn EventStream + '_>> {
@@ -83,9 +85,16 @@ pub(crate) fn stream_chat(
         ));
     };
     let (sender, receiver) = mpsc::channel(64);
-    let task = runtime.spawn(Box::pin(run_chat_stream(
-        origin, http, credential, body, session_id, sender, cancel,
-    )));
+    let task = runtime.spawn(Box::pin(run_chat_stream(ChatStreamTask {
+        origin,
+        http,
+        credential,
+        timeout,
+        body,
+        session_id,
+        sender,
+        cancel,
+    })));
     Box::pin(ChatEventStream {
         receiver,
         task: Some(task),
@@ -266,22 +275,36 @@ fn build_chat_http_request(
     crate::overrides::apply(builder, &origin.base_url, session_id)
 }
 
-/// Sends the HTTP request, decodes the SSE stream, and forwards canonical events.
-async fn run_chat_stream(
+struct ChatStreamTask {
     origin: OriginIdentity,
     http: reqwest::Client,
     credential: SecretString,
+    timeout: Duration,
     body: Vec<u8>,
     session_id: Option<SessionId>,
     sender: mpsc::Sender<StreamEvent>,
     cancel: CancelToken,
-) {
+}
+
+/// Sends the HTTP request, decodes the SSE stream, and forwards canonical events.
+async fn run_chat_stream(task: ChatStreamTask) {
+    let ChatStreamTask {
+        origin,
+        http,
+        credential,
+        timeout,
+        body,
+        session_id,
+        sender,
+        cancel,
+    } = task;
     let secrets = [credential.expose_secret()];
     if cancel.is_cancelled() {
         send_terminal(&sender, error::cancelled()).await;
         return;
     }
-    let request = build_chat_http_request(&http, &origin, &credential, body, session_id.as_ref());
+    let request = build_chat_http_request(&http, &origin, &credential, body, session_id.as_ref())
+        .timeout(timeout);
     let response = tokio::select! {
         biased;
         () = cancel.cancelled() => {
