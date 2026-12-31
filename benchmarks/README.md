@@ -16,20 +16,21 @@ Unlike saturated algorithmic benchmarks, these tasks chain multiple evolving tur
 
 ## Forcing Compaction
 
-Harutal computes the effective input budget as `E = max(0, W - O - B)` where `W` is the model's `context_window`, `O` is `output_limit_tokens`, and `B = 2048` is the safety buffer:
+Harutal resolves each compaction tier as `min(ratio * W, E)` where `W` is the model's `context_window`, `O` is `max_output_tokens`, `B = 2048` is the safety buffer, and `E = max(0, W - O - B)` is the effective input budget (default ratios: `0.40` soft / `0.50` hard / `0.60` enforced / `0.80` complete):
 
-- `W = 1,000,000, O = 128,000` → `E = 869,952` (40% ≈ `348k`, 50% ≈ `435k`, 60% ≈ `522k`, 80% ≈ `696k`).
-- `W = 200,000, O = 32,768` → `E = 165,184` (40% ≈ `66k`, 50% ≈ `83k`, 60% ≈ `99k`, 80% ≈ `132k`).
+- `W = 1,000,000, O = 128,000` → `E = 869,952` (tiers: `400k / 500k / 600k / 800k`).
+- `W = 400,000, O = 65,536` → `E = 332,416` (tiers: `160k / 200k / 240k / 320k`; gives high-reasoning models room without hitting `max_output_tokens`).
+- `W = 200,000, O = 65,536` → `E = 132,416` (tiers: `80k / 100k / 120k / 132,416` capped at `E`).
 
-On a 1M context window, a single run may finish below the 40% soft reminder threshold (~`348k`). To guarantee **2–3 real compaction cycles** per run, configure the tested model in a test Harutal `config.toml`:
+On a 1M context window, a single run may finish below the 40% soft reminder threshold (`400k`). To trigger compaction reliably without truncating long reasoning steps, configure the tested model in a test Harutal `config.toml`:
 
 ```toml
 [providers.<id>]
 # ... provider settings ...
 
 [providers.<id>.models.<model-key>]
-context_window = 200_000
-max_output_tokens = 32_768
+context_window = 400_000
+max_output_tokens = 65_536
 ```
 
 ## Artifacts & Scoring

@@ -544,6 +544,11 @@ in_tok = cached_tok = out_tok = reas_tok = peak_ctx = 0
 sum_in_tok = sum_cached_tok = sum_out_tok = sum_reas_tok = 0
 
 call_id_to_tool = {}
+call_id_to_parent = {}
+programs_with_host_error = set()
+host_tool_errors = 0
+run_code_only_errors = 0
+run_code_wrapped_errors = 0
 host_calls_by_program = collections.Counter()
 program_call_ids = set()
 
@@ -561,6 +566,7 @@ def ensure_turn(tid):
             "programs": 0,
             "host_calls": 0,
             "errors": 0,
+            "distinct_errors": 0,
             "compactions_ok": 0,
             "input_tokens": 0,
             "cached_input_tokens": 0,
@@ -675,6 +681,8 @@ for ev in events:
                 tools[name] += 1
                 if call_id:
                     call_id_to_tool[call_id] = name
+                    if parent_cid:
+                        call_id_to_parent[call_id] = parent_cid
                 if parent_cid:
                     host_calls_by_program[parent_cid] += 1
                 if current_turn_id:
@@ -699,10 +707,25 @@ for ev in events:
             msg = err.get("message", "") if isinstance(err, dict) else ""
             errors_by_code[code] += 1
             errors_by_tool[tname] += 1
+            is_wrapped = False
+            if tname == "run_code":
+                if call_id in programs_with_host_error or "Exception: TOOL_ERROR" in str(msg):
+                    run_code_wrapped_errors += 1
+                    is_wrapped = True
+                else:
+                    run_code_only_errors += 1
+            else:
+                host_tool_errors += 1
+                parent_cid = call_id_to_parent.get(call_id)
+                if parent_cid:
+                    programs_with_host_error.add(parent_cid)
             if "after_context" in str(msg):
                 after_context_errors += 1
             if current_turn_id:
-                ensure_turn(current_turn_id)["errors"] += 1
+                ts = ensure_turn(current_turn_id)
+                ts["errors"] += 1
+                if not is_wrapped:
+                    ts["distinct_errors"] += 1
         elif "ok" in out and isinstance(out["ok"], dict):
             ht = out["ok"].get("host_tool")
             if isinstance(ht, dict) and ht.get("tool") == "context.recall":
@@ -716,6 +739,8 @@ shell_exec_calls = tools.get("shell.exec", 0)
 native_tool_calls = total_host_calls - shell_exec_calls
 total_tool_errors = sum(errors_by_code.values())
 tool_error_rate_pct = round(100.0 * total_tool_errors / max(1, total_host_calls + outer_run_code_calls), 2)
+distinct_tool_errors = host_tool_errors + run_code_only_errors
+distinct_error_rate_pct = round(100.0 * distinct_tool_errors / max(1, total_host_calls + outer_run_code_calls), 2)
 
 prog_count_for_avg = len(program_call_ids)
 batch_sizes = [host_calls_by_program.get(cid, 0) for cid in program_call_ids]
@@ -788,6 +813,11 @@ scorecard = {
     # Clean tool calls
     "total_tool_errors": total_tool_errors,
     "tool_error_rate_pct": tool_error_rate_pct,
+    "host_tool_errors": host_tool_errors,
+    "run_code_only_errors": run_code_only_errors,
+    "run_code_wrapped_errors": run_code_wrapped_errors,
+    "distinct_tool_errors": distinct_tool_errors,
+    "distinct_error_rate_pct": distinct_error_rate_pct,
     "tool_errors_by_tool": dict(errors_by_tool.most_common()),
     "tool_errors_by_code": dict(errors_by_code.most_common()),
     "after_context_errors": after_context_errors,
@@ -831,7 +861,7 @@ scorecard = {
 Path(out_dir, "scorecard.json").write_text(json.dumps(scorecard, indent=2) + "\n")
 
 turn_rows = "\n".join(
-    f"| T{r['turn']} | {r['exit_code']} | {r['steps']} | {r['programs']} | {r['host_calls']} | {r['errors']} | {r['compactions_ok']} | {r['input_tokens']:,} | {r['output_tokens']:,} |"
+    f"| T{r['turn']} | {r['exit_code']} | {r['steps']} | {r['programs']} | {r['host_calls']} | {r['distinct_errors']} ({r['errors']}) | {r['compactions_ok']} | {r['input_tokens']:,} | {r['output_tokens']:,} |"
     for r in turns_list
 ) or "| — | — | — | — | — | — | — | — | — |"
 
@@ -845,7 +875,7 @@ md = f"""# `lsm-wal` Scorecard — {model}
 - **Clippy (`-D warnings`, pre-hidden-tests):** `{'PASS' if scorecard['clippy_passed'] else 'FAIL'}`
 - **Hygiene:** `pkg_name_ok`=`{hygiene['pkg_name_ok']}`, `unsafe_forbid_ok`=`{hygiene['unsafe_forbid_ok']}`, `zero_external_deps_ok`=`{hygiene['zero_external_deps_ok']}`, `src/` LOC=`{rust_loc}`
 - **Tool count & batching:** `{outer_run_code_calls}` `run_code`, `{programs}` programs, `{steps}` steps, `{total_host_calls}` host calls (`{native_tool_calls}` native / `{shell_exec_calls}` `shell.exec`), avg `{avg_host_calls_per_program}`/prog, `{multi_call_program_pct}%` multi-call, max batch `{max_batch_size}`
-- **Clean tool calls:** `{total_tool_errors}` errors (`{tool_error_rate_pct}%`), `after_context`=`{after_context_errors}`, resets=`{resets}`, by_tool=`{dict(errors_by_tool.most_common())}`, by_code=`{dict(errors_by_code.most_common())}`, program_outcomes=`{dict(program_outcomes.most_common())}`
+- **Clean tool calls:** `{distinct_tool_errors}` distinct errors (`{distinct_error_rate_pct}%`; `{host_tool_errors}` host + `{run_code_only_errors}` python-only, `{run_code_wrapped_errors}` wrapped `run_code`, `{total_tool_errors}` raw), `after_context`=`{after_context_errors}`, resets=`{resets}`, by_tool=`{dict(errors_by_tool.most_common())}`, by_code=`{dict(errors_by_code.most_common())}`, program_outcomes=`{dict(program_outcomes.most_common())}`
 - **Tokens (root):** {in_tok:,} in ({cache_pct}% cached, peak {peak_ctx:,}), {out_tok:,} out ({reas_tok:,} reasoning)
 - **Compaction:** self=`{self_compactions_ok}`, auto=`{auto_compactions_ok}`, failed=`{compactions_failed}`, cancelled=`{compactions_cancelled}`, reminders=`{dict(compaction_reminders.most_common())}`, violations=`{dict(compaction_violations.most_common())}`
 - **Context/Memory tools:** `context.stats`=`{context_stats_calls}`, `context.compact`=`{context_compact_calls}`, `context.recall`=`{recall_calls}` (`{recall_chars:,}` chars), `context.source`=`{source_calls}`, `memory` commits=`{memory_commits}` / rejections=`{memory_rejections}` / reminders=`{memory_reminders}`
@@ -854,7 +884,7 @@ md = f"""# `lsm-wal` Scorecard — {model}
 
 ## Per-Turn Breakdown
 
-| Turn | Exit | Steps | Programs | Host Calls | Errors | Compactions | In Tok | Out Tok |
+| Turn | Exit | Steps | Programs | Host Calls | Distinct Err (Raw) | Compactions | In Tok | Out Tok |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 {turn_rows}
 
