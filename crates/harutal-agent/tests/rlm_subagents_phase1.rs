@@ -1484,3 +1484,499 @@ await tools.agents.set_result(value={"leaked": "test-secret-token", "pad": "x" *
     );
     Ok(())
 }
+
+fn tool_results_since_last_user(req: &GenerateRequest) -> usize {
+    let last_user = req
+        .history
+        .iter()
+        .rposition(|item| matches!(item, HistoryItem::User { .. }))
+        .map_or(0, |idx| idx + 1);
+    req.history[last_user..]
+        .iter()
+        .filter(|item| matches!(item, HistoryItem::ToolResult { .. }))
+        .count()
+}
+
+fn py_bool(value: bool) -> &'static str {
+    if value { "True" } else { "False" }
+}
+
+fn history_item_text(item: &HistoryItem) -> String {
+    match item {
+        HistoryItem::ProjectInstructions { text } => text.clone(),
+        HistoryItem::User { content } => {
+            let mut out = String::new();
+            for part in content {
+                if let UserContentPart::Text { text } = part {
+                    out.push_str(text);
+                }
+            }
+            out
+        }
+        HistoryItem::Assistant { content, .. } => {
+            let mut out = String::new();
+            for part in content {
+                if let harutal_core::content::AssistantPart::Text { text } = part {
+                    out.push_str(text);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fork_cutoff_excludes_inflight_turn_and_shares_instructions_prefix() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    std::fs::write(
+        fixture.workspace.join("AGENTS.md"),
+        "PROJECT-SENTINEL-RULE: verify every worker report before acting.\n",
+    )?;
+    let root_id = fixture.root_session_id;
+    let seen_requests: Arc<Mutex<Vec<GenerateRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_requests);
+    let llm = ScriptedLlm::new(move |req, _cancel| {
+        let seen = Arc::clone(&seen_clone);
+        async move {
+            seen.lock().unwrap().push(req.clone());
+            if req.session_id == Some(root_id) {
+                let user = last_user_text(&req);
+                if user.contains("seed parent") {
+                    return text_step_events("PARENT-REPLY-BETA-99", 40);
+                }
+                if count_tool_results(&req) == 0 {
+                    let code = r#"
+import asyncio
+fresh_h = await tools.agents.spawn_rlm(prompt="fresh worker task", board=False, fork=False)
+fork_h = await tools.agents.spawn_rlm(prompt="fork worker task", board=False, fork=True)
+fresh_r = fresh_h
+for _ in range(400):
+    fresh_r = await tools.agents.get_result(agent_id=fresh_h["agent_id"])
+    if fresh_r["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+fork_r = fork_h
+for _ in range(400):
+    fork_r = await tools.agents.get_result(agent_id=fork_h["agent_id"])
+    if fork_r["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+{"fresh_data": fresh_r["data"], "fork_data": fork_r["data"], "fork_text": fork_r["text"]}
+"#;
+                    return code_step_events("root_fork_prefix", code, 80);
+                }
+                return text_step_events("root-done", 120);
+            }
+
+            let prompt = last_user_text(&req);
+            if prompt.contains("fresh worker task") {
+                if tool_results_since_last_user(&req) == 0 {
+                    return code_step_events(
+                        "fresh_ctx_check",
+                        "await tools.agents.set_result(value={\"ctx_none\": context is None})\n\"ok\"",
+                        30,
+                    );
+                }
+                return text_step_events("fresh-done", 30);
+            }
+            if prompt.contains("fork worker task") {
+                if tool_results_since_last_user(&req) == 0 {
+                    let has_beta = req
+                        .history
+                        .iter()
+                        .any(|item| history_item_text(item).contains("PARENT-REPLY-BETA-99"));
+                    let has_inflight = req.history.iter().any(|item| {
+                        matches!(item, HistoryItem::User { .. })
+                            && history_item_text(item).contains("in-flight INFLIGHT-999")
+                    });
+                    let has_rules = req.history.iter().any(|item| {
+                        matches!(item, HistoryItem::ProjectInstructions { .. })
+                            && history_item_text(item).contains("PROJECT-SENTINEL-RULE")
+                    });
+                    let code = format!(
+                        "await tools.agents.set_result(value={{\"has_beta\": {}, \"has_inflight\": {}, \"has_rules\": {}}})\n\"ok\"",
+                        py_bool(has_beta),
+                        py_bool(has_inflight),
+                        py_bool(has_rules)
+                    );
+                    return code_step_events("fork_check", &code, 30);
+                }
+                return text_step_events("fork-done", 30);
+            }
+            text_step_events("child-other", 20)
+        }
+    });
+
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver.send_text("seed parent ALPHA-42").await?;
+    let _ = driver.send_text("in-flight INFLIGHT-999").await?;
+    driver.close().await?;
+
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    let summary = outputs
+        .first()
+        .ok_or_else(|| test_err("missing fork summary output"))?;
+    assert_eq!(summary["fresh_data"]["ctx_none"], true, "{summary}");
+    assert_eq!(summary["fork_data"]["has_beta"], true, "{summary}");
+    assert_eq!(summary["fork_data"]["has_inflight"], false, "{summary}");
+    assert_eq!(summary["fork_data"]["has_rules"], true, "{summary}");
+
+    let requests = seen_requests.lock().unwrap();
+    let parent_turn2 = requests
+        .iter()
+        .find(|req| {
+            req.session_id == Some(root_id)
+                && last_user_text(req).contains("in-flight INFLIGHT-999")
+        })
+        .ok_or_else(|| test_err("missing parent turn-2 request"))?;
+    let fork_req = requests
+        .iter()
+        .find(|req| req.session_id != Some(root_id) && last_user_text(req) == "fork worker task")
+        .ok_or_else(|| test_err("missing fork child request"))?;
+    let fresh_req = requests
+        .iter()
+        .find(|req| req.session_id != Some(root_id) && last_user_text(req) == "fresh worker task")
+        .ok_or_else(|| test_err("missing fresh child request"))?;
+
+    assert_eq!(
+        fork_req.origin, parent_turn2.origin,
+        "inheriting fork child must keep identical OriginIdentity (same prompt_sha256/sdk_sha256)"
+    );
+    assert_eq!(fork_req.system, parent_turn2.system);
+    assert!(
+        fresh_req.history.iter().any(|item| matches!(
+            item,
+            HistoryItem::ProjectInstructions { .. }
+        ) && history_item_text(item)
+            .contains("PROJECT-SENTINEL-RULE")),
+        "fresh board=False child must receive AGENTS.md ProjectInstructions"
+    );
+
+    let fork_prefix_end = fork_req
+        .history
+        .iter()
+        .rposition(|item| matches!(item, HistoryItem::User { .. }))
+        .ok_or_else(|| test_err("fork request has no user prompt item"))?;
+    let parent_prefix_end = parent_turn2
+        .history
+        .iter()
+        .rposition(|item| matches!(item, HistoryItem::User { .. }))
+        .ok_or_else(|| test_err("parent turn-2 request has no user item"))?;
+    assert_eq!(
+        &fork_req.history[..fork_prefix_end],
+        &parent_turn2.history[..parent_prefix_end],
+        "fork child history before its task prompt must equal parent history before in-flight UserMessage"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn null_optional_kwargs_context_lifecycle_and_resume_immutability() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    let root_id = fixture.root_session_id;
+
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        if req.session_id == Some(root_id) {
+            if count_tool_results(&req) == 0 {
+                let code = r#"
+import asyncio
+h_none = await tools.agents.spawn_rlm(
+    prompt="task-none", name=None, role=None, context=None, model=None, reasoning=None,
+    workspace=None, fork=None, board=None, resume=None, permissions=None,
+    compact_handoff=None, max_steps=None, timeout_ms=None,
+)
+r_none = h_none
+for _ in range(400):
+    r_none = await tools.agents.get_result(agent_id=h_none["agent_id"])
+    if r_none["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+
+h_mut = await tools.agents.spawn_rlm(prompt="task-mutate-context", context={"tag": "ORIG"})
+r_mut = h_mut
+for _ in range(400):
+    r_mut = await tools.agents.get_result(agent_id=h_mut["agent_id"])
+    if r_mut["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+
+h_iso = await tools.agents.spawn_rlm(prompt="iso-task-1", board=False)
+r_iso1 = h_iso
+for _ in range(400):
+    r_iso1 = await tools.agents.get_result(agent_id=h_iso["agent_id"])
+    if r_iso1["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+h_iso2 = await tools.agents.spawn_rlm(
+    prompt="iso-task-2", resume=h_iso["agent_id"], board=None, workspace=None,
+)
+r_iso2 = h_iso2
+for _ in range(400):
+    r_iso2 = await tools.agents.get_result(agent_id=h_iso2["agent_id"])
+    if r_iso2["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+
+target_id = h_none["agent_id"]
+err_ctx = ""
+try:
+    await tools.agents.spawn_rlm(prompt="bad", resume=target_id, context={"tag": "bad"})
+except Exception as e:
+    err_ctx = str(e)
+err_role = ""
+try:
+    await tools.agents.spawn_rlm(prompt="bad", resume=target_id, role="new-role")
+except Exception as e:
+    err_role = str(e)
+err_ws = ""
+try:
+    await tools.agents.spawn_rlm(prompt="bad", resume=target_id, workspace="worktree")
+except Exception as e:
+    err_ws = str(e)
+err_board = ""
+try:
+    await tools.agents.spawn_rlm(prompt="bad", resume=target_id, board=False)
+except Exception as e:
+    err_board = str(e)
+err_name = ""
+try:
+    await tools.agents.spawn_rlm(prompt="bad", resume=target_id, name="other-name")
+except Exception as e:
+    err_name = str(e)
+
+{
+    "none_handle_board": h_none["board"],
+    "none_handle_ws": h_none["workspace"],
+    "r_none_data": r_none["data"],
+    "r_mut_data": r_mut["data"],
+    "iso_board_after_resume": h_iso2["board"],
+    "iso_same_id": h_iso2["agent_id"] == h_iso["agent_id"],
+    "r_iso2_data": r_iso2["data"],
+    "err_ctx": err_ctx,
+    "err_role": err_role,
+    "err_ws": err_ws,
+    "err_board": err_board,
+    "err_name": err_name,
+}
+"#;
+                return code_step_events("null_and_resume_checks", code, 120);
+            }
+            return text_step_events("root-null-done", 140);
+        }
+
+        let prompt = last_user_text(&req);
+        if prompt.contains("task-mutate-context") {
+            return match tool_results_since_last_user(&req) {
+                0 => code_step_events(
+                    "mutate_ctx_1",
+                    "context[\"tag\"] = \"MUTATED\"\ncontext[\"tag\"]",
+                    20,
+                ),
+                1 => code_step_events(
+                    "mutate_ctx_2",
+                    "await tools.agents.set_result(value={\"after_second_code\": context[\"tag\"]})",
+                    20,
+                ),
+                _ => text_step_events("mutate-ctx-done", 20),
+            };
+        }
+        if tool_results_since_last_user(&req) == 0 {
+            return code_step_events(
+                "generic_child_ctx",
+                "await tools.agents.set_result(value={\"ctx_is_none\": context is None})",
+                20,
+            );
+        }
+        text_step_events("generic-child-done", 20)
+    });
+
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver
+        .send_text("exercise null kwargs and resume rules")
+        .await?;
+    driver.close().await?;
+
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    let s = outputs
+        .first()
+        .ok_or_else(|| test_err("missing null/resume summary output"))?;
+    assert_eq!(s["none_handle_board"], "joined", "{s}");
+    assert_eq!(s["none_handle_ws"], "inherit", "{s}");
+    assert_eq!(s["r_none_data"]["ctx_is_none"], true, "{s}");
+    assert_eq!(s["r_mut_data"]["after_second_code"], "MUTATED", "{s}");
+    assert_eq!(s["iso_board_after_resume"], "isolated", "{s}");
+    assert_eq!(s["iso_same_id"], true, "{s}");
+    assert_eq!(s["r_iso2_data"]["ctx_is_none"], true, "{s}");
+    for (field, key) in [
+        ("err_ctx", "context"),
+        ("err_role", "role"),
+        ("err_ws", "workspace"),
+        ("err_board", "board"),
+        ("err_name", "name"),
+    ] {
+        let msg = s[field].as_str().unwrap_or("");
+        assert!(
+            msg.contains(key) && msg.contains("resume") && msg.contains("VALIDATION"),
+            "expected catchable VALIDATION naming {key} in {field}, got: {msg}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_resume_after_live_resume_preserves_context_and_prompt_metadata() -> TestResult {
+    let fixture = RlmTestFixture::new(|_| {}).await?;
+    let root_id = fixture.root_session_id;
+
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        if req.session_id == Some(root_id) {
+            if count_tool_results(&req) == 0 {
+                let code = r#"
+import asyncio
+h = await tools.agents.spawn_rlm(
+    prompt="cold-origin", board=False, context={"tag": "KEEP-ME", "nums": [4, 5]},
+)
+r1 = h
+for _ in range(400):
+    r1 = await tools.agents.get_result(agent_id=h["agent_id"])
+    if r1["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+h2 = await tools.agents.spawn_rlm(prompt="live-follow", resume=h["agent_id"])
+r2 = h2
+for _ in range(400):
+    r2 = await tools.agents.get_result(agent_id=h2["agent_id"])
+    if r2["status"] != "running":
+        break
+    await asyncio.sleep(0.05)
+await tools.agents.cancel(agent_id=h["agent_id"])
+cold_h = None
+last_err = ""
+for _ in range(200):
+    try:
+        cold_h = await tools.agents.spawn_rlm(prompt="cold-follow", resume=h["agent_id"])
+        break
+    except Exception as e:
+        last_err = str(e)
+        await asyncio.sleep(0.05)
+r3 = cold_h
+if cold_h is not None:
+    for _ in range(400):
+        r3 = await tools.agents.get_result(agent_id=cold_h["agent_id"])
+        if r3["status"] != "running":
+            break
+        await asyncio.sleep(0.05)
+{
+    "r1_tag": r1["data"]["tag"] if r1["data"] is not None else None,
+    "r2_tag": r2["data"]["tag"] if r2["data"] is not None else None,
+    "r3_data": r3["data"] if r3 is not None else None,
+    "r3_text": r3["text"] if r3 is not None else None,
+    "last_err": last_err,
+}
+"#;
+                return code_step_events("cold_resume_root", code, 120);
+            }
+            return text_step_events("cold-root-done", 140);
+        }
+
+        let prompt = last_user_text(&req);
+        if tool_results_since_last_user(&req) == 0 {
+            if prompt.contains("cold-follow") {
+                let mentions_context = prompt.contains("top-level variable `context`");
+                let code = format!(
+                    "await tools.agents.set_result(value={{\"py_ctx_ok\": context is not None and context[\"tag\"] == \"KEEP-ME\" and context[\"nums\"] == [4, 5], \"prompt_mentions_context\": {}}})\n\"ok\"",
+                    py_bool(mentions_context)
+                );
+                return code_step_events("cold_check", &code, 20);
+            }
+            return code_step_events(
+                "ctx_tag_echo",
+                "await tools.agents.set_result(value={\"tag\": context[\"tag\"]})",
+                20,
+            );
+        }
+        text_step_events("child-step-done", 20)
+    });
+
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver
+        .send_text("exercise cold resume context persistence")
+        .await?;
+    driver.close().await?;
+
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    let s = outputs
+        .first()
+        .ok_or_else(|| test_err("missing cold-resume summary output"))?;
+    assert_eq!(s["r1_tag"], "KEEP-ME", "{s}");
+    assert_eq!(s["r2_tag"], "KEEP-ME", "{s}");
+    assert_eq!(s["r3_data"]["py_ctx_ok"], true, "{s}");
+    assert_eq!(s["r3_data"]["prompt_mentions_context"], true, "{s}");
+    assert_eq!(s["r3_text"], "child-step-done", "{s}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rlm_disabled_default_subagent_model_fails_at_spawn_but_config_validates() -> TestResult {
+    let fixture = RlmTestFixture::new(|config| {
+        let mock_provider = ProviderId::try_new("mock").unwrap();
+        let sub_id = ModelId::try_new("sub-disabled").unwrap();
+        let sub_cfg = ModelConfig {
+            rlm_enabled: false,
+            ..ModelConfig::default()
+        };
+        if let Some(provider) = config.providers.get_mut(&mock_provider) {
+            provider.models.insert(sub_id.clone(), sub_cfg);
+        }
+        config.agent.subagent_provider = Some(mock_provider);
+        config.agent.subagent_model = Some(sub_id);
+    })
+    .await?;
+    let root_id = fixture.root_session_id;
+
+    let llm = ScriptedLlm::new(move |req, _cancel| async move {
+        if req.session_id == Some(root_id) {
+            if count_tool_results(&req) == 0 {
+                let code = r#"
+err = ""
+try:
+    await tools.agents.spawn_rlm(prompt="default route must fail")
+except Exception as e:
+    err = str(e)
+explicit = await tools.agents.spawn_rlm(prompt="explicit enabled route", model="mock-model")
+{"err": err, "explicit_status": explicit["status"]}
+"#;
+                return code_step_events("rlm_disabled_spawn", code, 40);
+            }
+            return text_step_events("done-rlm-check", 60);
+        }
+        text_step_events("explicit-child-ok", 20)
+    });
+
+    let (actor, wake_rx, log) = fixture.build_actor(llm)?;
+    let mut driver = ActorDriver::new(actor, wake_rx);
+    let _ = driver
+        .send_text("check rlm_enabled safety switch at spawn")
+        .await?;
+    driver.close().await?;
+
+    let events = log.read_active_prefix()?.events;
+    let outputs = parsed_tool_outputs(&events);
+    let s = outputs
+        .first()
+        .ok_or_else(|| test_err("missing rlm_enabled spawn check output"))?;
+    assert_eq!(s["explicit_status"], "running", "{s}");
+    let msg = s["err"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("VALIDATION") && msg.contains("disabled for RLM subagents"),
+        "expected default disabled RLM route to fail closed with VALIDATION, got: {msg}"
+    );
+    Ok(())
+}

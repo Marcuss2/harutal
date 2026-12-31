@@ -79,6 +79,8 @@ Canonical definitions for terms used across Harutal ADRs, v1 design specs, and c
 | **Exact-call session grant** | In-memory **Allow for session** approval matching only the exact tool name and canonical arguments represented by the approval card (for `shell.exec`, exact command string and resolved `cwd` — never a prefix, glob, or all-shell grant). Resolved secrets are redacted in the display, but the grant binds the raw canonical arguments. Cleared on permission-mode change or session end; never bypasses hard denials. |
 | **Credential reference** | Host-only pointer to a secret stored in `config.toml`: `credential:<name>` (OS keychain preferred, with user-only `0600` fallback file `$XDG_DATA_HOME/harutal/credentials.toml`, latest explicit save wins) or explicit `env:<VAR>`. Resolved values are redacted and never written to config, logs, or events. |
 | **Provenance** | Origin badge (`default`, `discovered`, `user`) tracked per setting and model capability field and shown in the GUI. |
+| **RLM subagent (`spawn_rlm`)** | Code-mode child session spawned or resumed via `tools.agents.spawn_rlm` with durable `SubagentLineage`, optional worktree isolation, `context` Python input variable, and non-blocking reactive settlement. Discovery and model selection stay orthogonal (`list_models()`, `model=`, `reasoning=`). |
+| **Swarm Board** | Root-session durable append-only board (`swarm/post`) joining `board=True` children for reactive `@name`/`@lead`/`@all` mentions and settlement wakeups. Distinct from an unimplemented shared task board. |
 
 ---
 
@@ -109,7 +111,7 @@ Defined in target-architecture ADRs and research notes; **must not** enter v1 cr
 | **Skills (`.agents`)** | Portable instruction/resource packages with agent-suggested authoring and a skill browser. | [ADR 0005](adr/0005-config-and-home-layout.md), [ADR 0013](adr/0013-skill-suggestions-and-browser.md), [ADR 0023](adr/0023-skill-name-collision-warning.md) |
 | **Agent Plugins / Hooks** | Namespaced bundles of skills, hooks, and integrations under `.agents/plugins` with a workspace trust ledger. | [ADR 0014](adr/0014-agent-plugins-and-hooks.md) |
 | **Built-in memory (`tools.memory.*`)** | Native code-mode memory tools backed by local Turso + FTS storage (not in-process MCP). | [ADR 0011](adr/0011-builtin-memory-server.md), [ADR 0012](adr/0012-memory-storage-engine.md), [ADR 0022](adr/0022-native-memory-tools.md) |
-| **Named agents / RLM / Teammates / Task board** | Multi-agent roles, recursive sub-call children (RLM), concurrent peers, and shared task coordination. | [ADR 0007](adr/0007-agents-rlm-teams-compaction.md) |
+| **Named agents (TOML) / shared Task board** | User-scope TOML named agent files (`$XDG_CONFIG_HOME/harutal/agents/<name>.toml`) and shared task-board coordination. Unimplemented (RLM subagents, resumable workers, and Swarm Board peers are implemented separately under ADR 0049). | [ADR 0007](adr/0007-agents-rlm-teams-compaction.md), [ADR 0049](adr/0049-rlm-subagents-and-swarm.md) |
 | **Handoff / Warm-KV summarization** | Session-branch transfer and host-driven KV-preserving summarization beyond inline v1 summaries. | [ADR 0007](adr/0007-agents-rlm-teams-compaction.md), [ADR 0024](adr/0024-block-aware-selfcompact.md) |
 | **OS process sandbox** | Kernel-enforced isolation (Landlock/seccomp/namespaces) around shell/worker/stdio MCP processes. | [ADR 0008](adr/0008-security-and-sandboxing.md) |
 | **Web search / fetch** | Host-side search provider trait (Exa first) and `web.fetch` tool. | [ADR 0016](adr/0016-web-search-provider-trait.md) |

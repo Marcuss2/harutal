@@ -674,9 +674,9 @@ pub struct AgentsGetResultOutput {
     pub agent_id: SessionId,
     /// Roster name of the child.
     pub name: SubagentName,
-    /// `running` while the child has no settled turn yet, otherwise its terminal status.
+    /// `running` while the child is actively running a turn, otherwise its latest terminal status.
     pub status: AgentRunStatus,
-    /// Latest settled turn's final assistant text (`None` while running with no settled turn).
+    /// Latest settled turn's final assistant text (`None` while running with no settled turn; may be from an earlier turn when `status` is `running`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Latest settled structured result payload (`None` when the child returned text only).

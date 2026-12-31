@@ -1088,11 +1088,23 @@ display_name = "DeepSeek V4"
         "expected duplicate display-name warning, got {warnings:?}"
     );
 
-    // Selecting an rlm_enabled=false model as default RLM model fails validation.
-    let mut invalid_default = parsed.clone();
-    invalid_default.agent.subagent_provider = Some(provider_id("fireworks"));
-    invalid_default.agent.subagent_model = Some(model_id("accounts/fireworks/models/expensive"));
-    assert_issue_path(&invalid_default, "agent.subagent_model");
+    // Selecting an rlm_enabled=false model as default RLM model must NOT block saving Settings
+    // (rlm_enabled is a kill-switch); it surfaces a non-fatal warning and fails at spawn time.
+    let mut disabled_default = parsed.clone();
+    disabled_default.agent.subagent_provider = Some(provider_id("fireworks"));
+    disabled_default.agent.subagent_model = Some(model_id("accounts/fireworks/models/expensive"));
+    disabled_default
+        .validate()
+        .expect("rlm_enabled kill-switch never locks Settings save");
+    assert!(
+        disabled_default.warnings().iter().any(|w| {
+            w.path == "agent.subagent_model"
+                && w.message.contains("rlm_enabled = false")
+                && w.message.contains("Expensive")
+        }),
+        "expected RLM-disabled default model warning, got {:?}",
+        disabled_default.warnings()
+    );
 
     // Half-configured subagent_provider without subagent_model fails validation.
     let mut half_pair = parsed;

@@ -12,7 +12,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0004](0004-openai-wire-protocol.md) | OpenAI Chat Completions and Responses layer | Accepted (amended by ADR 0015, ADR 0016, ADR 0018, ADR 0019, ADR 0025, ADR 0026, ADR 0028, ADR 0031, ADR 0037, ADR 0038, ADR 0039, ADR 0040) | Core subset (ADR 0017–ADR 0019, ADR 0025, ADR 0026, ADR 0028, ADR 0040) |
 | [0005](0005-config-and-home-layout.md) | Configuration, XDG home layout, skills, and instructions | Accepted (amended by ADR 0013, ADR 0014, ADR 0021) | Config/AGENTS.md subset (ADR 0017) |
 | [0006](0006-mcp-and-code-mode.md) | MCP integration and code-mode projection | Accepted | Deferred |
-| [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Accepted (amended by ADR 0024, ADR 0025) | V1 compaction subset + ADR 0024/0025; rest deferred |
+| [0007](0007-agents-rlm-teams-compaction.md) | Named agents, RLM, teammates, and compaction | Accepted (amended by ADR 0024, ADR 0025, ADR 0049) | Compaction subset (ADR 0024/0025); RLM and Swarm Board peers shipped under ADR 0049; Named agent TOML files and shared task board deferred |
 | [0008](0008-security-and-sandboxing.md) | Security, permissions, and sandboxing | Accepted | Basic permission subset in ADR 0017; sandbox/most security deferred |
 | [0009](0009-no-headless-mode.md) | Headless mode dropped in favor of `pi` | Superseded by ADR-0051 | Core boundary (historical) |
 | [0011](0011-builtin-memory-server.md) | Built-in local-first memory tools | Accepted (storage engine amended by ADR 0012; native tool surface amended by ADR 0022) | Deferred |
@@ -53,7 +53,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0046](0046-traceable-user-corrections.md) | Traceable user corrections, explicit reattachment, and bounded source retrieval | Accepted | Post-v1 (finding 16) |
 | [0047](0047-tagged-releases-and-changelog.md) | Tagged releases and harness-only changelog | Accepted | Release process |
 | [0048](0048-shell-process-priority.md) | Low-priority `shell.exec` execution (`limits.shell_priority`) | Accepted | Core (`shell.exec` scheduling) |
-| [0049](0049-rlm-subagents-and-swarm.md) | RLM subagents, worktrees, structured data passing, and hybrid swarm board | Accepted (amends ADR 0007; amended 2026-12-30) | Post-v1 (reactive `spawn_rlm`, `get_result`/`cancel`, Swarm Board, per-model concurrency) |
+| [0049](0049-rlm-subagents-and-swarm.md) | RLM subagents, worktrees, structured data passing, and hybrid swarm board | Accepted (amends ADR 0007; amended 2026-12-30, 2026-12-31 — subagent personas dropped) | Post-v1 (implemented: reactive `spawn_rlm`, `get_result`/`cancel`, Swarm Board, per-model concurrency; builtin subagent-task skills deferred to skills milestone) |
 | [0050](0050-mvu-gui-and-host-seam.md) | MVU GUI architecture and `HostClient` seam | Accepted | Post-v1 (`harutal-host-proto`, `harutal-host`, `harutal-app`) |
 | [0051](0051-local-harutald-daemon.md) | Opt-in local `harutald` daemon over NDJSON JSON-RPC 2.0 | Accepted (supersedes ADR 0009; amended by ADR 0052) | Post-v1 (default off; local Unix socket only) |
 | [0052](0052-thin-cli-client.md) | Official thin CLI client (`harutal-cli`) over `HostClient` | Accepted (amends ADR 0051) | Post-v1 (`harutal-cli`, default `InProcessHost`) |

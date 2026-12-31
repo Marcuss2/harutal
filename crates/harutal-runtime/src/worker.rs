@@ -1433,8 +1433,8 @@ if isinstance(_harutal_session, dict):
     _harutal_session.update(__harutal_memory_state__)
 else:
     memory = __harutal_memory_module__
-if __harutal_has_context__:
-    context = __harutal_context__
+if "context" not in locals():
+    context = __harutal_context__ if __harutal_has_context__ else None
 __harutal_memory_state__ = None
 __harutal_memory_module__ = None
 __harutal_has_context__ = False

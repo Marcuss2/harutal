@@ -1346,15 +1346,9 @@ impl ConfigV1 {
                     return;
                 };
                 if let Some(model) = provider.models.get(model_id) {
-                    if !model.rlm_enabled {
-                        issues.push(ConfigIssue::new(
-                            "agent.subagent_model",
-                            format!(
-                                "model `{}` is disabled for RLM subagents (`rlm_enabled = false`)",
-                                model.effective_display_name(model_id)
-                            ),
-                        ));
-                    }
+                    // `rlm_enabled` is a safety kill-switch: never block saving Settings when it
+                    // is turned off for the configured default RLM model. Spawn-time model
+                    // resolution fails explicitly and `warnings()` surfaces a non-fatal hint.
                     if let Some(level) = &self.agent.subagent_reasoning
                         && let Some(capability) = &model.reasoning
                     {
@@ -1565,10 +1559,28 @@ impl ConfigV1 {
     }
 
     /// Returns non-fatal configuration warnings that do not require resolved model capabilities:
-    /// sub-1,000,000 configured context windows and stateful Responses retention caveats.
+    /// sub-1,000,000 configured context windows, stateful Responses retention caveats, duplicate
+    /// RLM display names, and an RLM-disabled default subagent model.
     #[must_use]
     pub fn warnings(&self) -> Vec<ConfigDiagnostic> {
         let mut warnings = Vec::new();
+        if let (Some(sub_provider), Some(sub_model)) = (
+            self.agent.subagent_provider.as_ref(),
+            self.agent.subagent_model.as_ref(),
+        ) && let Some(model) = self
+            .providers
+            .get(sub_provider)
+            .and_then(|provider| provider.models.get(sub_model))
+            && !model.rlm_enabled
+        {
+            warnings.push(ConfigDiagnostic::warning(
+                "agent.subagent_model",
+                format!(
+                    "default RLM model `{}` is disabled for RLM subagents (`rlm_enabled = false`); spawning without an explicit `model=` override fails until `rlm_enabled` is re-enabled or another RLM model is selected",
+                    self.model_display_name(sub_provider, sub_model)
+                ),
+            ));
+        }
         for (provider_id, provider) in &self.providers {
             match provider.response_state {
                 ResponseState::Stateful => warnings.push(ConfigDiagnostic::warning(

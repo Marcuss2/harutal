@@ -108,15 +108,16 @@ const RLM_SUBAGENT_INSTRUCTIONS: &str = r#"## RLM subagents and Swarm Board
 - **`tools.agents.list_models()`**: read-only list of RLM-enabled, tool-calling models, each with a single unambiguous copyable `selector`, `provider`, `is_default`, `reasoning_levels`, `default_reasoning`, `context_window`, `image_input`, and `max_concurrent_requests`. Call it before choosing a non-default model.
 - **`tools.agents.spawn_rlm(prompt, name=None, role=None, context=None, model=None, reasoning=None, workspace="inherit", fork=False, board=True, resume=None, permissions=None, compact_handoff=False, max_steps=None, timeout_ms=None)`**: ALWAYS non-blocking. It starts (or resumes via `resume=agent_id`) a recursive child session in the background and immediately returns `{ agent_id, name, role, status, model, reasoning, workspace, branch, permission_mode, board }`. There is no `wait` parameter.
   - Requested `name` collisions auto-deduplicate deterministically (`name`, `name-2`, `name-3`, ...); use the returned `name` for `@name` addressing. `lead` and `all` are reserved.
-  - `role` is an optional concise single-line summary (`<= 120` chars, trimmed, no newlines/control chars) of what the child owns; set at fresh/fork spawn and immutable across `resume`. `board=True` children also receive a compact active peer roster (`name` + `role` of other `Joined` peers) in their initial prompt, refreshable via `list_agents()`.
+  - `role` is an optional concise single-line summary (`<= 120` chars, trimmed, no newlines/control chars) of what the child owns; set at fresh/fork spawn and immutable across `resume` (omit on `resume`). It reaches the child (`Your roster role`) only when `board=True`; with `board=False` it is stored in the handle/lineage/`list_agents()` only and never reaches the child — put worker instructions in `prompt`. `board=True` children also receive a compact active peer roster (`name` + `role` of other `Joined` peers) in their initial prompt, refreshable via `list_agents()`.
   - `max_steps` defaults to `limits.subagent_default_max_steps` (`80` by default).
   - Omit `model` to use the configured default RLM model (or a resumed child's last recorded model); pass a `selector` from `tools.agents.list_models()` to override or swap a child's model.
-  - `context` accepts any JSON-compatible Python value and is injected as top-level variable `context` inside the child worker; the child prompt receives only constant-size metadata.
+  - `context` accepts any JSON-compatible Python value and is bound in the child worker as top-level variable `context` (`None` when omitted, preserved across `run_code` calls in the live worker and re-hydrated on worker restart or cold resume); the child prompt receives only constant-size shape metadata. `context` is fixed at initial spawn — omit it on `resume`.
   - `permissions="read-only"` narrows a child below your permission mode; children can never escalate above your active permission mode.
   - `workspace="worktree"` creates an isolated git worktree and branch (with an isolated per-worktree Cargo `target/` by default); use `workspace="inherit"` for read-only research, review, and verification.
-  - `fork=True` seeds the child from this session's completed-turn prefix (mutually exclusive with `resume`).
+  - `fork=True` seeds the child from the parent completed-turn prefix strictly through the last completed turn end (excluding the current in-flight turn, including `AGENTS.md` project instructions for warm-prefix reuse; mutually exclusive with `resume`).
+  - `resume=agent_id` runs a follow-up `prompt` on an existing child and also accepts optional `model`, `reasoning`, `permissions`, `max_steps`, `timeout_ms`, and `compact_handoff` overrides. `name`, `role`, `context`, `workspace`, and `board` are fixed at initial spawn — omit them (or pass `None`) on `resume`, otherwise `spawn_rlm` fails with `VALIDATION`. Any optional parameter accepts `None` as equivalent to omission.
   - `board=False` isolates a child from the Swarm Board while still delivering settlement notices to its parent.
-- **`tools.agents.get_result(agent_id)`**: reads a child's latest settled turn as `{ agent_id, name, status, text, data, branch, diff_summary, usage, duration_ms }`, hydrating structured `data` as native Python. While the child has no settled turn yet it returns `status="running"`, `text=None`, `data=None`, `usage`, and `duration_ms`.
+- **`tools.agents.get_result(agent_id)`**: reads a child's latest settled turn as `{ agent_id, name, status, text, data, branch, diff_summary, usage, duration_ms }`, hydrating structured `data` as native Python. While the child is actively running a turn it returns `status="running"` (even after an earlier turn settled: `text`/`data` then still hold the previous settled result, so after `resume` always poll until `status != "running"` before consuming a result; `text=None` and `data=None` when no turn has settled yet).
 - **`tools.agents.cancel(agent_id)`**: cancels one child session and its descendants via its `CancelToken` without cancelling you or sibling workers.
 - **`tools.agents.set_result(value=...)`**: inside a child, stores any JSON-compatible Python value as structured `data` for the parent to hydrate with `get_result(agent_id=...)`.
 - **`tools.agents.list_agents()`**: read-only list returning `agents` plus aggregate `tree_usage`. Each entry has `agent_id`, `name`, `role`, `depth`, `active`, `status`, `board`, `model`, `model_configured`, `reasoning`, `workspace`, `branch`, `permission_mode`, per-child `usage` (exact `UsageStats` with `input_tokens`, `output_tokens`, and optional `reasoning_tokens` / `cached_input_tokens`), and live heartbeat fields `steps`, `elapsed_ms`, and `last_tool`. `tree_usage` sums root plus all descendants across the tree (`input_tokens + output_tokens` is the total-token budget driver). Optional `limits.subagent_tree_max_tokens` caps tree spend: once total tree tokens reach the cap, `spawn_rlm` fails with catchable `BUDGET_EXCEEDED` and autonomous board wakeups are rejected or settle as `budget_exhausted` (`BudgetExhausted`).
@@ -287,6 +288,30 @@ impl PromptManager {
                 .into_iter()
                 .map(|warning| SessionEvent::Diagnostic(SessionDiagnostic::Warning(warning))),
         );
+        events
+    }
+
+    /// Builds the subset of initial prompt events that are missing from a session log.
+    ///
+    /// Unlike [`Self::initial_events`], this never drains pending warnings or mutates pinned
+    /// instruction state, so it is safe for backfilling child logs that appended
+    /// `session/route` (or fork seed events) before initial prompt events were recorded.
+    #[must_use]
+    pub fn missing_initial_events(
+        &self,
+        has_system: bool,
+        has_instructions: bool,
+    ) -> Vec<SessionEvent> {
+        let mut events = Vec::new();
+        if !has_system {
+            events.push(SessionEvent::SystemMessage {
+                text: self.system_prompt.clone(),
+                sha256: self.prompt_sha256,
+            });
+        }
+        if !has_instructions && let Some(instructions) = &self.initial_instructions {
+            events.push(instructions.to_snapshot_event());
+        }
         events
     }
 

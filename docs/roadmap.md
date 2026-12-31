@@ -75,10 +75,10 @@ V1 is a single-agent Linux desktop coding harness with text and user-attached im
 ## Post-v1 backlog
 
 - MCP servers over stdio and HTTPS with OAuth 2.1 and CIMD (pre-registered clients supported; no DCR); first surface includes tools, resources, prompts, subscriptions, caching, MRTR, and elicitation. Tasks, Server Cards, and Skills over MCP are deferred; stdio fails closed without an OS sandbox.
-- Skills (`.agents` format), suggestions/authoring, skill browser, bundled skills.
+- Skills (`.agents` format), suggestions/authoring, skill browser, bundled skills (including built-in skills for common subagent tasks that the model can choose to load for subagent workers once skills ship — successor to the dropped subagent personas plan).
 - Agent Plugins 1.1 packages and hooks; workspace trust ledger.
 - Built-in memory tools (native code-mode tools, Turso/FTS) and memory scopes.
 - Audio/video support (ADR 0015), non-image attachments, image output/generation, and image-reading tools.
 - Host-side web search (Exa first) and `web.fetch` (ADR 0016).
-- Named agents (GUI-configured, selectable), resumable RLM children, teammates, task board; Handoff; advanced post-v1 compaction cascade and warm-KV host summarization.
+- Named agent TOML files (GUI-configured, selectable) and shared task board; Handoff; advanced post-v1 compaction cascade and warm-KV host summarization. (Resumable RLM children and reactive Swarm Board teammates are implemented under [ADR 0049](adr/0049-rlm-subagents-and-swarm.md).)
 - OS sandbox backends, explicit Full access YOLO mode, network levels/allowlist proxy, redacted audit stream, supply-chain hardening; macOS/Windows; installers; accessibility/i18n/theme work; cost analytics; raw wire capture; provider-specific discovery adapters; model aliases; session search/export.

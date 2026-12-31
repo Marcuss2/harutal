@@ -2,12 +2,12 @@
 
 - **Status:** Accepted
 
-> **V1 scope (ADR 0017, amended by ADR 0024 and ADR 0025):** the compaction subset in v1 now includes block footers, stats previews, the coding rubric, `context.recall`, ratio tiers 0.40/0.50/0.60/0.80, 1M baseline, block-scoped reasoning replay, and tail-only reminders. Named agents, RLM, teammates, task board, Handoff, memory notes, and other advanced cascade features remain post-v1.
+> **V1 scope (ADR 0017, amended by ADR 0024 and ADR 0025):** the compaction subset in v1 now includes block footers, stats previews, the coding rubric, `context.recall`, ratio tiers 0.40/0.50/0.60/0.80, 1M baseline, block-scoped reasoning replay, and tail-only reminders. Named agents, RLM, teammates, task board, Handoff, memory notes, and other advanced cascade features were post-v1 at v1 freeze; reactive RLM subagents and the Swarm Board have since shipped under ADR 0049, while named agent TOML files and a shared task board remain unimplemented.
 - **Date:** 2026-12-21
 - **Decided:** 2026-12-23
 - **Deciders:** Harutal maintainers
 - **Supersedes:** none
-- **Amended by:** [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md)
+- **Amended by:** [ADR 0024](0024-block-aware-selfcompact.md), [ADR 0025](0025-block-scoped-reasoning-and-reminders.md), [ADR 0049](0049-rlm-subagents-and-swarm.md) (amends the RLM and teammate sections; drops subagent personas)
 
 ## Context
 

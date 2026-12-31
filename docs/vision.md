@@ -23,7 +23,7 @@ V1 is deliberately small: a Linux desktop, single-agent coding harness with text
 
 ## Long-term direction (post-v1)
 
-After the v1 coding loop works, the target architecture adds: named agents, RLM recursive calls and teammates with a shared task board; `.agents` skills and Agent Plugins with opt-in hooks; MCP over stdio and HTTPS with OAuth; built-in local memory tools; host-side web search/fetch; audio/video support; OS sandboxing and cross-platform packaging. Those decisions are recorded in the ADRs and research notes and are not v1 requirements.
+After the v1 coding loop works, the target architecture adds: named agent TOML records and a shared task board (resumable RLM subagents and Swarm Board peers have already landed via ADR 0049); `.agents` skills and Agent Plugins with opt-in hooks; MCP over stdio and HTTPS with OAuth; built-in local memory tools; host-side web search/fetch; audio/video support; OS sandboxing and cross-platform packaging. Those decisions are recorded in the ADRs and research notes and are not v1 requirements.
 
 ## Vocabulary
 

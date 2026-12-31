@@ -741,6 +741,18 @@ pub fn decode_tool_call(
     crate::sdk::validate_call(descriptor, &arguments.positional, &arguments.kwargs)?;
     let mut args = Map::new();
     for (key, value) in &arguments.kwargs {
+        // Optional kwargs accept `None` as equivalent to omission (`sdk::validate_kwargs`),
+        // so drop nulls before serde decoding: non-`Option` fields with `#[serde(default)]`
+        // (like `board` and `workspace`) otherwise reject JSON `null`. Required parameters
+        // (for example `set_result(value=None)`) keep explicit `null` values.
+        if value.is_null()
+            && descriptor
+                .params
+                .iter()
+                .any(|param| !param.required && param.name == *key)
+        {
+            continue;
+        }
         args.insert(key.clone(), value.clone());
     }
     let tool_name = descriptor.name.to_string();
@@ -772,6 +784,7 @@ fn normalize_subagent_kwargs(
 ) -> Result<(), ToolError> {
     match tool_name {
         "agents.spawn_rlm" => {
+            let context_supplied = args.get("context").is_some_and(|val| !val.is_null());
             if let Some(raw) = args.remove("context")
                 && !raw.is_null()
             {
@@ -799,6 +812,24 @@ fn normalize_subagent_kwargs(
                 (true, None) => SpawnSeedRequest::Fork,
                 (false, None) => SpawnSeedRequest::Fresh,
                 (false, Some(raw_id)) => {
+                    // Parameters fixed at initial spawn are not silently ignored on `resume`.
+                    // Explicit `None` values are stripped in `decode_tool_call` (and ignored
+                    // here when called directly), so only non-null values are rejected.
+                    for key in ["name", "role", "workspace", "board"] {
+                        if args.get(key).is_some_and(|val| !val.is_null()) {
+                            return Err(ToolError::Validation {
+                                message: format!(
+                                    "agents.spawn_rlm `{key}` is fixed at initial spawn and cannot be passed on `resume`; omit `{key}` (or pass None) — the child keeps its persisted `{key}`"
+                                ),
+                            });
+                        }
+                    }
+                    if context_supplied {
+                        return Err(ToolError::Validation {
+                            message: "agents.spawn_rlm `context` is fixed at initial spawn and cannot be passed on `resume`; omit `context` (or pass None) so the child keeps its existing Python `context` variable, or start a fresh child with `context=`"
+                                .to_owned(),
+                        });
+                    }
                     let child_session_id: SessionId =
                         serde_json::from_value(raw_id).map_err(|error| ToolError::Validation {
                             message: format!("invalid `resume` session id: {error}"),
@@ -1316,9 +1347,101 @@ mod tests {
                 phase2b_param("resume", ValueType::Str, false),
                 phase2b_param("permissions", ValueType::Str, false),
                 phase2b_param("compact_handoff", ValueType::Bool, false),
+                phase2b_param("max_steps", ValueType::Int, false),
                 phase2b_param("timeout_ms", ValueType::Int, false),
+                phase2b_param("workspace", ValueType::Str, false),
+                phase2b_param("model", ValueType::Str, false),
+                phase2b_param("reasoning", ValueType::Str, false),
             ],
         )
+    }
+
+    #[test]
+    fn spawn_rlm_null_optional_kwargs_match_omission() {
+        let omitted = spawn_with_kwargs(&[]);
+        let all_none = spawn_with_kwargs(&[
+            ("name", MontyObject::none()),
+            ("role", MontyObject::none()),
+            ("context", MontyObject::none()),
+            ("model", MontyObject::none()),
+            ("reasoning", MontyObject::none()),
+            ("workspace", MontyObject::none()),
+            ("board", MontyObject::none()),
+            ("permissions", MontyObject::none()),
+            ("compact_handoff", MontyObject::none()),
+            ("max_steps", MontyObject::none()),
+            ("timeout_ms", MontyObject::none()),
+        ]);
+        assert_eq!(all_none, omitted);
+        assert_eq!(omitted.board, BoardParticipation::from_bool(true));
+        assert_eq!(
+            omitted.workspace,
+            harutal_core::subagent::WorkspaceRequest::Inherit
+        );
+
+        // Explicit non-null values still override defaults.
+        let explicit = spawn_with_kwargs(&[
+            ("board", MontyObject::bool(false)),
+            ("workspace", MontyObject::string("worktree")),
+        ]);
+        assert_eq!(explicit.board, BoardParticipation::from_bool(false));
+        assert_eq!(
+            explicit.workspace,
+            harutal_core::subagent::WorkspaceRequest::Worktree
+        );
+    }
+
+    #[test]
+    fn spawn_rlm_resume_rejects_initial_only_kwargs_but_accepts_none() {
+        let resume_id = "01900000-0000-7000-8000-000000000001";
+        for (key, value) in [
+            ("name", MontyObject::string("other-name")),
+            ("role", MontyObject::string("other-role")),
+            ("workspace", MontyObject::string("worktree")),
+            ("board", MontyObject::bool(false)),
+            ("context", MontyObject::string("new-context")),
+        ] {
+            let mut args = CallArgs::new();
+            args.push_kwarg("prompt", MontyObject::string("follow up"));
+            args.push_kwarg("resume", MontyObject::string(resume_id));
+            args.push_kwarg(key, value);
+            let error = decode_monty_call(&spawn_rlm_phase2b_descriptor(), &args).unwrap_err();
+            assert!(
+                matches!(&error, ToolError::Validation { message } if message.contains(key)),
+                "expected validation naming `{key}` on resume, got {error:?}"
+            );
+        }
+
+        // Passing explicit None for those kwargs on resume is equivalent to omitting them.
+        let mut ok_args = CallArgs::new();
+        ok_args.push_kwarg("prompt", MontyObject::string("follow up"));
+        ok_args.push_kwarg("resume", MontyObject::string(resume_id));
+        ok_args.push_kwarg("board", MontyObject::none());
+        ok_args.push_kwarg("workspace", MontyObject::none());
+        ok_args.push_kwarg("context", MontyObject::none());
+        ok_args.push_kwarg("role", MontyObject::none());
+        match decode_monty_call(&spawn_rlm_phase2b_descriptor(), &ok_args).unwrap() {
+            HostToolCall::AgentsSpawnRlm(spawn) => {
+                assert!(matches!(spawn.seed, SpawnSeedRequest::Resume { .. }));
+            }
+            other => panic!("expected AgentsSpawnRlm call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn required_null_value_param_is_not_stripped() {
+        let descriptor = phase2b_descriptor(
+            "agents.set_result",
+            vec![phase2b_param("value", ValueType::Any, true)],
+        );
+        let mut args = CallArgs::new();
+        args.push_kwarg("value", MontyObject::none());
+        match decode_monty_call(&descriptor, &args).unwrap() {
+            HostToolCall::AgentsSetResult(set_result) => {
+                assert_eq!(set_result.value.inline_value(), Some(&Value::Null));
+            }
+            other => panic!("expected AgentsSetResult call, got {other:?}"),
+        }
     }
 
     fn swarm_post_phase2b_descriptor() -> ToolDescriptor {

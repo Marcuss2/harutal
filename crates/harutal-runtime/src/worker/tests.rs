@@ -1334,3 +1334,101 @@ async fn large_triple_quoted_rust_banner_parses_in_monty() {
     );
     runtime.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_context_binds_none_preserves_live_mutations_and_rehydrates_on_eviction() {
+    let runtime = new_runtime(test_tools(), None).await;
+    let ok_true = || RunOutcome::Success {
+        value: Some(ProgramValue::Bool(true)),
+        logs: String::new(),
+    };
+    let mut input = harutal_core::memory::MemoryRunInput {
+        entries: Vec::new(),
+        max_depth: 8,
+        subagent_context: None,
+    };
+
+    // Without context, `context` is always defined as None rather than raising NameError.
+    let without_session = session(81);
+    let without_host = TestHost::new(without_session);
+    let mut s1 = spec(
+        without_session,
+        "context is None",
+        5_000,
+        RunLimits::default(),
+    );
+    s1.memory = input.clone();
+    let (outcome, _) = runtime
+        .run_with_memory(s1, &without_host, CancelToken::new())
+        .await;
+    assert_eq!(outcome, ok_true());
+
+    // Even in a contextless session, a user-assigned `context` survives later programs.
+    let mut s2 = spec(
+        without_session,
+        "context = [1, 2]; True",
+        5_000,
+        RunLimits::default(),
+    );
+    s2.memory = input.clone();
+    let (outcome, _) = runtime
+        .run_with_memory(s2, &without_host, CancelToken::new())
+        .await;
+    assert_eq!(outcome, ok_true());
+    let mut s3 = spec(
+        without_session,
+        "context == [1, 2]",
+        5_000,
+        RunLimits::default(),
+    );
+    s3.memory = input.clone();
+    let (outcome, _) = runtime
+        .run_with_memory(s3, &without_host, CancelToken::new())
+        .await;
+    assert_eq!(outcome, ok_true());
+
+    // With context supplied on every RunSpec (as turn_loop does), later programs in the
+    // same live worker must NOT clobber context mutations back to the initial payload.
+    let session_id = session(82);
+    let host = TestHost::new(session_id);
+    input.subagent_context = Some(serde_json::json!({"n": 1}));
+    let mut m1 = spec(
+        session_id,
+        "context[\"n\"] = 7; context[\"extra\"] = [2, 3]; context[\"n\"]",
+        5_000,
+        RunLimits::default(),
+    );
+    m1.memory = input.clone();
+    let (outcome, _) = runtime.run_with_memory(m1, &host, CancelToken::new()).await;
+    assert_eq!(
+        outcome,
+        RunOutcome::Success {
+            value: Some(ProgramValue::Int(7)),
+            logs: String::new(),
+        }
+    );
+
+    let mut m2 = spec(
+        session_id,
+        "context[\"n\"] == 7 and context[\"extra\"] == [2, 3]",
+        5_000,
+        RunLimits::default(),
+    );
+    m2.memory = input.clone();
+    let (outcome, _) = runtime.run_with_memory(m2, &host, CancelToken::new()).await;
+    assert_eq!(outcome, ok_true());
+
+    // After worker eviction a fresh worker re-hydrates `context` from `subagent_context`.
+    assert!(runtime.evict_session(session_id));
+    let mut m3 = spec(
+        session_id,
+        "context[\"n\"] == 1 and \"extra\" not in context",
+        5_000,
+        RunLimits::default(),
+    );
+    m3.memory = input.clone();
+    let (outcome, _) = runtime.run_with_memory(m3, &host, CancelToken::new()).await;
+    assert_eq!(outcome, ok_true());
+
+    runtime.close().await;
+}

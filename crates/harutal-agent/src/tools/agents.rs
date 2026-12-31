@@ -96,20 +96,20 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             description: "Spawn or resume a recursive Harutal child session in the background. Always non-blocking: returns a handle immediately; finish your turn to wait reactively at 0 token cost, and call `agents.get_result(agent_id=...)` to hydrate results.".to_owned(),
             params: vec![
                 param("prompt", ValueType::Str, true, "Task prompt delegated to the child session."),
-                param("name", ValueType::Str, false, "Optional roster name (lowercase `[a-z0-9-_]`, 1-32 chars, not `lead` or `all`); collisions auto-deduplicate to `name-2`, `name-3`, ...."),
-                param("role", ValueType::Str, false, "Optional short single-line role describing what this worker owns on the Swarm Board peer roster (trimmed non-empty, <= 120 chars, no newlines or control chars). Included in spawn handle, lineage, and list_agents(); immutable across resume."),
-                param("context", ValueType::Any, false, "Optional JSON-compatible Python value injected as top-level variable `context` in the child worker without dumping it into the child prompt."),
+                param("name", ValueType::Str, false, "Optional roster name (lowercase `[a-z0-9-_]`, 1-32 chars, not `lead` or `all`); collisions auto-deduplicate to `name-2`, `name-3`, .... Immutable across `resume` (omit on `resume`)."),
+                param("role", ValueType::Str, false, "Optional short single-line role describing what this worker owns on the Swarm Board peer roster (trimmed non-empty, <= 120 chars, no newlines or control chars). Shown to the child as `Your roster role` in its initial prompt only when `board=True`; with `board=False` it is metadata only (handle, lineage, `list_agents()`) and never reaches the child — put worker instructions in `prompt`. Immutable across `resume` (omit on `resume`)."),
+                param("context", ValueType::Any, false, "Optional JSON-compatible Python value injected as top-level variable `context` in the child worker (`context` is `None` when omitted) without dumping it into the child prompt (prompt receives constant-size shape metadata only). Fixed at initial spawn; omit on `resume`."),
                 param("model", ValueType::Str, false, "Optional RLM-enabled model `selector` from `tools.agents.list_models()`. Omit to use the default RLM model or a resumed child's last model."),
                 param("reasoning", ValueType::Str, false, "Optional reasoning effort level override."),
                 param(
                     "workspace",
                     ValueType::Literal(vec!["inherit".to_owned(), "worktree".to_owned()]),
                     false,
-                    "Workspace mode: `inherit` (default) shares the caller's tree; `worktree` creates an isolated git worktree and branch.",
+                    "Workspace mode: `inherit` (default) shares the parent tree; `worktree` creates an isolated git worktree and branch. Immutable across `resume` (omit on `resume`).",
                 ),
-                param("fork", ValueType::Bool, false, "When true, seed the child with the caller's completed-turn history prefix (mutually exclusive with `resume`)."),
-                param("board", ValueType::Bool, false, "Whether the child joins the root Swarm Board (default true)."),
-                param("resume", ValueType::Str, false, "Existing child `agent_id` from this session tree to resume with a follow-up prompt."),
+                param("fork", ValueType::Bool, false, "When true, seed the child with the parent completed-turn prefix through the last completed turn end (mutually exclusive with `resume`)."),
+                param("board", ValueType::Bool, false, "Whether the child joins the root Swarm Board (default true). Immutable across `resume` (omit on `resume`)."),
+                param("resume", ValueType::Str, false, "Existing child `agent_id` from this session tree to resume with a follow-up prompt. Omit `name`, `role`, `context`, `workspace`, and `board` on `resume` (`None` is fine); passing non-null values fails with `VALIDATION`. Optional `model`, `reasoning`, `permissions`, `max_steps`, `timeout_ms`, and `compact_handoff` still apply."),
                 param(
                     "permissions",
                     ValueType::Literal(vec![
@@ -121,7 +121,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
                     "Optional narrowed permission mode for this child (cannot exceed the caller's active permission mode).",
                 ),
                 param("compact_handoff", ValueType::Bool, false, "When true on a model swap during `resume`, compact prior child history into a handoff summary even if not strictly required."),
-                param("max_steps", ValueType::Int, false, "Optional maximum step count for this child invocation."),
+                param("max_steps", ValueType::Int, false, "Optional maximum step count per turn for this child invocation. `None` (default) uses `limits.subagent_default_max_steps` (`80` by default)."),
                 param("timeout_ms", ValueType::Int, false, "Optional wall-clock timeout in milliseconds."),
             ],
             returns: ValueType::Object {
@@ -150,7 +150,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: canonical_tool_name("agents.get_result"),
             display_name: "agents.get_result".to_owned(),
-            description: "Read a child session's latest settled turn result by exact `agent_id`, hydrating structured `data` as native Python. Returns `status: \"running\"` with `text: None`, `data: None` when the child has no settled turn yet.".to_owned(),
+            description: "Read a child session's latest settled turn result by exact `agent_id`, hydrating structured `data` as native Python. Returns `status: \"running\"` while the child is actively running a turn (including after `resume`); `text`/`data` then still describe the latest settled turn (`None` when none has settled yet), so poll until `status != \"running\"` before consuming a follow-up result.".to_owned(),
             params: vec![param(
                 "agent_id",
                 ValueType::Str,
@@ -1611,9 +1611,10 @@ impl SubagentOrchestrator {
         let live = self.tree.live_child(agent_id);
         if let Some(live) = live {
             let lineage = live.lineage.clone();
-            let (settled, heartbeat) = {
+            let (running, settled, heartbeat) = {
                 let state = lock(&live.state);
                 (
+                    state.running,
                     state.last_settled.clone(),
                     live.endpoint.heartbeat_snapshot(),
                 )
@@ -1626,7 +1627,14 @@ impl SubagentOrchestrator {
                 return Ok(AgentsGetResultOutput {
                     agent_id,
                     name: lineage.name.clone(),
-                    status: AgentRunStatus::from(settled.status),
+                    // Report running whenever a new turn is active even when an earlier
+                    // settled turn exists, so callers never mistake stale text/data for
+                    // completion of a follow-up or resume.
+                    status: if running {
+                        AgentRunStatus::Running
+                    } else {
+                        AgentRunStatus::from(settled.status)
+                    },
                     text: Some(settled.text),
                     data,
                     branch: settled.branch,
@@ -2577,7 +2585,7 @@ impl SubagentOrchestrator {
             model: model_id.clone(),
             reasoning: reasoning.clone(),
             seed,
-            context_ref: started_context_ref,
+            context_ref: started_context_ref.clone(),
             permission_mode: Some(effective_permission_mode),
         }])?;
 
@@ -2622,11 +2630,17 @@ impl SubagentOrchestrator {
             message: format!("failed to initialize child subagent actor: {error}"),
         })?;
 
+        child_actor
+            .ensure_prompt_and_instructions_logged()
+            .map_err(|error| ToolError::Io {
+                message: format!("failed to record child prompt/instruction events: {error}"),
+            })?;
+
         if !fork_events.is_empty() {
             append_fork_events(&child_log, &fork_events)?;
         }
 
-        let base_prompt = match &args.context {
+        let base_prompt = match &started_context_ref {
             Some(context_ref) => format!(
                 "[RLM context is available in Python as top-level variable `context`: {}. Inspect it programmatically in `run_code` instead of assuming its contents.]\n\n{}",
                 context_ref.prompt_metadata_summary(),
@@ -2710,9 +2724,9 @@ impl SubagentOrchestrator {
             expanded.iter().rev().find_map(|env| match &env.event {
                 SessionEvent::SubagentSpawned {
                     child_session_id,
-                    context_ref,
+                    context_ref: Some(payload),
                     ..
-                } if *child_session_id == child_id => context_ref.clone(),
+                } if *child_session_id == child_id => Some(payload.clone()),
                 _ => None,
             })
         };
@@ -2736,26 +2750,24 @@ impl SubagentOrchestrator {
             .map_err(|error| ToolError::Io {
                 message: format!("failed to read parent log for fork: {error}"),
             })?;
+        // Completed-turn boundary only (ADR 0049): mid-turn `UserMessage` or `BlockCompleted`
+        // events belong to the in-flight turn of the caller and must not leak into the fork seed.
         let mut cutoff = 0usize;
         let mut last_seq = Seq(0);
         for (index, envelope) in prefix.events.iter().enumerate() {
-            if matches!(
-                envelope.event,
-                SessionEvent::TurnEnd { .. }
-                    | SessionEvent::BlockCompleted { .. }
-                    | SessionEvent::UserMessage { .. }
-            ) {
+            if matches!(envelope.event, SessionEvent::TurnEnd { .. }) {
                 cutoff = index + 1;
                 last_seq = envelope.seq;
             }
         }
         let mut copied = Vec::new();
         for envelope in &prefix.events[..cutoff] {
+            // Keep `SystemMessage` and `InstructionsSnapshot` so the forked child projects the
+            // exact same system prompt and <project-instructions> prefix as the parent.
+            // Chain state, segment checkpoints, and route rows stay per-session.
             if matches!(
                 envelope.event,
-                SessionEvent::SystemMessage { .. }
-                    | SessionEvent::InstructionsSnapshot { .. }
-                    | SessionEvent::ResponseChain { .. }
+                SessionEvent::ResponseChain { .. }
                     | SessionEvent::ResponseChainReset { .. }
                     | SessionEvent::ContextCheckpoint { .. }
                     | SessionEvent::SessionRoute { .. }

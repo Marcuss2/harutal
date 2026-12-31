@@ -621,6 +621,39 @@ impl SessionActor {
         })
     }
 
+    /// Ensures `system/message` and the initial `instructions/snapshot` exist in the log.
+    ///
+    /// Subagent creation appends `session/route` before actor construction, which skips the
+    /// empty-log `initial_events()` branch. Backfilling only missing prompt/instruction
+    /// events ensures every child (fresh or fork) receives `AGENTS.md` without duplicating
+    /// events on cold resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] when reading or appending the session log fails.
+    pub(crate) fn ensure_prompt_and_instructions_logged(&self) -> Result<(), AgentError> {
+        let prefix = self.log.read_active_prefix()?;
+        let has_system = prefix
+            .events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::SystemMessage { .. }));
+        let has_instructions = prefix
+            .events
+            .iter()
+            .any(|env| matches!(env.event, SessionEvent::InstructionsSnapshot { .. }));
+        if has_system && has_instructions {
+            return Ok(());
+        }
+        let events = {
+            let session = lock(&self.session);
+            lock(&session.prompt).missing_initial_events(has_system, has_instructions)
+        };
+        if !events.is_empty() {
+            self.sink.append_batch(&events)?;
+        }
+        Ok(())
+    }
+
     /// Returns the shared reactive endpoint for this session.
     pub(crate) fn endpoint(&self) -> SharedEndpoint {
         Arc::clone(&self.endpoint)

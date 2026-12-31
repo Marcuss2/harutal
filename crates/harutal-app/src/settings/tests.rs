@@ -2795,3 +2795,93 @@ display_name = "Mini"
     assert!(state.config().agent.subagent_model.is_none());
     assert!(state.config().agent.subagent_provider.is_none());
 }
+
+#[test]
+fn disabling_rlm_enabled_on_default_subagent_model_warns_without_blocking_save() {
+    let env = TestEnv::new(
+        r#"version = 1
+
+[agent]
+provider = "openai"
+model = "gpt-5.2"
+subagent_provider = "openai"
+subagent_model = "gpt-5.2-mini"
+
+[providers.openai]
+display_name = "OpenAI"
+base_url = "https://api.openai.com/v1"
+api = "responses"
+response_state = "stateless"
+credential = "credential:openai"
+
+[providers.openai.models."gpt-5.2"]
+display_name = "Main"
+
+[providers.openai.models."gpt-5.2-mini"]
+display_name = "Mini"
+"#,
+    );
+    let mut state = env.open();
+    assert!(
+        state
+            .diagnostics()
+            .iter()
+            .all(|d| d.path != "agent.subagent_model"),
+        "no RLM-disabled warning initially: {:?}",
+        state.diagnostics()
+    );
+
+    assert_eq!(
+        state.set_field(
+            &[
+                "providers",
+                "openai",
+                "models",
+                "gpt-5.2-mini",
+                "rlm_enabled"
+            ],
+            SettingInput::Bool(false),
+        ),
+        CommitOutcome::Applied
+    );
+    assert_eq!(
+        state
+            .config()
+            .agent
+            .subagent_model
+            .as_ref()
+            .map(AsRef::as_ref),
+        Some("gpt-5.2-mini"),
+        "subagent_model is preserved when its rlm_enabled safety toggle is turned off"
+    );
+    assert!(
+        state.diagnostics().iter().any(|d| {
+            d.path == "agent.subagent_model" && d.message.contains("rlm_enabled = false")
+        }),
+        "expected non-fatal diagnostic after disabling rlm_enabled: {:?}",
+        state.diagnostics()
+    );
+
+    // Re-enabling rlm_enabled clears the non-fatal diagnostic.
+    assert_eq!(
+        state.set_field(
+            &[
+                "providers",
+                "openai",
+                "models",
+                "gpt-5.2-mini",
+                "rlm_enabled"
+            ],
+            SettingInput::Bool(true),
+        ),
+        CommitOutcome::Applied
+    );
+    assert!(
+        state
+            .diagnostics()
+            .iter()
+            .all(|d| d.path != "agent.subagent_model"),
+        "RLM-disabled warning cleared after re-enabling: {:?}",
+        state.diagnostics()
+    );
+}
