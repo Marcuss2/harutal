@@ -320,7 +320,7 @@ fn session_total_usage(session: &SessionViewModel) -> UsageStats {
     session
         .raw_events()
         .iter()
-        .fold(UsageStats::default(), |total, envelope| {
+        .fold(session.sealed_usage(), |total, envelope| {
             match &envelope.event {
                 SessionEvent::Usage {
                     input_tokens,
@@ -1942,8 +1942,8 @@ fn render_triage_inspector(
                     ui.spacing_mut().item_spacing.y = 6.0;
                     render_meta_kv(ui, meta_inner_w, "Model", &model_text, model_hover, true, theme);
                     render_meta_kv(ui, meta_inner_w, "Context usage", &ctx_text, None, true, theme);
-                    if loaded.is_some() {
-                        let usage = effective_item_usage(app, item);
+                    let usage = effective_item_usage(app, item);
+                    if loaded.is_some() || usage.total_tokens() > 0 {
                         let usage_value =
                             format!("{} tok", format_compact_tokens(usage.total_tokens()));
                         let usage_hover = format!(
@@ -3504,7 +3504,7 @@ mod tests {
                                 ts.as_second() as u64,
                                 0,
                             )),
-                            attempt: NonZeroU32::MIN,
+                            attempt: std::num::NonZeroU32::MIN,
                             input_tokens,
                             output_tokens,
                             reasoning_tokens: None,
@@ -3779,5 +3779,112 @@ mod tests {
         // Root 21k + large 102k + small fallback (7k + 2.5k = 9.5k) = 132.5k.
         assert_eq!(tree.input_tokens, 20_000 + 100_000 + 7_000);
         assert_eq!(tree.output_tokens, 1_000 + 2_000 + 2_500);
+    }
+
+    #[test]
+    fn session_total_usage_includes_sealed_usage_after_rollover() {
+        let fixture = route_tree_fixture();
+        let sealed = UsageStats {
+            input_tokens: 4_000,
+            output_tokens: 500,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+        };
+        let active_event = EventEnvelope::new(
+            Seq(10),
+            jiff::Timestamp::from_second(1000).unwrap(),
+            SessionEvent::Usage {
+                request_id: harutal_core::ids::RequestId::from_u128(10),
+                attempt: std::num::NonZeroU32::MIN,
+                input_tokens: 1_000,
+                output_tokens: 200,
+                reasoning_tokens: None,
+                cached_input_tokens: None,
+            },
+        );
+        let view = SessionViewModel::from_events(
+            fixture.root_id,
+            PathBuf::from("/workspace"),
+            &[active_event],
+        )
+        .with_sealed_usage(sealed);
+        let total = session_total_usage(&view);
+        assert_eq!(total.input_tokens, 5_000);
+        assert_eq!(total.output_tokens, 700);
+    }
+
+    #[test]
+    fn inspector_renders_token_usage_for_unloaded_child_with_settled_fallback() {
+        let mut fixture = route_tree_fixture();
+        let settled_usage = UsageStats {
+            input_tokens: 7_000,
+            output_tokens: 2_500,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+        };
+        let ts = jiff::Timestamp::from_second(900).unwrap();
+        let small_item = fixture
+            .app
+            .sessions
+            .iter()
+            .find(|i| i.session_id == fixture.small_id)
+            .cloned()
+            .unwrap();
+        let mut parent_events = fixture
+            .app
+            .session(fixture.root_id)
+            .unwrap()
+            .raw_events()
+            .to_vec();
+        let next_seq = parent_events.last().map_or(100, |e| e.seq.0 + 1);
+        parent_events.push(EventEnvelope::new(
+            Seq(next_seq),
+            ts,
+            SessionEvent::SubagentSpawned {
+                child_session_id: fixture.small_id,
+                lineage: small_item.lineage.clone().unwrap(),
+                provider: harutal_core::ids::ProviderId::try_new("mock").unwrap(),
+                model: harutal_core::ids::ModelId::try_new("small").unwrap(),
+                reasoning: None,
+                seed: harutal_core::subagent::SubagentSeed::Fresh,
+                context_ref: None,
+                permission_mode: None,
+            },
+        ));
+        parent_events.push(EventEnvelope::new(
+            Seq(next_seq + 1),
+            ts,
+            SessionEvent::SubagentSettled {
+                child_session_id: fixture.small_id,
+                name: small_item.lineage.clone().unwrap().name,
+                status: SubagentStatus::Completed,
+                usage: settled_usage,
+                duration: Duration::from_secs(2),
+                diff_summary: None,
+                data_ref: None,
+            },
+        ));
+        fixture.app.upsert_session(SessionViewModel::from_events(
+            fixture.root_id,
+            PathBuf::from("/workspace"),
+            &parent_events,
+        ));
+        fixture.app.evict_session_view_for_test(fixture.small_id);
+        assert!(fixture.app.session(fixture.small_id).is_none());
+        fixture.app.select_session(fixture.small_id);
+
+        let mut harness = mission_harness(fixture.app, 1440.0, 900.0);
+        for _ in 0..3 {
+            harness.step();
+        }
+        let shapes = &harness.output().shapes;
+        assert!(
+            harness.query_by_label("Token usage").is_some(),
+            "expected unloaded child inspector to render Token usage"
+        );
+        assert!(
+            !text_shape_positions(shapes, "9.5k tok").is_empty(),
+            "expected settled fallback token count (9.5k tok) in inspector"
+        );
     }
 }

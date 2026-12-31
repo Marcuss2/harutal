@@ -27,7 +27,7 @@ use harutal_core::ids::{
     ApiProtocol, ApprovalId, BlockId, CallId, ModelId, ProviderId, ReasoningLevel, RequestId, Seq,
     SessionId, StepId, ToolName, TurnId, UserMessageRef,
 };
-use harutal_core::llm::{ModelCapabilities, ProviderErrorSummary};
+use harutal_core::llm::{ModelCapabilities, ProviderErrorSummary, UsageStats};
 use harutal_core::policy::{ApprovalPrompt, PermissionMode, SessionGrantKey};
 use harutal_core::source::SourceState;
 use harutal_core::subagent::SubagentLineage;
@@ -720,6 +720,8 @@ pub struct SessionViewModel {
     pub enforcement_violation: Option<ViolationReason>,
     /// Exact raw event envelopes from the last full replay refresh.
     pub raw_events: Vec<EventEnvelope>,
+    /// Cumulative provider usage from sealed segments preceding the active segment.
+    sealed_usage: UsageStats,
     live_status: Option<SessionStatus>,
     live_compaction: Option<bool>,
     durable_revision: RevisionCounter,
@@ -753,6 +755,7 @@ impl SessionViewModel {
             retry,
             enforcement_violation,
             raw_events: events.to_vec(),
+            sealed_usage: UsageStats::default(),
             live_status: None,
             live_compaction: None,
             durable_revision: RevisionCounter::fresh(),
@@ -784,6 +787,7 @@ impl SessionViewModel {
             retry,
             enforcement_violation: None,
             raw_events: Vec::new(),
+            sealed_usage: UsageStats::default(),
             live_status: None,
             live_compaction: None,
             durable_revision: RevisionCounter::fresh(),
@@ -1028,6 +1032,7 @@ impl SessionViewModel {
             && self.retry == other.retry
             && self.enforcement_violation == other.enforcement_violation
             && self.raw_events == other.raw_events
+            && self.sealed_usage == other.sealed_usage
             && self.live_status == other.live_status
             && self.live_compaction == other.live_compaction
     }
@@ -1036,6 +1041,24 @@ impl SessionViewModel {
     #[must_use]
     pub fn raw_events(&self) -> &[EventEnvelope] {
         &self.raw_events
+    }
+
+    /// Returns cumulative provider usage from sealed segments preceding `raw_events`.
+    #[must_use]
+    pub fn sealed_usage(&self) -> UsageStats {
+        self.sealed_usage
+    }
+
+    /// Updates cumulative provider usage from sealed segments preceding `raw_events`.
+    pub fn set_sealed_usage(&mut self, usage: UsageStats) {
+        self.sealed_usage = usage;
+    }
+
+    /// Attaches cumulative provider usage from sealed segments preceding `raw_events`.
+    #[must_use]
+    pub fn with_sealed_usage(mut self, usage: UsageStats) -> Self {
+        self.sealed_usage = usage;
+        self
     }
 
     /// Returns the current state of one original user-message source, when resolvable.
@@ -2072,6 +2095,11 @@ impl AppViewModel {
             self.active_session_id = None;
         }
         self.refresh_top_bar();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evict_session_view_for_test(&mut self, session_id: SessionId) {
+        self.views.remove(&session_id);
     }
 
     /// Rebuilds one session view from the full session log, preserving drafts and notices.

@@ -40,7 +40,7 @@ use harutal_core::tools::{
 use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
 use harutal_llm::ProviderResolver;
 use harutal_store::blobs::{BlobLimits, BlobStore};
-use harutal_store::fs::SessionDir;
+use harutal_store::fs::{SessionDir, StoreError};
 use harutal_store::jsonl::{JsonlLog, JsonlWriter};
 use harutal_store::projection::{
     ProjectionEngine, SessionRouteState, expand_context_checkpoints, latest_session_route,
@@ -55,7 +55,7 @@ use crate::actor::{
     SessionEventSink, SessionResetSink, SessionRole,
 };
 use crate::protocol::ChildSessionObserver;
-use crate::redact::{SharedRedactor, redact_memory_value};
+use crate::redact::{SharedRedactor, redact_memory_value, redact_subagent_role};
 use crate::swarm::{InboundItem, SessionEndpoint, SharedEndpoint};
 use crate::tools::pipeline::{EventSink, ProgramClockPause};
 use crate::turn_loop::lock;
@@ -509,6 +509,47 @@ impl LiveChild {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionLogStatKey {
+    active_exists: bool,
+    active_len: u64,
+    active_mtime: Option<SystemTime>,
+    sealed_count: usize,
+}
+
+impl SessionLogStatKey {
+    fn from_log(log: &JsonlLog) -> Self {
+        let active_meta = std::fs::metadata(log.path()).ok();
+        let (active_exists, active_len, active_mtime) = match active_meta {
+            Some(meta) => (true, meta.len(), meta.modified().ok()),
+            None => (false, 0, None),
+        };
+        let sealed_count = log
+            .path()
+            .parent()
+            .map(|dir| dir.join("segments"))
+            .and_then(|segments_dir| std::fs::read_dir(segments_dir).ok())
+            .map_or(0, |entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()))
+                    .count()
+            });
+        Self {
+            active_exists,
+            active_len,
+            active_mtime,
+            sealed_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedSessionUsage {
+    stat: SessionLogStatKey,
+    usage: UsageStats,
+}
+
 /// Shared coordination state for one root session and all of its descendant subagents.
 pub(crate) struct SubagentTreeState {
     root_session_id: SessionId,
@@ -516,6 +557,8 @@ pub(crate) struct SubagentTreeState {
     sessions_dir: PathBuf,
     active_children: AtomicU32,
     child_counter: AtomicU32,
+    /// Shared live `limits.subagent_tree_max_tokens` (`0` = `None`).
+    tree_max_tokens: AtomicU64,
     known_children: Mutex<BTreeMap<SessionId, KnownChild>>,
     used_names: Mutex<BTreeSet<SubagentName>>,
     root_sink: Mutex<Option<Arc<dyn EventSink>>>,
@@ -523,6 +566,8 @@ pub(crate) struct SubagentTreeState {
     live_children: Mutex<BTreeMap<SessionId, Arc<LiveChild>>>,
     cancelled_sessions: Mutex<BTreeSet<SessionId>>,
     autonomous_hops: AtomicU32,
+    sessions_dir_scan: Mutex<Option<(Option<SystemTime>, BTreeSet<SessionId>)>>,
+    usage_cache: Mutex<BTreeMap<SessionId, CachedSessionUsage>>,
 }
 
 impl SubagentTreeState {
@@ -538,6 +583,7 @@ impl SubagentTreeState {
             sessions_dir,
             active_children: AtomicU32::new(0),
             child_counter: AtomicU32::new(0),
+            tree_max_tokens: AtomicU64::new(0),
             known_children: Mutex::new(BTreeMap::new()),
             used_names: Mutex::new(BTreeSet::new()),
             root_sink: Mutex::new(None),
@@ -545,7 +591,18 @@ impl SubagentTreeState {
             live_children: Mutex::new(BTreeMap::new()),
             cancelled_sessions: Mutex::new(BTreeSet::new()),
             autonomous_hops: AtomicU32::new(0),
+            sessions_dir_scan: Mutex::new(None),
+            usage_cache: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn set_tree_max_tokens(&self, limit: Option<NonZeroU64>) {
+        self.tree_max_tokens
+            .store(limit.map_or(0, NonZeroU64::get), Ordering::Release);
+    }
+
+    pub(crate) fn tree_max_tokens(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.tree_max_tokens.load(Ordering::Acquire))
     }
 
     pub(crate) fn set_root_sink(&self, sink: Arc<dyn EventSink>) {
@@ -612,6 +669,22 @@ impl SubagentTreeState {
         let mut ids: BTreeSet<SessionId> = lock(&self.known_children).keys().copied().collect();
         ids.extend(lock(&self.live_children).keys().copied());
         ids.remove(&self.root_session_id);
+        let dir_mtime = std::fs::metadata(&self.sessions_dir)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        let cached = {
+            let guard = lock(&self.sessions_dir_scan);
+            guard
+                .as_ref()
+                .filter(|(cached_mtime, _)| cached_mtime.is_some() && *cached_mtime == dir_mtime)
+                .map(|(_, cached_ids)| cached_ids.clone())
+        };
+        if let Some(on_disk) = cached {
+            ids.extend(on_disk);
+            ids.remove(&self.root_session_id);
+            return ids;
+        }
+        let mut on_disk = BTreeSet::new();
         if let Ok(entries) = std::fs::read_dir(&self.sessions_dir) {
             for entry in entries.flatten() {
                 if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
@@ -623,7 +696,11 @@ impl SubagentTreeState {
                 let Ok(session_id) = name.parse::<SessionId>() else {
                     continue;
                 };
-                if session_id == self.root_session_id || ids.contains(&session_id) {
+                if session_id == self.root_session_id {
+                    continue;
+                }
+                if ids.contains(&session_id) {
+                    on_disk.insert(session_id);
                     continue;
                 }
                 let log = JsonlLog::for_session(&SessionDir::for_session(
@@ -639,11 +716,32 @@ impl SubagentTreeState {
                     .and_then(|header| header.lineage().map(|lineage| lineage.root_session_id))
                     == Some(self.root_session_id);
                 if belongs_to_tree {
-                    ids.insert(session_id);
+                    on_disk.insert(session_id);
                 }
             }
         }
+        ids.extend(on_disk.iter().copied());
+        *lock(&self.sessions_dir_scan) = Some((dir_mtime, on_disk));
         ids
+    }
+
+    /// Reads one session's cumulative usage using a stat-keyed cache, retaining the last-known
+    /// usage on transient read errors rather than collapsing to zero.
+    pub(crate) fn session_usage(&self, session_id: SessionId, log: &JsonlLog) -> UsageStats {
+        let stat = SessionLogStatKey::from_log(log);
+        let previous = lock(&self.usage_cache).get(&session_id).copied();
+        if let Some(cached) = previous
+            && cached.stat == stat
+        {
+            return cached.usage;
+        }
+        match session_log_usage(log) {
+            Ok(usage) => {
+                lock(&self.usage_cache).insert(session_id, CachedSessionUsage { stat, usage });
+                usage
+            }
+            Err(_error) => previous.map_or_else(UsageStats::default, |cached| cached.usage),
+        }
     }
 
     /// Sums exact provider usage across the root session log and every descendant child log.
@@ -652,11 +750,11 @@ impl SubagentTreeState {
             &self.sessions_dir,
             &self.root_session_id,
         ));
-        let mut total = session_log_usage(&root_log);
+        let mut total = self.session_usage(self.root_session_id, &root_log);
         for child_id in self.descendant_session_ids() {
             let child_log =
                 JsonlLog::for_session(&SessionDir::for_session(&self.sessions_dir, &child_id));
-            total = total.saturating_add(session_log_usage(&child_log));
+            total = total.saturating_add(self.session_usage(child_id, &child_log));
         }
         total
     }
@@ -666,6 +764,11 @@ impl SubagentTreeState {
         let cap = limit?;
         let used = self.tree_total_usage().total_tokens();
         (used >= cap.get()).then_some((used, cap.get()))
+    }
+
+    /// Returns `Some((used, limit))` when the live root tree token budget is exhausted.
+    pub(crate) fn budget_exceeded_live(&self) -> Option<(u64, u64)> {
+        self.budget_exceeded(self.tree_max_tokens())
     }
 
     /// Counts live child sessions in this root tree that are actively executing a turn.
@@ -1318,10 +1421,11 @@ impl SubagentOrchestrator {
         let mut agents = Vec::with_capacity(by_id.len());
         let mut children_usage = UsageStats::default();
         for (child_id, record) in by_id {
-            let usage = session_log_usage(&JsonlLog::for_session(&SessionDir::for_session(
+            let child_log = JsonlLog::for_session(&SessionDir::for_session(
                 &self.xdg.sessions_dir(),
                 &child_id,
-            )));
+            ));
+            let usage = self.tree.session_usage(child_id, &child_log);
             children_usage = children_usage.saturating_add(usage);
             let live = live_snapshot.get(&child_id);
             let (active, live_status) = match live {
@@ -1361,10 +1465,14 @@ impl SubagentOrchestrator {
                     (WorkspaceRequest::Worktree, Some(branch.clone()))
                 }
             };
+            let mut role = record.lineage.role.clone();
+            if let Some(role) = &mut role {
+                redact_subagent_role(&lock(&self.redactor), role);
+            }
             agents.push(RlmAgentEntry {
                 agent_id: child_id,
                 name: record.lineage.name,
-                role: record.lineage.role.clone(),
+                role,
                 depth: record.lineage.depth,
                 active,
                 status: if active {
@@ -1388,9 +1496,10 @@ impl SubagentOrchestrator {
             &self.tree.root_session_id,
         ));
         let root_usage = if root_log.path().exists() {
-            session_log_usage(&root_log)
+            self.tree
+                .session_usage(self.tree.root_session_id, &root_log)
         } else if self.lineage.is_none() {
-            session_log_usage(&self.log)
+            self.tree.session_usage(self.session_id, &self.log)
         } else {
             UsageStats::default()
         };
@@ -1787,27 +1896,25 @@ impl SubagentOrchestrator {
             out.push_str(
                 "[Active Swarm Board peer roster (other Joined peers in this root tree; refresh via tools.agents.list_agents(), address via @<name>):]\n",
             );
+            let redactor = lock(&self.redactor);
             for lineage in ordered {
                 let role = lineage
                     .role
                     .as_ref()
-                    .map_or_else(|| "none set".to_owned(), ToString::to_string);
+                    .map_or_else(|| "none set".to_owned(), |r| redactor.redact(r.as_ref()));
                 out.push_str(&format!("- {} (role: {role})\n", lineage.name));
             }
         }
         if let Some(role) = &child_lineage.role {
-            out.push_str(&format!("Your roster role: {role}.\n"));
+            let redacted = lock(&self.redactor).redact(role.as_ref());
+            out.push_str(&format!("Your roster role: {redacted}.\n"));
         }
         out.push('\n');
         out
     }
 
     fn dispatch_swarm_post(&self, post: &SwarmPostEntry) {
-        if self
-            .tree
-            .budget_exceeded(self.config.limits.subagent_tree_max_tokens)
-            .is_some()
-        {
+        if self.tree.budget_exceeded_live().is_some() {
             return;
         }
         let live = self.tree.live_children_snapshot();
@@ -1892,11 +1999,12 @@ impl SubagentOrchestrator {
             message: "Swarm Board root session sink is unavailable".to_owned(),
         })?;
         let post_id = next_swarm_post_id();
+        let redacted_body = lock(&self.redactor).redact(&args.body);
         let event = SessionEvent::SwarmPost {
             post_id,
             author_session_id,
             author: author.clone(),
-            body: args.body.clone(),
+            body: redacted_body.clone(),
             mentions: mentions.clone(),
             reply_to: args.reply_to,
         };
@@ -1909,7 +2017,7 @@ impl SubagentOrchestrator {
             post_id,
             author_session_id,
             author,
-            body: args.body.clone(),
+            body: redacted_body,
             mentions: mentions.clone(),
             reply_to: args.reply_to,
         });
@@ -2325,12 +2433,16 @@ impl SubagentOrchestrator {
                         return Err(error);
                     }
                 };
+                let mut redacted_role = args.role.clone();
+                if let Some(role) = &mut redacted_role {
+                    redact_subagent_role(&lock(&self.redactor), role);
+                }
                 let lineage = SubagentLineage {
                     root_session_id: self.tree.root_session_id,
                     parent_session_id: self.session_id,
                     depth,
                     name: name.clone(),
-                    role: args.role.clone(),
+                    role: redacted_role,
                     workspace: subagent_workspace,
                     board: args.board,
                 };
@@ -2866,17 +2978,14 @@ fn append_fork_events(child_log: &JsonlLog, events: &[SessionEvent]) -> Result<(
 /// Reads sealed plus active segments via `read_full_history_context_prefix` without expanding
 /// checkpoints (avoiding double-counting embedded events), falling back to the active prefix on
 /// read errors and returning zero usage when the log file does not exist.
-fn session_log_usage(log: &JsonlLog) -> UsageStats {
+fn session_log_usage(log: &JsonlLog) -> Result<UsageStats, StoreError> {
     if !log.path().exists() {
-        return UsageStats::default();
+        return Ok(UsageStats::default());
     }
     let events = log
         .read_full_history_context_prefix()
         .map(|context| context.prefix.events)
-        .or_else(|_| log.read_active_prefix().map(|prefix| prefix.events));
-    let Ok(events) = events else {
-        return UsageStats::default();
-    };
+        .or_else(|_err| log.read_active_prefix().map(|prefix| prefix.events))?;
     let mut total = UsageStats::default();
     for envelope in &events {
         if let SessionEvent::Usage {
@@ -2895,7 +3004,7 @@ fn session_log_usage(log: &JsonlLog) -> UsageStats {
             });
         }
     }
-    total
+    Ok(total)
 }
 
 pub(crate) fn summarize_child_turn(

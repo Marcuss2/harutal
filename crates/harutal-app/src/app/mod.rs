@@ -28,6 +28,7 @@ use harutal_core::ids::Sha256Digest;
 use harutal_core::ids::{BlockId, ModelId, ProviderId, ReasoningLevel, Seq, SessionId};
 use harutal_core::llm::{
     DiscoveredModel, ModelCapabilities, ModelDiscoveryRequest, ProviderError, ProviderErrorKind,
+    UsageStats,
 };
 use harutal_core::policy::{ApprovalDecision, PermissionMode};
 use harutal_core::tools::{ContextSourceArgs, ContextSourceOutput};
@@ -820,6 +821,10 @@ impl HarutalApp {
                     .unwrap_or(prefix.header.workspace);
                 self.view
                     .apply_session_events(session_id, workspace, &prefix.events);
+                let sealed_usage = compute_sealed_usage(&log, &prefix.events);
+                if let Some(view) = self.view.session_mut(session_id) {
+                    view.set_sealed_usage(sealed_usage);
+                }
                 self.view.set_session_load_error(None);
             }
             Err(error) => {
@@ -874,6 +879,10 @@ impl HarutalApp {
                     .unwrap_or(prefix.header.workspace);
                 self.view
                     .apply_session_events(session_id, workspace, &prefix.events);
+                let sealed_usage = compute_sealed_usage(&log, &prefix.events);
+                if let Some(view) = self.view.session_mut(session_id) {
+                    view.set_sealed_usage(sealed_usage);
+                }
                 self.view.set_session_load_error(None);
             }
             Err(error) => {
@@ -2468,6 +2477,40 @@ fn resolve_worker_binary() -> Result<PathBuf, AppInitError> {
         directory = path.parent();
     }
     Err(AppInitError::WorkerMissing(executable))
+}
+
+fn compute_sealed_usage(log: &JsonlLog, active_events: &[EventEnvelope]) -> UsageStats {
+    let Some(first_active_seq) = active_events.first().map(|event| event.seq) else {
+        return UsageStats::default();
+    };
+    if first_active_seq == Seq(0) {
+        return UsageStats::default();
+    }
+    let Ok(context) = log.read_full_history_context_prefix() else {
+        return UsageStats::default();
+    };
+    context
+        .prefix
+        .events
+        .iter()
+        .filter(|envelope| envelope.seq < first_active_seq)
+        .fold(UsageStats::default(), |total, envelope| {
+            match &envelope.event {
+                SessionEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                    cached_input_tokens,
+                    ..
+                } => total.saturating_add(UsageStats {
+                    input_tokens: *input_tokens,
+                    output_tokens: *output_tokens,
+                    reasoning_tokens: *reasoning_tokens,
+                    cached_input_tokens: *cached_input_tokens,
+                }),
+                _ => total,
+            }
+        })
 }
 
 fn open_logs_with_system(path: &Path) {

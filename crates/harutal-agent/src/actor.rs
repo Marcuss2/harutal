@@ -511,6 +511,7 @@ impl SessionActor {
         if lineage.is_none() {
             let sink_trait: Arc<dyn EventSink> = Arc::clone(&sink) as Arc<dyn EventSink>;
             tree.set_root_sink(sink_trait);
+            tree.set_tree_max_tokens(initial_config.limits.subagent_tree_max_tokens);
         }
         reset_sink.set_redactor(Arc::clone(&redactor));
         let fs: Arc<dyn FsToolHandler> = Arc::new(FsExecutor::new(policy.clone()));
@@ -607,10 +608,19 @@ impl SessionActor {
         Arc::clone(&self.endpoint)
     }
 
+    #[cfg(test)]
+    pub(crate) fn approvals_handle(&self) -> Arc<ActorApprovals> {
+        Arc::clone(&self.approvals)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deps_tree_for_test(&self) -> Arc<crate::tools::agents::SubagentTreeState> {
+        Arc::clone(&self.deps.tree)
+    }
+
     /// Returns `(used, limit)` when the subagent tree token budget is exhausted.
     pub(crate) fn subagent_tree_budget_exceeded(&self) -> Option<(u64, u64)> {
-        let limit = lock(&self.session).settings.limits.subagent_tree_max_tokens;
-        self.deps.tree.budget_exceeded(limit)
+        self.deps.tree.budget_exceeded_live()
     }
 
     /// Takes the reactive wakeup receiver once; drivers select on it to wake idle sessions.
@@ -838,24 +848,6 @@ impl SessionActor {
                 {
                     return Ok(Vec::new());
                 }
-                if let Some((used, limit)) = self.subagent_tree_budget_exceeded() {
-                    let _drained = self.endpoint.take_pending();
-                    self.endpoint.mark_idle();
-                    let mut out = Vec::new();
-                    push_live(
-                        &mut out,
-                        self.live_sender.as_ref(),
-                        UiEvent::Warning(format!(
-                            "subagent tree token budget exhausted (used {used} of {limit} tokens; limits.subagent_tree_max_tokens); autonomous inbound wake rejected"
-                        )),
-                    );
-                    push_live(
-                        &mut out,
-                        self.live_sender.as_ref(),
-                        UiEvent::StatusChanged(self.idle_status()),
-                    );
-                    return Ok(out);
-                }
                 let pending = self.endpoint.take_pending();
                 if pending.is_empty() {
                     return Ok(Vec::new());
@@ -884,23 +876,48 @@ impl SessionActor {
                             },
                         );
                     }
-                    if out.is_empty() {
-                        if !items.is_empty() {
-                            self.endpoint.requeue(items);
+                    if !out.is_empty() {
+                        self.endpoint.mark_busy();
+                        if !items.is_empty()
+                            && let Some((used, limit)) = self.subagent_tree_budget_exceeded()
+                        {
+                            push_live(
+                                &mut out,
+                                self.live_sender.as_ref(),
+                                UiEvent::Warning(format!(
+                                    "subagent tree token budget exhausted (used {used} of {limit} tokens; limits.subagent_tree_max_tokens); autonomous inbound wake rejected"
+                                )),
+                            );
+                        } else {
+                            self.endpoint.requeue_silent(items);
                         }
-                        return Ok(Vec::new());
+                        push_live(
+                            &mut out,
+                            self.live_sender.as_ref(),
+                            UiEvent::StatusChanged(SessionStatus::AwaitingApproval),
+                        );
+                        return Ok(out);
                     }
-                    self.endpoint.mark_busy();
-                    self.endpoint.requeue_silent(items);
-                    push_live(
-                        &mut out,
-                        self.live_sender.as_ref(),
-                        UiEvent::StatusChanged(SessionStatus::AwaitingApproval),
-                    );
-                    return Ok(out);
                 }
                 if items.is_empty() {
                     return Ok(Vec::new());
+                }
+                if let Some((used, limit)) = self.subagent_tree_budget_exceeded() {
+                    self.endpoint.mark_idle();
+                    let mut out = Vec::new();
+                    push_live(
+                        &mut out,
+                        self.live_sender.as_ref(),
+                        UiEvent::Warning(format!(
+                            "subagent tree token budget exhausted (used {used} of {limit} tokens; limits.subagent_tree_max_tokens); autonomous inbound wake rejected"
+                        )),
+                    );
+                    push_live(
+                        &mut out,
+                        self.live_sender.as_ref(),
+                        UiEvent::StatusChanged(self.idle_status()),
+                    );
+                    return Ok(out);
                 }
                 let pending = items;
                 match self
@@ -1358,6 +1375,11 @@ impl SessionActor {
             message: "Settings updated; changes apply to the next request.".to_owned(),
         });
         *lock(&self.session) = new_runtime;
+        if self.subagent_context.is_none() {
+            self.deps
+                .tree
+                .set_tree_max_tokens(new_config.limits.subagent_tree_max_tokens);
+        }
         let events: Vec<SessionEvent> = diagnostics
             .iter()
             .cloned()
@@ -1705,7 +1727,7 @@ impl ActorApprovals {
         ids
     }
 
-    async fn await_on_channel(
+    pub(crate) async fn await_on_channel(
         &self,
         approval_id: ApprovalId,
         prompt: ApprovalPrompt,

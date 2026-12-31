@@ -25,7 +25,9 @@ use harutal_core::memory::{
 };
 use harutal_core::policy::SessionGrantKey;
 use harutal_core::redactor::SecretRedactor;
-use harutal_core::subagent::{DataPayloadRef, DataShape, WorktreeDiffSummary};
+use harutal_core::subagent::{
+    DataPayloadRef, DataShape, MAX_SUBAGENT_ROLE_CHARS, SubagentRole, WorktreeDiffSummary,
+};
 use harutal_core::tools::{HostToolCall, HostToolOutput};
 
 use crate::protocol::UiEvent;
@@ -204,7 +206,14 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
                 redact_memory_snapshot(redactor, snapshot);
             }
         }
-        SessionEvent::SubagentSpawned { context_ref, .. } => {
+        SessionEvent::SubagentSpawned {
+            lineage,
+            context_ref,
+            ..
+        } => {
+            if let Some(role) = &mut lineage.role {
+                redact_subagent_role(redactor, role);
+            }
             if let Some(payload) = context_ref {
                 redact_data_payload_ref(redactor, payload);
             }
@@ -247,6 +256,25 @@ fn redact_subagent_name(
     {
         *name = replacement;
     }
+}
+
+pub(crate) fn redact_subagent_role(redactor: &SecretRedactor, role: &mut SubagentRole) {
+    let redacted = redactor.redact(role.as_ref());
+    if redacted == role.as_ref() {
+        return;
+    }
+    let sanitized: String = redacted
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'))
+        .take(MAX_SUBAGENT_ROLE_CHARS)
+        .collect();
+    #[expect(
+        clippy::expect_used,
+        reason = "literal `[REDACTED]` satisfies SubagentRole validation invariants"
+    )]
+    let replacement = SubagentRole::try_new(sanitized)
+        .unwrap_or_else(|_err| SubagentRole::try_new("[REDACTED]").expect("valid redacted role"));
+    *role = replacement;
 }
 
 fn redact_path(redactor: &SecretRedactor, path: &mut PathBuf) {
@@ -406,6 +434,9 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
         }
         HostToolCall::AgentsSpawnRlm(args) => {
             redact_str(redactor, &mut args.prompt);
+            if let Some(role) = &mut args.role {
+                redact_subagent_role(redactor, role);
+            }
             if let Some(context) = &mut args.context {
                 redact_data_payload_ref(redactor, context);
             }
@@ -505,6 +536,9 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
         HostToolOutput::ContextSource(output) => redact_str(redactor, &mut output.text),
         HostToolOutput::AgentsSpawnRlm(output) => {
             redact_str(redactor, &mut output.model);
+            if let Some(role) = &mut output.role {
+                redact_subagent_role(redactor, role);
+            }
         }
         HostToolOutput::AgentsGetResult(output) => {
             redact_opt(redactor, &mut output.text);
@@ -547,6 +581,9 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
         HostToolOutput::AgentsListAgents(output) => {
             for agent in &mut output.agents {
                 redact_opt(redactor, &mut agent.model);
+                if let Some(role) = &mut agent.role {
+                    redact_subagent_role(redactor, role);
+                }
             }
         }
     }

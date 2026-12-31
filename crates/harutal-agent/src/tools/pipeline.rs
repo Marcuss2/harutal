@@ -33,7 +33,7 @@ use harutal_store::blobs::BlobStore;
 use serde_json::Value;
 
 use crate::policy::{PolicyEngine, SessionGrantStore};
-use crate::redact::{redact_data_payload_ref, redact_worktree_diff_summary};
+use crate::redact::{redact_data_payload_ref, redact_subagent_role, redact_worktree_diff_summary};
 use crate::redactor::SecretRedactor;
 use crate::swarm::SharedEndpoint;
 use crate::tools::agents::{self, AgentToolsHandler};
@@ -655,6 +655,9 @@ impl ToolPipeline {
                         message: "agents.spawn_rlm `prompt` must not be empty".to_owned(),
                     });
                 }
+                if let Some(role) = &mut args.role {
+                    redact_subagent_role(&self.redactor, role);
+                }
                 if let Some(context) = args.context.take() {
                     args.context = Some(self.prepare_data_payload(context)?);
                 }
@@ -1185,6 +1188,9 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
         HostToolCall::ContextSource(args) => HostToolCall::ContextSource(args),
         HostToolCall::AgentsSpawnRlm(mut args) => {
             args.prompt = redact(&args.prompt);
+            if let Some(role) = &mut args.role {
+                redact_subagent_role(redactor, role);
+            }
             if let Some(context) = &mut args.context {
                 redact_data_payload_ref(redactor, context);
             }
@@ -1332,6 +1338,9 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
         }),
         HostToolOutput::AgentsSpawnRlm(mut out) => {
             out.model = redactor.redact(&out.model);
+            if let Some(role) = &mut out.role {
+                redact_subagent_role(redactor, role);
+            }
             HostToolOutput::AgentsSpawnRlm(out)
         }
         HostToolOutput::AgentsGetResult(mut out) => {
@@ -1358,6 +1367,9 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
         HostToolOutput::AgentsListAgents(mut out) => {
             for agent in &mut out.agents {
                 agent.model = agent.model.as_deref().map(|m| redactor.redact(m));
+                if let Some(role) = &mut agent.role {
+                    redact_subagent_role(redactor, role);
+                }
             }
             HostToolOutput::AgentsListAgents(out)
         }

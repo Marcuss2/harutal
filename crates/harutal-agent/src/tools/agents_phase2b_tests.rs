@@ -194,6 +194,7 @@ impl BoardFixture {
             xdg.sessions_dir(),
         ));
         tree.set_root_sink(Arc::clone(&root_sink));
+        tree.set_tree_max_tokens(cap);
         let config = test_config(cap);
         let parent_approvals = Arc::new(ActorApprovals::new(
             Arc::new(Mutex::new(VecDeque::new())),
@@ -906,11 +907,10 @@ async fn deliver_inbound_budget_guard_drains_without_turn_or_rewake() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child_run_inbound_budget_settles_budget_exhausted_without_llm() {
-    let fx = BoardFixture::new(None);
+    let fx = BoardFixture::new(NonZeroU64::new(100));
     // Root log must exist at sessions_dir/<root_id> for SubagentTreeState::tree_total_usage.
     append_usage(&fx.root_log, 150, 20, 900);
-    let mut child_cfg = fx.config.clone();
-    child_cfg.limits.subagent_tree_max_tokens = NonZeroU64::new(100);
+    let child_cfg = fx.config.clone();
 
     let root_endpoint = fx.tree.register_endpoint(fx.root_id).0;
     let child_id = SessionId::from_u128(31);
@@ -1096,4 +1096,246 @@ async fn child_run_inbound_budget_settles_budget_exhausted_without_llm() {
     assert_eq!(child_turn_starts, 0, "no child TurnStart for rejected wake");
 
     let _ignored = command_tx.send(ChildDriverCommand::Cancel);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deliver_inbound_preserves_approval_when_tree_budget_is_exhausted() {
+    let fx = BoardFixture::new(Some(NonZeroU64::new(100).unwrap()));
+    let (raw_sink, log) = actor_log_and_sink(&fx, fx.root_id);
+    let reset_sink = Arc::new(crate::actor::SessionResetSink::new(
+        fx.root_id,
+        Arc::new(SessionEventSink::new(log.clone())),
+    ));
+    let mut actor = SessionActor::new(SessionActorConfig {
+        session_id: fx.root_id,
+        workspace: fx.workspace.clone(),
+        xdg: fx.xdg.clone(),
+        config: fx.config.clone(),
+        worker_binary: PathBuf::from("unused-worker"),
+        resolver: Arc::new(StaticResolver),
+        llm: Arc::new(CountingLlm {
+            calls: Arc::clone(&fx.llm_calls),
+        }),
+        runtime: Arc::new(NullRuntime),
+        clock: Arc::new(NoopClock),
+        sink: Arc::new(raw_sink),
+        cancel: Arc::new(Mutex::new(CancelToken::new())),
+        reset_sink,
+        child_observer: None,
+    })
+    .unwrap();
+    let _wake_rx = actor.take_wake_receiver().unwrap();
+    append_usage(&log, 90, 20, 500);
+    assert_eq!(actor.subagent_tree_budget_exceeded(), Some((110, 100)));
+
+    let approval_id = harutal_core::ids::ApprovalId::from_u128(555);
+    let child_id = SessionId::from_u128(55);
+    let prompt = harutal_core::policy::ApprovalPrompt {
+        tool: ToolName::try_new("shell.exec").unwrap(),
+        call: harutal_core::tools::HostToolCall::ShellExec(harutal_core::tools::ShellExecArgs {
+            command: "echo hi".to_owned(),
+            cwd: None,
+            timeout_ms: None,
+        }),
+        reason: "approval needed".to_owned(),
+    };
+    let approvals = actor.approvals_handle();
+    let approval_cancel = CancelToken::new();
+    let approvals_task = tokio::spawn({
+        let approvals = Arc::clone(&approvals);
+        let cancel = approval_cancel.clone();
+        async move {
+            approvals
+                .await_on_channel(approval_id, prompt, Some(child_id), cancel)
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    actor.endpoint().enqueue(InboundItem::BoardPost {
+        seq: Seq(77),
+        post_id: SwarmPostId::from_u128(77),
+        author: SwarmAuthor::Agent {
+            name: SubagentName::try_new("alpha").unwrap(),
+        },
+        body: "autonomous ping".to_owned(),
+        mentions: vec![SwarmMention::Lead],
+        reply_to: None,
+    });
+
+    let events = actor.handle(SessionCommand::DeliverInbound).await.unwrap();
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            UiEvent::ApprovalRequired { approval_id: got, child_session_id: Some(cid), .. }
+                if *got == approval_id && *cid == child_id
+        )),
+        "forwarded approval must still be emitted when budget is exhausted: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, UiEvent::StatusChanged(SessionStatus::AwaitingApproval))),
+        "actor must transition to AwaitingApproval: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, UiEvent::Warning(msg) if msg.contains("subagent tree token budget exhausted"))),
+        "blocked autonomous post must emit budget warning: {events:?}"
+    );
+    assert!(
+        !actor.endpoint().has_pending(),
+        "autonomous board post must be dropped rather than requeued forever"
+    );
+    approval_cancel.cancel();
+    assert_eq!(
+        approvals_task.await.unwrap(),
+        crate::tools::pipeline::ApprovalOutcome::Cancelled
+    );
+}
+
+#[test]
+fn redacts_subagent_role_and_pre_dispatch_swarm_post_body() {
+    const CANARY: &str = "sk-phase2b-canary-987654";
+    let fx = BoardFixture::new(None);
+    let redactor = shared_redactor(SecretRedactor::new([CANARY]).unwrap());
+    let mut orch = fx.orchestrator(fx.root_id, None);
+    orch.redactor = Arc::clone(&redactor);
+
+    let alpha_lineage = lineage(
+        "alpha",
+        fx.root_id,
+        fx.root_id,
+        BoardParticipation::Joined,
+        Some(&format!("owns key {CANARY}")),
+    );
+    let alpha_id = fx.add_live_child(&alpha_lineage);
+    let beta_lineage = lineage(
+        "beta",
+        fx.root_id,
+        fx.root_id,
+        BoardParticipation::Joined,
+        Some("reviewer"),
+    );
+    let beta_id = fx.add_live_child(&beta_lineage);
+
+    // 1. active_peer_roster_block redacts roles defense-in-depth.
+    let roster = orch.active_peer_roster_block(beta_id, &beta_lineage);
+    assert!(!roster.contains(CANARY), "roster leaked secret: {roster}");
+    assert!(roster.contains("[REDACTED]"), "roster: {roster}");
+
+    // 2. execute_list_agents redacts role values.
+    let listed = orch.execute_list_agents();
+    let alpha_entry = listed
+        .agents
+        .iter()
+        .find(|entry| entry.agent_id == alpha_id)
+        .unwrap();
+    assert!(!alpha_entry.role.as_ref().unwrap().as_ref().contains(CANARY));
+    assert!(
+        alpha_entry
+            .role
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .contains("[REDACTED]")
+    );
+
+    // 3. redact_subagent_role preserves SubagentRole invariants even when redaction changes length.
+    let mut long_role = SubagentRole::try_new(format!("{} {CANARY}", "a".repeat(90))).unwrap();
+    crate::redact::redact_subagent_role(&lock(&redactor), &mut long_role);
+    assert!(!long_role.as_ref().contains(CANARY));
+    assert!(long_role.as_ref().contains("[REDACTED]"));
+
+    // 4. execute_swarm_post redacts body BEFORE in-memory InboundItem::BoardPost dispatch.
+    let _posted = orch
+        .execute_swarm_post(
+            &SwarmPostArgs {
+                body: format!("@alpha secret is {CANARY}"),
+                reply_to: None,
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let alpha_pending = fx.tree.endpoint(alpha_id).unwrap().take_pending();
+    assert_eq!(alpha_pending.len(), 1);
+    match &alpha_pending[0] {
+        InboundItem::BoardPost { body, .. } => {
+            assert!(
+                !body.contains(CANARY),
+                "in-memory board post leaked secret: {body}"
+            );
+            assert!(body.contains("[REDACTED]"), "body: {body}");
+        }
+        other => panic!("expected BoardPost, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_update_settings_propagates_tree_max_tokens_live_to_children_and_board() {
+    let fx = BoardFixture::new(Some(NonZeroU64::new(10_000).unwrap()));
+    let (raw_sink, log) = actor_log_and_sink(&fx, fx.root_id);
+    let reset_sink = Arc::new(crate::actor::SessionResetSink::new(
+        fx.root_id,
+        Arc::new(SessionEventSink::new(log.clone())),
+    ));
+    let mut actor = SessionActor::new(SessionActorConfig {
+        session_id: fx.root_id,
+        workspace: fx.workspace.clone(),
+        xdg: fx.xdg.clone(),
+        config: fx.config.clone(),
+        worker_binary: PathBuf::from("unused-worker"),
+        resolver: Arc::new(StaticResolver),
+        llm: Arc::new(CountingLlm {
+            calls: Arc::clone(&fx.llm_calls),
+        }),
+        runtime: Arc::new(NullRuntime),
+        clock: Arc::new(NoopClock),
+        sink: Arc::new(raw_sink),
+        cancel: Arc::new(Mutex::new(CancelToken::new())),
+        reset_sink,
+        child_observer: None,
+    })
+    .unwrap();
+    let shared_tree = actor.deps_tree_for_test();
+    append_usage(&log, 80, 30, 500);
+    assert_eq!(shared_tree.budget_exceeded_live(), None);
+
+    let mut lowered = fx.config.clone();
+    lowered.limits.subagent_tree_max_tokens = Some(NonZeroU64::new(100).unwrap());
+    let _ = actor
+        .handle(SessionCommand::UpdateSettings(Box::new(lowered)))
+        .await
+        .unwrap();
+    assert_eq!(shared_tree.budget_exceeded_live(), Some((110, 100)));
+}
+
+#[test]
+fn usage_cache_retains_last_known_usage_on_transient_read_error() {
+    let fx = BoardFixture::new(None);
+    let child_id = SessionId::from_u128(99);
+    let child_dir = SessionDir::for_session(&fx.xdg.sessions_dir(), &child_id);
+    child_dir.ensure_layout().unwrap();
+    let child_log = JsonlLog::for_session(&child_dir);
+    let header = SessionHeader::new(
+        child_id,
+        Timestamp::now(),
+        fx.workspace.clone(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    child_log.create(&header).unwrap();
+    append_usage(&child_log, 120, 30, 500);
+
+    let first = fx.tree.session_usage(child_id, &child_log);
+    assert_eq!(first.input_tokens, 120);
+    assert_eq!(first.output_tokens, 30);
+
+    // Corrupt the log file (changes length/stat key so cache re-reads and hits error).
+    std::fs::write(child_log.path(), b"not-valid-jsonl-at-all\n").unwrap();
+    let after_error = fx.tree.session_usage(child_id, &child_log);
+    assert_eq!(
+        after_error, first,
+        "transient read error must retain cached usage instead of returning 0"
+    );
 }
