@@ -1136,7 +1136,7 @@ impl HarutalApp {
             if failed {
                 self.push_session_notice(
                     session_id,
-                    Notice::error("The session actor stopped before the title could be saved."),
+                    Notice::error("This session stopped before the title could be saved."),
                 );
             } else {
                 self.view.set_session_title(session_id, title_option);
@@ -1408,40 +1408,7 @@ impl HarutalApp {
             && !self.bridges.contains_key(&session_id)
             && let Some(client) = self.host_client.as_ref().map(Arc::clone)
         {
-            if !request.images.is_empty() || !request.reattachments.is_empty() {
-                self.push_session_notice(
-                    session_id,
-                    Notice::warning(
-                        "Images and reattachments on host-managed handoff sessions are not yet supported; send text or wait for completion.",
-                    ),
-                );
-                return;
-            }
-            self.reload_session(session_id);
-            self.refresh_session_list();
-            let expected_last_seq = self
-                .view
-                .session(session_id)
-                .and_then(|s| s.raw_events().last().map(|e| e.seq));
-            self.view.apply_ui_event(
-                session_id,
-                &UiEvent::StatusChanged(SessionStatus::RunningTurn),
-            );
-            self.view.set_session_running(session_id, true);
-            let repaint_ctx = ctx.clone();
-            self.runtime.spawn(async move {
-                let _ignored = client
-                    .send_message(harutal_host_proto::SendMessageRequest {
-                        session_id,
-                        expected_last_seq,
-                        text: request.text,
-                        attachments: Vec::new(),
-                        reattachments: Vec::new(),
-                    })
-                    .await;
-                repaint_ctx.request_repaint();
-            });
-            ctx.request_repaint();
+            self.dispatch_host_send(session_id, client, request, ctx);
             return;
         }
         if let Err(error) = self.ensure_bridge(session_id) {
@@ -1477,7 +1444,7 @@ impl HarutalApp {
             self.view.set_session_running(session_id, false);
             self.push_session_notice(
                 session_id,
-                Notice::error("The session actor stopped before the message could be sent."),
+                Notice::error("This session stopped before your message could be sent."),
             );
         }
         ctx.request_repaint();
@@ -1539,7 +1506,9 @@ impl HarutalApp {
         if failed {
             self.push_session_notice(
                 session_id,
-                Notice::error("No active session actor could receive the approval decision."),
+                Notice::error(
+                    "This session is no longer active, so the approval couldn't be sent.",
+                ),
             );
         }
         ctx.request_repaint();
@@ -1622,8 +1591,7 @@ impl HarutalApp {
                 session_id,
                 FullCompactionTracking {
                     state: FullCompactionState::Finished(FullCompactionOutcome::Error {
-                        message: "the session actor stopped before compaction could start"
-                            .to_owned(),
+                        message: "the session stopped before compaction could start".to_owned(),
                     }),
                 },
             );

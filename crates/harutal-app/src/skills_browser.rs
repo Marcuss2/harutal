@@ -335,7 +335,7 @@ fn render_header(
         ui.add(
             egui::Label::new(
                 RichText::new(
-                    "Load, inspect, trust, and manage Agent Skills across global stores, workspaces, and pinned Git repositories.",
+                    "Browse, manage, and install reusable skills for your global setup and workspaces.",
                 )
                 .small()
                 .color(theme.fg_muted),
@@ -401,7 +401,7 @@ fn render_installed_tab(
         if !has_workspace {
             ui.add_space(12.0);
             ui.label(
-                RichText::new("Open a workspace to inspect project skills (.agents/skills).")
+                RichText::new("Open a workspace to view project skills in .agents/skills.")
                     .color(theme.fg_muted),
             );
             return;
@@ -422,7 +422,7 @@ fn render_installed_tab(
                                 .color(theme.warn),
                         );
                         ui.label(
-                            RichText::new("Untrusted workspace — project skills are not loaded")
+                            RichText::new("Workspace not trusted yet")
                                 .strong()
                                 .color(theme.warn),
                         );
@@ -430,7 +430,7 @@ fn render_installed_tab(
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Per ADR 0005, Harutal never loads .agents/skills until you explicitly trust this workspace path.",
+                                "To keep you safe, Harutal won't load skills from .agents/skills until you trust this folder.",
                             )
                             .small()
                             .color(theme.fg_sec),
@@ -470,8 +470,17 @@ fn render_installed_tab(
         });
     }
 
-    // ADR 0023 collision summary banner.
+    // Collision summary banner.
     if !catalog.collisions.is_empty() {
+        let count = catalog.collisions.len();
+        let message = if count == 1 {
+            "Two or more skills share a similar name. Review them below to avoid confusion."
+                .to_owned()
+        } else {
+            format!(
+                "{count} groups of skills share similar names. Review them below to avoid confusion."
+            )
+        };
         egui::Frame::new()
             .fill(theme.warn_soft)
             .stroke(Stroke::new(1.0, theme.warn_border))
@@ -479,14 +488,7 @@ fn render_installed_tab(
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!(
-                        "{} normalized name collision group(s) detected (ADR 0023).",
-                        catalog.collisions.len()
-                    ))
-                    .small()
-                    .color(theme.warn),
-                );
+                ui.label(RichText::new(message).small().color(theme.warn));
             });
     }
 
@@ -594,10 +596,10 @@ fn render_skill_card(
                     SkillStatus::Locked => (theme.accent, theme.accent_soft),
                     SkillStatus::Stale => (theme.warn, theme.warn_soft),
                 };
-                theme.paint_pill(ui, skill.status.as_str(), st_fg, st_bg, st_fg);
+                theme.paint_pill(ui, friendly_status_label(skill.status), st_fg, st_bg, st_fg);
                 theme.paint_pill(
                     ui,
-                    skill.origin.as_str(),
+                    friendly_origin_label(skill.origin),
                     theme.fg_muted,
                     theme.code_bg,
                     theme.hairline,
@@ -605,11 +607,7 @@ fn render_skill_card(
                 if is_bundled || skill.read_only {
                     theme.paint_pill(
                         ui,
-                        if is_bundled {
-                            "bundled · read-only"
-                        } else {
-                            "read-only"
-                        },
+                        "Read-only",
                         theme.fg_muted,
                         theme.win_alt,
                         theme.hairline,
@@ -617,13 +615,12 @@ fn render_skill_card(
                 }
                 if !skill.lint_findings.is_empty() || !skill.scan_findings.is_empty() {
                     let count = skill.lint_findings.len() + skill.scan_findings.len();
-                    theme.paint_pill(
-                        ui,
-                        &format!("{count} finding(s)"),
-                        theme.warn,
-                        theme.warn_soft,
-                        theme.warn_border,
-                    );
+                    let label = if count == 1 {
+                        "1 issue".to_owned()
+                    } else {
+                        format!("{count} issues")
+                    };
+                    theme.paint_pill(ui, &label, theme.warn, theme.warn_soft, theme.warn_border);
                 }
             });
             ui.add(
@@ -712,9 +709,9 @@ fn render_skill_card(
                             theme
                                 .quiet_button(
                                     if expanded {
-                                        "Hide findings"
+                                        "Hide issues"
                                     } else {
-                                        "Show findings"
+                                        "Show issues"
                                     },
                                     false,
                                 )
@@ -747,12 +744,9 @@ fn render_skill_card(
                             };
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "[lint:{}] {}",
-                                        finding.code, finding.message
-                                    ))
-                                    .small()
-                                    .color(color),
+                                    RichText::new(format!("Advisory: {}", finding.message))
+                                        .small()
+                                        .color(color),
                                 )
                                 .wrap(),
                             );
@@ -763,16 +757,16 @@ fn render_skill_card(
                             } else {
                                 theme.warn
                             };
+                            let prefix = if finding.blocking {
+                                "Security (blocked)"
+                            } else {
+                                "Security"
+                            };
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "[scan:{}{}] {}",
-                                        finding.code,
-                                        if finding.blocking { " blocking" } else { "" },
-                                        finding.message
-                                    ))
-                                    .small()
-                                    .color(color),
+                                    RichText::new(format!("{prefix}: {}", finding.message))
+                                        .small()
+                                        .color(color),
                                 )
                                 .wrap(),
                             );
@@ -832,7 +826,7 @@ fn render_discover_tab(
                         ui.label(RichText::new(name).strong().color(theme.fg));
                         theme.paint_pill(
                             ui,
-                            "Phase 4b",
+                            "Coming soon",
                             theme.fg_muted,
                             theme.code_bg,
                             theme.hairline,
@@ -841,7 +835,7 @@ fn render_discover_tab(
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "{name} is an optional Phase 4b community registry provider. Use Git Repos today for pinned-SHA discovery and scan-before-install."
+                                "Support for the {name} community registry is coming soon. In the meantime, use Git Repos to add and install skills safely from Git."
                             ))
                             .small()
                             .color(theme.fg_sec),
@@ -1022,8 +1016,13 @@ fn render_git_repos(
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    let selected_label = if count == 1 {
+                        "1 skill selected".to_owned()
+                    } else {
+                        format!("{count} skills selected")
+                    };
                     ui.label(
-                        RichText::new(format!("{count} skill(s) selected"))
+                        RichText::new(selected_label)
                             .small()
                             .strong()
                             .color(theme.fg),
@@ -1053,7 +1052,7 @@ fn render_git_repos(
                     }
                     if !(has_workspace && workspace_trusted) {
                         let _tip = proj_btn.on_disabled_hover_text(
-                            "Open and trust this workspace in Project skills first.",
+                            "Open a workspace and trust it in the Project skills tab first.",
                         );
                     }
                     if ui.add(theme.quiet_button("Clear", false)).clicked() {
@@ -1088,7 +1087,7 @@ fn render_git_repos(
         ui.add_space(10.0);
         ui.label(
             RichText::new(
-                "No subscribed Git skill repositories yet. Click + Add repo to discover pinned skills.",
+                "No Git repositories added yet. Click Add repo to discover and install skills.",
             )
             .color(theme.fg_muted),
         );
@@ -1097,7 +1096,7 @@ fn render_git_repos(
     ui.add_space(4.0);
     ui.label(
         RichText::new(
-            "Refresh checks repositories and skill updates without replacing local files. Prior native copies are backed up in Trash on install.",
+            "Checking for updates never overwrites your local files. Whenever you replace an installed skill, the previous version is saved in Trash.",
         )
         .small()
         .color(theme.fg_muted),
@@ -1182,8 +1181,13 @@ fn render_repo_card(
                 }
                 let heading = repo.label.as_deref().unwrap_or_else(|| repo.id.as_ref());
                 ui.label(RichText::new(heading).strong().color(theme.fg));
+                let skills_count_label = if repo.skills.len() == 1 {
+                    "1 skill".to_owned()
+                } else {
+                    format!("{} skills", repo.skills.len())
+                };
                 ui.label(
-                    RichText::new(format!("{} skill(s)", repo.skills.len()))
+                    RichText::new(skills_count_label)
                         .small()
                         .color(theme.fg_muted),
                 );
@@ -1236,7 +1240,7 @@ fn render_repo_card(
                 if filtered_skills.is_empty() {
                     ui.label(
                         RichText::new(
-                            "No skills discovered yet (click Check updates to fetch pinned HEAD).",
+                            "No skills found yet. Click Check updates to fetch the latest list from this repository.",
                         )
                         .small()
                         .color(theme.fg_muted),
@@ -1278,13 +1282,13 @@ fn render_repo_card(
                                     );
                                     let (label, fg, bg) = match skill.status {
                                         DiscoverSkillStatus::Available => {
-                                            ("available", theme.accent, theme.accent_soft)
+                                            ("Available", theme.accent, theme.accent_soft)
                                         }
                                         DiscoverSkillStatus::Installed => {
-                                            ("installed", theme.pos, theme.pos_soft)
+                                            ("Installed", theme.pos, theme.pos_soft)
                                         }
                                         DiscoverSkillStatus::UpdateAvailable => {
-                                            ("update", theme.warn, theme.warn_soft)
+                                            ("Update available", theme.warn, theme.warn_soft)
                                         }
                                     };
                                     theme.paint_pill(ui, label, fg, bg, fg);
@@ -1349,7 +1353,7 @@ fn render_trash_tab(
         ui.add_space(12.0);
         ui.label(
             RichText::new(
-                "Trash is empty. Deleted or replaced native skills appear here for recovery.",
+                "Trash is empty. Skills you remove or replace will appear here so you can restore them anytime.",
             )
             .color(theme.fg_muted),
         );
@@ -1374,7 +1378,10 @@ fn render_trash_tab(
                     );
                     theme.paint_pill(
                         ui,
-                        entry.scope.as_str(),
+                        match entry.scope {
+                            SkillScope::Global => "Global",
+                            SkillScope::Project => "Project",
+                        },
                         theme.fg_muted,
                         theme.code_bg,
                         theme.hairline,
@@ -1430,7 +1437,7 @@ fn render_pending_tab(
         ui.add_space(12.0);
         ui.label(
             RichText::new(
-                "No pending skill suggestions. When the agent spots a reusable workflow it calls tools.skills.suggest.",
+                "No pending skill suggestions yet. When Harutal notices a reusable workflow during a session, it will suggest turning it into a skill here.",
             )
             .color(theme.fg_muted),
         );
@@ -1484,6 +1491,28 @@ fn render_pending_tab(
     }
     for act in suggestion_actions {
         actions.push(SkillsBrowserAction::Suggestion(act));
+    }
+}
+
+/// Returns a human-friendly display label for a [`SkillOrigin`].
+pub(crate) const fn friendly_origin_label(origin: SkillOrigin) -> &'static str {
+    match origin {
+        SkillOrigin::Project => "Project",
+        SkillOrigin::ExtraPath => "Extra folder",
+        SkillOrigin::NativeGlobal => "Global",
+        SkillOrigin::UserAgents => "~/.agents",
+        SkillOrigin::UserSkills => "~/.skills",
+        SkillOrigin::Bundled => "Built-in",
+    }
+}
+
+const fn friendly_status_label(status: SkillStatus) -> &'static str {
+    match status {
+        SkillStatus::Enabled => "Enabled",
+        SkillStatus::Disabled => "Disabled",
+        SkillStatus::Stale => "Stale",
+        SkillStatus::Locked => "Locked",
+        SkillStatus::Archived => "Archived",
     }
 }
 
@@ -1572,7 +1601,7 @@ mod tests {
         harness.step();
         assert!(
             harness
-                .query_by_label_contains("Untrusted workspace")
+                .query_by_label_contains("Workspace not trusted yet")
                 .is_some()
         );
         harness.get_by_label("Trust this workspace").click();
@@ -1613,7 +1642,7 @@ mod tests {
         harness.step();
         assert!(
             harness
-                .query_all_by_label_contains("Phase 4b")
+                .query_all_by_label_contains("Coming soon")
                 .next()
                 .is_some()
         );

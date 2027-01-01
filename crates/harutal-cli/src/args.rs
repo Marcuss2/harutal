@@ -102,7 +102,7 @@ pub enum ArgError {
 
 /// Usage text printed for `--help`.
 pub const HELP_TEXT: &str = "\
-harutal-cli — official thin CLI client over HostClient (ADR 0052)
+harutal-cli — command-line client for Harutal
 
 Usage:
   harutal-cli [OPTIONS]                      Run one prompt turn, resume, or --list-models

@@ -1130,7 +1130,7 @@ fn retry_failure_diagnostics_reminder_and_interrupted_render_sanitized_entries()
     let text = render_text(&app, None, &events);
     assert!(text.contains("Retrying request (2/3) in 4s"), "{text}");
     assert!(text.contains("rate_limit: slow down"), "{text}");
-    assert!(text.contains("Request failed after 3 attempt(s)"), "{text}");
+    assert!(text.contains("Request failed after 3 attempts"), "{text}");
     assert!(text.contains("Send your message again to retry"), "{text}");
     assert!(text.contains("There is no Resume button in v1"), "{text}");
     assert!(

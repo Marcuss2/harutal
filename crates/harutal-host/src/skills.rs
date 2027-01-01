@@ -435,8 +435,9 @@ impl HostService {
                 .iter()
                 .map(|entry| format!("`{}` ({})", entry.name, entry.scope))
                 .collect();
+            let skill_word = if listed.len() == 1 { "skill" } else { "skills" };
             Some(format!(
-                "normalized name collides with existing skill(s) {}; launching would replace or shadow the existing skill",
+                "This name matches existing {skill_word} {}. Launching will replace or override it (with a backup in Trash).",
                 listed.join(", ")
             ))
         };
@@ -814,17 +815,17 @@ impl HostService {
                     id: "credential-fallback-active".to_owned(),
                     kind: AppWarningKind::CredentialFallback,
                     title: if has_entries {
-                        "Credential fallback file in use".to_owned()
+                        "Credentials stored in fallback file".to_owned()
                     } else {
-                        "Credential fallback file permissions are too broad".to_owned()
+                        "Fallback credentials file is too open".to_owned()
                     },
                     source: "credentials".to_owned(),
                     message: format!(
-                        "The fallback credentials file {} ({mode_note}) stores unencrypted credentials readable by the user process; prefer the OS keychain.",
+                        "Your credentials are saved in {} ({mode_note}) without system keychain encryption. Consider moving them to your system keychain.",
                         credentials_path.display()
                     ),
                     detail: Some(
-                        "The OS keychain is preferred; saving a credential to the keychain removes the fallback entry. Restrict the file to 0600 (or 0400)."
+                        "Saving a key to your system keychain automatically removes it from this file. For safety, restrict the file permissions to 0600 (owner read/write only)."
                             .to_owned(),
                     ),
                 action: Some(AppWarningAction::OpenCredentials),
@@ -841,7 +842,7 @@ impl HostService {
             warnings.push(AppWarning {
                 id: format!("unknown-config-key:{}", diagnostic.path),
                 kind: AppWarningKind::UnknownConfigKey,
-                title: "Unknown configuration key".to_owned(),
+                title: "Unrecognized setting in config.toml".to_owned(),
                 source: "config.toml".to_owned(),
                 message: diagnostic.message.clone(),
                 detail: Some(diagnostic.path),
@@ -854,15 +855,14 @@ impl HostService {
             warnings.push(AppWarning {
                 id: "claude-md-detected".to_owned(),
                 kind: AppWarningKind::ClaudeMdDetected,
-                title: "CLAUDE.md detected".to_owned(),
+                title: "CLAUDE.md found in this workspace".to_owned(),
                 source: "workspace".to_owned(),
                 message: format!(
-                    "Found {} while AGENTS.md is missing. Harutal never reads or loads CLAUDE.md.",
+                    "Found {} while AGENTS.md is missing. Harutal reads AGENTS.md and ignores CLAUDE.md.",
                     path.display()
                 ),
                 detail: Some(
-                    "Use the Move action to rename it to AGENTS.md after explicit confirmation."
-                        .to_owned(),
+                    "You can rename CLAUDE.md to AGENTS.md below after confirming.".to_owned(),
                 ),
                 action: Some(AppWarningAction::MoveClaudeMdToAgentsMd),
             });
@@ -878,15 +878,17 @@ impl HostService {
                 let details: Vec<String> = skill
                     .lint_findings
                     .iter()
-                    .map(|finding| {
-                        format!(
-                            "{} ({}): {}",
-                            finding.code,
-                            finding.path.as_deref().unwrap_or("SKILL.md"),
-                            finding.message
-                        )
+                    .map(|finding| match finding.path.as_deref() {
+                        Some(path) => format!("{path}: {}", finding.message),
+                        None => finding.message.clone(),
                     })
                     .collect();
+                let count = skill.lint_findings.len();
+                let note_label = if count == 1 {
+                    "1 note".to_owned()
+                } else {
+                    format!("{count} notes")
+                };
                 warnings.push(AppWarning {
                     id: format!(
                         "skill-lint:{}:{}:{}:{}",
@@ -896,14 +898,9 @@ impl HostService {
                         path_hash
                     ),
                     kind: AppWarningKind::SkillLint,
-                    title: format!("Skill lint findings: {}", skill.name),
+                    title: format!("Suggestions for skill: {}", skill.name),
                     source: "skills".to_owned(),
-                    message: format!(
-                        "{} advisory finding(s) for `{}`: {}",
-                        skill.lint_findings.len(),
-                        skill.name,
-                        details.join("; ")
-                    ),
+                    message: format!("{note_label}: {}", details.join("; ")),
                     detail: Some(skill.path.display().to_string()),
                     action: Some(AppWarningAction::OpenSkills),
                 });
@@ -912,13 +909,9 @@ impl HostService {
                 let details: Vec<String> = skill
                     .scan_findings
                     .iter()
-                    .map(|finding| {
-                        format!(
-                            "{} ({}): {}",
-                            finding.code,
-                            finding.path.as_deref().unwrap_or("SKILL.md"),
-                            finding.message
-                        )
+                    .map(|finding| match finding.path.as_deref() {
+                        Some(path) => format!("{path}: {}", finding.message),
+                        None => finding.message.clone(),
                     })
                     .collect();
                 warnings.push(AppWarning {
@@ -930,7 +923,7 @@ impl HostService {
                         path_hash
                     ),
                     kind: AppWarningKind::SkillScan,
-                    title: format!("Skill security findings: {}", skill.name),
+                    title: format!("Security warning for skill: {}", skill.name),
                     source: "skills".to_owned(),
                     message: details.join("; "),
                     detail: Some(skill.path.display().to_string()),

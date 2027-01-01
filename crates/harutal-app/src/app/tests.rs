@@ -4004,7 +4004,7 @@ fn skills_browser_trust_toggle_and_trash_roundtrip_via_host_client() {
     // Project skills starts untrusted; clicking Trust this workspace loads repo-lint.
     harness.get_by_label("Project skills").click();
     pump_host_frames(&mut harness);
-    assert!(has_label_contains(&harness, "Untrusted workspace"));
+    assert!(has_label_contains(&harness, "Workspace not trusted yet"));
     harness.get_by_label("Trust this workspace").click();
     pump_host_frames(&mut harness);
     assert!(has_label_contains(&harness, "Trusted workspace"));
@@ -4025,7 +4025,7 @@ fn composer_suggestion_pill_previews_block_shows_collision_and_rejects() {
 
     harness.get_by_label("Skill suggestions").click();
     pump_host_frames(&mut harness);
-    assert!(has_label_contains(&harness, "Name collision warning"));
+    assert!(has_label_contains(&harness, "Similar skill name"));
     harness.get_by_label("block 0").click();
     pump_host_frames(&mut harness);
     assert!(has_label_contains(&harness, "Checked release artifacts"));
@@ -4040,6 +4040,132 @@ fn composer_suggestion_pill_previews_block_shows_collision_and_rejects() {
             .pending_suggestions
             .is_empty()
     );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn host_managed_session_sends_images_and_source_reattachments() {
+    let env = TestEnv::new();
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_host_img", "got image and quote", 100)),
+    );
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1280.0, 800.0));
+    pump_host_frames(&mut harness);
+
+    let (session_id, workspace, rx) = {
+        let app = harness.state();
+        let client = Arc::clone(app.host_client.as_ref().expect("host_client initialized"));
+        let ws = env.workspace.clone();
+        app.runtime.block_on(async move {
+            let item = client.create_session(ws).await.unwrap();
+            let (_ack, rx) = client
+                .subscribe_session(harutal_host_proto::SubscribeRequest {
+                    session_id: item.session_id,
+                    since_seq: None,
+                    generation: 1,
+                    subscribe_tree: false,
+                })
+                .await
+                .unwrap();
+            (item.session_id, item.workspace, rx)
+        })
+    };
+
+    {
+        let app = harness.state_mut();
+        app.host_subscriptions.insert(session_id, rx);
+        assert!(!app.bridges.contains_key(&session_id));
+        app.view
+            .upsert_session(SessionViewModel::from_events(session_id, workspace, &[]));
+        app.select_session(session_id);
+    }
+
+    let png_bytes = sample_png();
+    let expected_digest = Sha256Digest::from_bytes(&png_bytes);
+    let quote = "prior context".to_owned();
+    let expected_quote_sha = Sha256Digest::from_bytes(quote.as_bytes());
+    let source_state = harutal_core::source::SourceState::Summarized {
+        summary_seq: Seq(1),
+        block_range: BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap(),
+    };
+    let ctx = harness.ctx.clone();
+    harness.state_mut().dispatch_send(
+        SendRequest {
+            text: "Look at this screenshot and note.".to_owned(),
+            images: vec![harutal_agent::protocol::UserImageAttachment {
+                name: Some("shot.png".to_owned()),
+                bytes: png_bytes,
+            }],
+            reattachments: vec![harutal_agent::protocol::SourceReattachment {
+                source: harutal_core::ids::UserMessageRef::new(Seq(0)),
+                state: source_state,
+                quote,
+                truncated: false,
+                redacted: false,
+            }],
+        },
+        &ctx,
+    );
+
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+        let log = JsonlLog::for_session(&dir);
+        let has_turn_end = log.read_active_prefix().is_ok_and(|prefix| {
+            prefix
+                .events
+                .iter()
+                .any(|ev| matches!(ev.event, SessionEvent::TurnEnd { .. }))
+        });
+        let _ = app;
+        has_turn_end
+    });
+
+    let session = harness.state().view.session(session_id).unwrap();
+    assert!(
+        !session
+            .notices
+            .iter()
+            .any(|notice| matches!(notice.level, crate::view_model::NoticeLevel::Error)),
+        "unexpected error notices: {:?}",
+        session.notices
+    );
+
+    let events = env.log_events(session_id);
+    let has_text_and_image = events.iter().any(|ev| match &ev.event {
+        SessionEvent::UserMessage { content, .. } => {
+            let has_text = content
+                .iter()
+                .any(|part| matches!(part, UserContentPart::Text { .. }));
+            let has_image = content.iter().any(|part| match part {
+                UserContentPart::Image(img) => img.sha256 == expected_digest,
+                UserContentPart::Text { .. } => false,
+            });
+            has_text && has_image
+        }
+        _ => false,
+    });
+    assert!(
+        has_text_and_image,
+        "expected UserMessage with text and image digest {expected_digest}"
+    );
+    let has_reattach = events.iter().any(|ev| match &ev.event {
+        SessionEvent::SourceReattach {
+            sha256,
+            chars,
+            state,
+            ..
+        } => *sha256 == expected_quote_sha && *chars == 13 && *state == source_state,
+        _ => false,
+    });
+    assert!(
+        has_reattach,
+        "expected SourceReattach event matching quote sha256"
+    );
+    let blob_path =
+        SessionDir::for_session(&env.xdg.sessions_dir(), &session_id).blob_path(&expected_digest);
+    assert!(blob_path.is_file(), "expected stored blob at {blob_path:?}");
     harness.state_mut().shutdown();
 }
 

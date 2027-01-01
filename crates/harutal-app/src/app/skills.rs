@@ -5,16 +5,19 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use base64::Engine as _;
 use harutal_agent::protocol::{SessionStatus, StreamChannel as AgentStreamChannel, UiEvent};
 use harutal_core::events::SessionEvent;
-use harutal_core::ids::{BlockId, SessionId, SkillSuggestionId, SkillTrashId};
+use harutal_core::ids::{BlockId, Seq, SessionId, Sha256Digest, SkillSuggestionId, SkillTrashId};
 use harutal_core::skills::{
     AppWarning, GitSkillRepoView, PendingSkillSuggestion, RecalledBlockExcerpt, SkillName,
     SkillScope, SkillStatus, SkillTrashEntry, SkillsCatalogView,
 };
 use harutal_host_proto::{
-    CompactionState, HostError, HostEvent, SessionActivity, SessionListItem as HostSessionItem,
-    StreamChannel as HostStreamChannel, SubscribeRequest,
+    BlobPutChunkRequest, CompactionState, HostClient, HostError, HostEvent, SendMessageRequest,
+    SessionActivity, SessionListItem as HostSessionItem, SourceReattachmentDto, StagedBlobRef,
+    StreamChannel as HostStreamChannel, SubscribeRequest, UploadId,
+    types::MAX_BLOB_CHUNK_RAW_BYTES,
 };
 use tokio::sync::mpsc;
 
@@ -78,9 +81,49 @@ pub(super) enum SkillsAsyncResult {
         installed: usize,
         errors: Vec<String>,
     },
+    HostMessageSendFailed {
+        session_id: SessionId,
+        message: String,
+    },
 }
 
 impl HarutalApp {
+    /// Dispatches a user message (including staged image uploads and source reattachments)
+    /// to a host-managed session via `HostClient`.
+    pub(super) fn dispatch_host_send(
+        &mut self,
+        session_id: SessionId,
+        client: Arc<dyn HostClient>,
+        request: crate::composer::SendRequest,
+        ctx: &egui::Context,
+    ) {
+        self.reload_session(session_id);
+        self.refresh_session_list();
+        let expected_last_seq = self
+            .view
+            .session(session_id)
+            .and_then(|s| s.raw_events().last().map(|e| e.seq));
+        self.view.apply_ui_event(
+            session_id,
+            &UiEvent::StatusChanged(SessionStatus::RunningTurn),
+        );
+        self.view.set_session_running(session_id, true);
+        let tx = self.skills_async_tx.clone();
+        let repaint_ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) =
+                send_host_session_message(client, session_id, expected_last_seq, request).await
+            {
+                let _ignored = tx.send(SkillsAsyncResult::HostMessageSendFailed {
+                    session_id,
+                    message: format!("Couldn't send your message: {err}"),
+                });
+            }
+            repaint_ctx.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
     /// Schedules background refreshes of skills catalog, suggestions, and app diagnostics.
     pub(super) fn refresh_skills_and_warnings(&self) {
         let Some(client) = self.host_client.as_ref().map(Arc::clone) else {
@@ -338,8 +381,7 @@ impl HarutalApp {
             SkillsAsyncResult::Reloaded(Ok(catalog)) => {
                 self.skills_browser.busy_label = None;
                 self.skills_browser.catalog = Some(catalog);
-                self.skills_browser.status_banner =
-                    Some((false, "Skills reloaded from disk.".to_owned()));
+                self.skills_browser.status_banner = Some((false, "Skills refreshed.".to_owned()));
                 self.refresh_app_warnings();
             }
             SkillsAsyncResult::Reloaded(Err(error)) => {
@@ -443,7 +485,7 @@ impl HarutalApp {
                             self.suggestion_popover.open = false;
                         }
                         self.skills_browser.status_banner =
-                            Some((false, "Skill suggestion rejected.".to_owned()));
+                            Some((false, "Skill suggestion dismissed.".to_owned()));
                     }
                     Err(error) => {
                         let msg = error.to_string();
@@ -504,9 +546,10 @@ impl HarutalApp {
                         self.skills_browser.status_banner = Some((
                             false,
                             if trusted {
-                                "Workspace trusted; project skills loaded.".to_owned()
+                                "Workspace trusted. Project skills are now active.".to_owned()
                             } else {
-                                "Workspace trust revoked.".to_owned()
+                                "Workspace trust removed. Project skills are now turned off."
+                                    .to_owned()
                             },
                         ));
                         self.refresh_skills_browser_all();
@@ -521,7 +564,7 @@ impl HarutalApp {
                 match result {
                     Ok(entry) => {
                         self.skills_browser.status_banner =
-                            Some((false, format!("Moved `{}` to Trash.", entry.name)));
+                            Some((false, format!("Moved {} to Trash.", entry.name)));
                         self.refresh_skills_browser_all();
                     }
                     Err(error) => {
@@ -535,7 +578,7 @@ impl HarutalApp {
                     Ok(catalog) => {
                         self.skills_browser.catalog = Some(catalog);
                         self.skills_browser.status_banner =
-                            Some((false, "Skill restored from Trash.".to_owned()));
+                            Some((false, "Restored skill from Trash.".to_owned()));
                         self.refresh_skills_browser_all();
                     }
                     Err(error) => {
@@ -548,7 +591,7 @@ impl HarutalApp {
                 match result {
                     Ok(()) => {
                         self.skills_browser.status_banner =
-                            Some((false, "Trash entry permanently deleted.".to_owned()));
+                            Some((false, "Permanently deleted from Trash.".to_owned()));
                         self.refresh_skills_browser_all();
                     }
                     Err(error) => {
@@ -564,7 +607,7 @@ impl HarutalApp {
                             .expanded_repos
                             .insert(repo.id.to_string());
                         self.skills_browser.status_banner =
-                            Some((false, format!("Subscribed to `{}`.", repo.id)));
+                            Some((false, format!("Added repository {}.", repo.id)));
                         self.reload_settings_from_host();
                         self.refresh_skills_browser_all();
                     }
@@ -578,7 +621,7 @@ impl HarutalApp {
                 match result {
                     Ok(()) => {
                         self.skills_browser.status_banner =
-                            Some((false, "Repository subscription removed.".to_owned()));
+                            Some((false, "Removed repository.".to_owned()));
                         self.reload_settings_from_host();
                         self.refresh_skills_browser_all();
                     }
@@ -595,7 +638,7 @@ impl HarutalApp {
                         self.skills_browser.repos = repos;
                         self.skills_browser.status_banner = Some((
                             false,
-                            "Checked subscribed Git repositories without changing local files."
+                            "Checked your Git repositories for updates. Local files were not changed."
                                 .to_owned(),
                         ));
                         self.reload_settings_from_host();
@@ -608,20 +651,34 @@ impl HarutalApp {
             SkillsAsyncResult::RepoSkillsInstalled { installed, errors } => {
                 self.skills_browser.busy_label = None;
                 self.skills_browser.selected_repo_skills.clear();
+                let installed_label = if installed == 1 {
+                    "1 skill".to_owned()
+                } else {
+                    format!("{installed} skills")
+                };
                 if errors.is_empty() {
                     self.skills_browser.status_banner =
-                        Some((false, format!("Installed {installed} skill(s).")));
+                        Some((false, format!("Installed {installed_label}.")));
                 } else {
                     self.skills_browser.status_banner = Some((
                         true,
                         format!(
-                            "Installed {installed} skill(s); {} failed: {}",
+                            "Installed {installed_label}; {} failed: {}",
                             errors.len(),
                             errors.join("; ")
                         ),
                     ));
                 }
                 self.refresh_skills_browser_all();
+            }
+            SkillsAsyncResult::HostMessageSendFailed {
+                session_id,
+                message,
+            } => {
+                self.view
+                    .apply_ui_event(session_id, &UiEvent::StatusChanged(SessionStatus::Idle));
+                self.view.set_session_running(session_id, false);
+                self.push_session_notice(session_id, Notice::error(message));
             }
         }
     }
@@ -680,23 +737,23 @@ impl HarutalApp {
             Ok(meta) => meta,
             Err(error) => {
                 self.warnings_drawer.status_error =
-                    Some(format!("Could not inspect CLAUDE.md: {error}"));
+                    Some(format!("Couldn't check CLAUDE.md: {error}"));
                 return;
             }
         };
         if src_meta.file_type().is_symlink() || !src_meta.is_file() {
             self.warnings_drawer.status_error =
-                Some("Refusing to rename CLAUDE.md because it is not a regular file.".to_owned());
+                Some("Can't rename CLAUDE.md because it isn't a regular file.".to_owned());
             return;
         }
         if std::fs::symlink_metadata(&dst).is_ok() {
             self.warnings_drawer.status_error =
-                Some("AGENTS.md already exists; refusing to overwrite it.".to_owned());
+                Some("AGENTS.md already exists here, so CLAUDE.md wasn't renamed.".to_owned());
             return;
         }
         if let Err(error) = std::fs::rename(&src, &dst) {
             self.warnings_drawer.status_error =
-                Some(format!("Failed to rename CLAUDE.md to AGENTS.md: {error}"));
+                Some(format!("Couldn't rename CLAUDE.md to AGENTS.md: {error}"));
             return;
         }
         self.warnings_drawer.status_error = None;
@@ -748,8 +805,8 @@ impl HarutalApp {
                 });
             }
             SuggestionAction::Reject(id) => {
-                self.suggestion_popover.editor.busy_action = Some("Rejecting…".to_owned());
-                self.skills_browser.pending_editor.busy_action = Some("Rejecting…".to_owned());
+                self.suggestion_popover.editor.busy_action = Some("Dismissing…".to_owned());
+                self.skills_browser.pending_editor.busy_action = Some("Dismissing…".to_owned());
                 self.runtime.spawn(async move {
                     let result = client.skills_suggestion_reject(id).await;
                     let _ignored = tx.send(SkillsAsyncResult::SuggestionRejected { id, result });
@@ -765,9 +822,9 @@ impl HarutalApp {
             } => {
                 let workspace = self.view.workspace.clone();
                 self.suggestion_popover.editor.busy_action =
-                    Some("Launching handoff session…".to_owned());
+                    Some("Starting skill session…".to_owned());
                 self.skills_browser.pending_editor.busy_action =
-                    Some("Launching handoff session…".to_owned());
+                    Some("Starting skill session…".to_owned());
                 if dirty {
                     self.runtime.spawn(async move {
                         let result = client.skills_suggestion_update(id, name, description).await;
@@ -832,7 +889,7 @@ impl HarutalApp {
                 let ws = self.view.workspace.clone();
                 let tx = self.skills_async_tx.clone();
                 let ctx = self.ctx.clone();
-                self.skills_browser.busy_label = Some("Reloading skills…".to_owned());
+                self.skills_browser.busy_label = Some("Refreshing skills…".to_owned());
                 self.runtime.spawn(async move {
                     let result = client.skills_reload(ws).await;
                     let _ignored = tx.send(SkillsAsyncResult::Reloaded(result));
@@ -879,7 +936,7 @@ impl HarutalApp {
                     .flatten();
                 let tx = self.skills_async_tx.clone();
                 let ctx = self.ctx.clone();
-                self.skills_browser.busy_label = Some(format!("Moving `{name}` to Trash…"));
+                self.skills_browser.busy_label = Some(format!("Moving {name} to Trash…"));
                 self.runtime.spawn(async move {
                     let result = client.skills_move_to_trash(name, scope, ws).await;
                     let _ignored = tx.send(SkillsAsyncResult::TrashMoved { result });
@@ -895,7 +952,7 @@ impl HarutalApp {
                 };
                 let tx = self.skills_async_tx.clone();
                 let ctx = self.ctx.clone();
-                self.skills_browser.busy_label = Some("Deleting Trash entry…".to_owned());
+                self.skills_browser.busy_label = Some("Deleting permanently…".to_owned());
                 self.runtime.spawn(async move {
                     let result = client.skills_trash_delete(trash_id).await;
                     let _ignored = tx.send(SkillsAsyncResult::TrashDeleted { result });
@@ -910,7 +967,7 @@ impl HarutalApp {
                 let ctx = self.ctx.clone();
                 self.skills_browser.checking_updates = true;
                 self.skills_browser.busy_label =
-                    Some("Checking subscribed Git repositories…".to_owned());
+                    Some("Checking repositories for updates…".to_owned());
                 self.runtime.spawn(async move {
                     let result = client.skills_repos_check_updates(repo_id).await;
                     let _ignored = tx.send(SkillsAsyncResult::RepoUpdatesChecked { result });
@@ -923,7 +980,7 @@ impl HarutalApp {
                 };
                 let tx = self.skills_async_tx.clone();
                 let ctx = self.ctx.clone();
-                self.skills_browser.busy_label = Some("Adding repository subscription…".to_owned());
+                self.skills_browser.busy_label = Some("Adding repository…".to_owned());
                 self.runtime.spawn(async move {
                     let result = client.skills_repo_add(url, label).await;
                     let _ignored = tx.send(SkillsAsyncResult::RepoAdded { result });
@@ -952,8 +1009,12 @@ impl HarutalApp {
                     .flatten();
                 let tx = self.skills_async_tx.clone();
                 let ctx = self.ctx.clone();
-                self.skills_browser.busy_label =
-                    Some(format!("Installing {} skill(s)…", items.len()));
+                let installing_label = if items.len() == 1 {
+                    "Installing 1 skill…".to_owned()
+                } else {
+                    format!("Installing {} skills…", items.len())
+                };
+                self.skills_browser.busy_label = Some(installing_label);
                 self.runtime.spawn(async move {
                     let mut installed = 0usize;
                     let mut errors = Vec::new();
@@ -983,7 +1044,7 @@ impl HarutalApp {
         };
         let tx = self.skills_async_tx.clone();
         let ctx = self.ctx.clone();
-        self.skills_browser.busy_label = Some(format!("Updating `{name}`…"));
+        self.skills_browser.busy_label = Some(format!("Updating {name}…"));
         self.runtime.spawn(async move {
             let result = client.skills_set_status(name, scope, status).await;
             let _ignored = tx.send(SkillsAsyncResult::StatusUpdated { result });
@@ -1005,4 +1066,66 @@ impl HarutalApp {
             ctx.request_repaint();
         });
     }
+}
+
+async fn send_host_session_message(
+    client: Arc<dyn HostClient>,
+    session_id: SessionId,
+    expected_last_seq: Option<Seq>,
+    request: crate::composer::SendRequest,
+) -> Result<(), HostError> {
+    let mut attachments: Vec<StagedBlobRef> = Vec::with_capacity(request.images.len());
+    for image in request.images {
+        let total_bytes = u64::try_from(image.bytes.len())
+            .map_err(|_err| HostError::BlobIntegrity("image is too large to upload".to_owned()))?;
+        let sha256 = Sha256Digest::from_bytes(&image.bytes);
+        let upload_id = UploadId::new_v7(uuid::Timestamp::now(uuid::NoContext));
+        let mut offset = 0_u64;
+        let mut staged_ref = None;
+        let chunks: Vec<&[u8]> = if image.bytes.is_empty() {
+            vec![&[]]
+        } else {
+            image.bytes.chunks(MAX_BLOB_CHUNK_RAW_BYTES).collect()
+        };
+        for chunk in chunks {
+            let data_b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+            let ack = client
+                .put_blob_chunk(BlobPutChunkRequest {
+                    session_id,
+                    upload_id,
+                    offset,
+                    total_bytes,
+                    sha256,
+                    name: image.name.clone(),
+                    data_b64,
+                })
+                .await?;
+            offset = ack.next_offset;
+            staged_ref = ack.staged_ref;
+        }
+        let staged = staged_ref
+            .ok_or_else(|| HostError::BlobIntegrity("image upload did not finish".to_owned()))?;
+        attachments.push(staged);
+    }
+    let reattachments: Vec<SourceReattachmentDto> = request
+        .reattachments
+        .into_iter()
+        .map(|item| SourceReattachmentDto {
+            source: item.source,
+            state: item.state,
+            quote: item.quote,
+            truncated: item.truncated,
+            redacted: item.redacted,
+        })
+        .collect();
+    let _ack = client
+        .send_message(SendMessageRequest {
+            session_id,
+            expected_last_seq,
+            text: request.text,
+            attachments,
+            reattachments,
+        })
+        .await?;
+    Ok(())
 }

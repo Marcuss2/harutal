@@ -386,13 +386,15 @@ pub fn show_suggestion_editor_body(
     let name_valid = parsed_name.is_ok();
     if !name_valid {
         ui.label(
-            RichText::new("Use 1–64 lowercase letters, digits, and single hyphens (kebab-case).")
-                .small()
-                .color(theme.danger),
+            RichText::new(
+                "Use 1–64 lowercase letters, numbers, and single hyphens (for example, release-check).",
+            )
+            .small()
+            .color(theme.danger),
         );
     }
 
-    // ADR 0023 normalized collision warning (non-blocking yellow banner).
+    // Normalized collision warning (non-blocking yellow banner).
     let collisions = find_normalized_collisions(&editor.draft_name, catalog);
     if !collisions.is_empty() || suggestion.collision_note.is_some() {
         egui::Frame::new()
@@ -411,7 +413,7 @@ pub fn show_suggestion_editor_body(
                             .color(theme.warn),
                     );
                     ui.label(
-                        RichText::new("Name collision warning (ADR 0023)")
+                        RichText::new("Similar skill name already exists")
                             .small()
                             .strong()
                             .color(theme.warn),
@@ -420,12 +422,25 @@ pub fn show_suggestion_editor_body(
                 let detail = if !collisions.is_empty() {
                     let names: Vec<String> = collisions
                         .iter()
-                        .map(|skill| format!("{} ({})", skill.name, skill.origin.as_str()))
+                        .map(|skill| {
+                            format!(
+                                "{} ({})",
+                                skill.name,
+                                crate::skills_browser::friendly_origin_label(skill.origin)
+                            )
+                        })
                         .collect();
-                    format!(
-                        "Matches existing skill(s): {}. Launching will back up any overwritten native skill in Trash.",
-                        names.join(", ")
-                    )
+                    if names.len() == 1 {
+                        format!(
+                            "This name matches an existing skill: {}. If you replace it, Harutal will save the previous version in Trash.",
+                            names.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "This name matches existing skills: {}. If you replace one, Harutal will save the previous version in Trash.",
+                            names.join(", ")
+                        )
+                    }
                 } else {
                     suggestion
                         .collision_note
@@ -468,7 +483,7 @@ pub fn show_suggestion_editor_body(
                 .id_salt(("suggestion_desc", suggestion.id))
                 .desired_width(ui.available_width())
                 .desired_rows(3)
-                .hint_text("When should Harutal load this skill?")
+                .hint_text("Describe when Harutal should use this skill")
                 .margin(Margin::symmetric(8, 5)),
         );
         if desc_resp.changed() {
@@ -478,7 +493,7 @@ pub fn show_suggestion_editor_body(
         if !desc_valid {
             ui.label(
                 RichText::new(format!(
-                    "Description must be 1–{SKILL_DESCRIPTION_MAX_CHARS} characters."
+                    "Please enter a description between 1 and {SKILL_DESCRIPTION_MAX_CHARS} characters."
                 ))
                 .small()
                 .color(theme.danger),
@@ -491,14 +506,14 @@ pub fn show_suggestion_editor_body(
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.label(
-            RichText::new("Cited blocks (click to preview recalled excerpt)")
+            RichText::new("Referenced parts of this session (click to preview)")
                 .small()
                 .strong()
                 .color(theme.fg_sec),
         );
         if block_chips.is_empty() {
             ui.label(
-                RichText::new("No blocks cited.")
+                RichText::new("No session excerpts referenced.")
                     .small()
                     .color(theme.fg_muted),
             );
@@ -598,7 +613,7 @@ pub fn show_suggestion_editor_body(
                             });
                     } else if editor.preview_loading == Some(key) {
                         ui.label(
-                            RichText::new(format!("Recalling {block_id}…"))
+                            RichText::new(format!("Loading preview for {block_id}…"))
                                 .small()
                                 .color(theme.fg_muted),
                         );
@@ -621,11 +636,11 @@ pub fn show_suggestion_editor_body(
     let can_launch_base = name_valid && desc_valid && editor.busy_action.is_none();
     let can_launch_project = can_launch_base && has_workspace && workspace_trusted;
     let project_disabled_reason = if !has_workspace {
-        "Open a workspace to launch a project skill."
+        "Open a workspace first to create a project skill."
     } else if !workspace_trusted {
-        "Trust this workspace in Skills → Project skills first."
+        "Trust this workspace in Skills → Project skills before creating a project skill."
     } else {
-        "Launch a visible handoff session targeting .agents/skills."
+        "Start a new session to draft this skill in .agents/skills."
     };
 
     ui.add_space(2.0);
@@ -675,6 +690,8 @@ pub fn show_suggestion_editor_body(
                 scope: SkillScope::Global,
             });
         }
+        let _tip = global_btn
+            .on_hover_text("Start a new session to draft this skill in your global skills folder.");
     });
 }
 
@@ -786,7 +803,7 @@ mod tests {
         harness.step();
         assert!(
             harness
-                .query_by_label_contains("Name collision warning")
+                .query_by_label_contains("Similar skill name already exists")
                 .is_some()
         );
         assert!(harness.query_by_label_contains("block 2").is_some());

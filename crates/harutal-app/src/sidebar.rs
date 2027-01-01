@@ -1519,9 +1519,9 @@ pub fn show_session_top_bar(
                                 if ui
                                     .add(warn_btn)
                                     .on_hover_text(if options.warnings_unread > 0 {
-                                        "Open Warnings & Diagnostics drawer (unread warnings)"
+                                        "View warnings (unread)"
                                     } else {
-                                        "Open Warnings & Diagnostics drawer"
+                                        "View warnings"
                                     })
                                     .clicked()
                                 {

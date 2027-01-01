@@ -2240,7 +2240,11 @@ fn render_composer_left_controls(
                         .with_accessible_label("Skill suggestions")
                         .min_size(egui::vec2(0.0, 24.0)),
                 )
-                .on_hover_text("Review pending skill suggestion(s)");
+                .on_hover_text(if count == 1 {
+                    "Review pending skill suggestion"
+                } else {
+                    "Review pending skill suggestions"
+                });
             output.skill_suggestions_pill_rect = Some(pill_resp.rect);
             if pill_resp.clicked() {
                 output.toggle_skill_suggestions = true;

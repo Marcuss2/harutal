@@ -199,9 +199,10 @@ fn format_scan_findings(findings: &[SkillScanFinding]) -> String {
             None => finding.code.clone(),
         })
         .collect();
-    format!(
-        "{} blocking finding(s): {}",
-        findings.len(),
-        listed.join(", ")
-    )
+    let label = if findings.len() == 1 {
+        "1 blocking security issue".to_owned()
+    } else {
+        format!("{} blocking security issues", findings.len())
+    };
+    format!("{label}: {}", listed.join(", "))
 }

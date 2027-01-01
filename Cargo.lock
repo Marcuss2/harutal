@@ -2319,6 +2319,7 @@ name = "harutal-app"
 version = "0.0.1"
 dependencies = [
  "ashpd",
+ "base64 0.22.1",
  "eframe",
  "egui",
  "egui-phosphor",

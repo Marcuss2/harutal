@@ -177,13 +177,15 @@ pub(super) fn render_prune(ui: &mut Ui, prune: &harutal_store::projection::UiCom
                         .monospace()
                         .color(theme.fg_muted),
                 );
+                let part_label = if replacement.len() == 1 {
+                    "1 replacement part".to_owned()
+                } else {
+                    format!("{} replacement parts", replacement.len())
+                };
                 ui.label(
-                    RichText::new(format!(
-                        "images dropped ({} replacement part(s))",
-                        replacement.len()
-                    ))
-                    .small()
-                    .color(theme.fg_sec),
+                    RichText::new(format!("images dropped ({part_label})"))
+                        .small()
+                        .color(theme.fg_sec),
                 );
             });
             for part in replacement {
@@ -304,13 +306,15 @@ pub(super) fn render_request_failure(
 ) {
     ui.group(|ui| {
         let theme = HarutalTheme::from_ctx_arc(ui.ctx());
+        let attempt_label = if attempts.get() == 1 {
+            "1 attempt".to_owned()
+        } else {
+            format!("{} attempts", attempts.get())
+        };
         ui.label(
-            RichText::new(format!(
-                "Request failed after {} attempt(s)",
-                attempts.get()
-            ))
-            .strong()
-            .color(theme.danger),
+            RichText::new(format!("Request failed after {attempt_label}"))
+                .strong()
+                .color(theme.danger),
         );
         ui.add(
             egui::Label::new(RichText::new(error_summary_line(error)))
@@ -569,7 +573,9 @@ pub(crate) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
             format!("Block {block_id} was recovered by append-only crash recovery.")
         }
         DiagnosticWarning::CredentialFallback { name, message } => {
-            format!("Credential `{name}` was loaded from the 0600 fallback file: {message}")
+            format!(
+                "Credential `{name}` was loaded from the fallback file instead of the system keychain: {message}"
+            )
         }
         DiagnosticWarning::CredentialCleanupFailed { name, message } => {
             format!("Credential `{name}` cleanup failed: {message}")
@@ -653,11 +659,12 @@ pub(super) fn render_provider_drop_summary(
                     .wrap(),
                 );
             } else {
-                ui.label(
-                    RichText::new(format!("{} dropped record(s)", details.len()))
-                        .small()
-                        .weak(),
-                );
+                let records_label = if details.len() == 1 {
+                    "1 dropped record".to_owned()
+                } else {
+                    format!("{} dropped records", details.len())
+                };
+                ui.label(RichText::new(records_label).small().weak());
                 ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                     for (reason, detail) in details {
                         let block = detail.block_id.map_or_else(
@@ -665,7 +672,11 @@ pub(super) fn render_provider_drop_summary(
                             |id| format!("{id} (seq {})", detail.seq.0),
                         );
                         let kinds = if detail.kinds.is_empty() {
-                            format!("{} item(s)", detail.count)
+                            if detail.count == 1 {
+                                "1 item".to_owned()
+                            } else {
+                                format!("{} items", detail.count)
+                            }
                         } else {
                             detail
                                 .kinds

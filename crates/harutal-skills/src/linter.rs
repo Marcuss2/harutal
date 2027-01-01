@@ -26,7 +26,7 @@ pub fn lint_skill(parsed: &ParsedSkill, bundle: &ValidatedBundle) -> Vec<SkillLi
             code: "oversized_body".to_owned(),
             severity: SkillLintSeverity::Warning,
             message: format!(
-                "SKILL.md body has {line_count} lines (recommended maximum {MAX_BODY_LINES})"
+                "SKILL.md is {line_count} lines long — keeping it under {MAX_BODY_LINES} lines works best."
             ),
             path: Some("SKILL.md".to_owned()),
         });
@@ -40,7 +40,7 @@ pub fn lint_skill(parsed: &ParsedSkill, bundle: &ValidatedBundle) -> Vec<SkillLi
         findings.push(SkillLintFinding {
             code: "missing_when_to_use".to_owned(),
             severity: SkillLintSeverity::Info,
-            message: "description or body does not state when to use this skill".to_owned(),
+            message: "Add a short note explaining when Harutal should use this skill.".to_owned(),
             path: Some("SKILL.md".to_owned()),
         });
     }
@@ -54,7 +54,7 @@ pub fn lint_skill(parsed: &ParsedSkill, bundle: &ValidatedBundle) -> Vec<SkillLi
             code: "reference_sprawl".to_owned(),
             severity: SkillLintSeverity::Warning,
             message: format!(
-                "bundle has {reference_count} reference files (recommended maximum {MAX_REFERENCE_FILES})"
+                "This skill includes {reference_count} reference files (keeping it under {MAX_REFERENCE_FILES} is recommended)."
             ),
             path: Some("references".to_owned()),
         });
@@ -75,7 +75,7 @@ pub fn lint_duplicate_descriptions(
                     code: "near_duplicate_description".to_owned(),
                     severity: SkillLintSeverity::Warning,
                     message: format!(
-                        "skills `{}` ({}) and `{}` ({}) have near-duplicate descriptions",
+                        "Skills `{}` ({}) and `{}` ({}) have very similar descriptions, which may make it harder to pick the right one.",
                         left.0, left.1, right.0, right.1
                     ),
                     path: None,

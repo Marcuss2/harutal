@@ -408,12 +408,12 @@ pub fn show_warnings_drawer(
                                             ui.add_space(24.0);
                                             ui.vertical_centered(|ui| {
                                                 ui.label(
-                                                    RichText::new("No warnings recorded")
+                                                    RichText::new("All clear — no warnings")
                                                         .color(theme.fg_muted),
                                                 );
                                                 ui.label(
                                                     RichText::new(
-                                                        "Read-only diagnostics and session warnings appear here.",
+                                                        "Workspace notices and warnings from your current session will show up here.",
                                                     )
                                                     .small()
                                                     .color(theme.fg_muted),
@@ -489,9 +489,16 @@ fn render_app_warning_card(
                         .color(theme.fg),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let source_label = match warning.source.as_str() {
+                        "credentials" => "Credentials",
+                        "config.toml" => "Settings",
+                        "workspace" => "Workspace",
+                        "skills" => "Skills",
+                        other => other,
+                    };
                     theme.paint_pill(
                         ui,
-                        &warning.source,
+                        source_label,
                         theme.fg_muted,
                         theme.code_bg,
                         theme.hairline,
@@ -662,7 +669,7 @@ fn render_session_warning_group(
                                     .collect::<Vec<_>>()
                                     .join(", ");
                                 format!(
-                                    "{total} provider replay items were omitted across {records} warnings ({breakdown})."
+                                    "{total} provider items were skipped across {records} notices ({breakdown})."
                                 )
                             };
                             let expanded = state.expanded_drop_ids.contains(id);
@@ -678,11 +685,9 @@ fn render_session_warning_group(
                                 );
                             });
                             let label = if expanded {
-                                "Hide dropped records"
-                            } else if details.is_empty() {
-                                "Show details"
+                                "Hide details"
                             } else {
-                                "Show dropped records"
+                                "Show details"
                             };
                             if ui.add(theme.quiet_button(label, false)).clicked() {
                                 if expanded {
@@ -702,7 +707,7 @@ fn render_session_warning_group(
                                         if details.is_empty() {
                                             ui.label(
                                                 RichText::new(
-                                                    "Per-record details were not recorded for these warnings.",
+                                                    "Detailed item information wasn't recorded for these warnings.",
                                                 )
                                                 .small()
                                                 .color(theme.fg_muted),
@@ -710,9 +715,14 @@ fn render_session_warning_group(
                                         } else {
                                             for (reason, detail) in details {
                                                 let block = detail.block_id.map_or_else(
-                                                    || "unblocked".to_owned(),
+                                                    || "no block".to_owned(),
                                                     |b| b.to_string(),
                                                 );
+                                                let item_count = if detail.count == 1 {
+                                                    "1 item".to_owned()
+                                                } else {
+                                                    format!("{} items", detail.count)
+                                                };
                                                 let kinds = if detail.kinds.is_empty() {
                                                     String::new()
                                                 } else {
@@ -725,8 +735,8 @@ fn render_session_warning_group(
                                                 };
                                                 ui.label(
                                                     RichText::new(format!(
-                                                        "{block} · seq {} · {} item(s){kinds} · {reason}",
-                                                        detail.seq.0, detail.count
+                                                        "{block} · seq {} · {item_count}{kinds} · {reason}",
+                                                        detail.seq.0
                                                     ))
                                                     .monospace()
                                                     .small()
@@ -908,7 +918,7 @@ mod tests {
         );
 
         // Expand dropped records and click Jump to Turn 1.
-        harness.get_by_label("Show dropped records").click();
+        harness.get_by_label("Show details").click();
         harness.step();
         harness.step();
         assert!(harness.query_by_label_contains("block 1").is_some());

@@ -1124,7 +1124,7 @@ impl SettingsState {
             } else {
                 ui.label(
                     RichText::new(
-                        "No API key saved yet. Keys stay in the OS keychain (or 0600 fallback file), never in config.toml.",
+                        "No API key saved yet. Keys are stored in your system keychain (or a private fallback file), never in config.toml.",
                     )
                     .small()
                     .color(theme.fg_muted),
