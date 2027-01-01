@@ -71,24 +71,25 @@ pub fn parse_skill_md(
         if !seen.insert(key.clone()) {
             return Err(malformed(&format!("duplicate frontmatter key `{key}`")));
         }
-        let known = matches!(
-            key.as_str(),
-            "name"
-                | "description"
-                | "license"
-                | "compatibility"
-                | "metadata"
-                | "allowed-tools"
-                | "disable-model-invocation"
-                | "user-invocable"
-        );
+        let known = KNOWN_FIELDS.contains(&key.as_str());
         if !known {
-            warnings.push(SkillLintFinding {
-                code: "unknown_frontmatter_field".to_owned(),
-                severity: SkillLintSeverity::Warning,
-                message: format!("unknown frontmatter field `{key}`"),
-                path: Some("SKILL.md".to_owned()),
-            });
+            if let Some(expected) = closest_known_field(&key) {
+                warnings.push(SkillLintFinding {
+                    code: "frontmatter_field_typo".to_owned(),
+                    severity: SkillLintSeverity::Warning,
+                    message: format!(
+                        "unknown frontmatter field `{key}` looks like a typo of `{expected}`"
+                    ),
+                    path: Some("SKILL.md".to_owned()),
+                });
+            } else {
+                warnings.push(SkillLintFinding {
+                    code: "unknown_frontmatter_field".to_owned(),
+                    severity: SkillLintSeverity::Warning,
+                    message: format!("unknown frontmatter field `{key}`"),
+                    path: Some("SKILL.md".to_owned()),
+                });
+            }
             index += 1;
             while index < yaml_lines.len() {
                 let next = &yaml_lines[index];
@@ -103,6 +104,20 @@ pub fn parse_skill_md(
                 index += 1;
             }
             continue;
+        }
+        if matches!(
+            key.as_str(),
+            "name" | "description" | "license" | "compatibility"
+        ) && has_unquoted_colon(&value_raw)
+        {
+            warnings.push(SkillLintFinding {
+                code: "frontmatter_unquoted_colon".to_owned(),
+                severity: SkillLintSeverity::Warning,
+                message: format!(
+                    "unquoted frontmatter value for `{key}` contains `: `, which standard YAML parsers reject or misparse"
+                ),
+                path: Some("SKILL.md".to_owned()),
+            });
         }
         match key.as_str() {
             "name" => {
@@ -320,6 +335,83 @@ fn split_frontmatter(content: &str) -> Result<(Vec<String>, &str), SkillError> {
         return Err(invalid("missing closing `---` frontmatter delimiter"));
     }
     Ok((lines, &content[body_start..]))
+}
+
+const KNOWN_FIELDS: &[&str] = &[
+    "name",
+    "description",
+    "license",
+    "compatibility",
+    "metadata",
+    "allowed-tools",
+    "disable-model-invocation",
+    "user-invocable",
+];
+
+/// Returns a known frontmatter field one edit away from `key`, when unambiguous.
+fn closest_known_field(key: &str) -> Option<&'static str> {
+    if key.len() < 4 {
+        return None;
+    }
+    KNOWN_FIELDS
+        .iter()
+        .copied()
+        .find(|known| is_one_edit_away(key, known))
+}
+
+fn is_one_edit_away(left: &str, right: &str) -> bool {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    if left.len().abs_diff(right.len()) > 1 {
+        return false;
+    }
+    if left.len() == right.len() {
+        let diffs: Vec<usize> = left
+            .iter()
+            .zip(right.iter())
+            .enumerate()
+            .filter_map(|(index, (a, b))| (a != b).then_some(index))
+            .collect();
+        if diffs.len() == 1 {
+            return true;
+        }
+        return diffs.len() == 2
+            && diffs[1] == diffs[0] + 1
+            && left[diffs[0]] == right[diffs[1]]
+            && left[diffs[1]] == right[diffs[0]];
+    }
+    let (shorter, longer) = if left.len() < right.len() {
+        (&left, &right)
+    } else {
+        (&right, &left)
+    };
+    let mut i = 0;
+    let mut j = 0;
+    let mut skipped = false;
+    while i < shorter.len() && j < longer.len() {
+        if shorter[i] == longer[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            j += 1;
+        }
+    }
+    true
+}
+
+fn has_unquoted_colon(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if matches!(first, '"' | '\'' | '|' | '>') {
+        return false;
+    }
+    let without_comment = trimmed.split(" #").next().unwrap_or(trimmed).trim_end();
+    without_comment.contains(": ") || without_comment.ends_with(':')
 }
 
 fn count_indent(line: &str) -> Result<usize, SkillError> {

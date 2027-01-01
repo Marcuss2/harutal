@@ -265,6 +265,7 @@ impl eframe::App for HarutalApp {
                             &self.theme,
                             &mut self.skills_browser,
                             self.view.workspace.is_some(),
+                            Some(&mut self.tooltips),
                         );
                     } else if self.view.session_load_error.is_some() {
                         let session_dir =

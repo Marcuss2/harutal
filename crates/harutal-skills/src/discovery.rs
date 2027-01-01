@@ -711,8 +711,14 @@ impl SkillsEngine {
                 .then_with(|| left.detail.summary.name.cmp(&right.detail.summary.name))
                 .then_with(|| left.detail.summary.path.cmp(&right.detail.summary.path))
         });
+        let mut seen_names = std::collections::BTreeSet::new();
         let tuples: Vec<(SkillName, SkillScope, SkillDescription)> = loaded
             .iter()
+            .filter(|skill| {
+                skill.detail.summary.model_invocable
+                    && skill.detail.summary.status != SkillStatus::Disabled
+            })
+            .filter(|skill| seen_names.insert(skill.detail.summary.name.clone()))
             .map(|skill| {
                 (
                     skill.detail.summary.name.clone(),

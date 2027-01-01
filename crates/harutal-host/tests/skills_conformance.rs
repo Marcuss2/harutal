@@ -732,10 +732,24 @@ async fn run_diagnostics_suite(client: &dyn HostClient, xdg: &XdgRoots, workspac
         warning.kind,
         harutal_core::skills::AppWarningKind::ClaudeMdDetected
     )));
-    assert!(warnings.iter().any(|warning| matches!(
+    // Skill lint/security findings live on the Skills page, not the Warnings drawer.
+    assert!(!warnings.iter().any(|warning| matches!(
         warning.kind,
         harutal_core::skills::AppWarningKind::SkillLint
+            | harutal_core::skills::AppWarningKind::SkillScan
     )));
+    let catalog = client
+        .skills_list(Some(workspace.to_path_buf()))
+        .await
+        .unwrap();
+    let lint_skill = catalog
+        .skills
+        .iter()
+        .find(|skill| skill.name.as_ref() == "lint-skill");
+    assert!(lint_skill.is_some(), "lint-skill is discovered");
+    if let Some(skill) = lint_skill {
+        assert!(!skill.lint_findings.is_empty());
+    }
 }
 
 #[tokio::test]

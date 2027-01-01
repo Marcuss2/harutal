@@ -17,7 +17,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0009](0009-no-headless-mode.md) | Headless mode dropped in favor of `pi` | Superseded by ADR-0051 | Core boundary (historical) |
 | [0011](0011-builtin-memory-server.md) | Built-in local-first memory tools | Accepted (storage engine amended by ADR 0012; native tool surface amended by ADR 0022) | Deferred |
 | [0012](0012-memory-storage-engine.md) | Memory storage engine: Turso with the native crate | Accepted | Deferred |
-| [0013](0013-skill-suggestions-and-browser.md) | Agent-suggested skills, handoff authoring, and skill browser | Accepted (amended by ADR 0023, 2027-01-01 cited-blocks + visible handoff + 4-phase rollout) | Active post-v1 (`harutal-skills`) |
+| [0013](0013-skill-suggestions-and-browser.md) | Agent-suggested skills, handoff authoring, and skill browser | Accepted (amended by ADR 0023, ADR 0056, 2027-01-01 cited-blocks + visible handoff + 4-phase rollout) | Active post-v1 (`harutal-skills`) |
 | [0014](0014-agent-plugins-and-hooks.md) | Agent Plugins 1.1, `.agents` project root, and portable hooks | Accepted | Deferred |
 | [0015](0015-audio-video-support.md) | Audio and video support | Accepted | Deferred |
 | [0016](0016-web-search-provider-trait.md) | Host-side web search provider trait with Exa first | Accepted | Deferred |
@@ -45,7 +45,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0038](0038-stateful-preflight-probe.md) | Stateful preflight probe for silent `previous_response_id` ignores | Accepted (amended by ADR 0043) | Core Responses state handling |
 | [0039](0039-opencode-inference-url-override.md) | OpenCode inference base-URL override for session header and user agent | Accepted | Core wire headers |
 | [0040](0040-always-on-reasoning-replay-and-tool-call-extras.md) | Always-on reasoning replay, explicit replay requirement, and tool-call extras | Accepted | Core reasoning replay |
-| [0041](0041-turn-header-warning-summary.md) | Warnings summarize on the turn header and top-bar drawer | Accepted (amended 2027-01-01: top-bar Warnings drawer) | Core GUI timeline + header |
+| [0041](0041-turn-header-warning-summary.md) | Warnings summarize on the turn header and top-bar drawer | Accepted (amended 2027-01-01: top-bar Warnings drawer; amended by ADR 0056: skill findings moved to Skills page) | Core GUI timeline + header |
 | [0042](0042-session-memory-dict.md) | Session memory dict (`memory.session`) backed by the session log | Accepted (reopens ADR 0011, ADR 0012, ADR 0022) | Core |
 | [0044](0044-independent-ci-jobs.md) | Independent CI jobs for lint, tests, and docs | Accepted | CI scheduling |
 | [0045](0045-workspace-delta.md) | Current workspace delta is separate from recorded edit history | Accepted | Post-v1 design |
@@ -60,6 +60,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0053](0053-gpl-3-0-license-and-ai-contribution-disclosure.md) | GNU GPL v3 license and AI-authorship contribution disclosure | Accepted (amends ADR 0001) | Core (`LICENSE`, `Cargo.toml`, `CONTRIBUTING.md`) |
 | [0054](0054-readonly-git-tools-and-fs-read-grep-ergonomics.md) | Read-only `tools.git.*` tools and `fs.read`/`fs.grep` ergonomics | Accepted (amends ADR 0017 and ADR 0028 tool surface) | Post-v1 (`git.status`/`diff`/`log`/`show`, `fs.grep` `paths`/context, `fs.read` `end_line`) |
 | [0055](0055-turn-notice-pipeline-and-permission-notices.md) | Universal Turn Notice Pipeline and Permission Mode Notices | Accepted (amends ADR 0025/0027 delivery mechanism and ADR 0049 `session/route` scope) | Core (`notices.rs` tail notice coalescing, `PermissionMode` notices, root `session/route`) |
+| [0056](0056-skill-finding-lints-and-skills-page-diagnostics.md) | Skill finding lints, Skills-page diagnostics, and Paradox finding tooltips | Accepted (amends ADR 0013 and ADR 0041) | Post-v1 (`harutal-skills` lints/scanner, Skills page, Warnings drawer) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

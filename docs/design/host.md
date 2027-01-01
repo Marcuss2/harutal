@@ -148,7 +148,7 @@ Added by the 2027-01-01 amendments to [ADR 0013](../adr/0013-skill-suggestions-a
 | `skills.repo_remove` | `repo_id: String` | `()` | Removes subscription without deleting installed skills |
 | `skills.repos_check_updates` | `repo_id: Option<String>` | `Vec<GitSkillRepoView>` | Explicit fetch/diff against pinned SHAs; never overwrites local files |
 | `skills.repo_install` | `repo_id: String`, `skill_name: SkillName`, `scope: SkillScope`, `workspace: Option<PathBuf>` | `SkillSummary` | Secret-scans, validates, backs up prior copy to Trash, installs pinned SHA, logs `skill-installs.jsonl` |
-| `warnings.app_diagnostics` | `workspace: Option<PathBuf>` | `Vec<AppWarning>` | Credential fallback file, unknown config keys, `CLAUDE.md` detected, skill advisory lint and `SkillScan` findings |
+| `warnings.app_diagnostics` | `workspace: Option<PathBuf>` | `Vec<AppWarning>` | Credential fallback file, unknown config keys, `CLAUDE.md` detected (skill lint/scan findings stay in `skills.list` on the Skills page) |
 
 **Notifications (`HostEvent`):**
 - `SkillSuggested { session_id: SessionId, suggestion: PendingSkillSuggestion }`

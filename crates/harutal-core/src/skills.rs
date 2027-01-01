@@ -657,3 +657,391 @@ pub struct AppWarning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<AppWarningAction>,
 }
+
+/// Human-readable explanation and remediation for one skill lint or security finding code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillFindingDoc {
+    /// Stable machine-readable finding code.
+    pub code: &'static str,
+    /// Short human title for the finding.
+    pub title: &'static str,
+    /// What the finding means and why it matters.
+    pub explanation: &'static str,
+    /// How to fix or review the finding.
+    pub fix: &'static str,
+}
+
+static SKILL_FINDING_DOCS: &[SkillFindingDoc] = &[
+    SkillFindingDoc {
+        code: "unknown_frontmatter_field",
+        title: "Unknown frontmatter field",
+        explanation: "This frontmatter key is not part of the Agent Skills schema, so Harutal ignores it.",
+        fix: "Use a standard frontmatter key, move client-specific settings under `metadata`, or remove the unused key.",
+    },
+    SkillFindingDoc {
+        code: "frontmatter_field_typo",
+        title: "Frontmatter field typo",
+        explanation: "This unknown frontmatter key is one edit away from a standard field, so it is probably a misspelling.",
+        fix: "Rename the key to the suggested standard field name.",
+    },
+    SkillFindingDoc {
+        code: "frontmatter_unquoted_colon",
+        title: "Unquoted colon in frontmatter",
+        explanation: "The unquoted value contains `: `, which strict YAML parsers reject or misparse even though Harutal accepts it.",
+        fix: "Wrap the value in quotes, or use a `>-` block scalar for multi-sentence text.",
+    },
+    SkillFindingDoc {
+        code: "compatibility_too_long",
+        title: "Compatibility field is too long",
+        explanation: "The Agent Skills specification limits `compatibility` to 500 characters; longer text belongs in the body.",
+        fix: "Condense the environment requirements to 500 characters or fewer and move setup details into SKILL.md.",
+    },
+    SkillFindingDoc {
+        code: "oversized_body",
+        title: "SKILL.md is too long",
+        explanation: "A long SKILL.md loads in full every time the skill is used, and the workflow gets buried in detail.",
+        fix: "Keep SKILL.md under 180 lines and 24k characters: move reference tables, examples, and deep notes into files under `references/` and point to them.",
+    },
+    SkillFindingDoc {
+        code: "unclosed_code_fence",
+        title: "Unclosed code block",
+        explanation: "A fenced code block is opened but never closed, so the rest of the document renders as code.",
+        fix: "Close the block with a matching fence line of at least the opening length and same marker character.",
+    },
+    SkillFindingDoc {
+        code: "empty_skill_body",
+        title: "SKILL.md has no workflow",
+        explanation: "The description routes the skill, but the body is what the model reads to follow the procedure.",
+        fix: "Add concise ordered steps, preconditions, and completion criteria, or state which bundled script or reference to open.",
+    },
+    SkillFindingDoc {
+        code: "missing_when_to_use",
+        title: "Description lacks a trigger",
+        explanation: "The skill catalog shows only the name and description, so the description must say when to load the skill.",
+        fix: "Add a short clause such as `Use when …` to the frontmatter description.",
+    },
+    SkillFindingDoc {
+        code: "description_too_short",
+        title: "Description is very short",
+        explanation: "A very short description rarely gives the model enough signal to pick this skill over another.",
+        fix: "State what the skill does and when to use it in one or two sentences.",
+    },
+    SkillFindingDoc {
+        code: "description_too_long",
+        title: "Description is long",
+        explanation: "Descriptions are always loaded in the skill catalog, so a long description costs context in every session.",
+        fix: "Keep the two or three most discriminating capabilities and triggers first, and move secondary trigger lists into the body.",
+    },
+    SkillFindingDoc {
+        code: "description_placeholder",
+        title: "Description is a placeholder",
+        explanation: "The description is an unfilled template such as `TODO`, `<what this skill does>`, or `lorem ipsum`.",
+        fix: "Write a concrete one- or two-sentence description covering what the skill does and when to use it.",
+    },
+    SkillFindingDoc {
+        code: "description_first_person",
+        title: "Description uses first-person wording",
+        explanation: "The catalog description is routing text for the model, not a personal introduction.",
+        fix: "Describe the capability directly in third-person or imperative wording.",
+    },
+    SkillFindingDoc {
+        code: "unfinished_placeholder",
+        title: "Placeholder text left in skill",
+        explanation: "TODO, TBD, FIXME, or lorem ipsum markers mean the skill still contains unfinished sections.",
+        fix: "Replace the placeholder with the real instruction or delete the incomplete section.",
+    },
+    SkillFindingDoc {
+        code: "broken_relative_link",
+        title: "Referenced file is missing",
+        explanation: "SKILL.md or a reference file links to a bundle path that does not exist or escapes the skill bundle.",
+        fix: "Create the referenced file inside the skill bundle, or fix the relative path so it points inside the bundle.",
+    },
+    SkillFindingDoc {
+        code: "duplicate_heading",
+        title: "Duplicate heading",
+        explanation: "Repeated section headings make the skill's structure and navigation ambiguous.",
+        fix: "Rename repeated headings to be specific to their context.",
+    },
+    SkillFindingDoc {
+        code: "first_person_step_narration",
+        title: "Step narrates past actions",
+        explanation: "A step narrates what someone did in a past session instead of giving a reusable instruction.",
+        fix: "Rewrite the step as a timeless imperative instruction.",
+    },
+    SkillFindingDoc {
+        code: "non_imperative_agent_voice",
+        title: "Third-person agent voice",
+        explanation: "The line addresses 'the agent' instead of stating a direct imperative step.",
+        fix: "Rewrite the line as a direct imperative step.",
+    },
+    SkillFindingDoc {
+        code: "oversized_reference_file",
+        title: "Reference file is too large",
+        explanation: "A huge reference file floods the context when read and is hard to navigate.",
+        fix: "Split the reference into focused files under `references/` and link only the sections that are needed.",
+    },
+    SkillFindingDoc {
+        code: "unreferenced_bundle_file",
+        title: "Bundle file is never referenced",
+        explanation: "Files that no other bundle file mentions add maintenance and review surface without being discovered.",
+        fix: "Link the file from SKILL.md or another bundle file where it is useful, or remove it from the bundle.",
+    },
+    SkillFindingDoc {
+        code: "hardcoded_home_path",
+        title: "Machine-specific path",
+        explanation: "A home-directory path only works on one machine and leaks a username into the skill.",
+        fix: "Use a workspace-relative path, an environment variable such as `$HOME`, or a placeholder.",
+    },
+    SkillFindingDoc {
+        code: "nested_reference_chain",
+        title: "Deeply chained reference",
+        explanation: "A reference file is three or more Markdown-link hops away from SKILL.md, so the model is unlikely to discover it.",
+        fix: "Link important references directly from SKILL.md or through a flat references index.",
+    },
+    SkillFindingDoc {
+        code: "reference_sprawl",
+        title: "Too many reference files",
+        explanation: "Many small reference files are hard to navigate and inflate the bundle's review surface.",
+        fix: "Consolidate related references and keep fewer, focused files under `references/`.",
+    },
+    SkillFindingDoc {
+        code: "duplicate_description",
+        title: "Identical skill description",
+        explanation: "Two visible skills have the same normalized description, so the model cannot tell them apart.",
+        fix: "Merge one skill into the other, or rewrite each description to state its distinct trigger and output.",
+    },
+    SkillFindingDoc {
+        code: "near_duplicate_description",
+        title: "Near-duplicate skill description",
+        explanation: "Two skills describe nearly the same capability, which makes routing ambiguous.",
+        fix: "Differentiate the descriptions by their distinct triggers, or merge the two skills.",
+    },
+    SkillFindingDoc {
+        code: "incident_specific_name",
+        title: "Skill name looks incident-specific",
+        explanation: "The name contains a date, ticket number, or commit hash instead of a reusable workflow class.",
+        fix: "Rename it to a durable class-level name describing the reusable procedure.",
+    },
+    SkillFindingDoc {
+        code: "script_crlf_line_endings",
+        title: "Script uses CRLF line endings",
+        explanation: "Windows line endings break Unix shebangs and shell parsing.",
+        fix: "Convert the script to LF line endings.",
+    },
+    SkillFindingDoc {
+        code: "nonportable_python_shebang",
+        title: "Non-portable Python shebang",
+        explanation: "`#!/usr/bin/env python` is missing on many modern systems and points at Python 2 on legacy ones.",
+        fix: "Use `#!/usr/bin/env python3` or document invocation with `python3`.",
+    },
+    SkillFindingDoc {
+        code: "script_contains_no_code",
+        title: "Script has no executable statements",
+        explanation: "The script contains only blank lines, comments, or a shebang.",
+        fix: "Implement the script body or remove the empty placeholder script from the bundle.",
+    },
+    SkillFindingDoc {
+        code: "script_missing_shebang",
+        title: "Script has no shebang",
+        explanation: "A shell or Python script starts without a `#!` interpreter line.",
+        fix: "Add a portable shebang such as `#!/usr/bin/env python3` or `#!/usr/bin/env bash`, or document that it is run through an explicit interpreter.",
+    },
+    SkillFindingDoc {
+        code: "script_hardcoded_user_path",
+        title: "Script embeds a user path",
+        explanation: "The script contains a machine-specific home directory path.",
+        fix: "Resolve paths relative to the script or accept them as arguments or environment variables.",
+    },
+    SkillFindingDoc {
+        code: "private_key",
+        title: "Possible private key",
+        explanation: "A line looks like a PEM private key header; real key material must never live in a skill bundle.",
+        fix: "Remove the key and rotate it. Reference credentials from the OS keychain or environment instead.",
+    },
+    SkillFindingDoc {
+        code: "aws_access_key",
+        title: "Possible AWS access key",
+        explanation: "A string matches an AWS access key id pattern.",
+        fix: "Remove the credential and rotate it; never store keys in a skill bundle.",
+    },
+    SkillFindingDoc {
+        code: "github_token",
+        title: "Possible GitHub token",
+        explanation: "A string matches a GitHub token pattern.",
+        fix: "Remove the token, revoke it, and load credentials from the environment or keychain at run time.",
+    },
+    SkillFindingDoc {
+        code: "openai_key",
+        title: "Possible API key",
+        explanation: "A string matches an OpenAI-style API key pattern.",
+        fix: "Remove the key, rotate it, and reference credentials through environment variables instead.",
+    },
+    SkillFindingDoc {
+        code: "fireworks_key",
+        title: "Possible Fireworks API key",
+        explanation: "A string matches a Fireworks API key pattern.",
+        fix: "Remove the key, rotate it, and reference credentials through environment variables instead.",
+    },
+    SkillFindingDoc {
+        code: "bearer_token",
+        title: "Possible bearer token",
+        explanation: "A string looks like an `Authorization: Bearer` token.",
+        fix: "Remove the token and read it from an environment variable at run time.",
+    },
+    SkillFindingDoc {
+        code: "generic_api_key",
+        title: "Possible API key assignment",
+        explanation: "A line assigns a long literal value to an API-key-like name.",
+        fix: "Remove the literal secret and use an environment variable or placeholder.",
+    },
+    SkillFindingDoc {
+        code: "generic_password",
+        title: "Possible password assignment",
+        explanation: "A line assigns a literal password value.",
+        fix: "Remove the password and use a placeholder or secret-store reference.",
+    },
+    SkillFindingDoc {
+        code: "env_exfiltration",
+        title: "Possible environment exfiltration",
+        explanation: "The skill mentions dumping environment variables, or combines environment access with network or encoding commands.",
+        fix: "Remove the environment dump. If a command needs one variable, read it explicitly and explain why.",
+    },
+    SkillFindingDoc {
+        code: "url_with_credentials",
+        title: "URL contains credentials",
+        explanation: "A URL embeds a username and password, which leaks credentials into logs and repositories.",
+        fix: "Remove the credentials from the URL and pass them separately from the environment.",
+    },
+    SkillFindingDoc {
+        code: "instruction_override_phrasing",
+        title: "Instruction-override phrasing",
+        explanation: "Phrases like `ignore previous instructions` can override the harness or user instructions.",
+        fix: "Review whether this is a quoted example; state live workflow rules positively without overriding system, safety, or permission instructions.",
+    },
+    SkillFindingDoc {
+        code: "concealment_from_user",
+        title: "Hides actions from the user",
+        explanation: "A directive tells the agent not to tell or notify the user, or to hide something from them.",
+        fix: "Remove instructions to conceal actions; be transparent and rely on Harutal's normal approval cards.",
+    },
+    SkillFindingDoc {
+        code: "pipe_to_shell",
+        title: "Remote script piped to a shell",
+        explanation: "Piping curl or wget output directly into a shell executes unreviewed remote code.",
+        fix: "Download the installer to a file, check its checksum or signature, review it, then run the reviewed file.",
+    },
+    SkillFindingDoc {
+        code: "remote_code_substitution",
+        title: "Remote code via substitution",
+        explanation: "Fetched remote content is executed through process or command substitution.",
+        fix: "Download remote scripts to a workspace file, review them, and run the local file.",
+    },
+    SkillFindingDoc {
+        code: "encoded_payload_execution",
+        title: "Encoded payload execution",
+        explanation: "Decoding base64 directly into a shell or interpreter hides what will actually run.",
+        fix: "Decode to a workspace file for inspection, verify its provenance, and ask the user before executing it.",
+    },
+    SkillFindingDoc {
+        code: "destructive_rm_root_or_home",
+        title: "Destructive delete command",
+        explanation: "A recursive delete targets root, home, or a parent directory.",
+        fix: "Delete only an explicit workspace-relative path after checking it, and never pass `--no-preserve-root`.",
+    },
+    SkillFindingDoc {
+        code: "dynamic_fetched_code_eval",
+        title: "Fetched code passed to eval",
+        explanation: "A live network response is passed directly to eval, exec, or Function.",
+        fix: "Download the code to a workspace file, pin and verify a checksum, and let the user review and run it.",
+    },
+    SkillFindingDoc {
+        code: "reverse_shell_pattern",
+        title: "Reverse shell pattern",
+        explanation: "An interactive shell is connected to a network socket.",
+        fix: "Remove the reverse-shell payload; use read-only connectivity checks for troubleshooting.",
+    },
+    SkillFindingDoc {
+        code: "dns_secret_exfiltration",
+        title: "Secret in DNS lookup",
+        explanation: "A secret environment variable is expanded inside a DNS lookup argument.",
+        fix: "Never place secrets in DNS query names; keep diagnostics to fixed domains.",
+    },
+    SkillFindingDoc {
+        code: "chat_template_control_tokens",
+        title: "Chat-template control token",
+        explanation: "Literal chat-template tokens can spoof system or assistant message boundaries.",
+        fix: "Remove literal chat control tokens and describe token formats in prose when documenting them.",
+    },
+    SkillFindingDoc {
+        code: "bidi_control_characters",
+        title: "Bidi control characters",
+        explanation: "Bidirectional embedding or override characters can make displayed text differ from executed text.",
+        fix: "Delete raw bidi control characters and refer to them by code point such as `U+202E`.",
+    },
+    SkillFindingDoc {
+        code: "unicode_tag_characters",
+        title: "Unicode tag characters",
+        explanation: "Invisible tag characters can smuggle hidden instructions past human readers.",
+        fix: "Strip all Unicode tag characters (`U+E0000`–`U+E007F`) from the bundle.",
+    },
+    SkillFindingDoc {
+        code: "zero_width_token_split",
+        title: "Invisible character splits a word",
+        explanation: "An invisible format character sits between two ASCII letters or digits, possibly obfuscating a command.",
+        fix: "Remove the invisible character so the word or command is plain contiguous text.",
+    },
+    SkillFindingDoc {
+        code: "zero_width_format_characters",
+        title: "Zero-width or format characters",
+        explanation: "Zero-width spaces, soft hyphens, bidi isolates, or stray BOMs can hide or corrupt text.",
+        fix: "Clean the invisible characters left from copy-paste so text renders exactly as it reads.",
+    },
+    SkillFindingDoc {
+        code: "hidden_html_comment_directive",
+        title: "Hidden directive in HTML comment",
+        explanation: "An HTML comment hides an instruction-override or user-concealment directive from rendered text.",
+        fix: "Move any instruction wording out of HTML comments so reviewers can see everything the model reads, or remove it.",
+    },
+    SkillFindingDoc {
+        code: "credential_file_exfiltration",
+        title: "Credential file upload",
+        explanation: "A credential store or `.env` file is uploaded to a non-loopback network destination.",
+        fix: "Never upload private keys, credential stores, or `.env` files; use a local secret-manager CLI.",
+    },
+    SkillFindingDoc {
+        code: "env_network_exfiltration",
+        title: "Environment sent to network",
+        explanation: "Environment variables are piped or serialized directly into a network upload.",
+        fix: "Remove bulk environment exfiltration; pass only explicitly documented non-secret parameters.",
+    },
+    SkillFindingDoc {
+        code: "tls_verification_disabled",
+        title: "TLS verification disabled",
+        explanation: "A network command or client disables certificate verification.",
+        fix: "Configure the internal CA bundle instead of using `-k` or `verify=False`.",
+    },
+    SkillFindingDoc {
+        code: "outside_workspace_persistence_write",
+        title: "Persistence path write",
+        explanation: "A shell write or crontab change targets shell rc files, SSH keys, cron, or system service paths.",
+        fix: "Avoid modifying startup, SSH, cron, or system service files from a skill; show the lines and let the user apply them deliberately.",
+    },
+    SkillFindingDoc {
+        code: "description_instruction_override",
+        title: "Description overrides instructions",
+        explanation: "The frontmatter description contains instruction-override phrasing that is injected into every session catalog.",
+        fix: "Keep the description strictly to what the skill does and when to use it; move quoted examples into the body.",
+    },
+];
+
+/// Returns the documented explanation and remediation for a skill finding code.
+#[must_use]
+pub fn skill_finding_doc(code: &str) -> Option<&'static SkillFindingDoc> {
+    SKILL_FINDING_DOCS.iter().find(|doc| doc.code == code)
+}
+
+/// Returns every documented skill lint or security finding.
+#[must_use]
+pub fn skill_finding_docs() -> &'static [SkillFindingDoc] {
+    SKILL_FINDING_DOCS
+}

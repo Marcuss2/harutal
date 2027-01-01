@@ -792,7 +792,8 @@ impl HostService {
     }
 
     /// Returns read-only app/workspace diagnostics (credential fallback, unknown config keys,
-    /// `CLAUDE.md` detected, and skill advisory lint/scan findings).
+    /// and `CLAUDE.md` detected). Skill lint and security findings stay on the Skills page
+    /// instead of the Warnings drawer.
     ///
     /// # Errors
     ///
@@ -866,70 +867,6 @@ impl HostService {
                 ),
                 action: Some(AppWarningAction::MoveClaudeMdToAgentsMd),
             });
-        }
-        let config = self.skills_config_snapshot();
-        let view = self
-            .skills_engine()
-            .catalog(&config, workspace.as_deref())
-            .map_err(|error| map_skill_error(&error))?;
-        for skill in &view.skills {
-            let path_hash = path_warning_hash(&skill.path);
-            if !skill.lint_findings.is_empty() {
-                let details: Vec<String> = skill
-                    .lint_findings
-                    .iter()
-                    .map(|finding| match finding.path.as_deref() {
-                        Some(path) => format!("{path}: {}", finding.message),
-                        None => finding.message.clone(),
-                    })
-                    .collect();
-                let count = skill.lint_findings.len();
-                let note_label = if count == 1 {
-                    "1 note".to_owned()
-                } else {
-                    format!("{count} notes")
-                };
-                warnings.push(AppWarning {
-                    id: format!(
-                        "skill-lint:{}:{}:{}:{}",
-                        skill.scope.as_str(),
-                        skill.origin.as_str(),
-                        skill.name,
-                        path_hash
-                    ),
-                    kind: AppWarningKind::SkillLint,
-                    title: format!("Suggestions for skill: {}", skill.name),
-                    source: "skills".to_owned(),
-                    message: format!("{note_label}: {}", details.join("; ")),
-                    detail: Some(skill.path.display().to_string()),
-                    action: Some(AppWarningAction::OpenSkills),
-                });
-            }
-            if !skill.scan_findings.is_empty() {
-                let details: Vec<String> = skill
-                    .scan_findings
-                    .iter()
-                    .map(|finding| match finding.path.as_deref() {
-                        Some(path) => format!("{path}: {}", finding.message),
-                        None => finding.message.clone(),
-                    })
-                    .collect();
-                warnings.push(AppWarning {
-                    id: format!(
-                        "skill-scan:{}:{}:{}:{}",
-                        skill.scope.as_str(),
-                        skill.origin.as_str(),
-                        skill.name,
-                        path_hash
-                    ),
-                    kind: AppWarningKind::SkillScan,
-                    title: format!("Security warning for skill: {}", skill.name),
-                    source: "skills".to_owned(),
-                    message: details.join("; "),
-                    detail: Some(skill.path.display().to_string()),
-                    action: Some(AppWarningAction::OpenSkills),
-                });
-            }
         }
         Ok(warnings)
     }
@@ -1099,13 +1036,6 @@ fn credential_fallback_warning(path: &Path) -> Option<(String, bool, bool)> {
             false
         });
     Some((mode_note, has_entries, insecure))
-}
-
-fn path_warning_hash(path: &Path) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hasher);
-    hasher.finish()
 }
 
 #[cfg(test)]

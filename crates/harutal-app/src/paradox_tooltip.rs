@@ -25,6 +25,7 @@ use egui::{
 use egui_phosphor::regular as icon;
 use harutal_core::compaction::{CacheUsage, CompactionPolicy};
 use harutal_core::ids::BlockRange;
+use harutal_core::skills::skill_finding_doc;
 
 use crate::context_meter::{
     FullCompactionState, cache_hit_percent_text, cache_usage_text, format_count,
@@ -123,6 +124,38 @@ pub enum TipId {
     SourceSummarized(Option<BlockRange>),
     /// Timeline user-message card stored only in an older sealed log segment.
     SourceArchived,
+    /// Skill lint or security finding card: static doc code plus severity tone.
+    SkillFinding(&'static str, SkillFindingTone),
+    /// Summary card for the Skills page issue-count pill.
+    SkillIssuesSummary,
+    /// Progressive-disclosure concept card linked from skill finding cards.
+    SkillProgressiveDisclosure,
+}
+
+/// Severity tone of a skill finding tooltip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkillFindingTone {
+    /// Informational lint finding.
+    Info,
+    /// Warning-level lint finding.
+    Advisory,
+    /// Non-blocking security finding.
+    Security,
+    /// Blocking security finding.
+    Blocked,
+}
+
+impl SkillFindingTone {
+    /// Returns the short label shown in the card header.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Info => "Note",
+            Self::Advisory => "Advisory",
+            Self::Security => "Security",
+            Self::Blocked => "Blocked",
+        }
+    }
 }
 
 /// Action emitted when the user clicks a button or deep-link inside a tooltip.
@@ -1772,6 +1805,62 @@ fn build_tip_content(key: TipId, data: &TooltipData<'_>, theme: &HarutalTheme) -
             settings_jump: None,
             compaction: None,
         },
+        TipId::SkillFinding(code, tone) => {
+            let doc = skill_finding_doc(code);
+            let title = doc.map_or("Skill issue", |doc| doc.title);
+            let explanation = doc.map_or(
+                "This skill has an advisory finding that needs review.",
+                |doc| doc.explanation,
+            );
+            let fix = doc.map_or(
+                "Open the skill bundle and fix the finding, or remove the skill if it is no longer needed.",
+                |doc| doc.fix,
+            );
+            TipContent {
+                title: title.to_owned(),
+                value: Some(tone.label().to_owned()),
+                context_hero: None,
+                rows: vec![
+                    plain_row("Check", code.to_owned(), None),
+                    plain_row(
+                        "Concept",
+                        "Progressive disclosure",
+                        Some(TipId::SkillProgressiveDisclosure),
+                    ),
+                ],
+                note: format!("{explanation} Fix: {fix}"),
+                settings_jump: None,
+                compaction: None,
+            }
+        }
+        TipId::SkillIssuesSummary => TipContent {
+            title: "Skill issues".to_owned(),
+            value: Some("Review".to_owned()),
+            context_hero: None,
+            rows: vec![
+                plain_row("Advisory", "Lint suggestions", None),
+                plain_row("Security", "Scan findings", None),
+                plain_row("Where", "Skills page only", None),
+            ],
+            note: "Skill issues stay on the Skills page instead of the Warnings drawer. Expand the card and hover an issue to see what it means and how to fix it."
+                .to_owned(),
+            settings_jump: None,
+            compaction: None,
+        },
+        TipId::SkillProgressiveDisclosure => TipContent {
+            title: "Progressive disclosure".to_owned(),
+            value: Some("3 tiers".to_owned()),
+            context_hero: None,
+            rows: vec![
+                plain_row("Catalog", "name + description", None),
+                plain_row("Body", "SKILL.md on use", None),
+                plain_row("Depth", "references/, scripts/, assets/", None),
+            ],
+            note: "Keep the routing signal in the description, the workflow in SKILL.md, and long detail in linked reference files that load only when needed."
+                .to_owned(),
+            settings_jump: None,
+            compaction: None,
+        },
     }
 }
 
@@ -2521,5 +2610,38 @@ mod tests {
         assert!(harness.query_by_label("Run full compaction").is_none());
         assert!(harness.query_by_label("Stop compaction").is_none());
         assert_eq!(*last_action.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn skill_finding_cards_explain_what_and_how_to_fix() {
+        let theme = HarutalTheme::breeze_dark();
+        let data = sample_data(CompactionPolicy::default());
+        let card = build_tip_content(
+            TipId::SkillFinding("oversized_body", SkillFindingTone::Advisory),
+            &data,
+            &theme,
+        );
+        assert_eq!(card.title, "SKILL.md is too long");
+        assert_eq!(card.value.as_deref(), Some("Advisory"));
+        assert!(card.note.contains("Fix:"), "card note: {}", card.note);
+        assert!(card.note.contains("references/"));
+        assert!(
+            card.rows
+                .iter()
+                .any(|row| row.child_tip == Some(TipId::SkillProgressiveDisclosure)),
+            "finding cards link to the progressive-disclosure concept card"
+        );
+        let child = build_tip_content(TipId::SkillProgressiveDisclosure, &data, &theme);
+        assert!(child.title.contains("Progressive disclosure"));
+        assert!(child.note.contains("reference files"));
+        let summary = build_tip_content(TipId::SkillIssuesSummary, &data, &theme);
+        assert_eq!(summary.title, "Skill issues");
+        assert!(summary.note.contains("Skills page"));
+        let unknown = build_tip_content(
+            TipId::SkillFinding("unknown", SkillFindingTone::Info),
+            &data,
+            &theme,
+        );
+        assert_eq!(unknown.title, "Skill issue");
     }
 }

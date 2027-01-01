@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-28
-- **Amended:** 2027-01-01 (added top-bar Warnings & Diagnostics button + non-modal right-anchored drawer as a read-only projection over durable session warnings and active app/workspace diagnostics, with UI-only unread tracking and click-to-jump)
+- **Amended:** 2027-01-01 (added top-bar Warnings & Diagnostics button + non-modal right-anchored drawer as a read-only projection over durable session warnings and active app/workspace diagnostics, with UI-only unread tracking and click-to-jump; skill lint/security findings moved to the Skills page and warning cards made uniformly full-width per [ADR 0056](0056-skill-finding-lints-and-skills-page-diagnostics.md))
 - **Deciders:** Harutal maintainers
 - **Amends:** [ADR 0032](0032-warning-storm-watchdog.md)
 - **Related:** [design/gui.md](../design/gui.md), [design/sessions.md](../design/sessions.md), [agent-handbook.md](../agent-handbook.md)
@@ -20,7 +20,7 @@ A live warning reached the GUI twice. The actor appended it as a durable `diagno
 - **Live `UiEvent::Warning` no longer pins a bottom notice.** The view model ignores the live warning event because the durable `diagnostic/warning` event is the source of truth and arrives in the same batch. Session notices remain for errors, command errors, and success/progress messages.
 - **Live-only warnings become durable.** The three warnings that had no durable event (stateful-detection cache write failure on the probe and on the autodetect record, and a threshold complete compaction that found nothing eligible to summarize) now also append a `diagnostic/warning { kind: "runtime_notice" }` event next to their `UiEvent::Warning`, so the header summary never drops a warning.
 - **Top-bar Warnings & Diagnostics button and non-modal drawer (2027-01-01 amendment).** To give users one place to inspect every warning across long sessions without re-introducing bottom-pinned timeline notices or toast popups, the session top bar adds a compact **Warnings button** (`⚠ N` with amber styling when unread, muted when read or zero). Clicking opens a non-modal right-anchored drawer that is a pure read-only projection over:
-  - **App & Workspace diagnostics** (`warnings.app_diagnostics` over `HostClient`): credential fallback file in use (0600), unknown `config.toml` keys, `CLAUDE.md` detected (never auto-loaded), and skill advisory lint findings.
+  - **App & Workspace diagnostics** (`warnings.app_diagnostics` over `HostClient`): credential fallback file in use (0600), unknown `config.toml` keys, and `CLAUDE.md` detected (never auto-loaded). Skill lint/security findings are **not** emitted here; they stay on the Skills page ([ADR 0056](0056-skill-finding-lints-and-skills-page-diagnostics.md)).
   - **Current Session warnings**: durable `diagnostic/warning` events grouped into *Session start* and *Turn N* (preserving ADR 0032 `provider_items_dropped` grouping and expandable per-record details), with `Jump to Turn N` scrolling/flashing the target turn and opening its inline warning list.
   - Seen/unread tracking is **UI-only** (never mutates the append-only session log); `Mark all read` clears the amber badge until a new warning arrives. Filter pills toggle `All` / `App & Workspace` / `This Session`. The drawer never mixes in actionable **skill suggestions** (composer bottom-bar pill, ADR 0013) or **tool approvals** (pinned approval gate). ADR 0041's per-turn inline `N warnings` toggle remains intact and independent of the drawer.
 

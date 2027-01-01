@@ -16,10 +16,11 @@ use harutal_core::ids::SkillTrashId;
 use harutal_core::skills::{
     DiscoverSkillStatus, GitSkillRepoView, PendingSkillSuggestion, SkillLintSeverity, SkillName,
     SkillOrigin, SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView,
-    validate_git_skill_repo_url,
+    skill_finding_doc, validate_git_skill_repo_url,
 };
 
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, phosphor_family};
+use crate::paradox_tooltip::{ParadoxTooltipState, SkillFindingTone, TipId};
 use crate::suggestion_popover::{
     SuggestionAction, SuggestionEditorState, show_suggestion_editor_body,
 };
@@ -192,6 +193,7 @@ pub fn show_skills_browser(
     theme: &HarutalTheme,
     state: &mut SkillsBrowserState,
     has_workspace: bool,
+    tooltips: Option<&mut ParadoxTooltipState>,
 ) -> Vec<SkillsBrowserAction> {
     let mut actions = Vec::new();
     let max_w = 1040.0_f32.min((ui.available_width() - 32.0).max(320.0));
@@ -240,6 +242,7 @@ pub fn show_skills_browser(
                                 SkillScope::Global,
                                 has_workspace,
                                 &mut actions,
+                                tooltips,
                             );
                         }
                         SkillsTab::Project => {
@@ -250,6 +253,7 @@ pub fn show_skills_browser(
                                 SkillScope::Project,
                                 has_workspace,
                                 &mut actions,
+                                tooltips,
                             );
                         }
                         SkillsTab::Discover => {
@@ -387,6 +391,7 @@ fn render_installed_tab(
     scope: SkillScope,
     has_workspace: bool,
     actions: &mut Vec<SkillsBrowserAction>,
+    mut tooltips: Option<&mut ParadoxTooltipState>,
 ) {
     let Some(catalog) = state.catalog.clone() else {
         ui.label(
@@ -556,8 +561,13 @@ fn render_installed_tab(
     }
 
     for skill in visible {
-        render_skill_card(ui, theme, skill, state, actions);
+        render_skill_card(ui, theme, skill, state, actions, tooltips.as_deref_mut());
     }
+}
+
+fn finding_tip(code: &str, tone: SkillFindingTone) -> TipId {
+    let static_code = skill_finding_doc(code).map_or("unknown", |doc| doc.code);
+    TipId::SkillFinding(static_code, tone)
 }
 
 fn render_skill_card(
@@ -566,6 +576,7 @@ fn render_skill_card(
     skill: &SkillSummary,
     state: &mut SkillsBrowserState,
     actions: &mut Vec<SkillsBrowserAction>,
+    mut tooltips: Option<&mut ParadoxTooltipState>,
 ) {
     let key = format!("{}:{}", skill.origin.as_str(), skill.name);
     let is_bundled = skill.origin == SkillOrigin::Bundled;
@@ -620,7 +631,16 @@ fn render_skill_card(
                     } else {
                         format!("{count} issues")
                     };
-                    theme.paint_pill(ui, &label, theme.warn, theme.warn_soft, theme.warn_border);
+                    let pill = theme.paint_pill(
+                        ui,
+                        &label,
+                        theme.warn,
+                        theme.warn_soft,
+                        theme.warn_border,
+                    );
+                    if let Some(tips) = tooltips.as_deref_mut() {
+                        tips.register_trigger(&pill, TipId::SkillIssuesSummary);
+                    }
                 }
             });
             ui.add(
@@ -737,19 +757,26 @@ fn render_skill_card(
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 3.0;
+                        let mut finding_index = 0usize;
                         for finding in &skill.lint_findings {
                             let color = match finding.severity {
                                 SkillLintSeverity::Warning => theme.warn,
                                 SkillLintSeverity::Info => theme.fg_muted,
                             };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("Advisory: {}", finding.message))
-                                        .small()
-                                        .color(color),
-                                )
-                                .wrap(),
+                            let tone = match finding.severity {
+                                SkillLintSeverity::Warning => SkillFindingTone::Advisory,
+                                SkillLintSeverity::Info => SkillFindingTone::Info,
+                            };
+                            render_finding_row(
+                                ui,
+                                &format!("Advisory: {}", finding.message),
+                                color,
+                                &key,
+                                finding_index,
+                                finding_tip(&finding.code, tone),
+                                tooltips.as_deref_mut(),
                             );
+                            finding_index += 1;
                         }
                         for finding in &skill.scan_findings {
                             let color = if finding.blocking {
@@ -762,18 +789,54 @@ fn render_skill_card(
                             } else {
                                 "Security"
                             };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{prefix}: {}", finding.message))
-                                        .small()
-                                        .color(color),
-                                )
-                                .wrap(),
+                            let tone = if finding.blocking {
+                                SkillFindingTone::Blocked
+                            } else {
+                                SkillFindingTone::Security
+                            };
+                            render_finding_row(
+                                ui,
+                                &format!("{prefix}: {}", finding.message),
+                                color,
+                                &key,
+                                finding_index,
+                                finding_tip(&finding.code, tone),
+                                tooltips.as_deref_mut(),
                             );
+                            finding_index += 1;
                         }
                     });
             }
         });
+}
+
+fn render_finding_row(
+    ui: &mut Ui,
+    text: &str,
+    color: egui::Color32,
+    skill_key: &str,
+    index: usize,
+    tip: TipId,
+    tooltips: Option<&mut ParadoxTooltipState>,
+) {
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(
+            RichText::new(icon::INFO)
+                .family(phosphor_family())
+                .small()
+                .color(color),
+        );
+        ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
+    });
+    let response = ui.interact(
+        row.response.rect,
+        ui.scope_id().with(("skill_finding", skill_key, index)),
+        Sense::hover(),
+    );
+    if let Some(tips) = tooltips {
+        tips.register_trigger(&response, tip);
+    }
 }
 
 fn render_discover_tab(
@@ -1594,7 +1657,7 @@ mod tests {
                 |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
                     let theme = HarutalTheme::breeze_dark();
                     theme.apply_to_ctx(ui.ctx());
-                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true, None);
                 },
                 (state, Vec::new()),
             );
@@ -1626,7 +1689,7 @@ mod tests {
                 |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
                     let theme = HarutalTheme::breeze_dark();
                     theme.apply_to_ctx(ui.ctx());
-                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true, None);
                 },
                 (state, Vec::new()),
             );
@@ -1662,7 +1725,7 @@ mod tests {
                 |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
                     let theme = HarutalTheme::breeze_dark();
                     theme.apply_to_ctx(ui.ctx());
-                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true, None);
                 },
                 (state, Vec::new()),
             );
@@ -1708,7 +1771,7 @@ mod tests {
                 |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
                     let theme = HarutalTheme::breeze_dark();
                     theme.apply_to_ctx(ui.ctx());
-                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true, None);
                 },
                 (state, Vec::new()),
             );
@@ -1765,7 +1828,7 @@ mod tests {
                 |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
                     let theme = HarutalTheme::breeze_dark();
                     theme.apply_to_ctx(ui.ctx());
-                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true, None);
                 },
                 (state, Vec::new()),
             );
@@ -1776,5 +1839,114 @@ mod tests {
         assert!(harness.state().1.contains(&SkillsBrowserAction::Suggestion(
             SuggestionAction::Reject(suggestion.id)
         )));
+    }
+
+    #[test]
+    fn skill_issue_row_opens_paradox_tooltip_explaining_fix() {
+        use std::time::Duration;
+
+        use harutal_core::compaction::{CacheUsage, CompactionPolicy};
+        use harutal_core::skills::SkillLintFinding;
+
+        use crate::context_meter::FullCompactionState;
+        use crate::paradox_tooltip::{ParadoxTooltipState, TooltipData};
+
+        let mut state = test_state(true);
+        state.catalog.as_mut().unwrap().skills[0].lint_findings = vec![SkillLintFinding {
+            code: "oversized_body".to_owned(),
+            severity: SkillLintSeverity::Warning,
+            message: "SKILL.md is 730 lines long — keeping it under 180 lines works best."
+                .to_owned(),
+            path: Some("SKILL.md".to_owned()),
+        }];
+        state
+            .expanded_findings
+            .insert("bundled:writing-for-agents".to_owned());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1080.0, 720.0))
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui,
+                 st: &mut (
+                    SkillsBrowserState,
+                    Vec<SkillsBrowserAction>,
+                    ParadoxTooltipState,
+                )| {
+                    let theme = HarutalTheme::breeze_dark();
+                    theme.apply_to_ctx(ui.ctx());
+                    st.2.begin_frame();
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true, Some(&mut st.2));
+                    let data = TooltipData {
+                        last_input_tokens: Some(1_000),
+                        last_cached_input_tokens: Some(500),
+                        session_cache: CacheUsage {
+                            input_tokens: 1_000,
+                            cached_input_tokens: 500,
+                            requests: 1,
+                        },
+                        since_compaction_cache: CacheUsage {
+                            input_tokens: 1_000,
+                            cached_input_tokens: 500,
+                            requests: 1,
+                        },
+                        effective_input_tokens: 869_952,
+                        context_window: 1_000_000,
+                        output_limit_tokens: 128_000,
+                        policy: CompactionPolicy::default(),
+                        idle: true,
+                        full_compaction: FullCompactionState::Idle,
+                        summaries_count: 0,
+                        summaries_chars: 0,
+                        provider: Some("mock"),
+                        model: Some("mock-model"),
+                        model_display: None,
+                        reasoning: None,
+                        stateful_responses: false,
+                        response_state_mode: "stateless",
+                        detected_response_state: None,
+                        agents_md_files: Vec::new(),
+                        agents_md_chars: 0,
+                        workspace_path: None,
+                        session_count: 0,
+                        max_image_bytes: 10 * 1024 * 1024,
+                        max_images_per_message: 8,
+                        max_message_image_bytes: 20 * 1024 * 1024,
+                    };
+                    let _ = st.2.show(ui.ctx(), &theme, &data);
+                },
+                (state, Vec::new(), ParadoxTooltipState::default()),
+            );
+        harness.step();
+        assert!(
+            harness
+                .query_by_label_contains("SKILL.md is 730 lines long")
+                .is_some()
+        );
+        harness
+            .get_by_label_contains("SKILL.md is 730 lines long")
+            .hover();
+        for _ in 0..30 {
+            harness.step();
+            std::thread::sleep(Duration::from_millis(15));
+            if harness.state().2.is_open() {
+                break;
+            }
+        }
+        harness.step();
+        assert!(
+            harness.state().2.is_open(),
+            "hovering a skill finding opens its Paradox tooltip"
+        );
+        assert!(
+            harness
+                .query_by_label_contains("SKILL.md is too long")
+                .is_some(),
+            "the tooltip names what the warning is"
+        );
+        assert!(
+            harness.query_by_label_contains("Fix:").is_some(),
+            "the tooltip explains how to fix it"
+        );
     }
 }

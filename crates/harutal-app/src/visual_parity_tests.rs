@@ -33,7 +33,7 @@ use image::RgbaImage;
 
 use super::*;
 use crate::os_theme::{HarutalTheme, contrast_ratio};
-use crate::paradox_tooltip::TipId;
+use crate::paradox_tooltip::{SkillFindingTone, TipId};
 use crate::settings::SettingsTab;
 use crate::view_model::{PreviewRole, SessionListItem, SessionUiStatus};
 
@@ -3722,6 +3722,43 @@ fn render_warnings_drawer_and_suggestion_popover_and_skills_browser_snapshots() 
         .expect("wgpu render 44 skills browser global");
     assert_eq!(img_44.dimensions(), (1280, 800));
     save_if_requested("44-skills-browser-global-1280", &img_44);
+
+    // 44b: Skills Browser — expanded issue with its Paradox explanation tooltip.
+    {
+        let browser = &mut harness.state_mut().skills_browser;
+        if let Some(catalog) = browser.catalog.as_mut()
+            && let Some(skill) = catalog.skills.iter_mut().find(|skill| skill.name.as_ref() == "release-check")
+        {
+            skill.lint_findings = vec![harutal_core::skills::SkillLintFinding {
+                code: "oversized_body".to_owned(),
+                severity: harutal_core::skills::SkillLintSeverity::Warning,
+                message: "SKILL.md is 730 lines long — keeping it under 180 lines works best."
+                    .to_owned(),
+                path: Some("SKILL.md".to_owned()),
+            }];
+            browser
+                .expanded_findings
+                .insert(format!("{}:release-check", skill.origin.as_str()));
+        }
+        let anchor = egui::Rect::from_min_size(
+            egui::pos2(320.0, 430.0),
+            egui::vec2(220.0, 18.0),
+        );
+        harness.state_mut().tooltips.open_locked(
+            TipId::SkillFinding("oversized_body", SkillFindingTone::Advisory),
+            anchor,
+            0,
+        );
+        harness.step();
+        harness.step();
+        let img_44b = harness
+            .render()
+            .expect("wgpu render 44b skills browser issue tooltip");
+        assert_eq!(img_44b.dimensions(), (1280, 800));
+        save_if_requested("44b-skills-browser-issue-tooltip-1280", &img_44b);
+        harness.state_mut().tooltips.close_all();
+        harness.state_mut().skills_browser.expanded_findings.clear();
+    }
 
     // 45: Skills Browser — Project skills tab (untrusted ADR 0005 banner).
     harness.get_by_label("Project skills").click();

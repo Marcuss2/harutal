@@ -476,19 +476,26 @@ fn render_app_warning_card(
         .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.horizontal(|ui| {
-                if unread {
-                    paint_dot(ui, 5.0, theme.warn);
-                }
-                ui.label(
-                    RichText::new(&warning.title)
-                        .strong()
-                        .small()
-                        .color(theme.fg),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if unread {
+                        paint_dot(ui, 5.0, theme.warn);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&warning.title)
+                                .strong()
+                                .small()
+                                .color(theme.fg),
+                        )
+                        .truncate(),
+                    );
+                },
+                |ui| {
                     let source_label = match warning.source.as_str() {
                         "credentials" => "Credentials",
                         "config.toml" => "Settings",
@@ -503,8 +510,8 @@ fn render_app_warning_card(
                         theme.code_bg,
                         theme.hairline,
                     );
-                });
-            });
+                },
+            );
             ui.add(
                 egui::Label::new(RichText::new(&warning.message).small().color(theme.fg_sec))
                     .wrap(),
@@ -530,7 +537,7 @@ fn render_app_warning_card(
                         .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
+                            ui.set_width(ui.available_width());
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(detail)
@@ -632,7 +639,7 @@ fn render_session_warning_group(
                 .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 4.0;
                     match item {
                         SessionWarningItem::Diagnostic { warning, .. } => {
@@ -703,7 +710,7 @@ fn render_session_warning_group(
                                     .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
                                     .inner_margin(Margin::symmetric(8, 6))
                                     .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
+                                        ui.set_width(ui.available_width());
                                         if details.is_empty() {
                                             ui.label(
                                                 RichText::new(
@@ -946,5 +953,82 @@ mod tests {
         harness.get_by_label("Mark all read").click();
         harness.step();
         assert_eq!(harness.state().0.unread_count(Some(&harness.state().1)), 0);
+    }
+
+    #[test]
+    fn app_warning_cards_share_the_same_width() {
+        let state = WarningsDrawerState {
+            open: true,
+            app_warnings: vec![
+                AppWarning {
+                    id: "app:short".to_owned(),
+                    kind: AppWarningKind::UnknownConfigKey,
+                    title: "Short title".to_owned(),
+                    source: "config.toml".to_owned(),
+                    message: "Short message.".to_owned(),
+                    detail: None,
+                    action: None,
+                },
+                AppWarning {
+                    id: "app:medium".to_owned(),
+                    kind: AppWarningKind::CredentialFallback,
+                    title: "Medium title".to_owned(),
+                    source: "credentials".to_owned(),
+                    message: "A medium-length message that wraps onto another line in the drawer."
+                        .to_owned(),
+                    detail: None,
+                    action: Some(AppWarningAction::OpenCredentials),
+                },
+                AppWarning {
+                    id: "app:long".to_owned(),
+                    kind: AppWarningKind::ClaudeMdDetected,
+                    title: "Long title".to_owned(),
+                    source: "workspace".to_owned(),
+                    message: "A much longer diagnostic message that should wrap across several lines in the card without changing the card width at all."
+                        .to_owned(),
+                    detail: Some("/ws/CLAUDE.md".to_owned()),
+                    action: Some(AppWarningAction::MoveClaudeMdToAgentsMd),
+                },
+            ],
+            ..WarningsDrawerState::default()
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(960.0, 640.0))
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, st: &mut (WarningsDrawerState, Vec<WarningsDrawerAction>)| {
+                    let theme = HarutalTheme::breeze_dark();
+                    theme.apply_to_ctx(ui.ctx());
+                    let rect = ui.ctx().content_rect();
+                    st.1 = show_warnings_drawer(ui.ctx(), &theme, rect, 40.0, &mut st.0, None);
+                },
+                (state, Vec::new()),
+            );
+        harness.step();
+        let theme = HarutalTheme::breeze_dark();
+        let widths: Vec<f32> = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Rect(rect) => {
+                    let width = rect.rect.width();
+                    let height = rect.rect.height();
+                    (rect.stroke.color == theme.warn_border && width > 150.0 && height > 30.0)
+                        .then_some(width)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            widths.len() >= 3,
+            "expected 3 app warning cards, found {widths:?}"
+        );
+        let first = widths[0];
+        assert!(
+            widths.iter().all(|width| (width - first).abs() <= 0.5),
+            "warning cards should share one width: {widths:?}"
+        );
     }
 }
