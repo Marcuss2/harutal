@@ -4,6 +4,14 @@ extend-exclude = [
     "experiments/",
 ]
 
+[default]
+extend-ignore-re = [
+    # Standard `nl -ba` line-numbering flags, not English `ba`.
+    "nl -ba",
+    # Verbatim example identifier in omp's `sloppy.md` prompt.
+    "retrunValue",
+]
+
 [default.extend-words]
 # Valid spelling and acronyms (e.g. Terms of Use "ToU").
 unparseable = "unparseable"
@@ -12,3 +20,7 @@ tou = "tou"
 WRONLY = "WRONLY"
 # Microsoft Magentic-One multi-agent system name (arXiv:2411.04468), not "Magnetic".
 Magentic = "Magentic"
+# SWE-agent's Agent-Computer Interface (ACI) acronym and `openhands-aci` package name.
+aci = "aci"
+# OCEData edit SFT dataset in "To Diff or Not to Diff" (arXiv:2604.27296).
+oce = "oce"
