@@ -123,6 +123,37 @@ The JSON document uses only strong domain types and deterministic `Vec` collecti
 
 Over the Unix socket, `session.export` returns one JSON-RPC response and is therefore bounded by the negotiated `max_frame_bytes` (default 4 MiB, hard ceiling 16 MiB); very large transcripts that exceed the frame ceiling are reported as `FrameTooLarge` and can be exported locally via default `InProcessHost` (no socket framing).
 
+### 3.5 Skills, Workspace Trust, Suggestions & App Diagnostics (`HostClient` RPCs)
+
+Added by the 2027-01-01 amendments to [ADR 0013](../adr/0013-skill-suggestions-and-browser.md) and [ADR 0041](../adr/0041-turn-header-warning-summary.md). All methods are implemented by both `InProcessHost` and `harutald` / `UnixSocketHostClient`:
+
+| Method | Key request fields | Response | Notes |
+|---|---|---|---|
+| `workspace.trust_status` | `workspace: PathBuf` | `TrustStatus` | Reads `$XDG_DATA_HOME/harutal/projects/trusted-workspaces.toml` |
+| `workspace.set_trust` | `workspace: PathBuf`, `trusted: bool` | `TrustStatus` | Atomic update; revocable; emits `SkillsCatalogUpdated` |
+| `skills.list` | `workspace: Option<PathBuf>` | `SkillsCatalogView` | Global, project (trust-gated), bundled, lint/scan findings, precedence ranks, trust state |
+| `skills.reload` | `workspace: Option<PathBuf>` | `SkillsCatalogView` | Re-scans roots from disk and broadcasts `SkillsCatalogUpdated` |
+| `skills.set_status` | `name: SkillName`, `scope: SkillScope`, `status: SkillStatus` | `SkillsCatalogView` | Enable/disable/lock via `config.toml`; bundled skills stay read-only |
+| `skills.move_to_trash` | `name: SkillName`, `scope: SkillScope`, `workspace: Option<PathBuf>` | `SkillTrashEntry` | Native stores only; moves bundle into `$XDG_DATA_HOME/harutal/trash/skills/` |
+| `skills.trash_list` | — | `Vec<SkillTrashEntry>` | Lists recoverable Trash entries |
+| `skills.trash_restore` | `trash_id: SkillTrashId`, `workspace: Option<PathBuf>` | `SkillsCatalogView` | Restores to original store (backs up any existing occupant to Trash) |
+| `skills.trash_delete` | `trash_id: SkillTrashId` | `()` | Permanently deletes one Trash entry |
+| `skills.suggestions_list` | `session_id: Option<SessionId>` | `Vec<PendingSkillSuggestion>` | Lists pending suggestions (optionally filtered to one source session) |
+| `skills.suggestion_update` | `id: SkillSuggestionId`, `name: SkillName`, `description: String` | `PendingSkillSuggestion` | Validates frontmatter rules and persists edits to `suggestion.json` |
+| `skills.suggestion_reject` | `id: SkillSuggestionId` | `()` | Removes pending suggestion and logs rejection |
+| `skills.suggestion_preview_block` | `id: SkillSuggestionId`, `block_id: BlockId` | `RecalledBlockExcerpt` | Reads redacted raw block text from source session log (including sealed segments) |
+| `skills.suggestion_launch_handoff` | `id: SkillSuggestionId`, `scope: SkillScope`, `workspace: Option<PathBuf>` | `SessionListItem` | Creates a visible handoff session seeded with recalled cited blocks + pinned `writing-for-agents` + target path; logs approval ledger entry |
+| `skills.repos_list` | — | `Vec<GitSkillRepoView>` | Subscribed Git repos, pinned commit SHAs, discovered skills |
+| `skills.repo_add` | `url: String`, `label: Option<String>` | `GitSkillRepoView` | Validates repo URL and persists subscription; no background polling |
+| `skills.repo_remove` | `repo_id: String` | `()` | Removes subscription without deleting installed skills |
+| `skills.repos_check_updates` | `repo_id: Option<String>` | `Vec<GitSkillRepoView>` | Explicit fetch/diff against pinned SHAs; never overwrites local files |
+| `skills.repo_install` | `repo_id: String`, `skill_name: SkillName`, `scope: SkillScope`, `workspace: Option<PathBuf>` | `SkillSummary` | Secret-scans, validates, backs up prior copy to Trash, installs pinned SHA, logs `skill-installs.jsonl` |
+| `warnings.app_diagnostics` | `workspace: Option<PathBuf>` | `Vec<AppWarning>` | Credential fallback file, unknown config keys, `CLAUDE.md` detected, skill advisory lint findings |
+
+**Notifications (`HostEvent`):**
+- `SkillSuggested { session_id: SessionId, suggestion: PendingSkillSuggestion }`
+- `SkillsCatalogUpdated`
+
 ## 4. Chunked blobs & paginated snapshots
 
 - `DEFAULT_MAX_IMAGE_BYTES = 10 MiB` and `DEFAULT_MAX_MESSAGE_IMAGE_BYTES = 20 MiB` (`crates/harutal-config/src/schema/mod.rs:64-68`) produce ~26.7 MiB base64 in one message (and far more as a serde integer array).

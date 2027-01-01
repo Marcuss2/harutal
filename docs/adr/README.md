@@ -17,7 +17,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0009](0009-no-headless-mode.md) | Headless mode dropped in favor of `pi` | Superseded by ADR-0051 | Core boundary (historical) |
 | [0011](0011-builtin-memory-server.md) | Built-in local-first memory tools | Accepted (storage engine amended by ADR 0012; native tool surface amended by ADR 0022) | Deferred |
 | [0012](0012-memory-storage-engine.md) | Memory storage engine: Turso with the native crate | Accepted | Deferred |
-| [0013](0013-skill-suggestions-and-browser.md) | Agent-suggested skills, authoring subagents, and skill browser | Accepted (amended by ADR 0023) | Deferred |
+| [0013](0013-skill-suggestions-and-browser.md) | Agent-suggested skills, handoff authoring, and skill browser | Accepted (amended by ADR 0023, 2027-01-01 cited-blocks + visible handoff + 4-phase rollout) | Active post-v1 (`harutal-skills`) |
 | [0014](0014-agent-plugins-and-hooks.md) | Agent Plugins 1.1, `.agents` project root, and portable hooks | Accepted | Deferred |
 | [0015](0015-audio-video-support.md) | Audio and video support | Accepted | Deferred |
 | [0016](0016-web-search-provider-trait.md) | Host-side web search provider trait with Exa first | Accepted | Deferred |
@@ -45,7 +45,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0038](0038-stateful-preflight-probe.md) | Stateful preflight probe for silent `previous_response_id` ignores | Accepted (amended by ADR 0043) | Core Responses state handling |
 | [0039](0039-opencode-inference-url-override.md) | OpenCode inference base-URL override for session header and user agent | Accepted | Core wire headers |
 | [0040](0040-always-on-reasoning-replay-and-tool-call-extras.md) | Always-on reasoning replay, explicit replay requirement, and tool-call extras | Accepted | Core reasoning replay |
-| [0041](0041-turn-header-warning-summary.md) | Warnings summarize on the turn header instead of pinning bottom notices | Accepted | Core GUI timeline |
+| [0041](0041-turn-header-warning-summary.md) | Warnings summarize on the turn header and top-bar drawer | Accepted (amended 2027-01-01: top-bar Warnings drawer) | Core GUI timeline + header |
 | [0042](0042-session-memory-dict.md) | Session memory dict (`memory.session`) backed by the session log | Accepted (reopens ADR 0011, ADR 0012, ADR 0022) | Core |
 | [0044](0044-independent-ci-jobs.md) | Independent CI jobs for lint, tests, and docs | Accepted | CI scheduling |
 | [0045](0045-workspace-delta.md) | Current workspace delta is separate from recorded edit history | Accepted | Post-v1 design |

@@ -151,3 +151,37 @@ Each resolved field records its source. Fallback values are clearly labelled `de
 - Credential references: OS keychain preferred; unavailable/unsupported keychain or missing keychain entry falls back to 0600 `credentials.toml`; keychain save removes the fallback entry and cleanup failure is reported; a fallback entry overrides a stale keychain entry until a later keychain save; temp file opened at mode 0600; file permission/symlink rejection and atomic writes; source provenance and warning; missing in both stores typed error; explicit env resolution; write-only mask; redaction; no secrets in `config.toml`/logs/session events; file tools denied access to the credentials file.
 - `AGENTS.md` chain order, local overlay, byte cap/truncation warning, invalid UTF-8 skip, placement right after system+tools (`instructions/snapshot`), pinning across normal mid-session edits, refresh when the first compactable unit is replaced, no `CLAUDE.md`/skills/plugins reads.
 - State-to-view mapping of schema fields to GUI controls, including the per-model `display_name` alias (default falls to the wire-id tail, user alias wins, reset removes it, wire id unchanged).
+
+## Post-v1: Skills layout & `[skills]` config (ADR 0005 / 0013 / 0023)
+
+When `harutal-skills` is active, additional XDG paths are used (still zero `.harutal/` project files):
+
+```text
+$XDG_DATA_HOME/harutal/
+├── skills/<name>/                    # Harutal-native global skills (read/write)
+├── pending/skills/<suggestion-id>/
+│   └── suggestion.json               # Pending suggestion (name, description, blocks, source session)
+├── trash/skills/<trash-id>/          # Replaced or deleted skills (recoverable)
+└── projects/trusted-workspaces.toml  # Revocable workspace trust ledger
+
+$XDG_STATE_HOME/harutal/
+├── skill-approvals.jsonl             # Approval / handoff / rejection ledger
+└── skill-installs.jsonl              # SHA-pinned repo install ledger
+```
+
+Optional `[skills]` table in `config.toml`:
+
+```toml
+[skills]
+agent_authoring = "suggest"  # suggest (default) | off
+extra_paths = []             # additional read-only global skill directories
+disabled = []                # disabled skill keys ("<scope>:<name>" or "<name>")
+locked = []                  # locked/pinned skill keys
+
+[[skills.repos]]
+id = "owner/repo"
+url = "https://github.com/owner/repo.git"
+pinned_sha = "2e5809a..."
+```
+
+Roots and precedence (highest first): project `.agents/skills` (trust-gated, rank 100) > `extra_paths` (rank 200) > Data-root `skills/` (rank 300) > `~/.agents/skills` (rank 400) > `~/.skills` (rank 500) > bundled `writing-for-agents` (rank 600, read-only). External shared roots (`~/.agents/skills`, `~/.skills`, `extra_paths`) and bundled skills are read-only. `CLAUDE.md` is never read or loaded; presence is surfaced only as an app/workspace diagnostic in the Warnings drawer (ADR 0041).
