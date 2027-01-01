@@ -14,6 +14,7 @@ harutal-config.workspace = true
 harutal-core.workspace = true
 harutal-host-proto.workspace = true
 harutal-llm.workspace = true
+harutal-skills.workspace = true
 harutal-runtime.workspace = true
 harutal-store.workspace = true
 jiff.workspace = true

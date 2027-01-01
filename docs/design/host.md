@@ -142,13 +142,13 @@ Added by the 2027-01-01 amendments to [ADR 0013](../adr/0013-skill-suggestions-a
 | `skills.suggestion_update` | `id: SkillSuggestionId`, `name: SkillName`, `description: String` | `PendingSkillSuggestion` | Validates frontmatter rules and persists edits to `suggestion.json` |
 | `skills.suggestion_reject` | `id: SkillSuggestionId` | `()` | Removes pending suggestion and logs rejection |
 | `skills.suggestion_preview_block` | `id: SkillSuggestionId`, `block_id: BlockId` | `RecalledBlockExcerpt` | Reads redacted raw block text from source session log (including sealed segments) |
-| `skills.suggestion_launch_handoff` | `id: SkillSuggestionId`, `scope: SkillScope`, `workspace: Option<PathBuf>` | `SessionListItem` | Creates a visible handoff session seeded with recalled cited blocks + pinned `writing-for-agents` + target path; logs approval ledger entry |
+| `skills.suggestion_launch_handoff` | `id: SkillSuggestionId`, `scope: SkillScope`, `workspace: Option<PathBuf>` | `SessionListItem` | Creates a visible handoff session seeded with recalled cited blocks + pinned `writing-for-agents` + staging/target paths; logs `handoff_launched` and, after turn completion, validates/scans the staged bundle, backs up any occupant, promotes atomically, and logs `approved` with bundle hashes |
 | `skills.repos_list` | — | `Vec<GitSkillRepoView>` | Subscribed Git repos, pinned commit SHAs, discovered skills |
 | `skills.repo_add` | `url: String`, `label: Option<String>` | `GitSkillRepoView` | Validates repo URL and persists subscription; no background polling |
 | `skills.repo_remove` | `repo_id: String` | `()` | Removes subscription without deleting installed skills |
 | `skills.repos_check_updates` | `repo_id: Option<String>` | `Vec<GitSkillRepoView>` | Explicit fetch/diff against pinned SHAs; never overwrites local files |
 | `skills.repo_install` | `repo_id: String`, `skill_name: SkillName`, `scope: SkillScope`, `workspace: Option<PathBuf>` | `SkillSummary` | Secret-scans, validates, backs up prior copy to Trash, installs pinned SHA, logs `skill-installs.jsonl` |
-| `warnings.app_diagnostics` | `workspace: Option<PathBuf>` | `Vec<AppWarning>` | Credential fallback file, unknown config keys, `CLAUDE.md` detected, skill advisory lint findings |
+| `warnings.app_diagnostics` | `workspace: Option<PathBuf>` | `Vec<AppWarning>` | Credential fallback file, unknown config keys, `CLAUDE.md` detected, skill advisory lint and `SkillScan` findings |
 
 **Notifications (`HostEvent`):**
 - `SkillSuggested { session_id: SessionId, suggestion: PendingSkillSuggestion }`

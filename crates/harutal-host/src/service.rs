@@ -223,7 +223,21 @@ impl SubscriberRegistry {
                     dead.push((session_id, entry.id));
                     continue;
                 }
-                let _ignored = entry.tx.try_send(event.clone());
+                if entry.needs_resync.load(Ordering::Acquire) {
+                    continue;
+                }
+                if entry.tx.capacity() <= 1 {
+                    entry.needs_resync.store(true, Ordering::Release);
+                    let _ignored = entry.tx.try_send(HostEvent::ResyncRequired {
+                        session_id,
+                        last_seq: None,
+                    });
+                    continue;
+                }
+                if let Err(mpsc::error::TrySendError::Closed(_)) = entry.tx.try_send(event.clone())
+                {
+                    dead.push((session_id, entry.id));
+                }
             }
         }
         for (session_id, entry_id) in dead {
@@ -312,11 +326,14 @@ pub struct HostService {
     uploads: Mutex<BTreeMap<UploadId, PendingBlobUpload>>,
     model_refreshes: Arc<Mutex<BTreeMap<(ProviderId, u64), CancelToken>>>,
     next_generation: AtomicU64,
+    suggestions_lock: Mutex<()>,
+    handoffs: Arc<Mutex<BTreeMap<SessionId, crate::skills::HandoffPlan>>>,
 }
 
 struct HostChildObserver {
     root_session_id: SessionId,
     subscribers: Arc<Mutex<SubscriberRegistry>>,
+    xdg: XdgRoots,
 }
 
 impl ChildSessionObserver for HostChildObserver {
@@ -324,10 +341,26 @@ impl ChildSessionObserver for HostChildObserver {
         if matches!(event, UiEvent::Warning(_)) {
             return;
         }
+        let (host_event, durable, last_seq) = translate_ui_event(child_session_id, event);
+        let suggestion = skill_suggestion_id(&host_event).and_then(|id| {
+            harutal_skills::PendingSuggestionsStore::new(self.xdg.pending_skills_dir())
+                .get(id)
+                .ok()
+        });
         let mut registry = lock_unpoison(&self.subscribers);
         registry.record_child_root(child_session_id, self.root_session_id);
-        let (host_event, durable, last_seq) = translate_ui_event(child_session_id, event);
         registry.emit(child_session_id, &host_event, durable, last_seq);
+        if let Some(suggestion) = suggestion {
+            registry.emit(
+                child_session_id,
+                &HostEvent::SkillSuggested {
+                    session_id: child_session_id,
+                    suggestion,
+                },
+                true,
+                None,
+            );
+        }
     }
 }
 
@@ -377,6 +410,8 @@ impl HostService {
             uploads: Mutex::new(BTreeMap::new()),
             model_refreshes: Arc::new(Mutex::new(BTreeMap::new())),
             next_generation: AtomicU64::new(1),
+            suggestions_lock: Mutex::new(()),
+            handoffs: Arc::new(Mutex::new(BTreeMap::new())),
         }))
     }
 
@@ -426,6 +461,8 @@ impl HostService {
             uploads: Mutex::new(BTreeMap::new()),
             model_refreshes: Arc::new(Mutex::new(BTreeMap::new())),
             next_generation: AtomicU64::new(1),
+            suggestions_lock: Mutex::new(()),
+            handoffs: Arc::new(Mutex::new(BTreeMap::new())),
         }))
     }
 
@@ -1444,6 +1481,115 @@ impl HostService {
         cfg
     }
 
+    /// Returns the effective configuration snapshot without in-memory session overrides.
+    pub(crate) fn skills_config_snapshot(&self) -> ConfigV1 {
+        self.resolver.config_snapshot()
+    }
+
+    /// Reloads `config.toml` from disk after an out-of-band skills/repository edit and advances
+    /// the host revision/resolver snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Applies a targeted comment-preserving config edit under the host config lock, updates the
+    /// resolver/gate/revision, and broadcasts `ConfigUpdated`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Internal`] when validation or the atomic write fails.
+    pub(crate) fn apply_skills_config_edit<F>(&self, edit: F) -> Result<(), HostError>
+    where
+        F: FnOnce(&mut toml_edit::DocumentMut) -> Result<(), harutal_config::ConfigError>,
+    {
+        let mut guard = lock_unpoison(&self.config_lock);
+        let loaded = self
+            .config_store
+            .edit(edit)
+            .map_err(|error| HostError::Internal(format!("config edit failed: {error}")))?;
+        let next_rev = guard.0.next();
+        self.resolver.set_config(loaded.config().clone());
+        self.concurrency_gate
+            .apply_limits(&concurrency_limits(loaded.config()));
+        let view = build_loaded_config_view(next_rev, &loaded, &self.xdg.cache_dir())?;
+        *guard = (next_rev, loaded);
+        drop(guard);
+        lock_unpoison(&self.subscribers).broadcast_global(&HostEvent::ConfigUpdated {
+            view: Box::new(view),
+        });
+        Ok(())
+    }
+
+    /// Acquires the config lock for an out-of-band config mutation and reloads the new state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Internal`] when the config cannot be loaded.
+    pub(crate) fn lock_config(&self) -> std::sync::MutexGuard<'_, (ConfigRevision, LoadedConfig)> {
+        lock_unpoison(&self.config_lock)
+    }
+
+    /// Updates the in-memory config snapshot from an already-loaded config while holding the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Internal`] when the config view cannot be serialized.
+    pub(crate) fn replace_loaded_config_locked(
+        &self,
+        guard: &mut std::sync::MutexGuard<'_, (ConfigRevision, LoadedConfig)>,
+        loaded: LoadedConfig,
+    ) -> Result<(), HostError> {
+        let next_rev = guard.0.next();
+        self.resolver.set_config(loaded.config().clone());
+        self.concurrency_gate
+            .apply_limits(&concurrency_limits(loaded.config()));
+        let view = build_loaded_config_view(next_rev, &loaded, &self.xdg.cache_dir())?;
+        **guard = (next_rev, loaded);
+        lock_unpoison(&self.subscribers).broadcast_global(&HostEvent::ConfigUpdated {
+            view: Box::new(view),
+        });
+        Ok(())
+    }
+
+    /// Locks suggestion state transitions for the duration of a host RPC.
+    pub(crate) fn lock_suggestions(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock_unpoison(&self.suggestions_lock)
+    }
+
+    /// Returns the active handoff plan registry.
+    pub(crate) fn handoffs(&self) -> &Arc<Mutex<BTreeMap<SessionId, crate::skills::HandoffPlan>>> {
+        &self.handoffs
+    }
+
+    /// Persists a complete validated configuration through the comment-preserving store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a clone of the host's configuration store handle.
+    pub(crate) fn config_store_handle(&self) -> ConfigStore {
+        self.config_store.clone()
+    }
+
+    /// Returns non-fatal diagnostics (unknown keys and warnings) from the loaded config.
+    pub(crate) fn config_diagnostics(&self) -> Vec<harutal_config::schema::ConfigDiagnostic> {
+        lock_unpoison(&self.config_lock).1.diagnostics().to_vec()
+    }
+
+    /// Builds the current host secret redactor from resolved provider credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError::Internal`] when credential resolution fails.
+    pub(crate) fn resolved_redactor(
+        &self,
+    ) -> Result<harutal_core::redactor::SecretRedactor, HostError> {
+        self.resolver.resolved_redactor()
+    }
+
+    /// Broadcasts a host event to every active subscriber.
+    pub(crate) fn broadcast_host_event(&self, event: &HostEvent) {
+        lock_unpoison(&self.subscribers).broadcast_global(event);
+    }
+
     async fn ensure_actor(
         &self,
         session_id: SessionId,
@@ -1509,6 +1655,7 @@ impl HostService {
         let child_observer: Arc<dyn ChildSessionObserver> = Arc::new(HostChildObserver {
             root_session_id: session_id,
             subscribers: Arc::clone(&self.subscribers),
+            xdg: self.xdg.clone(),
         });
         let actor_config = SessionActorConfig {
             session_id,
@@ -1538,6 +1685,9 @@ impl HostService {
         let subscribers = Arc::clone(&self.subscribers);
         let live_for_task = Arc::clone(&live);
         let runtime_for_task = Arc::clone(&runtime);
+        let xdg_for_task = self.xdg.clone();
+        let config_store_for_task = self.config_store.clone();
+        let handoffs_for_task = Arc::clone(&self.handoffs);
         tokio::spawn(async move {
             loop {
                 enum TaskEvent {
@@ -1562,6 +1712,7 @@ impl HostService {
                         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<UiEvent>();
                         let subs = Arc::clone(&subscribers);
                         let live_state = Arc::clone(&live_for_task);
+                        let xdg_for_forward = xdg_for_task.clone();
                         let forward = tokio::spawn(async move {
                             while let Some(ui_event) = ev_rx.recv().await {
                                 update_live_state(&live_state, &ui_event);
@@ -1570,12 +1721,28 @@ impl HostService {
                                 }
                                 let (host_event, durable, last_seq) =
                                     translate_ui_event(session_id, ui_event);
-                                lock_unpoison(&subs).emit(
-                                    session_id,
-                                    &host_event,
-                                    durable,
-                                    last_seq,
-                                );
+                                let suggestion = skill_suggestion_id(&host_event).and_then(|id| {
+                                    harutal_skills::PendingSuggestionsStore::new(
+                                        xdg_for_forward.pending_skills_dir(),
+                                    )
+                                    .get(id)
+                                    .ok()
+                                });
+                                {
+                                    let mut registry = lock_unpoison(&subs);
+                                    registry.emit(session_id, &host_event, durable, last_seq);
+                                    if let Some(suggestion) = suggestion {
+                                        registry.emit(
+                                            session_id,
+                                            &HostEvent::SkillSuggested {
+                                                session_id,
+                                                suggestion,
+                                            },
+                                            true,
+                                            None,
+                                        );
+                                    }
+                                }
                             }
                         });
                         let res = actor
@@ -1583,6 +1750,13 @@ impl HostService {
                             .await
                             .map_err(|error| HostError::Internal(error.to_string()));
                         let _join = forward.await;
+                        maybe_promote_handoff(
+                            session_id,
+                            &xdg_for_task,
+                            &config_store_for_task,
+                            &subscribers,
+                            &handoffs_for_task,
+                        );
                         if let Err(err) = &res {
                             lock_unpoison(&subscribers).emit(
                                 session_id,
@@ -1604,6 +1778,7 @@ impl HostService {
                             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<UiEvent>();
                             let subs = Arc::clone(&subscribers);
                             let live_state = Arc::clone(&live_for_task);
+                            let xdg_for_forward = xdg_for_task.clone();
                             let forward = tokio::spawn(async move {
                                 while let Some(ui_event) = ev_rx.recv().await {
                                     update_live_state(&live_state, &ui_event);
@@ -1612,12 +1787,29 @@ impl HostService {
                                     }
                                     let (host_event, durable, last_seq) =
                                         translate_ui_event(session_id, ui_event);
-                                    lock_unpoison(&subs).emit(
-                                        session_id,
-                                        &host_event,
-                                        durable,
-                                        last_seq,
-                                    );
+                                    let suggestion =
+                                        skill_suggestion_id(&host_event).and_then(|id| {
+                                            harutal_skills::PendingSuggestionsStore::new(
+                                                xdg_for_forward.pending_skills_dir(),
+                                            )
+                                            .get(id)
+                                            .ok()
+                                        });
+                                    {
+                                        let mut registry = lock_unpoison(&subs);
+                                        registry.emit(session_id, &host_event, durable, last_seq);
+                                        if let Some(suggestion) = suggestion {
+                                            registry.emit(
+                                                session_id,
+                                                &HostEvent::SkillSuggested {
+                                                    session_id,
+                                                    suggestion,
+                                                },
+                                                true,
+                                                None,
+                                            );
+                                        }
+                                    }
                                 }
                             });
                             let res = actor
@@ -1625,6 +1817,13 @@ impl HostService {
                                 .await
                                 .map_err(|error| HostError::Internal(error.to_string()));
                             let _join = forward.await;
+                            maybe_promote_handoff(
+                                session_id,
+                                &xdg_for_task,
+                                &config_store_for_task,
+                                &subscribers,
+                                &handoffs_for_task,
+                            );
                             if let Err(err) = &res {
                                 lock_unpoison(&subscribers).emit(
                                     session_id,
@@ -1728,6 +1927,57 @@ fn update_live_state(live: &Arc<Mutex<SessionLiveState>>, event: &UiEvent) {
             }
         },
         _ => {}
+    }
+}
+
+fn skill_suggestion_id(event: &HostEvent) -> Option<harutal_core::ids::SkillSuggestionId> {
+    match event {
+        HostEvent::EventAppended { envelope, .. } => match &envelope.event {
+            SessionEvent::SkillSuggested { suggestion_id, .. } => Some(*suggestion_id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn maybe_promote_handoff(
+    session_id: SessionId,
+    xdg: &XdgRoots,
+    config_store: &ConfigStore,
+    subscribers: &Arc<Mutex<SubscriberRegistry>>,
+    handoffs: &Arc<Mutex<BTreeMap<SessionId, crate::skills::HandoffPlan>>>,
+) {
+    let plan = {
+        let mut guard = lock_unpoison(handoffs);
+        guard.remove(&session_id)
+    };
+    let Some(plan) = plan else {
+        return;
+    };
+    match crate::skills::promote_handoff_plan(xdg, config_store, &plan) {
+        Ok(()) => {
+            lock_unpoison(subscribers).broadcast_global(&HostEvent::SkillsCatalogUpdated);
+        }
+        Err(error) => {
+            let store = harutal_skills::PendingSuggestionsStore::new(xdg.pending_skills_dir());
+            let _ignored = store.save(&plan.suggestion);
+            if plan.staging_path.is_dir()
+                && std::fs::symlink_metadata(&plan.staging_path)
+                    .is_ok_and(|metadata| !metadata.file_type().is_symlink())
+            {
+                let _ignored = std::fs::remove_dir_all(&plan.staging_path);
+            }
+            let host_error = crate::skills::map_handoff_error(&error);
+            lock_unpoison(subscribers).emit(
+                session_id,
+                &HostEvent::HostError {
+                    session_id: Some(session_id),
+                    error: host_error,
+                },
+                false,
+                None,
+            );
+        }
     }
 }
 

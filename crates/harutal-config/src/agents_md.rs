@@ -679,3 +679,17 @@ fn render_chunks(chunks: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// Detects a workspace `CLAUDE.md` only when no workspace `AGENTS.md` exists (ADR 0005).
+///
+/// The file is never opened, read, or loaded; only its existence is checked so the host can
+/// surface a `warnings.app_diagnostics` entry offering an explicit move.
+#[must_use]
+pub fn detect_claude_md(workspace: &Path) -> Option<PathBuf> {
+    let agents = workspace.join(AGENTS_MD_FILE_NAME);
+    if agents.exists() {
+        return None;
+    }
+    let claude = workspace.join("CLAUDE.md");
+    if claude.exists() { Some(claude) } else { None }
+}

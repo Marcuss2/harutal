@@ -3,8 +3,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use harutal_core::ids::{ApprovalId, ProviderId, SessionId};
+use harutal_core::ids::{
+    ApprovalId, BlockId, ProviderId, SessionId, SkillSuggestionId, SkillTrashId,
+};
 use harutal_core::policy::ApprovalDecision;
+use harutal_core::skills::{
+    AppWarning, GitSkillRepoView, PendingSkillSuggestion, RecalledBlockExcerpt, SkillName,
+    SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView, TrustStatus,
+};
 use harutal_host_proto::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, BoxFuture,
     ConfigCommitOutcome, ConfigEditRequest, CredentialStatus, ExportSessionRequest,
@@ -195,5 +201,189 @@ impl HostClient for InProcessHost {
         req: ExportSessionRequest,
     ) -> BoxFuture<'_, Result<ExportSessionResponse, HostError>> {
         Box::pin(async move { self.service.export_session(&req).await })
+    }
+
+    fn workspace_trust_status(
+        &self,
+        workspace: PathBuf,
+    ) -> BoxFuture<'_, Result<TrustStatus, HostError>> {
+        Box::pin(async move { self.service.workspace_trust_status(workspace) })
+    }
+
+    fn workspace_set_trust(
+        &self,
+        workspace: PathBuf,
+        trusted: bool,
+    ) -> BoxFuture<'_, Result<TrustStatus, HostError>> {
+        Box::pin(async move { self.service.workspace_set_trust(workspace, trusted) })
+    }
+
+    fn skills_list(
+        &self,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillsCatalogView, HostError>> {
+        let service = Arc::clone(&self.service);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || service.skills_list(workspace))
+                .await
+                .map_err(|error| HostError::Internal(format!("skills task failed: {error}")))?
+        })
+    }
+
+    fn skills_reload(
+        &self,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillsCatalogView, HostError>> {
+        let service = Arc::clone(&self.service);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || service.skills_reload(workspace))
+                .await
+                .map_err(|error| HostError::Internal(format!("skills task failed: {error}")))?
+        })
+    }
+
+    fn skills_set_status(
+        &self,
+        name: SkillName,
+        scope: SkillScope,
+        status: SkillStatus,
+    ) -> BoxFuture<'_, Result<SkillsCatalogView, HostError>> {
+        Box::pin(async move { self.service.skills_set_status(name, scope, status) })
+    }
+
+    fn skills_move_to_trash(
+        &self,
+        name: SkillName,
+        scope: SkillScope,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillTrashEntry, HostError>> {
+        Box::pin(async move { self.service.skills_move_to_trash(name, scope, workspace) })
+    }
+
+    fn skills_trash_list(&self) -> BoxFuture<'_, Result<Vec<SkillTrashEntry>, HostError>> {
+        Box::pin(async move { self.service.skills_trash_list() })
+    }
+
+    fn skills_trash_restore(
+        &self,
+        trash_id: SkillTrashId,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillsCatalogView, HostError>> {
+        Box::pin(async move { self.service.skills_trash_restore(trash_id, workspace) })
+    }
+
+    fn skills_trash_delete(&self, trash_id: SkillTrashId) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move { self.service.skills_trash_delete(trash_id) })
+    }
+
+    fn skills_suggestions_list(
+        &self,
+        session_id: Option<SessionId>,
+    ) -> BoxFuture<'_, Result<Vec<PendingSkillSuggestion>, HostError>> {
+        Box::pin(async move { self.service.skills_suggestions_list(session_id) })
+    }
+
+    fn skills_suggestion_update(
+        &self,
+        id: SkillSuggestionId,
+        name: SkillName,
+        description: String,
+    ) -> BoxFuture<'_, Result<PendingSkillSuggestion, HostError>> {
+        Box::pin(async move { self.service.skills_suggestion_update(id, name, description) })
+    }
+
+    fn skills_suggestion_reject(
+        &self,
+        id: SkillSuggestionId,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move { self.service.skills_suggestion_reject(id) })
+    }
+
+    fn skills_suggestion_preview_block(
+        &self,
+        id: SkillSuggestionId,
+        block_id: BlockId,
+    ) -> BoxFuture<'_, Result<RecalledBlockExcerpt, HostError>> {
+        Box::pin(async move { self.service.skills_suggestion_preview_block(id, block_id) })
+    }
+
+    fn skills_suggestion_launch_handoff(
+        &self,
+        id: SkillSuggestionId,
+        scope: SkillScope,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SessionListItem, HostError>> {
+        Box::pin(async move {
+            self.service
+                .skills_suggestion_launch_handoff(id, scope, workspace)
+                .await
+        })
+    }
+
+    fn skills_repos_list(&self) -> BoxFuture<'_, Result<Vec<GitSkillRepoView>, HostError>> {
+        Box::pin(async move { self.service.skills_repos_list() })
+    }
+
+    fn skills_repo_add(
+        &self,
+        url: String,
+        label: Option<String>,
+    ) -> BoxFuture<'_, Result<GitSkillRepoView, HostError>> {
+        let service = Arc::clone(&self.service);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || service.skills_repo_add(url, label))
+                .await
+                .map_err(|error| HostError::Internal(format!("skills task failed: {error}")))?
+        })
+    }
+
+    fn skills_repo_remove(&self, repo_id: String) -> BoxFuture<'_, Result<(), HostError>> {
+        let service = Arc::clone(&self.service);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || service.skills_repo_remove(repo_id))
+                .await
+                .map_err(|error| HostError::Internal(format!("skills task failed: {error}")))?
+        })
+    }
+
+    fn skills_repos_check_updates(
+        &self,
+        repo_id: Option<String>,
+    ) -> BoxFuture<'_, Result<Vec<GitSkillRepoView>, HostError>> {
+        let service = Arc::clone(&self.service);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || service.skills_repos_check_updates(repo_id))
+                .await
+                .map_err(|error| HostError::Internal(format!("skills task failed: {error}")))?
+        })
+    }
+
+    fn skills_repo_install(
+        &self,
+        repo_id: String,
+        skill_name: SkillName,
+        scope: SkillScope,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillSummary, HostError>> {
+        let service = Arc::clone(&self.service);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                service.skills_repo_install(repo_id, skill_name, scope, workspace)
+            })
+            .await
+            .map_err(|error| HostError::Internal(format!("skills task failed: {error}")))?
+        })
+    }
+
+    fn warnings_app_diagnostics(
+        &self,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<Vec<AppWarning>, HostError>> {
+        let service = Arc::clone(&self.service);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || service.warnings_app_diagnostics(workspace))
+                .await
+                .map_err(|error| HostError::Internal(format!("diagnostics task failed: {error}")))?
+        })
     }
 }

@@ -21,6 +21,13 @@ pub use harutal_core::export::{
     ExportTurnSummary, ExportedSession, SESSION_EXPORT_SCHEMA_VERSION, SessionExportDocument,
     SessionExportTotals, TranscriptEntry, TranscriptItem,
 };
+pub use harutal_core::skills::{
+    AppWarning, AppWarningAction, AppWarningKind, DiscoverSkillStatus, DiscoverableSkill,
+    GitSkillRepoConfig, GitSkillRepoId, GitSkillRepoUrl, GitSkillRepoView, PendingSkillSuggestion,
+    RecalledBlockExcerpt, SkillCollision, SkillCollisionEntry, SkillDescription, SkillDetail,
+    SkillLintFinding, SkillLintSeverity, SkillName, SkillOrigin, SkillScanFinding, SkillScope,
+    SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView, TrustStatus,
+};
 pub use ids::{ConfigRevision, ConfirmationId, ConfirmationIdKind, UploadId, UploadIdKind};
 pub use types::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, CompactionState,

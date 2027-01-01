@@ -20,10 +20,11 @@ use crate::events::{
 };
 use crate::ids::{
     ApprovalId, BlockRange, CallId, CompactionId, MillisTimestamp, ModelId, ProviderId,
-    ReasoningLevel, RequestId, Seq, SessionId, StepId, TurnId,
+    ReasoningLevel, RequestId, Seq, SessionId, SkillSuggestionId, StepId, TurnId,
 };
 use crate::llm::UsageStats;
 use crate::policy::{ApprovalDecision, PermissionMode};
+use crate::skills::{SkillDescription, SkillName};
 use crate::subagent::{
     SubagentLineage, SubagentName, SubagentSeed, SubagentStatus, WorktreeDiffSummary,
 };
@@ -416,6 +417,24 @@ pub enum TranscriptItem {
         reasoning: Option<ReasoningLevel>,
         /// Permission mode enforced for the session.
         permission_mode: PermissionMode,
+    },
+    /// A pending skill suggestion was recorded (`skill/suggested`, ADR 0013).
+    SkillSuggested {
+        /// Host-generated pending suggestion identifier.
+        suggestion_id: SkillSuggestionId,
+        /// Session that authored the suggestion.
+        source_session_id: SessionId,
+        /// Last source-session sequence observed when recorded.
+        snapshot_seq: Seq,
+        /// Proposed skill name.
+        name: SkillName,
+        /// Brief routing description.
+        description: SkillDescription,
+        /// Cited inclusive block ranges.
+        blocks: Vec<BlockRange>,
+        /// Optional advisory collision note.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collision_note: Option<String>,
     },
     /// Typed error or warning diagnostic (`diagnostic/error` or `diagnostic/warning`).
     Diagnostic {

@@ -10,6 +10,7 @@ pub mod llm;
 pub mod memory;
 pub mod policy;
 pub mod redactor;
+pub mod skills;
 pub mod source;
 pub mod subagent;
 pub mod tools;

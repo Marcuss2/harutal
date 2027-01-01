@@ -22,6 +22,7 @@ use harutal_core::llm::{
 };
 use harutal_core::memory::MemoryLimits;
 use harutal_core::policy::PermissionMode;
+use harutal_core::skills::{GitSkillRepoConfig, SkillAuthoringMode, SkillName};
 use harutal_core::subagent::DEFAULT_MAX_DATA_BYTES;
 pub use harutal_core::subagent::WorktreeCargoTarget;
 use harutal_core::tools::RunLimits;
@@ -1066,6 +1067,38 @@ impl Default for DaemonConfig {
     }
 }
 
+/// `[skills]` configuration for skill discovery, authoring, status overrides, and Git repos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsConfig {
+    /// Whether the model may call `tools.skills.suggest` (default `suggest`).
+    #[serde(default)]
+    pub agent_authoring: SkillAuthoringMode,
+    /// Additional read-only global skill directories (rank 200).
+    #[serde(default)]
+    pub extra_paths: Vec<PathBuf>,
+    /// Disabled skill keys (`<scope>:<name>` or `<name>`).
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    /// Locked/pinned skill keys (`<scope>:<name>` or `<name>`).
+    #[serde(default)]
+    pub locked: Vec<String>,
+    /// Subscribed Git skill repositories (`[[skills.repos]]`).
+    #[serde(default)]
+    pub repos: Vec<GitSkillRepoConfig>,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            agent_authoring: SkillAuthoringMode::Suggest,
+            extra_paths: Vec::new(),
+            disabled: Vec::new(),
+            locked: Vec::new(),
+            repos: Vec::new(),
+        }
+    }
+}
+
 /// Complete typed v1 configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigV1 {
@@ -1089,6 +1122,9 @@ pub struct ConfigV1 {
     /// Opt-in local `harutald` daemon settings (ADR 0051).
     #[serde(default)]
     pub daemon: DaemonConfig,
+    /// Skills discovery, authoring, status overrides, and Git repositories (ADRs 0005/0013).
+    #[serde(default)]
+    pub skills: SkillsConfig,
     /// Configured providers keyed by provider id.
     #[serde(default)]
     pub providers: BTreeMap<ProviderId, ProviderConfig>,
@@ -1104,9 +1140,38 @@ impl Default for ConfigV1 {
             limits: LimitsConfig::default(),
             session_memory: SessionMemoryConfig::default(),
             daemon: DaemonConfig::default(),
+            skills: SkillsConfig::default(),
             providers: BTreeMap::new(),
         }
     }
+}
+
+/// Validates a `[skills].disabled` / `[skills].locked` key: `<scope>:<name>` or `<name>`.
+fn validate_skill_key(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed != raw || raw.is_empty() {
+        return Err("skill key must be non-empty without surrounding whitespace".to_owned());
+    }
+    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("skill key must not contain whitespace or control characters".to_owned());
+    }
+    let (scope, name) = match raw.split_once(':') {
+        Some((scope, name)) => (Some(scope), name),
+        None => (None, raw),
+    };
+    if let Some(scope) = scope
+        && !matches!(scope, "project" | "global")
+    {
+        return Err(format!(
+            "skill key scope `{scope}` must be `project` or `global`"
+        ));
+    }
+    if SkillName::try_new(name.to_owned()).is_err() {
+        return Err(format!(
+            "skill key name `{name}` must be a valid Agent Skills name"
+        ));
+    }
+    Ok(())
 }
 
 fn provider_path(provider: &ProviderId, key: &str) -> String {
@@ -1168,6 +1233,7 @@ impl ConfigV1 {
             self.validate_agent_reasoning(level, &mut issues);
         }
         self.validate_subagent_default(&mut issues);
+        self.validate_skills(&mut issues);
 
         for (provider_id, provider) in &self.providers {
             Self::validate_provider(provider_id, provider, &mut issues);
@@ -1177,6 +1243,55 @@ impl ConfigV1 {
             Ok(())
         } else {
             Err(ConfigError::Validation { issues })
+        }
+    }
+
+    fn validate_skills(&self, issues: &mut Vec<ConfigIssue>) {
+        for (index, path) in self.skills.extra_paths.iter().enumerate() {
+            if path.as_os_str().is_empty() {
+                issues.push(ConfigIssue::new(
+                    format!("skills.extra_paths.{index}"),
+                    "extra skill path must not be empty",
+                ));
+            } else if !path.is_absolute() {
+                issues.push(ConfigIssue::new(
+                    format!("skills.extra_paths.{index}"),
+                    "extra skill path must be absolute",
+                ));
+            }
+        }
+        for (field, keys) in [
+            ("skills.disabled", &self.skills.disabled),
+            ("skills.locked", &self.skills.locked),
+        ] {
+            for (index, key) in keys.iter().enumerate() {
+                if let Err(reason) = validate_skill_key(key) {
+                    issues.push(ConfigIssue::new(format!("{field}.{index}"), reason));
+                }
+            }
+        }
+        let mut seen_ids: BTreeMap<&str, usize> = BTreeMap::new();
+        for (index, repo) in self.skills.repos.iter().enumerate() {
+            if let Some(previous) = seen_ids.insert(repo.id.as_ref(), index) {
+                issues.push(ConfigIssue::new(
+                    format!("skills.repos.{index}.id"),
+                    format!(
+                        "duplicate repository id `{}` (first declared at skills.repos.{previous})",
+                        repo.id.as_ref()
+                    ),
+                ));
+            }
+            if let Some(label) = &repo.label
+                && (label.trim().is_empty()
+                    || label
+                        .chars()
+                        .any(|ch| ch.is_control() || ch == '\n' || ch == '\r'))
+            {
+                issues.push(ConfigIssue::new(
+                    format!("skills.repos.{index}.label"),
+                    "repository label must be a non-empty single line",
+                ));
+            }
         }
     }
 

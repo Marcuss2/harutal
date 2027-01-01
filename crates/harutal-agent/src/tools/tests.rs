@@ -24,6 +24,7 @@ fn expected_descriptors(workspace: &Path, subagents_enabled: bool) -> Vec<ToolDe
         expected.extend(git::descriptors());
     }
     expected.extend(context_read::descriptors());
+    expected.extend(skills::descriptors());
     if subagents_enabled {
         expected.extend(agents::descriptors());
     }

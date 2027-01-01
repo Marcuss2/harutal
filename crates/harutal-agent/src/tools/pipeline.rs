@@ -41,6 +41,7 @@ use crate::tools::context_read::{self, ContextBudget, ContextTools};
 use crate::tools::fs::FsExecutor;
 use crate::tools::git::{self, GitExecutor};
 use crate::tools::shell::{self, ShellExecutor};
+use crate::tools::skills::{self, SkillsTools};
 
 /// Current step context required to log nested host tool events.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +336,7 @@ pub struct ToolPipeline {
     clock: Option<Arc<dyn ProgramClockPause>>,
     compactor: Option<Arc<dyn CompactionHandler>>,
     agents: Option<Arc<dyn AgentToolsHandler>>,
+    skills: Option<Arc<SkillsTools>>,
     endpoint: Option<SharedEndpoint>,
     blobs: Option<Arc<BlobStore>>,
     subagents_enabled: bool,
@@ -353,6 +355,7 @@ impl ToolPipeline {
             descriptors.extend(git::descriptors());
         }
         descriptors.extend(context_read::descriptors());
+        descriptors.extend(skills::descriptors());
         let shell =
             ShellExecutor::new(config.redactor.clone()).with_priority(config.shell_priority);
         let pending_compaction = crate::compaction::pending::new_pending();
@@ -379,6 +382,7 @@ impl ToolPipeline {
             clock: None,
             compactor: None,
             agents: None,
+            skills: None,
             endpoint: None,
             blobs: None,
             subagents_enabled: false,
@@ -444,6 +448,13 @@ impl ToolPipeline {
     #[must_use]
     pub fn with_agents_handler(mut self, handler: Arc<dyn AgentToolsHandler>) -> Self {
         self.agents = Some(handler);
+        self
+    }
+
+    /// Sets the skills tool handler used by `skills.load` and `skills.suggest`.
+    #[must_use]
+    pub fn with_skills_handler(mut self, handler: Arc<SkillsTools>) -> Self {
+        self.skills = Some(handler);
         self
     }
 
@@ -994,6 +1005,22 @@ impl ToolPipeline {
                     message: "swarm.read handler is not configured".to_owned(),
                 }),
             },
+            HostToolCall::SkillsLoad(args) => match &self.skills {
+                Some(handler) => handler
+                    .execute_load(&args)
+                    .map(|out| HostToolOutput::SkillsLoad(Box::new(out))),
+                None => Err(ToolError::Validation {
+                    message: "skills.load handler is not configured".to_owned(),
+                }),
+            },
+            HostToolCall::SkillsSuggest(args) => match &self.skills {
+                Some(handler) => handler
+                    .execute_suggest(&args)
+                    .map(|out| HostToolOutput::SkillsSuggest(Box::new(out))),
+                None => Err(ToolError::Validation {
+                    message: "skills.suggest handler is not configured".to_owned(),
+                }),
+            },
         }
     }
 
@@ -1218,6 +1245,15 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
             HostToolCall::SwarmPost(args)
         }
         HostToolCall::SwarmRead(args) => HostToolCall::SwarmRead(args),
+        HostToolCall::SkillsLoad(args) => HostToolCall::SkillsLoad(args),
+        HostToolCall::SkillsSuggest(mut args) => {
+            let mut text = args.description.to_string();
+            text = redact(&text);
+            if let Ok(redacted) = harutal_core::skills::SkillDescription::try_new(text) {
+                args.description = redacted;
+            }
+            HostToolCall::SkillsSuggest(args)
+        }
     }
 }
 
@@ -1400,7 +1436,52 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
             }
             HostToolOutput::SwarmRead(out)
         }
+        HostToolOutput::SkillsLoad(mut out) => {
+            out.detail.body = redactor.redact(&out.detail.body);
+            out.detail.license = out.detail.license.map(|text| redactor.redact(&text));
+            out.detail.compatibility = out.detail.compatibility.map(|text| redactor.redact(&text));
+            out.detail.allowed_tools = out.detail.allowed_tools.map(|text| redactor.redact(&text));
+            out.detail.summary.description =
+                redact_skill_description(redactor, &out.detail.summary.description);
+            let metadata = std::mem::take(&mut out.detail.metadata);
+            out.detail.metadata = metadata
+                .into_iter()
+                .map(|(key, value)| (redactor.redact(&key), redactor.redact(&value)))
+                .collect();
+            for finding in &mut out.detail.summary.lint_findings {
+                finding.message = redactor.redact(&finding.message);
+            }
+            for finding in &mut out.detail.summary.scan_findings {
+                finding.message = redactor.redact(&finding.message);
+            }
+            HostToolOutput::SkillsLoad(out)
+        }
+        HostToolOutput::SkillsSuggest(mut out) => {
+            out.description = redact_skill_description(redactor, &out.description);
+            out.collision_note = out
+                .collision_note
+                .as_deref()
+                .map(|note| redactor.redact(note));
+            HostToolOutput::SkillsSuggest(out)
+        }
     }
+}
+
+fn redact_skill_description(
+    redactor: &SecretRedactor,
+    description: &harutal_core::skills::SkillDescription,
+) -> harutal_core::skills::SkillDescription {
+    let text = redactor.redact(description.as_ref());
+    harutal_core::skills::SkillDescription::try_new(text.clone()).unwrap_or_else(|_| {
+        #[expect(
+            clippy::expect_used,
+            reason = "the static redacted placeholder is a valid non-empty skill description"
+        )]
+        {
+            harutal_core::skills::SkillDescription::try_new("[REDACTED]".to_owned())
+                .expect("static redacted description is valid")
+        }
+    })
 }
 
 fn redact_context_stats(redactor: &SecretRedactor, mut stats: ContextStats) -> ContextStats {

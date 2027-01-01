@@ -12,6 +12,7 @@ pub mod fs;
 pub mod git;
 pub mod pipeline;
 pub mod shell;
+pub mod skills;
 
 /// Returns whether `workspace` itself is a git repository or linked worktree root.
 ///
@@ -37,6 +38,7 @@ pub fn active_descriptors(workspace: &Path, subagents_enabled: bool) -> Vec<Tool
         descriptors.extend(git::descriptors());
     }
     descriptors.extend(context_read::descriptors());
+    descriptors.extend(skills::descriptors());
     if subagents_enabled {
         descriptors.extend(agents::descriptors());
     }

@@ -7,7 +7,7 @@ pub mod store;
 pub mod xdg;
 
 pub use agents_md::{
-    AgentsMdLoadResult, AgentsMdLoader, InstructionsSnapshotData, load_agents_md,
+    AgentsMdLoadResult, AgentsMdLoader, InstructionsSnapshotData, detect_claude_md, load_agents_md,
     load_agents_md_from_xdg,
 };
 pub use credentials::{CredentialName, CredentialRef, CredentialStore, OsKeychain};

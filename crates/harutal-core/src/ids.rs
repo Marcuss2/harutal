@@ -425,6 +425,22 @@ host_uuid_id!(
     "swarm_post"
 );
 
+host_uuid_id!(
+    /// Type-level marker for skill suggestion identifiers.
+    SkillSuggestionIdKind,
+    /// A host-generated `UUIDv7` pending skill-suggestion identifier.
+    SkillSuggestionId,
+    "skill_suggestion"
+);
+
+host_uuid_id!(
+    /// Type-level marker for skill Trash identifiers.
+    SkillTrashIdKind,
+    /// A host-generated `UUIDv7` skill Trash entry identifier.
+    SkillTrashId,
+    "skill_trash"
+);
+
 macro_rules! non_empty_string_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*

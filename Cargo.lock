@@ -2295,6 +2295,7 @@ dependencies = [
  "harutal-core",
  "harutal-llm",
  "harutal-runtime",
+ "harutal-skills",
  "harutal-store",
  "ignore",
  "jiff 1.1.1",
@@ -2408,6 +2409,7 @@ dependencies = [
  "harutal-host-proto",
  "harutal-llm",
  "harutal-runtime",
+ "harutal-skills",
  "harutal-store",
  "image",
  "jiff 1.1.1",
@@ -2467,6 +2469,26 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+]
+
+[[package]]
+name = "harutal-skills"
+version = "0.0.1"
+dependencies = [
+ "harutal-config",
+ "harutal-core",
+ "jiff 1.1.1",
+ "nix 0.31.4",
+ "regex",
+ "rustix 1.1.7",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml_edit",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

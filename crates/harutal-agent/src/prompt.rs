@@ -135,6 +135,8 @@ fn render_system_prompt(
     workspace: &Path,
     subagents_enabled: bool,
     git_tools_enabled: bool,
+    skill_catalog: &str,
+    skill_authoring: harutal_core::skills::SkillAuthoringMode,
 ) -> String {
     let mut sections: Vec<String> = vec![harness_instructions(git_tools_enabled)];
     if subagents_enabled {
@@ -144,6 +146,18 @@ fn render_system_prompt(
     if !agent_prompt.is_empty() {
         sections.push(agent_prompt.to_owned());
     }
+    let skill_catalog = skill_catalog.trim();
+    if !skill_catalog.is_empty() {
+        sections.push(skill_catalog.to_owned());
+    }
+    sections.push(match skill_authoring {
+        harutal_core::skills::SkillAuthoringMode::Suggest => {
+            "## Skill authoring\n\nWhen the user explicitly asks you to create or edit a skill, you may write it directly under the normal permission and approval rules. For unsolicited reusable knowledge, do not write live skill roots; call tools.skills.suggest(name=..., description=..., blocks=[...]) citing completed block ids. Suggestions never defer compaction.".to_owned()
+        }
+        harutal_core::skills::SkillAuthoringMode::Off => {
+            "## Skill authoring\n\nSkill suggestions are disabled by settings (skills.agent_authoring = off); do not create or suggest skills unless the user explicitly asks you to create or edit one.".to_owned()
+        }
+    });
     sections.push(format!(
         "{SDK_SECTION_HEADER}\n\n{}\n\n{}",
         sdk_runtime_notes(workspace),
@@ -164,6 +178,7 @@ pub struct PromptManager {
     pinned_sha256: Sha256Digest,
     initial_instructions: Option<InstructionsSnapshotData>,
     pending_warnings: Vec<DiagnosticWarning>,
+    skill_catalog: String,
 }
 
 impl PromptManager {
@@ -182,6 +197,16 @@ impl PromptManager {
         workspace: &Path,
         config: &ConfigV1,
         descriptors: &[ToolDescriptor],
+    ) -> Result<Self, AgentError> {
+        Self::new_with_catalog(xdg, workspace, config, descriptors, None)
+    }
+
+    fn new_with_catalog(
+        xdg: &XdgRoots,
+        workspace: &Path,
+        config: &ConfigV1,
+        descriptors: &[ToolDescriptor],
+        pinned_catalog: Option<&str>,
     ) -> Result<Self, AgentError> {
         let provider = config
             .providers
@@ -205,12 +230,19 @@ impl PromptManager {
         let git_tools_enabled = descriptors
             .iter()
             .any(|d| d.name.as_ref().starts_with("git."));
+        let skill_catalog = pinned_catalog.map(str::to_owned).unwrap_or_else(|| {
+            harutal_skills::SkillsEngine::new(xdg.clone())
+                .catalog_prompt(config, Some(workspace))
+                .unwrap_or_default()
+        });
         let system_prompt = render_system_prompt(
             &config.agent.system_prompt,
             &sdk.source,
             workspace,
             config.agent.subagents_enabled,
             git_tools_enabled,
+            &skill_catalog,
+            config.skills.agent_authoring,
         );
         let prompt_sha256 = Sha256Digest::from_bytes(system_prompt.as_bytes());
         let sdk_sha256 = sdk.sha256;
@@ -236,6 +268,7 @@ impl PromptManager {
             pinned_sha256,
             initial_instructions,
             pending_warnings,
+            skill_catalog,
         })
     }
 
@@ -262,7 +295,13 @@ impl PromptManager {
         config: &ConfigV1,
         descriptors: &[ToolDescriptor],
     ) -> Result<Self, AgentError> {
-        let mut rebuilt = Self::new(xdg, workspace, config, descriptors)?;
+        let mut rebuilt = Self::new_with_catalog(
+            xdg,
+            workspace,
+            config,
+            descriptors,
+            Some(&self.skill_catalog),
+        )?;
         rebuilt.pinned_sha256 = self.pinned_sha256;
         rebuilt.initial_instructions = self.initial_instructions.clone();
         Ok(rebuilt)

@@ -1,6 +1,6 @@
 # Session and event log (v1)
 
-A session is an append-only event log. Everything the model sees and the GUI shows is a projection of that log. User image bytes live in per-session content-addressed blobs referenced by events; v1 has no search index, analytics/cost, skills, team, or plugin events. The session memory dict adds `memory/session.*` and `memory/reminder` events ([ADR 0042](../adr/0042-session-memory-dict.md)).
+A session is an append-only event log. Everything the model sees and the GUI shows is a projection of that log. User image bytes live in per-session content-addressed blobs referenced by events; v1 has no search index, analytics/cost, skills, team, or plugin events. The post-v1 Skills backend adds the typed `skill/suggested` event ([ADR 0013](../adr/0013-skill-suggestions-and-browser.md)); the session memory dict adds `memory/session.*` and `memory/reminder` events ([ADR 0042](../adr/0042-session-memory-dict.md)).
 
 ## On-disk layout
 

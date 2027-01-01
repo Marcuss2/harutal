@@ -315,6 +315,8 @@ impl PolicyEngine {
             | HostToolCall::AgentsListAgents(_)
             | HostToolCall::SwarmPost(_)
             | HostToolCall::SwarmRead(_)
+            | HostToolCall::SkillsLoad(_)
+            | HostToolCall::SkillsSuggest(_)
             | HostToolCall::GitStatus(_)
             | HostToolCall::GitDiff(_)
             | HostToolCall::GitLog(_)

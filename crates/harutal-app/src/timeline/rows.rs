@@ -185,7 +185,9 @@ fn classify_tool_call(call: &HostToolCall, cats: &mut ActivityCategories) {
         | HostToolCall::AgentsListModels(_)
         | HostToolCall::AgentsListAgents(_)
         | HostToolCall::SwarmPost(_)
-        | HostToolCall::SwarmRead(_) => {}
+        | HostToolCall::SwarmRead(_)
+        | HostToolCall::SkillsLoad(_)
+        | HostToolCall::SkillsSuggest(_) => {}
     }
 }
 

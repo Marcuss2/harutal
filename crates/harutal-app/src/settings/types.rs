@@ -61,7 +61,9 @@ impl SettingsTab {
     pub const fn for_section(section: SettingSection) -> Self {
         match section {
             SettingSection::Root => Self::DataAbout,
-            SettingSection::Agent | SettingSection::SessionMemory => Self::Agent,
+            SettingSection::Agent | SettingSection::SessionMemory | SettingSection::Skills => {
+                Self::Agent
+            }
             SettingSection::Permissions => Self::Permissions,
             SettingSection::Compaction => Self::Compaction,
             SettingSection::Limits => Self::Limits,

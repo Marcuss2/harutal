@@ -22,8 +22,18 @@ const ROOT_KEYS: &[&str] = &[
     "permissions",
     "compaction",
     "limits",
+    "daemon",
+    "skills",
     "providers",
 ];
+const SKILLS_KEYS: &[&str] = &[
+    "agent_authoring",
+    "extra_paths",
+    "disabled",
+    "locked",
+    "repos",
+];
+const SKILL_REPO_KEYS: &[&str] = &["id", "url", "label", "pinned_sha"];
 const AGENT_KEYS: &[&str] = &[
     "provider",
     "model",
@@ -67,6 +77,7 @@ const LIMITS_KEYS: &[&str] = &[
     "subagent_default_max_steps",
     "worktree_cargo_target",
 ];
+const DAEMON_KEYS: &[&str] = &["tray_icon"];
 const PROVIDER_KEYS: &[&str] = &[
     "display_name",
     "base_url",
@@ -534,6 +545,12 @@ fn walk_unknown(
         if children.is_empty() || children.contains(&key) {
             if let Some(child) = item_as_table_like(item) {
                 walk_unknown(child, path, diagnostics);
+            } else if let Item::ArrayOfTables(array) = item {
+                for (index, child) in array.iter().enumerate() {
+                    path.push(index.to_string());
+                    walk_unknown(child, path, diagnostics);
+                    path.pop();
+                }
             }
         } else {
             diagnostics.push(ConfigDiagnostic::unknown_key(path.join(".")));
@@ -550,6 +567,10 @@ fn allowed_children(path: &[String]) -> Option<&'static [&'static str]> {
         [root] if root == "permissions" => Some(PERMISSIONS_KEYS),
         [root] if root == "compaction" => Some(COMPACTION_KEYS),
         [root] if root == "limits" => Some(LIMITS_KEYS),
+        [root] if root == "daemon" => Some(DAEMON_KEYS),
+        [root] if root == "skills" => Some(SKILLS_KEYS),
+        [root, repos] if root == "skills" && repos == "repos" => Some(&[]),
+        [root, repos, _index] if root == "skills" && repos == "repos" => Some(SKILL_REPO_KEYS),
         [root] if root == "providers" => Some(&[]),
         [root, _provider] if root == "providers" => Some(PROVIDER_KEYS),
         [root, _provider, models] if root == "providers" && models == "models" => Some(&[]),
@@ -581,6 +602,9 @@ enum SyncContext {
     Models,
     Model,
     Reasoning,
+    Skills,
+    SkillRepos,
+    Daemon,
 }
 
 fn sync_keys(context: SyncContext) -> &'static [&'static str] {
@@ -594,6 +618,9 @@ fn sync_keys(context: SyncContext) -> &'static [&'static str] {
         SyncContext::Provider => PROVIDER_KEYS,
         SyncContext::Model => MODEL_KEYS,
         SyncContext::Reasoning => REASONING_KEYS,
+        SyncContext::Skills => SKILLS_KEYS,
+        SyncContext::SkillRepos => SKILL_REPO_KEYS,
+        SyncContext::Daemon => DAEMON_KEYS,
     }
 }
 
@@ -607,6 +634,9 @@ fn child_context(context: SyncContext, key: &str) -> Option<SyncContext> {
         (SyncContext::Root, "permissions") => Some(SyncContext::Permissions),
         (SyncContext::Root, "compaction") => Some(SyncContext::Compaction),
         (SyncContext::Root, "limits") => Some(SyncContext::Limits),
+        (SyncContext::Root, "skills") => Some(SyncContext::Skills),
+        (SyncContext::Root, "daemon") => Some(SyncContext::Daemon),
+        (SyncContext::Skills, "repos") => Some(SyncContext::SkillRepos),
         (SyncContext::Root, "providers") => Some(SyncContext::Providers),
         (SyncContext::Providers, _) => Some(SyncContext::Provider),
         (SyncContext::Provider, "models") => Some(SyncContext::Models),
@@ -648,7 +678,37 @@ fn sync_table_like(target: &mut dyn TableLike, desired: &dyn TableLike, context:
                 sync_table_like(existing_table, desired_table, child);
             }
         } else if let Some(desired_value) = desired_item.as_value() {
+            if matches!(context, SyncContext::Skills)
+                && key == "repos"
+                && desired_value
+                    .as_array()
+                    .is_some_and(|array| array.is_empty())
+            {
+                target.remove(key);
+                continue;
+            }
             set_value_preserving_decor(target, key, desired_value.clone());
+        } else if let Item::ArrayOfTables(array) = desired_item {
+            if matches!(context, SyncContext::Skills) && key == "repos" {
+                let needs_new = !matches!(target.get(key), Some(Item::ArrayOfTables(_)));
+                if needs_new {
+                    target.insert(key, Item::ArrayOfTables(array.clone()));
+                } else if let Some(Item::ArrayOfTables(existing)) = target.get_mut(key) {
+                    while existing.len() > array.len() {
+                        let last = existing.len() - 1;
+                        existing.remove(last);
+                    }
+                    for (index, desired_table) in array.iter().enumerate() {
+                        if let Some(existing_table) = existing.get_mut(index) {
+                            sync_table_like(existing_table, desired_table, SyncContext::SkillRepos);
+                        } else {
+                            existing.push(desired_table.clone());
+                        }
+                    }
+                }
+            } else {
+                target.insert(key, Item::ArrayOfTables(array.clone()));
+            }
         }
     }
 }

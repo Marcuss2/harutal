@@ -21,10 +21,11 @@ use crate::compaction::{ContextStats, ImageDropCutoff};
 use crate::content::ProgramValue;
 use crate::ids::{
     BlockId, BlockRange, CallId, ModelSelector, PositiveDuration, ProviderId, ReasoningLevel, Seq,
-    SessionId, Sha256Digest, SwarmPostId, ToolName, UserMessageRef,
+    SessionId, Sha256Digest, SkillSuggestionId, SwarmPostId, ToolName, UserMessageRef,
 };
 use crate::llm::UsageStats;
 use crate::policy::PermissionMode;
+use crate::skills::{SkillDescription, SkillDetail, SkillName};
 use crate::source::SourceState;
 use crate::subagent::{
     AgentRunStatus, BoardParticipation, DataPayloadRef, GitBranchName, SpawnSeedRequest,
@@ -344,6 +345,24 @@ pub struct ContextSourceArgs {
     pub limit: Option<u64>,
 }
 
+/// Arguments for `skills.load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsLoadArgs {
+    /// Validated skill name to load.
+    pub name: SkillName,
+}
+
+/// Arguments for `skills.suggest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsSuggestArgs {
+    /// Proposed skill name.
+    pub name: SkillName,
+    /// Brief routing description of the reusable workflow.
+    pub description: SkillDescription,
+    /// Inclusive ranges of completed blocks in this session that support the suggestion.
+    pub blocks: Vec<BlockRange>,
+}
+
 /// Result of `fs.read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FsReadOutput {
@@ -506,6 +525,32 @@ pub struct ContextSourceOutput {
     pub redacted: bool,
 }
 
+/// Result of `skills.load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsLoadOutput {
+    /// Loaded skill detail (summary, body, metadata, and relative files).
+    #[serde(flatten)]
+    pub detail: SkillDetail,
+}
+
+/// Result of `skills.suggest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsSuggestOutput {
+    /// Host-generated suggestion identifier.
+    pub suggestion_id: SkillSuggestionId,
+    /// Approved name recorded in the pending suggestion.
+    pub name: SkillName,
+    /// Approved description recorded in the pending suggestion.
+    pub description: SkillDescription,
+    /// Cited inclusive block ranges.
+    pub blocks: Vec<BlockRange>,
+    /// Source-session sequence observed when the suggestion was recorded.
+    pub snapshot_seq: Seq,
+    /// Optional advisory collision note (ADR 0023).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision_note: Option<String>,
+}
+
 /// Typed nested SDK tool call for all ten v1 built-in tools.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", content = "args", rename_all = "snake_case")]
@@ -579,6 +624,12 @@ pub enum HostToolCall {
     /// `swarm.read`
     #[serde(rename = "swarm.read")]
     SwarmRead(SwarmReadArgs),
+    /// `skills.load`
+    #[serde(rename = "skills.load")]
+    SkillsLoad(SkillsLoadArgs),
+    /// `skills.suggest`
+    #[serde(rename = "skills.suggest")]
+    SkillsSuggest(SkillsSuggestArgs),
 }
 
 /// Logged arguments for `agents.spawn_rlm` (ADR 0049).
@@ -924,6 +975,8 @@ impl HostToolCall {
             Self::AgentsListAgents(_) => "agents.list_agents",
             Self::SwarmPost(_) => "swarm.post",
             Self::SwarmRead(_) => "swarm.read",
+            Self::SkillsLoad(_) => "skills.load",
+            Self::SkillsSuggest(_) => "skills.suggest",
         };
         ToolName::try_new(name).unwrap()
     }
@@ -1002,6 +1055,12 @@ pub enum HostToolOutput {
     /// `swarm.read` result.
     #[serde(rename = "swarm.read")]
     SwarmRead(SwarmReadOutput),
+    /// `skills.load` result.
+    #[serde(rename = "skills.load")]
+    SkillsLoad(Box<SkillsLoadOutput>),
+    /// `skills.suggest` result.
+    #[serde(rename = "skills.suggest")]
+    SkillsSuggest(Box<SkillsSuggestOutput>),
 }
 
 /// Limits applied to one Python program run.

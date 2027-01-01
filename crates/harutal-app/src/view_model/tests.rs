@@ -425,6 +425,7 @@ fn test_config(stateful: bool) -> ConfigV1 {
         limits: LimitsConfig::default(),
         session_memory: Default::default(),
         daemon: Default::default(),
+        skills: Default::default(),
         providers,
     }
 }

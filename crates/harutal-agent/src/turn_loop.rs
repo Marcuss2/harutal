@@ -1376,6 +1376,7 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
                     stateful,
                     first_request_of_turn,
                     starts_new_chain,
+                    agent_authoring: settings.skills.agent_authoring,
                 },
                 &TurnNoticeStates {
                     permission_notices: &ctx.permission_notices,
@@ -2518,6 +2519,8 @@ fn host_tool_summary(call: &HostToolCall) -> String {
         HostToolCall::SwarmRead(args) => args
             .since_seq
             .map_or_else(|| "all".to_owned(), |seq| format!("since {}", seq.0)),
+        HostToolCall::SkillsLoad(args) => args.name.to_string(),
+        HostToolCall::SkillsSuggest(args) => args.name.to_string(),
     };
     let detail = detail.trim();
     if detail.is_empty() {

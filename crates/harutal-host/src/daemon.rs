@@ -21,8 +21,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harutal_core::ids::{ApprovalId, ProviderId, SessionId};
+use harutal_core::ids::{
+    ApprovalId, BlockId, ProviderId, SessionId, SkillSuggestionId, SkillTrashId,
+};
 use harutal_core::policy::ApprovalDecision;
+use harutal_core::skills::{SkillName, SkillScope, SkillStatus};
 use harutal_host_proto::{
     BlobGetChunkRequest, BlobPutChunkRequest, BoundedNdjsonCodec, ConfigEditRequest,
     ExportSessionRequest, HandshakeRequest, HostCapabilities, HostError, HostEvent,
@@ -787,6 +790,113 @@ async fn dispatch_request(
             let info = service.about_info(params.workspace).await?;
             to_value(info)
         }
+        "workspace.trust_status" => {
+            let params: WorkspaceParams = parse_params(params)?;
+            let status = service.workspace_trust_status(params.workspace)?;
+            to_value(status)
+        }
+        "workspace.set_trust" => {
+            let params: WorkspaceTrustParams = parse_params(params)?;
+            let status = service.workspace_set_trust(params.workspace, params.trusted)?;
+            to_value(status)
+        }
+        "skills.list" => {
+            let params: OptionalWorkspaceParams = parse_params(params)?;
+            let view = service.skills_list(params.workspace)?;
+            to_value(view)
+        }
+        "skills.reload" => {
+            let params: OptionalWorkspaceParams = parse_params(params)?;
+            let view = service.skills_reload(params.workspace)?;
+            to_value(view)
+        }
+        "skills.set_status" => {
+            let params: SkillStatusParams = parse_params(params)?;
+            let view = service.skills_set_status(params.name, params.scope, params.status)?;
+            to_value(view)
+        }
+        "skills.move_to_trash" => {
+            let params: SkillScopeWorkspaceParams = parse_params(params)?;
+            let entry =
+                service.skills_move_to_trash(params.name, params.scope, params.workspace)?;
+            to_value(entry)
+        }
+        "skills.trash_list" => {
+            let entries = service.skills_trash_list()?;
+            to_value(entries)
+        }
+        "skills.trash_restore" => {
+            let params: TrashRestoreParams = parse_params(params)?;
+            let view = service.skills_trash_restore(params.trash_id, params.workspace)?;
+            to_value(view)
+        }
+        "skills.trash_delete" => {
+            let params: TrashIdParams = parse_params(params)?;
+            service.skills_trash_delete(params.trash_id)?;
+            Ok(Value::Null)
+        }
+        "skills.suggestions_list" => {
+            let params: OptionalSessionParams = parse_params(params)?;
+            let items = service.skills_suggestions_list(params.session_id)?;
+            to_value(items)
+        }
+        "skills.suggestion_update" => {
+            let params: SuggestionUpdateParams = parse_params(params)?;
+            let item =
+                service.skills_suggestion_update(params.id, params.name, params.description)?;
+            to_value(item)
+        }
+        "skills.suggestion_reject" => {
+            let params: SuggestionIdParams = parse_params(params)?;
+            service.skills_suggestion_reject(params.id)?;
+            Ok(Value::Null)
+        }
+        "skills.suggestion_preview_block" => {
+            let params: SuggestionBlockParams = parse_params(params)?;
+            let excerpt = service.skills_suggestion_preview_block(params.id, params.block_id)?;
+            to_value(excerpt)
+        }
+        "skills.suggestion_launch_handoff" => {
+            let params: SuggestionHandoffParams = parse_params(params)?;
+            let item = service
+                .skills_suggestion_launch_handoff(params.id, params.scope, params.workspace)
+                .await?;
+            to_value(item)
+        }
+        "skills.repos_list" => {
+            let repos = service.skills_repos_list()?;
+            to_value(repos)
+        }
+        "skills.repo_add" => {
+            let params: RepoAddParams = parse_params(params)?;
+            let repo = service.skills_repo_add(params.url, params.label)?;
+            to_value(repo)
+        }
+        "skills.repo_remove" => {
+            let params: RepoIdParams = parse_params(params)?;
+            service.skills_repo_remove(params.repo_id)?;
+            Ok(Value::Null)
+        }
+        "skills.repos_check_updates" => {
+            let params: OptionalRepoIdParams = parse_params(params)?;
+            let repos = service.skills_repos_check_updates(params.repo_id)?;
+            to_value(repos)
+        }
+        "skills.repo_install" => {
+            let params: RepoInstallParams = parse_params(params)?;
+            let summary = service.skills_repo_install(
+                params.repo_id,
+                params.skill_name,
+                params.scope,
+                params.workspace,
+            )?;
+            to_value(summary)
+        }
+        "warnings.app_diagnostics" => {
+            let params: OptionalWorkspaceParams = parse_params(params)?;
+            let warnings = service.warnings_app_diagnostics(params.workspace)?;
+            to_value(warnings)
+        }
         other => Err(HostError::InvalidRequest(format!(
             "unknown RPC method `{other}`"
         ))),
@@ -890,6 +1000,104 @@ struct AboutInfoParams {
 struct SaveCredentialParams {
     provider_id: ProviderId,
     secret: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WorkspaceTrustParams {
+    workspace: PathBuf,
+    trusted: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OptionalWorkspaceParams {
+    #[serde(default)]
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SkillStatusParams {
+    name: SkillName,
+    scope: SkillScope,
+    status: SkillStatus,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SkillScopeWorkspaceParams {
+    name: SkillName,
+    scope: SkillScope,
+    #[serde(default)]
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TrashRestoreParams {
+    trash_id: SkillTrashId,
+    #[serde(default)]
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TrashIdParams {
+    trash_id: SkillTrashId,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OptionalSessionParams {
+    #[serde(default)]
+    session_id: Option<SessionId>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SuggestionUpdateParams {
+    id: SkillSuggestionId,
+    name: SkillName,
+    description: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SuggestionIdParams {
+    id: SkillSuggestionId,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SuggestionBlockParams {
+    id: SkillSuggestionId,
+    block_id: BlockId,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SuggestionHandoffParams {
+    id: SkillSuggestionId,
+    scope: SkillScope,
+    #[serde(default)]
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RepoAddParams {
+    url: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RepoIdParams {
+    repo_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct OptionalRepoIdParams {
+    #[serde(default)]
+    repo_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RepoInstallParams {
+    repo_id: String,
+    skill_name: SkillName,
+    scope: SkillScope,
+    #[serde(default)]
+    workspace: Option<PathBuf>,
 }
 
 #[derive(Debug, serde::Deserialize)]

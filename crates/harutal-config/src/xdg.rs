@@ -213,6 +213,50 @@ impl XdgRoots {
     pub fn response_state_cache_file(&self) -> PathBuf {
         self.cache_dir().join("response_state.json")
     }
+
+    /// Returns the Harutal-native global skills directory `$XDG_DATA_HOME/harutal/skills`.
+    #[must_use]
+    pub fn skills_dir(&self) -> PathBuf {
+        self.data_dir().join("skills")
+    }
+
+    /// Returns the pending skill-suggestions directory `$XDG_DATA_HOME/harutal/pending/skills`.
+    #[must_use]
+    pub fn pending_skills_dir(&self) -> PathBuf {
+        self.data_dir().join("pending").join("skills")
+    }
+
+    /// Returns the recoverable skill Trash directory `$XDG_DATA_HOME/harutal/trash/skills`.
+    #[must_use]
+    pub fn trash_skills_dir(&self) -> PathBuf {
+        self.data_dir().join("trash").join("skills")
+    }
+
+    /// Returns the workspace trust ledger `$XDG_DATA_HOME/harutal/projects/trusted-workspaces.toml`.
+    #[must_use]
+    pub fn trusted_workspaces_path(&self) -> PathBuf {
+        self.data_dir()
+            .join("projects")
+            .join("trusted-workspaces.toml")
+    }
+
+    /// Returns the append-only skill approval ledger `$XDG_STATE_HOME/harutal/skill-approvals.jsonl`.
+    #[must_use]
+    pub fn skill_approvals_ledger_path(&self) -> PathBuf {
+        self.state_dir().join("skill-approvals.jsonl")
+    }
+
+    /// Returns the append-only skill install ledger `$XDG_STATE_HOME/harutal/skill-installs.jsonl`.
+    #[must_use]
+    pub fn skill_installs_ledger_path(&self) -> PathBuf {
+        self.state_dir().join("skill-installs.jsonl")
+    }
+
+    /// Returns the Git skill repository cache directory `$XDG_CACHE_HOME/harutal/skills-repos`.
+    #[must_use]
+    pub fn skills_repo_cache_dir(&self) -> PathBuf {
+        self.cache_dir().join("skills-repos")
+    }
 }
 
 /// Returns whether a path is usable as an XDG root: non-empty and absolute.

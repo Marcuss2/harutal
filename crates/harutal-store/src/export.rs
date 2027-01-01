@@ -653,6 +653,23 @@ fn map_transcript_item(event: &SessionEvent) -> Option<TranscriptItem> {
             reasoning: reasoning.clone(),
             permission_mode: *permission_mode,
         }),
+        SessionEvent::SkillSuggested {
+            suggestion_id,
+            source_session_id,
+            snapshot_seq,
+            name,
+            description,
+            blocks,
+            collision_note,
+        } => Some(TranscriptItem::SkillSuggested {
+            suggestion_id: *suggestion_id,
+            source_session_id: *source_session_id,
+            snapshot_seq: *snapshot_seq,
+            name: name.clone(),
+            description: description.clone(),
+            blocks: blocks.clone(),
+            collision_note: collision_note.clone(),
+        }),
         SessionEvent::Diagnostic(diagnostic) => Some(TranscriptItem::Diagnostic {
             diagnostic: diagnostic.clone(),
         }),
@@ -1074,6 +1091,21 @@ fn render_item_markdown(out: &mut String, entry: &TranscriptEntry) {
                 permission_mode.as_str()
             ));
         }
+        TranscriptItem::SkillSuggested {
+            name,
+            description,
+            blocks,
+            ..
+        } => {
+            let ranges: Vec<String> = blocks
+                .iter()
+                .map(|range| format!("{}..={}", range.from, range.to))
+                .collect();
+            out.push_str(&format!(
+                "Skill suggestion `{name}`: {description} (cited blocks: {}).\n\n",
+                ranges.join(", ")
+            ));
+        }
         TranscriptItem::Diagnostic { diagnostic } => {
             push_fenced(out, "json", &pretty_json(diagnostic));
         }
@@ -1105,6 +1137,7 @@ fn item_label(item: &TranscriptItem) -> &'static str {
         TranscriptItem::SubagentSettled { .. } => "Subagent settled",
         TranscriptItem::Usage { .. } => "Usage",
         TranscriptItem::SessionRoute { .. } => "Session route",
+        TranscriptItem::SkillSuggested { .. } => "Skill suggested",
         TranscriptItem::Diagnostic { .. } => "Diagnostic",
     }
 }

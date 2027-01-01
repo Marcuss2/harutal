@@ -346,6 +346,18 @@ pub(super) mod payload {
     }
 
     #[derive(Deserialize)]
+    pub(crate) struct SkillSuggested {
+        pub(crate) suggestion_id: SkillSuggestionId,
+        pub(crate) source_session_id: SessionId,
+        pub(crate) snapshot_seq: Seq,
+        pub(crate) name: SkillName,
+        pub(crate) description: SkillDescription,
+        pub(crate) blocks: Vec<BlockRange>,
+        #[serde(default)]
+        pub(crate) collision_note: Option<String>,
+    }
+
+    #[derive(Deserialize)]
     pub(crate) struct SubagentSpawned {
         pub(crate) child_session_id: SessionId,
         pub(crate) lineage: SubagentLineage,

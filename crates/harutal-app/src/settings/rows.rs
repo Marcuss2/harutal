@@ -576,6 +576,7 @@ impl SettingsState {
             SettingSection::Limits => Self::limits_control(spec, config),
             SettingSection::SessionMemory => Self::session_memory_control(spec, config),
             SettingSection::Daemon => Self::daemon_control(spec, config),
+            SettingSection::Skills => Self::skills_control(spec, config),
             SettingSection::Provider | SettingSection::Model | SettingSection::ModelReasoning => (
                 RowControl::Group,
                 String::new(),
@@ -622,6 +623,84 @@ impl SettingsState {
                 String::new(),
                 false,
                 Some("unsupported daemon setting".to_owned()),
+                None,
+            ),
+        }
+    }
+
+    fn skills_control(
+        spec: &SettingSpec,
+        config: &ConfigV1,
+    ) -> (RowControl, String, bool, Option<String>, Option<String>) {
+        match spec.key {
+            "agent_authoring" => {
+                let selected = config.skills.agent_authoring.as_str().to_owned();
+                (
+                    RowControl::Enum {
+                        options: vec!["suggest".to_owned(), "off".to_owned()],
+                        selected: selected.clone(),
+                    },
+                    selected,
+                    true,
+                    None,
+                    None,
+                )
+            }
+            "extra_paths" => {
+                let values: Vec<String> = config
+                    .skills
+                    .extra_paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+                let effective = if values.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    values.join(", ")
+                };
+                (
+                    RowControl::StringList { values },
+                    effective,
+                    true,
+                    None,
+                    None,
+                )
+            }
+            "disabled" => {
+                let values = config.skills.disabled.clone();
+                let effective = if values.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    values.join(", ")
+                };
+                (
+                    RowControl::StringList { values },
+                    effective,
+                    true,
+                    None,
+                    None,
+                )
+            }
+            "locked" => {
+                let values = config.skills.locked.clone();
+                let effective = if values.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    values.join(", ")
+                };
+                (
+                    RowControl::StringList { values },
+                    effective,
+                    true,
+                    None,
+                    None,
+                )
+            }
+            _ => (
+                RowControl::Group,
+                format!("{} subscribed", config.skills.repos.len()),
+                false,
+                Some("managed in the Skills browser".to_owned()),
                 None,
             ),
         }

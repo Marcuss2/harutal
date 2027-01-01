@@ -17,6 +17,7 @@ use harutal_core::ids::{
     UserMessageRef,
 };
 use harutal_core::policy::ToolContext;
+use harutal_core::skills::RecalledBlockExcerpt;
 use harutal_core::source::SourceState;
 use harutal_core::tools::{
     ContextRecallArgs, ContextRecallOutput, ContextSourceArgs, ContextSourceOutput,
@@ -281,39 +282,23 @@ impl ContextTools {
         ctx: &ToolContext,
         args: &ContextRecallArgs,
     ) -> Result<ContextRecallOutput, ToolError> {
+        self.recall_for_session(ctx.session_id, args)
+    }
+
+    /// Reconstructs the original model-visible content of one completed block for `session_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Compaction`] with [`CompactionError::UnknownBlock`] when the block id
+    /// is unknown or was never completed, [`ToolError::Validation`] for an invalid paging limit,
+    /// and [`ToolError::Io`] when the session log cannot be read.
+    pub fn recall_for_session(
+        &self,
+        session_id: SessionId,
+        args: &ContextRecallArgs,
+    ) -> Result<ContextRecallOutput, ToolError> {
         let (offset, limit) = resolve_recall_window(args)?;
-        let prefix = self.read_active_prefix(ctx.session_id)?;
-        let active_events = expand_context_checkpoints(&prefix.events);
-        let completed = active_events
-            .iter()
-            .find_map(|envelope| match &envelope.event {
-                SessionEvent::BlockCompleted {
-                    block_id,
-                    first_seq,
-                    last_seq,
-                    ..
-                } if *block_id == args.block_id => Some((*first_seq, *last_seq)),
-                _ => None,
-            });
-        let Some((first_seq, last_seq)) = completed else {
-            return Err(ToolError::Compaction(CompactionError::UnknownBlock {
-                block_id: args.block_id.to_string(),
-            }));
-        };
-        let live =
-            ProjectionEngine::derive_model_history(&prefix.events, &placeholder_origin(), None)
-                .live_blocks
-                .iter()
-                .any(|block| block.block_id == args.block_id);
-        let within_active_segment = prefix
-            .header
-            .segment()
-            .is_none_or(|segment| first_seq >= segment.first_seq);
-        let rendered = if live || within_active_segment {
-            render_block(&active_events, first_seq, last_seq)
-        } else {
-            self.read_archived_block(ctx.session_id, args.block_id, first_seq, last_seq)?
-        };
+        let rendered = self.render_block_for_session(session_id, args.block_id)?;
         let redacted = self.redactor.redact(&rendered);
         let total_chars = u64::try_from(redacted.chars().count()).unwrap_or(u64::MAX);
         let page = if offset >= total_chars {
@@ -332,6 +317,75 @@ impl ContextTools {
             total_chars,
             truncated,
         })
+    }
+
+    /// Returns one bounded, redacted raw excerpt of a completed block for host handoff previews.
+    ///
+    /// Reads the source session log including sealed segments and reports whether secret
+    /// redaction changed the rendered text.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same typed errors as [`Self::recall_for_session`].
+    pub fn preview_block(
+        &self,
+        session_id: SessionId,
+        block_id: BlockId,
+        limit: u64,
+    ) -> Result<RecalledBlockExcerpt, ToolError> {
+        let rendered = self.render_block_for_session(session_id, block_id)?;
+        let redacted_text = self.redactor.redact(&rendered);
+        let redacted = redacted_text != rendered;
+        let total_chars = u64::try_from(redacted_text.chars().count()).unwrap_or(u64::MAX);
+        let take = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+        let text: String = redacted_text.chars().take(take).collect();
+        let returned = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
+        Ok(RecalledBlockExcerpt {
+            block_id,
+            text,
+            total_chars,
+            truncated: returned < total_chars,
+            redacted,
+        })
+    }
+
+    fn render_block_for_session(
+        &self,
+        session_id: SessionId,
+        block_id: BlockId,
+    ) -> Result<String, ToolError> {
+        let prefix = self.read_active_prefix(session_id)?;
+        let active_events = expand_context_checkpoints(&prefix.events);
+        let completed = active_events
+            .iter()
+            .find_map(|envelope| match &envelope.event {
+                SessionEvent::BlockCompleted {
+                    block_id: completed_id,
+                    first_seq,
+                    last_seq,
+                    ..
+                } if *completed_id == block_id => Some((*first_seq, *last_seq)),
+                _ => None,
+            });
+        let Some((first_seq, last_seq)) = completed else {
+            return Err(ToolError::Compaction(CompactionError::UnknownBlock {
+                block_id: block_id.to_string(),
+            }));
+        };
+        let live =
+            ProjectionEngine::derive_model_history(&prefix.events, &placeholder_origin(), None)
+                .live_blocks
+                .iter()
+                .any(|block| block.block_id == block_id);
+        let within_active_segment = prefix
+            .header
+            .segment()
+            .is_none_or(|segment| first_seq >= segment.first_seq);
+        if live || within_active_segment {
+            Ok(render_block(&active_events, first_seq, last_seq))
+        } else {
+            self.read_archived_block(session_id, block_id, first_seq, last_seq)
+        }
     }
 
     /// Returns a bounded, redacted page of one original `user/message` source and its state.

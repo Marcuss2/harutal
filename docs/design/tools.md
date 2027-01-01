@@ -1,6 +1,6 @@
 # Tools and code mode (v1)
 
-Code mode is Harutal's only tool-execution mode. The model does not receive native schemas for host tools; it receives one function tool, `run_code`, plus a generated Python SDK describing the functions available inside the program. MCP, web, skills, memory tools, agents, task, and UI tools are post-v1 and are not registered in v1.
+Code mode is Harutal's only tool-execution mode. The model does not receive native schemas for host tools; it receives one function tool, `run_code`, plus a generated Python SDK describing the functions available inside the program. MCP, web, memory tools, agents, task, and UI tools are post-v1 and are not registered in v1; the post-v1 `skills.load` / `skills.suggest` host tools are registered by the Skills backend.
 
 ## Tool descriptor
 

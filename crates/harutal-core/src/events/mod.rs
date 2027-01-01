@@ -41,7 +41,7 @@ use crate::error::{SessionDiagnostic, ToolError};
 use crate::ids::{
     ApiProtocol, ApprovalId, BlockId, BlockRange, CallId, ChainId, CompactionId, MillisTimestamp,
     ModelId, PromptCacheKey, ProviderId, ReasoningLevel, RequestId, ResponseId, Seq, SessionId,
-    Sha256Digest, StepId, SwarmPostId, ToolName, TurnId, UserMessageRef,
+    Sha256Digest, SkillSuggestionId, StepId, SwarmPostId, ToolName, TurnId, UserMessageRef,
 };
 use crate::llm::{FinishReason, ProviderErrorSummary, RequestProtocol, UsageStats};
 use crate::memory::{
@@ -49,6 +49,7 @@ use crate::memory::{
     MemorySessionSnapshot,
 };
 use crate::policy::{ApprovalDecision, PermissionMode, SessionGrantKey};
+use crate::skills::{SkillDescription, SkillName};
 use crate::source::SourceState;
 use crate::subagent::{
     DataPayloadRef, SubagentLineage, SubagentName, SubagentSeed, SubagentStatus, SwarmAuthor,

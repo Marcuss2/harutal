@@ -11,6 +11,7 @@ pub mod daemon_cli;
 pub mod in_process;
 pub mod resolver;
 pub mod service;
+pub mod skills;
 pub mod tray;
 pub mod unix_client;
 

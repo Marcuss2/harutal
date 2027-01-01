@@ -219,6 +219,30 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
             }
         }
         SessionEvent::SwarmPost { body, .. } => redact_str(redactor, body),
+        SessionEvent::SkillSuggested {
+            description,
+            collision_note,
+            ..
+        } => {
+            let mut text = description.to_string();
+            redact_str(redactor, &mut text);
+            if let Ok(redacted) = harutal_core::skills::SkillDescription::try_new(text) {
+                *description = redacted;
+            } else {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the static redacted placeholder is a valid non-empty skill description"
+                )]
+                {
+                    *description =
+                        harutal_core::skills::SkillDescription::try_new("[REDACTED]".to_owned())
+                            .expect("static redacted description is valid");
+                }
+            }
+            if let Some(note) = collision_note {
+                redact_str(redactor, note);
+            }
+        }
         SessionEvent::SubagentSettled {
             diff_summary,
             data_ref,
@@ -233,6 +257,26 @@ fn redact_event_in_place(event: &mut SessionEvent, redactor: &SecretRedactor) {
         }
         SessionEvent::Diagnostic(diagnostic) => redact_diagnostic(redactor, diagnostic),
         SessionEvent::Unknown { data, .. } => redact_json(redactor, data),
+    }
+}
+
+fn redact_skill_description(
+    redactor: &SecretRedactor,
+    description: &mut harutal_core::skills::SkillDescription,
+) {
+    let mut text = description.to_string();
+    redact_str(redactor, &mut text);
+    if let Ok(redacted) = harutal_core::skills::SkillDescription::try_new(text) {
+        *description = redacted;
+    } else {
+        #[expect(
+            clippy::expect_used,
+            reason = "the static redacted placeholder is a valid non-empty skill description"
+        )]
+        {
+            *description = harutal_core::skills::SkillDescription::try_new("[REDACTED]".to_owned())
+                .expect("static redacted description is valid");
+        }
     }
 }
 
@@ -423,6 +467,7 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
         | HostToolCall::AgentsListModels(_)
         | HostToolCall::AgentsListAgents(_)
         | HostToolCall::SwarmRead(_)
+        | HostToolCall::SkillsLoad(_)
         | HostToolCall::GitStatus(_) => {}
         HostToolCall::SwarmPost(args) => redact_str(redactor, &mut args.body),
         HostToolCall::ContextCompact(args) => {
@@ -443,6 +488,9 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
         }
         HostToolCall::AgentsSetResult(args) => {
             redact_data_payload_ref(redactor, &mut args.value);
+        }
+        HostToolCall::SkillsSuggest(args) => {
+            redact_skill_description(redactor, &mut args.description);
         }
     }
 }
@@ -577,6 +625,20 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
             for model in &mut output.models {
                 redact_str(redactor, &mut model.provider);
             }
+        }
+        HostToolOutput::SkillsLoad(output) => {
+            redact_str(redactor, &mut output.detail.body);
+            redact_opt(redactor, &mut output.detail.license);
+            redact_opt(redactor, &mut output.detail.compatibility);
+            redact_opt(redactor, &mut output.detail.allowed_tools);
+            redact_skill_description(redactor, &mut output.detail.summary.description);
+            for value in output.detail.metadata.values_mut() {
+                redact_str(redactor, value);
+            }
+        }
+        HostToolOutput::SkillsSuggest(output) => {
+            redact_skill_description(redactor, &mut output.description);
+            redact_opt(redactor, &mut output.collision_note);
         }
         HostToolOutput::AgentsListAgents(output) => {
             for agent in &mut output.agents {

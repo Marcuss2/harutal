@@ -18,6 +18,7 @@ use harutal_core::ids::{ModelId, ProviderId, ReasoningLevel, Seq};
 use harutal_core::llm::HistoryItem;
 use harutal_core::memory::MemoryLimits;
 use harutal_core::policy::PermissionMode;
+use harutal_core::skills::SkillAuthoringMode;
 use harutal_store::projection::{ProjectedHistory, latest_session_route};
 
 use crate::compaction::reminders::{ReminderState, evaluate_request_reminder};
@@ -157,6 +158,7 @@ pub(crate) struct TurnNoticeInputs<'a> {
     pub(crate) stateful: bool,
     pub(crate) first_request_of_turn: bool,
     pub(crate) starts_new_chain: bool,
+    pub(crate) agent_authoring: SkillAuthoringMode,
 }
 
 /// Closed pre-request notice evaluator and coalescer (ADR 0055).
@@ -223,14 +225,26 @@ impl TurnNoticePipeline {
                 )
             };
             events.extend(decision.events);
-            if let Some(HistoryItem::RuntimeNotice { text }) = decision.tail {
+            if let Some(HistoryItem::RuntimeNotice { mut text }) = decision.tail {
+                if inputs.agent_authoring == SkillAuthoringMode::Suggest {
+                    text.push_str(
+                        "\n\nIf the completed blocks capture a reusable workflow, you may call tools.skills.suggest(name=..., description=..., blocks=[...]) citing their block ids; suggestions never defer compaction.",
+                    );
+                }
                 notices.push(TurnNotice {
                     kind: TurnNoticeKind::Compaction,
                     text,
                 });
             }
             *pending_tail = None;
-        } else if let Some(HistoryItem::RuntimeNotice { text }) = pending_tail.take() {
+        } else if let Some(HistoryItem::RuntimeNotice { mut text }) = pending_tail.take() {
+            if inputs.agent_authoring == SkillAuthoringMode::Suggest
+                && text.contains("Context usage is")
+            {
+                text.push_str(
+                    "\n\nIf the completed blocks capture a reusable workflow, you may call tools.skills.suggest(name=..., description=..., blocks=[...]) citing their block ids; suggestions never defer compaction.",
+                );
+            }
             notices.push(TurnNotice {
                 kind: TurnNoticeKind::Compaction,
                 text,
@@ -408,6 +422,7 @@ mod tests {
             stateful: false,
             first_request_of_turn: false,
             starts_new_chain: false,
+            agent_authoring: SkillAuthoringMode::Suggest,
         }
     }
 

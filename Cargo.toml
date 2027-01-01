@@ -7,13 +7,14 @@ members = [
     "crates/harutal-llm",
     "crates/harutal-runtime",
     "crates/harutal-agent",
+    "crates/harutal-skills",
     "crates/harutal-host-proto",
     "crates/harutal-host",
     "crates/harutal-cli",
     "crates/harutal-app",
 ]
-# Post-v1 scaffolds retained for later work; not part of the v1 workspace build (ADR 0017):
-# crates/harutal-skills, crates/harutal-mcp, crates/harutal-memory, crates/harutal-web
+# Post-v1 scaffolds retained for later work; not part of the workspace build yet (ADR 0017):
+# crates/harutal-mcp, crates/harutal-memory, crates/harutal-web
 
 [workspace.package]
 version = "0.0.1"
@@ -30,6 +31,7 @@ harutal-agent = { version = "0.0.1", path = "crates/harutal-agent" }
 harutal-config = { version = "0.0.1", path = "crates/harutal-config" }
 harutal-llm = { version = "0.0.1", path = "crates/harutal-llm" }
 harutal-store = { version = "0.0.1", path = "crates/harutal-store" }
+harutal-skills = { version = "0.0.1", path = "crates/harutal-skills" }
 harutal-runtime = { version = "0.0.1", path = "crates/harutal-runtime" }
 harutal-host-proto = { version = "0.0.1", path = "crates/harutal-host-proto" }
 harutal-host = { version = "0.0.1", path = "crates/harutal-host" }

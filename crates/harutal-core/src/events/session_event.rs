@@ -458,6 +458,23 @@ pub enum SessionEvent {
         /// Optional structured Python result returned by the child (`<= 64 KiB` inline or blob).
         data_ref: Option<DataPayloadRef>,
     },
+    /// A pending skill suggestion was recorded (`skill/suggested`, ADR 0013).
+    SkillSuggested {
+        /// Host-generated pending suggestion identifier.
+        suggestion_id: SkillSuggestionId,
+        /// Session that authored the suggestion.
+        source_session_id: SessionId,
+        /// Last source-session sequence observed when the suggestion was recorded.
+        snapshot_seq: Seq,
+        /// Proposed skill name.
+        name: SkillName,
+        /// Brief routing description of the reusable workflow.
+        description: SkillDescription,
+        /// Cited inclusive block ranges in the source session.
+        blocks: Vec<BlockRange>,
+        /// Optional advisory collision note (ADR 0023).
+        collision_note: Option<String>,
+    },
     /// A typed diagnostic record (`diagnostic/error` or `diagnostic/warning`).
     Diagnostic(SessionDiagnostic),
     /// An event type this app does not understand, preserved verbatim.
@@ -516,6 +533,7 @@ impl SessionEvent {
             Self::SessionRoute { .. } => "session/route",
             Self::SubagentSpawned { .. } => "subagent/spawned",
             Self::SubagentSettled { .. } => "subagent/settled",
+            Self::SkillSuggested { .. } => "skill/suggested",
             Self::Diagnostic(diagnostic) => diagnostic.event_type(),
             Self::Unknown { event_type, .. } => event_type.as_str(),
         }
@@ -964,6 +982,26 @@ impl SessionEvent {
                 insert_opt(&mut data, "memory", memory)?;
                 data
             }
+            Self::SkillSuggested {
+                suggestion_id,
+                source_session_id,
+                snapshot_seq,
+                name,
+                description,
+                blocks,
+                collision_note,
+            } => {
+                let mut data = payload_map!(
+                    "suggestion_id" => suggestion_id,
+                    "source_session_id" => source_session_id,
+                    "snapshot_seq" => snapshot_seq,
+                    "name" => name,
+                    "description" => description,
+                    "blocks" => blocks,
+                );
+                insert_opt(&mut data, "collision_note", collision_note)?;
+                data
+            }
             Self::Diagnostic(diagnostic) => match diagnostic {
                 SessionDiagnostic::Error(error) => serde_json::to_value(error)?,
                 SessionDiagnostic::Warning(warning) => serde_json::to_value(warning)?,
@@ -1358,6 +1396,18 @@ impl SessionEvent {
                     duration: payload.duration,
                     diff_summary: payload.diff_summary,
                     data_ref: payload.data_ref,
+                }
+            }
+            "skill/suggested" => {
+                let payload: payload::SkillSuggested = decode_payload(&data)?;
+                Self::SkillSuggested {
+                    suggestion_id: payload.suggestion_id,
+                    source_session_id: payload.source_session_id,
+                    snapshot_seq: payload.snapshot_seq,
+                    name: payload.name,
+                    description: payload.description,
+                    blocks: payload.blocks,
+                    collision_note: payload.collision_note,
                 }
             }
             "diagnostic/error" => {

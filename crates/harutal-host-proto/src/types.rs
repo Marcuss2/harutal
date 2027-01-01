@@ -12,6 +12,7 @@ use harutal_core::ids::{
 };
 use harutal_core::llm::{DiscoveredModel, Provenance, ProviderErrorSummary};
 use harutal_core::policy::{ApprovalDecision, ApprovalPrompt, PermissionMode};
+use harutal_core::skills::PendingSkillSuggestion;
 use harutal_core::source::SourceState;
 use harutal_core::subagent::SubagentLineage;
 use harutal_core::tools::ContextSourceOutput;
@@ -623,6 +624,15 @@ pub enum HostEvent {
         /// Discovered models or sanitized provider error summary.
         result: Result<Vec<DiscoveredModel>, ProviderErrorSummary>,
     },
+    /// A new pending skill suggestion was recorded for a session (ADR 0013).
+    SkillSuggested {
+        /// Session that authored the suggestion.
+        session_id: SessionId,
+        /// Persisted pending suggestion record.
+        suggestion: PendingSkillSuggestion,
+    },
+    /// The visible skills catalog changed (trust, status, reload, trash, or repo install).
+    SkillsCatalogUpdated,
     /// Sanitized control/error notice.
     HostError {
         /// Optional session associated with the error.

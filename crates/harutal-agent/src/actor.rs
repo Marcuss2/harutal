@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -56,6 +56,7 @@ use crate::tools::pipeline::{
     ApprovalChannel, ApprovalOutcome, EventSink, FsToolHandler, ProgramClockPause, ToolPipeline,
     ToolPipelineConfig,
 };
+use crate::tools::skills::SkillsTools;
 use crate::turn_loop::{
     SessionRuntime, TurnContext, UiEmitter, WarningWatchdog, consume_provider_item_drops,
     diagnostic_warning_text, lock, next_turn_id, push_ui,
@@ -285,7 +286,7 @@ impl RuntimeDeps {
         let pipeline = ToolPipeline::new(ToolPipelineConfig {
             session_id: self.session_id,
             policy: self.policy.clone(),
-            redactor,
+            redactor: redactor.clone(),
             sessions_root: self.xdg.sessions_dir(),
             budget,
             fs: Arc::clone(&self.fs),
@@ -301,7 +302,16 @@ impl RuntimeDeps {
         .with_rustc_wrapper(self.rustc_wrapper.clone())
         .with_subagents_enabled(config.agent.subagents_enabled)
         .with_endpoint(Arc::clone(&self.endpoint))
-        .with_agents_handler(agents_handler);
+        .with_agents_handler(agents_handler)
+        .with_skills_handler(Arc::new(SkillsTools::new(
+            self.xdg.clone(),
+            self.workspace.clone(),
+            config.clone(),
+            self.xdg.sessions_dir(),
+            self.session_id,
+            Arc::clone(&sink),
+            redactor.clone(),
+        )));
         let prompt = match existing_prompt {
             Some(existing) => {
                 let rebuilt = lock(existing).rebuild_with_pinned_state(
@@ -341,6 +351,48 @@ impl RuntimeDeps {
             redactor: Arc::clone(&self.redactor),
             state_cache: Arc::new(ResponseStateCache::new(self.xdg.cache_dir())),
         })
+    }
+}
+
+/// Expands an explicit `/skill-name` user invocation into a clean skill-body block.
+///
+/// The skill is resolved through the trust-gated user-invocable loader; unknown, disabled, or
+/// non-user-invocable names leave the original text untouched.
+fn apply_explicit_skill_invocation(
+    xdg: &XdgRoots,
+    workspace: &Path,
+    config: &ConfigV1,
+    text: String,
+) -> String {
+    let Some(rest) = text.strip_prefix('/') else {
+        return text;
+    };
+    let (name_part, remainder) = match rest.find(char::is_whitespace) {
+        Some(index) => (&rest[..index], rest[index..].trim_start()),
+        None => (rest, ""),
+    };
+    let Ok(name) = harutal_core::skills::SkillName::try_new(name_part.to_owned()) else {
+        return text;
+    };
+    let original = text.clone();
+    let engine = harutal_skills::SkillsEngine::new(xdg.clone());
+    let loaded = match engine.load_user_invocable(config, Some(workspace), &name) {
+        Ok(loaded) => loaded,
+        Err(harutal_skills::SkillError::NotFound { .. }) => return text,
+        Err(error) => {
+            return format!("{original}\n\n[Skill `/{name}` was not invoked: {error}]");
+        }
+    };
+    if remainder.is_empty() {
+        format!(
+            "User command: {original}\n\n<skill name=\"{name}\">\n{}\n</skill>",
+            loaded.detail.body
+        )
+    } else {
+        format!(
+            "User command: {original}\n\n<skill name=\"{name}\">\n{}\n</skill>\n\n{remainder}",
+            loaded.detail.body
+        )
     }
 }
 
@@ -778,6 +830,16 @@ impl SessionActor {
             return Ok(prelude);
         }
         let settings_snapshot = lock(&self.session).settings.clone();
+        let text = if inbound.is_some() {
+            text
+        } else {
+            apply_explicit_skill_invocation(
+                &self.deps.xdg,
+                &self.workspace,
+                &settings_snapshot,
+                text,
+            )
+        };
         let content = if inbound.is_some() {
             Vec::new()
         } else {
@@ -2134,5 +2196,47 @@ mod tests {
             full.events.len(),
             usize::try_from(SPLIT_EVENT_THRESHOLD).unwrap() + 3
         );
+    }
+
+    #[test]
+    fn explicit_slash_skill_invocation_expands_body_and_leaves_unknown_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let xdg = XdgRoots::from_paths(
+            Some(root),
+            Some(&root.join("config")),
+            Some(&root.join("data")),
+            Some(&root.join("state")),
+            Some(&root.join("cache")),
+        )
+        .unwrap();
+        let workspace = root.join("workspace");
+        let skill_dir = workspace.join(".agents").join("skills").join("demo-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill.\n---\n\nUse the demo workflow.\n",
+        )
+        .unwrap();
+        harutal_skills::WorkspaceTrustLedger::new(xdg.trusted_workspaces_path())
+            .set_trust(&workspace, true)
+            .unwrap();
+        let config = ConfigV1::default();
+        let expanded = apply_explicit_skill_invocation(
+            &xdg,
+            &workspace,
+            &config,
+            "/demo-skill please run".to_owned(),
+        );
+        assert!(expanded.contains("<skill name=\"demo-skill\">"));
+        assert!(expanded.contains("Use the demo workflow."));
+        assert!(expanded.contains("please run"));
+        let unknown = apply_explicit_skill_invocation(
+            &xdg,
+            &workspace,
+            &config,
+            "/unknown-skill please run".to_owned(),
+        );
+        assert_eq!(unknown, "/unknown-skill please run");
     }
 }

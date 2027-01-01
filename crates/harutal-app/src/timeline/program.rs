@@ -628,6 +628,8 @@ pub(super) fn host_tool_label(call: &HostToolCall) -> &'static str {
         HostToolCall::AgentsListAgents(_) => "List subagents",
         HostToolCall::SwarmPost(_) => "Swarm post",
         HostToolCall::SwarmRead(_) => "Read swarm board",
+        HostToolCall::SkillsLoad(_) => "Load skill",
+        HostToolCall::SkillsSuggest(_) => "Suggest skill",
     }
 }
 
@@ -682,6 +684,10 @@ pub(super) fn host_tool_preview(call: &HostToolCall) -> String {
         HostToolCall::SwarmRead(args) => args
             .since_seq
             .map_or_else(|| "all posts".to_owned(), |seq| format!("since {}", seq.0)),
+        HostToolCall::SkillsLoad(args) => args.name.to_string(),
+        HostToolCall::SkillsSuggest(args) => {
+            format!("{} ({} range(s))", args.name, args.blocks.len())
+        }
     }
 }
 
@@ -1000,6 +1006,25 @@ pub(super) fn render_host_tool_output(ui: &mut Ui, call: &HostToolCall, output: 
         }
         HostToolOutput::AgentsListAgents(output) => {
             ui.label(RichText::new(format!("{} child session(s)", output.agents.len())).small());
+        }
+        HostToolOutput::SkillsLoad(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "Loaded skill {} ({} file(s))",
+                    output.detail.summary.name,
+                    output.detail.files.len()
+                ))
+                .small(),
+            );
+        }
+        HostToolOutput::SkillsSuggest(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "Suggested skill {} ({})",
+                    output.name, output.suggestion_id
+                ))
+                .small(),
+            );
         }
     }
 }

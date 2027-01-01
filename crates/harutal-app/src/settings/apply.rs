@@ -37,6 +37,7 @@ pub(super) fn apply_input(
         SettingSection::Limits => apply_limits_input(config, spec, input, edits),
         SettingSection::SessionMemory => apply_session_memory_input(config, spec, input, edits),
         SettingSection::Daemon => apply_daemon_input(config, spec, segments, input, edits),
+        SettingSection::Skills => apply_skills_input(config, spec, segments, input, edits),
         SettingSection::Provider => {
             apply_provider_input(config, spec, segments, input, edits, refresh)
         }
@@ -64,6 +65,65 @@ pub(super) fn apply_daemon_input(
             Ok(())
         }
         _ => Err(format!("unsupported daemon setting `{}`", spec.path)),
+    }
+}
+
+pub(super) fn apply_skills_input(
+    config: &mut ConfigV1,
+    spec: &SettingSpec,
+    segments: &[String],
+    input: SettingInput,
+    edits: &mut Vec<DocEdit>,
+) -> Result<(), String> {
+    match spec.key {
+        "agent_authoring" => {
+            let raw = input_text(input)?;
+            let mode = match raw.trim() {
+                "suggest" => harutal_core::skills::SkillAuthoringMode::Suggest,
+                "off" => harutal_core::skills::SkillAuthoringMode::Off,
+                other => {
+                    return Err(format!(
+                        "agent_authoring must be `suggest` or `off`, got `{other}`"
+                    ));
+                }
+            };
+            config.skills.agent_authoring = mode;
+            edits.push(DocEdit::SetValue {
+                segments: segments.to_vec(),
+                value: Value::from(mode.as_str()),
+            });
+            Ok(())
+        }
+        "extra_paths" => {
+            let values = input_list(input)?;
+            let paths: Vec<PathBuf> = values.iter().map(PathBuf::from).collect();
+            config.skills.extra_paths = paths;
+            edits.push(DocEdit::SetValue {
+                segments: segments.to_vec(),
+                value: Value::Array(values.into_iter().map(Value::from).collect()),
+            });
+            Ok(())
+        }
+        "disabled" => {
+            let values = input_list(input)?;
+            config.skills.disabled = values.clone();
+            edits.push(DocEdit::SetValue {
+                segments: segments.to_vec(),
+                value: Value::Array(values.into_iter().map(Value::from).collect()),
+            });
+            Ok(())
+        }
+        "locked" => {
+            let values = input_list(input)?;
+            config.skills.locked = values.clone();
+            edits.push(DocEdit::SetValue {
+                segments: segments.to_vec(),
+                value: Value::Array(values.into_iter().map(Value::from).collect()),
+            });
+            Ok(())
+        }
+        "repos" => Err("git skill repositories are managed in the Skills browser".to_owned()),
+        _ => Err(format!("unsupported skills setting `{}`", spec.path)),
     }
 }
 
@@ -1061,6 +1121,27 @@ pub(super) fn apply_reset(
             match spec.key {
                 "tray_icon" => config.daemon.tray_icon = defaults.tray_icon,
                 _ => return Err(format!("unsupported daemon setting `{}`", spec.path)),
+            }
+            edits.push(DocEdit::Remove {
+                segments: segments.to_vec(),
+            });
+            Ok(())
+        }
+        SettingSection::Skills => {
+            let defaults = harutal_config::schema::SkillsConfig::default();
+            match spec.key {
+                "agent_authoring" => {
+                    config.skills.agent_authoring = defaults.agent_authoring;
+                }
+                "extra_paths" => config.skills.extra_paths = defaults.extra_paths,
+                "disabled" => config.skills.disabled = defaults.disabled,
+                "locked" => config.skills.locked = defaults.locked,
+                "repos" => {
+                    return Err(
+                        "git skill repositories are managed in the Skills browser".to_owned()
+                    );
+                }
+                _ => return Err(format!("unsupported skills setting `{}`", spec.path)),
             }
             edits.push(DocEdit::Remove {
                 segments: segments.to_vec(),

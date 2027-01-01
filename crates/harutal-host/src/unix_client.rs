@@ -11,8 +11,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use harutal_core::ids::{ApprovalId, ProviderId, Seq, SessionId};
+use harutal_core::ids::{
+    ApprovalId, BlockId, ProviderId, Seq, SessionId, SkillSuggestionId, SkillTrashId,
+};
 use harutal_core::policy::ApprovalDecision;
+use harutal_core::skills::{
+    AppWarning, GitSkillRepoView, PendingSkillSuggestion, RecalledBlockExcerpt, SkillName,
+    SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView, TrustStatus,
+};
 use harutal_host_proto::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, BoundedNdjsonCodec,
     BoxFuture, ConfigCommitOutcome, ConfigEditRequest, CredentialStatus, ExportSessionRequest,
@@ -459,6 +465,235 @@ impl HostClient for UnixSocketHostClient {
             self.call("session.export", Some(params), false).await
         })
     }
+
+    fn workspace_trust_status(
+        &self,
+        workspace: PathBuf,
+    ) -> BoxFuture<'_, Result<TrustStatus, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&WorkspaceParams { workspace })?;
+            self.call("workspace.trust_status", Some(params), false)
+                .await
+        })
+    }
+
+    fn workspace_set_trust(
+        &self,
+        workspace: PathBuf,
+        trusted: bool,
+    ) -> BoxFuture<'_, Result<TrustStatus, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&WorkspaceTrustParams { workspace, trusted })?;
+            self.call("workspace.set_trust", Some(params), false).await
+        })
+    }
+
+    fn skills_list(
+        &self,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillsCatalogView, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&OptionalWorkspaceParams { workspace })?;
+            self.call("skills.list", Some(params), false).await
+        })
+    }
+
+    fn skills_reload(
+        &self,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillsCatalogView, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&OptionalWorkspaceParams { workspace })?;
+            self.call("skills.reload", Some(params), false).await
+        })
+    }
+
+    fn skills_set_status(
+        &self,
+        name: SkillName,
+        scope: SkillScope,
+        status: SkillStatus,
+    ) -> BoxFuture<'_, Result<SkillsCatalogView, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&SkillStatusParams {
+                name,
+                scope,
+                status,
+            })?;
+            self.call("skills.set_status", Some(params), false).await
+        })
+    }
+
+    fn skills_move_to_trash(
+        &self,
+        name: SkillName,
+        scope: SkillScope,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillTrashEntry, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&SkillScopeWorkspaceParams {
+                name,
+                scope,
+                workspace,
+            })?;
+            self.call("skills.move_to_trash", Some(params), false).await
+        })
+    }
+
+    fn skills_trash_list(&self) -> BoxFuture<'_, Result<Vec<SkillTrashEntry>, HostError>> {
+        Box::pin(async move { self.call("skills.trash_list", None, false).await })
+    }
+
+    fn skills_trash_restore(
+        &self,
+        trash_id: SkillTrashId,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillsCatalogView, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&TrashRestoreParams {
+                trash_id,
+                workspace,
+            })?;
+            self.call("skills.trash_restore", Some(params), false).await
+        })
+    }
+
+    fn skills_trash_delete(&self, trash_id: SkillTrashId) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            let params = params_value(&TrashIdParams { trash_id })?;
+            self.call("skills.trash_delete", Some(params), false).await
+        })
+    }
+
+    fn skills_suggestions_list(
+        &self,
+        session_id: Option<SessionId>,
+    ) -> BoxFuture<'_, Result<Vec<PendingSkillSuggestion>, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&OptionalSessionParams { session_id })?;
+            self.call("skills.suggestions_list", Some(params), false)
+                .await
+        })
+    }
+
+    fn skills_suggestion_update(
+        &self,
+        id: SkillSuggestionId,
+        name: SkillName,
+        description: String,
+    ) -> BoxFuture<'_, Result<PendingSkillSuggestion, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&SuggestionUpdateParams {
+                id,
+                name,
+                description,
+            })?;
+            self.call("skills.suggestion_update", Some(params), false)
+                .await
+        })
+    }
+
+    fn skills_suggestion_reject(
+        &self,
+        id: SkillSuggestionId,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            let params = params_value(&SuggestionIdParams { id })?;
+            self.call("skills.suggestion_reject", Some(params), false)
+                .await
+        })
+    }
+
+    fn skills_suggestion_preview_block(
+        &self,
+        id: SkillSuggestionId,
+        block_id: BlockId,
+    ) -> BoxFuture<'_, Result<RecalledBlockExcerpt, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&SuggestionBlockParams { id, block_id })?;
+            self.call("skills.suggestion_preview_block", Some(params), false)
+                .await
+        })
+    }
+
+    fn skills_suggestion_launch_handoff(
+        &self,
+        id: SkillSuggestionId,
+        scope: SkillScope,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SessionListItem, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&SuggestionHandoffParams {
+                id,
+                scope,
+                workspace,
+            })?;
+            self.call("skills.suggestion_launch_handoff", Some(params), false)
+                .await
+        })
+    }
+
+    fn skills_repos_list(&self) -> BoxFuture<'_, Result<Vec<GitSkillRepoView>, HostError>> {
+        Box::pin(async move { self.call("skills.repos_list", None, false).await })
+    }
+
+    fn skills_repo_add(
+        &self,
+        url: String,
+        label: Option<String>,
+    ) -> BoxFuture<'_, Result<GitSkillRepoView, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&RepoAddParams { url, label })?;
+            self.call("skills.repo_add", Some(params), false).await
+        })
+    }
+
+    fn skills_repo_remove(&self, repo_id: String) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            let params = params_value(&RepoIdParams { repo_id })?;
+            self.call("skills.repo_remove", Some(params), false).await
+        })
+    }
+
+    fn skills_repos_check_updates(
+        &self,
+        repo_id: Option<String>,
+    ) -> BoxFuture<'_, Result<Vec<GitSkillRepoView>, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&OptionalRepoIdParams { repo_id })?;
+            self.call("skills.repos_check_updates", Some(params), false)
+                .await
+        })
+    }
+
+    fn skills_repo_install(
+        &self,
+        repo_id: String,
+        skill_name: SkillName,
+        scope: SkillScope,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SkillSummary, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&RepoInstallParams {
+                repo_id,
+                skill_name,
+                scope,
+                workspace,
+            })?;
+            self.call("skills.repo_install", Some(params), false).await
+        })
+    }
+
+    fn warnings_app_diagnostics(
+        &self,
+        workspace: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<Vec<AppWarning>, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&OptionalWorkspaceParams { workspace })?;
+            self.call("warnings.app_diagnostics", Some(params), false)
+                .await
+        })
+    }
 }
 
 async fn writer_task(
@@ -589,6 +824,8 @@ fn deliver_event(state: &mut SubscriptionState, event: HostEvent) {
             | HostEvent::ApprovalDecided { .. }
             | HostEvent::ConfigUpdated { .. }
             | HostEvent::SnapshotChunk(_)
+            | HostEvent::SkillSuggested { .. }
+            | HostEvent::SkillsCatalogUpdated
     );
     if state.tx.capacity() <= 1 {
         if durable {
@@ -690,6 +927,96 @@ struct SubscribeWireRequest {
     subscription_id: u64,
     #[serde(flatten)]
     request: SubscribeRequest,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceTrustParams {
+    workspace: PathBuf,
+    trusted: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct OptionalWorkspaceParams {
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillStatusParams {
+    name: SkillName,
+    scope: SkillScope,
+    status: SkillStatus,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillScopeWorkspaceParams {
+    name: SkillName,
+    scope: SkillScope,
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct TrashRestoreParams {
+    trash_id: SkillTrashId,
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct TrashIdParams {
+    trash_id: SkillTrashId,
+}
+
+#[derive(Debug, Serialize)]
+struct OptionalSessionParams {
+    session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Serialize)]
+struct SuggestionUpdateParams {
+    id: SkillSuggestionId,
+    name: SkillName,
+    description: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SuggestionIdParams {
+    id: SkillSuggestionId,
+}
+
+#[derive(Debug, Serialize)]
+struct SuggestionBlockParams {
+    id: SkillSuggestionId,
+    block_id: BlockId,
+}
+
+#[derive(Debug, Serialize)]
+struct SuggestionHandoffParams {
+    id: SkillSuggestionId,
+    scope: SkillScope,
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct RepoAddParams {
+    url: String,
+    label: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RepoIdParams {
+    repo_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OptionalRepoIdParams {
+    repo_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RepoInstallParams {
+    repo_id: String,
+    skill_name: SkillName,
+    scope: SkillScope,
+    workspace: Option<PathBuf>,
 }
 
 #[derive(Debug, serde::Deserialize)]
