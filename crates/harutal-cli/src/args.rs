@@ -119,6 +119,8 @@ Options:
   --reasoning <LEVEL>         Override reasoning level (in-memory)
   --rlm                       Enable RLM subagents (in-memory)
   --no-rlm                    Disable RLM subagents (in-memory)
+  --ast                       Enable ast-grep structural tools (in-memory)
+  --no-ast                    Disable ast-grep structural tools (in-memory)
   --max-steps <N>             Override max steps per turn (in-memory)
   --timeout-secs <N>          Wall-clock timeout; calls out-of-band Stop (exit 124)
   --worker-bin <PATH>         Override harutal-monty-worker executable path
@@ -227,6 +229,8 @@ where
             "--daemon" => args.daemon = true,
             "--rlm" => args.overrides.subagents_enabled = Some(true),
             "--no-rlm" => args.overrides.subagents_enabled = Some(false),
+            "--ast" => args.overrides.ast_tools_enabled = Some(true),
+            "--no-ast" => args.overrides.ast_tools_enabled = Some(false),
             "--workspace" => {
                 workspace_seen = true;
                 args.workspace = PathBuf::from(next_os(&mut it, "--workspace")?);
@@ -368,6 +372,8 @@ fn is_known_non_export_flag(flag: &str) -> bool {
             | "--reasoning"
             | "--rlm"
             | "--no-rlm"
+            | "--ast"
+            | "--no-ast"
             | "--max-steps"
             | "--timeout-secs"
             | "--worker-bin"

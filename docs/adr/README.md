@@ -62,6 +62,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0055](0055-turn-notice-pipeline-and-permission-notices.md) | Universal Turn Notice Pipeline and Permission Mode Notices | Accepted (amends ADR 0025/0027 delivery mechanism and ADR 0049 `session/route` scope) | Core (`notices.rs` tail notice coalescing, `PermissionMode` notices, root `session/route`) |
 | [0056](0056-skill-finding-lints-and-skills-page-diagnostics.md) | Skill finding lints, Skills-page diagnostics, and Paradox finding tooltips | Accepted (amends ADR 0013 and ADR 0041) | Post-v1 (`harutal-skills` lints/scanner, Skills page, Warnings drawer) |
 | [0057](0057-composer-slash-palette-and-inline-skill-invocation.md) | Composer slash palette and inline skill invocation | Accepted (amends ADR 0013) | Post-v1 (`slash_palette.rs`, composer `/` autocomplete, inline `/skill-name` expansion) |
+| [0058](0058-ast-grep-structural-tools.md) | Thin `tools.ast.{search,replace}` structural tools via `ast-grep` | Accepted (amends ADR 0017 and ADR 0054) | Post-v1 (`tools.ast.search`/`replace`, `agent.ast_tools_enabled`, `--ast`/`--no-ast` A/B flags) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

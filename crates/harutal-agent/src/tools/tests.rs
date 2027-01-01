@@ -17,11 +17,24 @@ fn has_agent_tools(descriptors: &[ToolDescriptor]) -> bool {
         .any(|d| d.name.as_ref().starts_with("agents.") || d.name.as_ref().starts_with("swarm."))
 }
 
-fn expected_descriptors(workspace: &Path, subagents_enabled: bool) -> Vec<ToolDescriptor> {
+fn has_ast_tools(descriptors: &[ToolDescriptor]) -> bool {
+    descriptors
+        .iter()
+        .any(|d| d.name.as_ref().starts_with("ast."))
+}
+
+fn expected_descriptors(
+    workspace: &Path,
+    subagents_enabled: bool,
+    ast_tools_enabled: bool,
+) -> Vec<ToolDescriptor> {
     let mut expected = fs::descriptors();
     expected.push(shell::shell_descriptor());
     if workspace.join(".git").exists() {
         expected.extend(git::descriptors());
+    }
+    if ast_tools_enabled && ast::ast_grep_available() {
+        expected.extend(ast::descriptors());
     }
     expected.extend(context_read::descriptors());
     expected.extend(skills::descriptors());
@@ -75,18 +88,24 @@ fn active_descriptors_follow_workspace_git_and_subagent_flags() {
 
     for workspace in [&repo, &worktree, &subdir, &plain] {
         for subagents_enabled in [false, true] {
-            let active = active_descriptors(workspace, subagents_enabled);
-            assert_eq!(
-                active,
-                expected_descriptors(workspace, subagents_enabled),
-                "unexpected descriptor list for {} (subagents={subagents_enabled})",
-                workspace.display()
-            );
-            assert_eq!(has_git_tools(&active), workspace_has_git(workspace));
-            assert_eq!(has_agent_tools(&active), subagents_enabled);
-            assert!(active.iter().any(|d| d.name.as_ref() == "fs.read"));
-            assert!(active.iter().any(|d| d.name.as_ref() == "shell.exec"));
-            assert!(active.iter().any(|d| d.name.as_ref() == "context.stats"));
+            for ast_tools_enabled in [false, true] {
+                let active = active_descriptors(workspace, subagents_enabled, ast_tools_enabled);
+                assert_eq!(
+                    active,
+                    expected_descriptors(workspace, subagents_enabled, ast_tools_enabled),
+                    "unexpected descriptor list for {} (subagents={subagents_enabled}, ast={ast_tools_enabled})",
+                    workspace.display()
+                );
+                assert_eq!(has_git_tools(&active), workspace_has_git(workspace));
+                assert_eq!(
+                    has_ast_tools(&active),
+                    ast_tools_enabled && ast::ast_grep_available()
+                );
+                assert_eq!(has_agent_tools(&active), subagents_enabled);
+                assert!(active.iter().any(|d| d.name.as_ref() == "fs.read"));
+                assert!(active.iter().any(|d| d.name.as_ref() == "shell.exec"));
+                assert!(active.iter().any(|d| d.name.as_ref() == "context.stats"));
+            }
         }
     }
 }

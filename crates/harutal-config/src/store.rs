@@ -42,6 +42,7 @@ const AGENT_KEYS: &[&str] = &[
     "output_limit_tokens",
     "max_steps_per_turn",
     "subagents_enabled",
+    "ast_tools_enabled",
     "subagent_provider",
     "subagent_model",
     "subagent_reasoning",

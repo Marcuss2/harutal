@@ -64,13 +64,19 @@ const NO_GIT_TOOL_GUIDANCE: &str = r#"- Inspect and edit with native tools inste
   files, hits = await asyncio.gather(tools.fs.glob(pattern="**/*"), tools.fs.grep(pattern="TODO"))
   ```"#;
 
-fn harness_instructions(git_tools_enabled: bool) -> String {
+fn harness_instructions(git_tools_enabled: bool, ast_tools_enabled: bool) -> String {
     let guidance = if git_tools_enabled {
         GIT_TOOL_GUIDANCE
     } else {
         NO_GIT_TOOL_GUIDANCE
     };
-    HARNESS_INSTRUCTIONS.replace("{{GIT_TOOL_GUIDANCE}}", guidance)
+    let mut text = HARNESS_INSTRUCTIONS.replace("{{GIT_TOOL_GUIDANCE}}", guidance);
+    if ast_tools_enabled {
+        text.push_str(
+            "\n- For syntax-aware structural search and multi-file refactors across code, prefer `tools.ast.search` and `tools.ast.replace` (`dry_run=True` to preview) over regexes; patterns use `$VAR` for one AST node and `$$$VAR` for zero or more.",
+        );
+    }
+    text
 }
 
 /// Runtime notes placed directly above the generated Python SDK source.
@@ -128,18 +134,25 @@ const RLM_SUBAGENT_INSTRUCTIONS: &str = r#"## RLM subagents and Swarm Board
   - **Decomposable fan-outs and blind independent reviews**: use ephemeral `board=False` workers orchestrated in Python via `context=` + `get_result(agent_id)` for tighter cost control and reviewer independence.
 - **Reactive workflow (no blocking waits):** spawn children, then finish your turn. You may go idle at 0 token cost: the host wakes you immediately with a coalesced batch when a child settles or someone `@mentions` you. Settlement notices are compact; call `tools.agents.get_result(agent_id=...)` to hydrate full `text`/`data`. If you are busy mid-`run_code`, inbound posts and settlement notices are delivered right after the current program completes, before your next LLM step — never mid-program. Do not poll in a loop."#;
 
+#[derive(Debug, Clone, Copy)]
+struct PromptFeatures {
+    subagents: bool,
+    git_tools: bool,
+    ast_tools: bool,
+}
+
 /// Renders the stable system prompt in its fixed section order.
 fn render_system_prompt(
     agent_system_prompt: &str,
     sdk_source: &str,
     workspace: &Path,
-    subagents_enabled: bool,
-    git_tools_enabled: bool,
+    features: PromptFeatures,
     skill_catalog: &str,
     skill_authoring: harutal_core::skills::SkillAuthoringMode,
 ) -> String {
-    let mut sections: Vec<String> = vec![harness_instructions(git_tools_enabled)];
-    if subagents_enabled {
+    let mut sections: Vec<String> =
+        vec![harness_instructions(features.git_tools, features.ast_tools)];
+    if features.subagents {
         sections.push(RLM_SUBAGENT_INSTRUCTIONS.to_owned());
     }
     let agent_prompt = agent_system_prompt.trim();
@@ -230,6 +243,9 @@ impl PromptManager {
         let git_tools_enabled = descriptors
             .iter()
             .any(|d| d.name.as_ref().starts_with("git."));
+        let ast_tools_enabled = descriptors
+            .iter()
+            .any(|d| d.name.as_ref().starts_with("ast."));
         let skill_catalog = pinned_catalog.map(str::to_owned).unwrap_or_else(|| {
             harutal_skills::SkillsEngine::new(xdg.clone())
                 .catalog_prompt(config, Some(workspace))
@@ -239,8 +255,11 @@ impl PromptManager {
             &config.agent.system_prompt,
             &sdk.source,
             workspace,
-            config.agent.subagents_enabled,
-            git_tools_enabled,
+            PromptFeatures {
+                subagents: config.agent.subagents_enabled,
+                git_tools: git_tools_enabled,
+                ast_tools: ast_tools_enabled,
+            },
             &skill_catalog,
             config.skills.agent_authoring,
         );

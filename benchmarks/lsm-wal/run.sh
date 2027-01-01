@@ -14,6 +14,7 @@ TIMEOUT_SECS="1200"
 MAX_STEPS="120"
 GRADING_TIMEOUT_SECS="300"
 CONTINUE_ON_ERROR=0
+AST_FLAG=""
 OUT_DIR=""
 
 usage() {
@@ -34,6 +35,8 @@ Options:
   --max-steps <N>                Per-turn max steps (default: 120)
   --grading-timeout-secs <N>     Timeout for grading cargo test/clippy (default: 300)
   --continue-on-error            Keep running later turns after a non-zero exit
+  --ast                          Force-enable tools.ast.* for this run
+  --no-ast                       Disable tools.ast.* for this run
   --out-dir <PATH>               Empty or nonexistent output directory for results
   -h, --help                     Show this help
 EOF
@@ -70,6 +73,8 @@ while [[ $# -gt 0 ]]; do
     --max-steps) require_value "$1" "$#" "${2:-}"; MAX_STEPS="$2"; shift 2 ;;
     --grading-timeout-secs) require_value "$1" "$#" "${2:-}"; GRADING_TIMEOUT_SECS="$2"; shift 2 ;;
     --continue-on-error) CONTINUE_ON_ERROR=1; shift ;;
+    --ast) AST_FLAG="--ast"; shift ;;
+    --no-ast) AST_FLAG="--no-ast"; shift ;;
     --out-dir) require_value "$1" "$#" "${2:-}"; OUT_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -196,6 +201,9 @@ for i in "${!PROMPTS[@]}"; do
   SESSION_ARGS=()
   if [[ -n "$SESSION_ID" ]]; then
     SESSION_ARGS+=(--session "$SESSION_ID")
+  fi
+  if [[ -n "$AST_FLAG" ]]; then
+    SESSION_ARGS+=("$AST_FLAG")
   fi
 
   set +e

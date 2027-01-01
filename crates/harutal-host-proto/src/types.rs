@@ -135,6 +135,9 @@ pub struct SessionOverrides {
     /// Optional RLM subagents toggle override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagents_enabled: Option<bool>,
+    /// Optional structural AST tools toggle override (`--ast` / `--no-ast`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ast_tools_enabled: Option<bool>,
     /// Optional maximum steps per turn override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps_per_turn: Option<NonZeroU32>,
@@ -421,6 +424,9 @@ pub struct LoadedConfigView {
     pub permission_mode: PermissionMode,
     /// Whether RLM subagents are enabled.
     pub subagents_enabled: bool,
+    /// Whether structural AST tools are enabled when `ast-grep` is on `PATH`.
+    #[serde(default)]
+    pub ast_tools_enabled: bool,
     /// Full typed configuration payload encoded as JSON for generic schema UI rendering.
     pub config: Value,
     /// Provenance map keyed by dotted setting path.

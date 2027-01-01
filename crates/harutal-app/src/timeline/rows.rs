@@ -172,11 +172,19 @@ fn classify_tool_call(call: &HostToolCall, cats: &mut ActivityCategories) {
         | HostToolCall::GitDiff(_)
         | HostToolCall::GitLog(_)
         | HostToolCall::GitShow(_)
+        | HostToolCall::AstSearch(_)
         | HostToolCall::ContextStats(_)
         | HostToolCall::ContextRecall(_)
         | HostToolCall::ContextSource(_) => cats.read_files = true,
         HostToolCall::ShellExec(_) => cats.ran_commands = true,
         HostToolCall::FsWrite(_) | HostToolCall::FsEdit(_) => cats.edited_files = true,
+        HostToolCall::AstReplace(args) => {
+            if args.dry_run == Some(true) {
+                cats.read_files = true;
+            } else {
+                cats.edited_files = true;
+            }
+        }
         HostToolCall::ContextCompact(_)
         | HostToolCall::AgentsSpawnRlm(_)
         | HostToolCall::AgentsGetResult(_)

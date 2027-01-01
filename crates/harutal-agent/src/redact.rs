@@ -492,6 +492,25 @@ fn redact_host_tool_call(redactor: &SecretRedactor, call: &mut HostToolCall) {
         HostToolCall::SkillsSuggest(args) => {
             redact_skill_description(redactor, &mut args.description);
         }
+        HostToolCall::AstSearch(args) => {
+            redact_str(redactor, &mut args.pattern);
+            redact_opt(redactor, &mut args.path);
+            if let Some(paths) = &mut args.paths {
+                for path in paths {
+                    redact_str(redactor, path);
+                }
+            }
+        }
+        HostToolCall::AstReplace(args) => {
+            redact_str(redactor, &mut args.pattern);
+            redact_str(redactor, &mut args.rewrite);
+            redact_opt(redactor, &mut args.path);
+            if let Some(paths) = &mut args.paths {
+                for path in paths {
+                    redact_str(redactor, path);
+                }
+            }
+        }
     }
 }
 
@@ -555,6 +574,22 @@ fn redact_host_tool_output(redactor: &SecretRedactor, output: &mut HostToolOutpu
                 redact_str(redactor, &mut file.path);
             }
             redact_opt(redactor, &mut output.patch);
+        }
+        HostToolOutput::AstSearch(output) => {
+            for m in &mut output.matches {
+                redact_str(redactor, &mut m.path);
+                redact_str(redactor, &mut m.text);
+                for value in m.metavars.values_mut() {
+                    redact_str(redactor, value);
+                }
+            }
+        }
+        HostToolOutput::AstReplace(output) => {
+            for change in &mut output.changes {
+                redact_str(redactor, &mut change.path);
+                redact_str(redactor, &mut change.before);
+                redact_str(redactor, &mut change.after);
+            }
         }
         HostToolOutput::GitLog(output) => {
             for commit in &mut output.commits {

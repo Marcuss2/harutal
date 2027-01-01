@@ -88,6 +88,7 @@ impl HostServiceConfig {
                 reasoning: None,
                 permission_mode: None,
                 subagents_enabled: None,
+                ast_tools_enabled: None,
                 max_steps_per_turn: None,
             },
             subscriber_capacity: DEFAULT_SUBSCRIBER_CAPACITY,
@@ -1638,8 +1639,11 @@ impl HostService {
         let sink = Arc::new(SessionEventSink::new(log));
         let sink_trait: Arc<dyn EventSink> = Arc::clone(&sink) as Arc<dyn EventSink>;
         let reset_sink = Arc::new(SessionResetSink::new(session_id, Arc::clone(&sink_trait)));
-        let tools =
-            harutal_agent::tools::active_descriptors(&workspace, config.agent.subagents_enabled);
+        let tools = harutal_agent::tools::active_descriptors(
+            &workspace,
+            config.agent.subagents_enabled,
+            config.agent.ast_tools_enabled,
+        );
         let reset_sink_trait: Arc<dyn harutal_runtime::ResetSink> =
             Arc::<SessionResetSink>::clone(&reset_sink) as Arc<dyn harutal_runtime::ResetSink>;
         let runtime = Arc::new(
@@ -2176,6 +2180,9 @@ fn apply_overrides(cfg: &mut ConfigV1, overrides: &SessionOverrides) {
     if let Some(enabled) = overrides.subagents_enabled {
         cfg.agent.subagents_enabled = enabled;
     }
+    if let Some(enabled) = overrides.ast_tools_enabled {
+        cfg.agent.ast_tools_enabled = enabled;
+    }
     if let Some(steps) = overrides.max_steps_per_turn {
         cfg.agent.max_steps_per_turn = steps;
     }
@@ -2224,6 +2231,7 @@ fn build_loaded_config_view(
         &["agent", "output_limit_tokens"],
         &["agent", "max_steps_per_turn"],
         &["agent", "subagents_enabled"],
+        &["agent", "ast_tools_enabled"],
         &["permissions", "mode"],
     ];
     for segments in key_paths {
@@ -2256,6 +2264,7 @@ fn build_loaded_config_view(
         reasoning: cfg.agent.reasoning.clone(),
         permission_mode: cfg.permissions.mode,
         subagents_enabled: cfg.agent.subagents_enabled,
+        ast_tools_enabled: cfg.agent.ast_tools_enabled,
         config: config_json,
         provenance,
         diagnostics,

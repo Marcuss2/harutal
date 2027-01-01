@@ -678,5 +678,12 @@ fn harness_guidance_omits_git_tools_when_git_descriptors_absent() {
     with_git.push(crate::tools::git::descriptors().remove(0));
     let git_prompt = fixture.manager(&test_config(""), &with_git);
     assert!(git_prompt.system_prompt().contains("tools.git."));
+    assert!(!git_prompt.system_prompt().contains("tools.ast."));
     assert_ne!(first.prompt_sha256(), git_prompt.prompt_sha256());
+
+    let mut with_ast = with_git;
+    with_ast.extend(crate::tools::ast::descriptors());
+    let ast_prompt = fixture.manager(&test_config(""), &with_ast);
+    assert!(ast_prompt.system_prompt().contains("tools.ast.search"));
+    assert!(ast_prompt.system_prompt().contains("tools.ast.replace"));
 }

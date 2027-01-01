@@ -9,9 +9,12 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Typed contracts for the `ast.search` and `ast.replace` host tools (ADR 0058).
+pub mod ast;
 /// Typed contracts for the read-only `git.*` host tools (ADR 0054).
 pub mod git;
 
+pub use ast::*;
 pub use git::*;
 
 use serde::{Deserialize, Serialize};
@@ -588,6 +591,12 @@ pub enum HostToolCall {
     /// `git.show` (read-only, ADR 0054)
     #[serde(rename = "git.show")]
     GitShow(GitShowArgs),
+    /// `ast.search` (read-only, ADR 0058)
+    #[serde(rename = "ast.search")]
+    AstSearch(AstSearchArgs),
+    /// `ast.replace` (read-only on `dry_run=true`, write otherwise, ADR 0058)
+    #[serde(rename = "ast.replace")]
+    AstReplace(AstReplaceArgs),
     /// `context.stats`
     #[serde(rename = "context.stats")]
     ContextStats(ContextStatsArgs),
@@ -963,6 +972,8 @@ impl HostToolCall {
             Self::GitDiff(_) => "git.diff",
             Self::GitLog(_) => "git.log",
             Self::GitShow(_) => "git.show",
+            Self::AstSearch(_) => "ast.search",
+            Self::AstReplace(_) => "ast.replace",
             Self::ContextStats(_) => "context.stats",
             Self::ContextCompact(_) => "context.compact",
             Self::ContextRecall(_) => "context.recall",
@@ -1019,6 +1030,12 @@ pub enum HostToolOutput {
     /// `git.show` result.
     #[serde(rename = "git.show")]
     GitShow(GitShowOutput),
+    /// `ast.search` result.
+    #[serde(rename = "ast.search")]
+    AstSearch(AstSearchOutput),
+    /// `ast.replace` result.
+    #[serde(rename = "ast.replace")]
+    AstReplace(AstReplaceOutput),
     /// `context.stats` result.
     #[serde(rename = "context.stats")]
     ContextStats(Box<ContextStats>),

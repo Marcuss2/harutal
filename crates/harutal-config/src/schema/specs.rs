@@ -324,6 +324,18 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         user_editable: true,
     },
     SettingSpec {
+        path: "agent.ast_tools_enabled",
+        section: SettingSection::Agent,
+        key: "ast_tools_enabled",
+        label: "AST search and replace tools",
+        value_type: SettingType::Boolean,
+        default: SettingDefault::Bool(true),
+        help: "Expose tools.ast.search and tools.ast.replace when ast-grep (or sg) is available on PATH.",
+        validation: SettingValidation::ANY,
+        restart: SettingRestart::Live,
+        user_editable: true,
+    },
+    SettingSpec {
         path: "agent.subagent_provider",
         section: SettingSection::Agent,
         key: "subagent_provider",

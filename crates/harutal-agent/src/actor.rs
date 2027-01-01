@@ -301,6 +301,7 @@ impl RuntimeDeps {
         .with_cargo_target_dir(self.cargo_target_dir.clone())
         .with_rustc_wrapper(self.rustc_wrapper.clone())
         .with_subagents_enabled(config.agent.subagents_enabled)
+        .with_ast_tools_enabled(config.agent.ast_tools_enabled)
         .with_endpoint(Arc::clone(&self.endpoint))
         .with_agents_handler(agents_handler)
         .with_skills_handler(Arc::new(SkillsTools::new(

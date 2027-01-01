@@ -37,6 +37,7 @@ use crate::redact::{redact_data_payload_ref, redact_subagent_role, redact_worktr
 use crate::redactor::SecretRedactor;
 use crate::swarm::SharedEndpoint;
 use crate::tools::agents::{self, AgentToolsHandler};
+use crate::tools::ast::{self, AstExecutor};
 use crate::tools::context_read::{self, ContextBudget, ContextTools};
 use crate::tools::fs::FsExecutor;
 use crate::tools::git::{self, GitExecutor};
@@ -331,6 +332,7 @@ pub struct ToolPipeline {
     context: ContextTools,
     fs: Arc<dyn FsToolHandler>,
     git: GitExecutor,
+    ast: AstExecutor,
     sink: Arc<dyn EventSink>,
     approvals: Arc<dyn ApprovalChannel>,
     clock: Option<Arc<dyn ProgramClockPause>>,
@@ -340,6 +342,7 @@ pub struct ToolPipeline {
     endpoint: Option<SharedEndpoint>,
     blobs: Option<Arc<BlobStore>>,
     subagents_enabled: bool,
+    ast_tools_enabled: bool,
     max_data_bytes: std::num::NonZeroU64,
     pending_compaction: crate::compaction::pending::PendingCompaction,
     descriptors: Vec<ToolDescriptor>,
@@ -364,6 +367,8 @@ impl ToolPipeline {
                 .with_pending(Arc::clone(&pending_compaction));
         let git = GitExecutor::new(config.policy.clone(), config.redactor.clone())
             .with_priority(config.shell_priority);
+        let ast = AstExecutor::new(config.policy.clone(), config.redactor.clone())
+            .with_priority(config.shell_priority);
         Self {
             session_id: config.session_id,
             policy: config.policy,
@@ -377,6 +382,7 @@ impl ToolPipeline {
             context,
             fs: config.fs,
             git,
+            ast,
             sink: config.sink,
             approvals: config.approvals,
             clock: None,
@@ -386,6 +392,7 @@ impl ToolPipeline {
             endpoint: None,
             blobs: None,
             subagents_enabled: false,
+            ast_tools_enabled: false,
             max_data_bytes: DEFAULT_MAX_DATA_BYTES,
             pending_compaction,
             descriptors,
@@ -433,6 +440,27 @@ impl ToolPipeline {
         });
         if enabled {
             self.descriptors.extend(agents::descriptors());
+        }
+        self
+    }
+
+    /// Enables or disables structural AST tools (`ast.search`, `ast.replace`) when `ast-grep` is
+    /// available on `PATH` (ADR 0058).
+    #[must_use]
+    pub fn with_ast_tools_enabled(mut self, enabled: bool) -> Self {
+        self.ast_tools_enabled = enabled;
+        self.descriptors
+            .retain(|descriptor| !descriptor.name.as_ref().starts_with("ast."));
+        if enabled && ast::ast_grep_available() {
+            let insert_at = self
+                .descriptors
+                .iter()
+                .rposition(|d| {
+                    d.name.as_ref() == "shell.exec" || d.name.as_ref().starts_with("git.")
+                })
+                .map_or(self.descriptors.len(), |idx| idx + 1);
+            let ast_descs = ast::descriptors();
+            self.descriptors.splice(insert_at..insert_at, ast_descs);
         }
         self
     }
@@ -614,6 +642,20 @@ impl ToolPipeline {
                 });
             }
             return self.validate_and_offload_agent_call(call.clone());
+        }
+        if matches!(
+            call,
+            HostToolCall::AstSearch(_) | HostToolCall::AstReplace(_)
+        ) {
+            if !self.ast_tools_enabled || !ast::ast_grep_available() {
+                return Err(ToolError::PermissionDenied {
+                    tool,
+                    reason:
+                        "AST tools are disabled (agent.ast_tools_enabled = false or ast-grep unavailable)"
+                            .to_owned(),
+                });
+            }
+            ast::validate_ast_call(call)?;
         }
         let Some(descriptor) = self
             .descriptors
@@ -935,6 +977,9 @@ impl ToolPipeline {
             | HostToolCall::GitDiff(_)
             | HostToolCall::GitLog(_)
             | HostToolCall::GitShow(_)) => self.git.execute(call, cancel).await,
+            call @ (HostToolCall::AstSearch(_) | HostToolCall::AstReplace(_)) => {
+                self.ast.execute(call, cancel).await
+            }
             call @ (HostToolCall::FsWrite(_) | HostToolCall::FsEdit(_)) => {
                 if cancel.is_cancelled() {
                     return Err(ToolError::Cancelled);
@@ -1204,6 +1249,23 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
             args.path = redact_opt(args.path);
             HostToolCall::GitShow(args)
         }
+        HostToolCall::AstSearch(mut args) => {
+            args.pattern = redact(&args.pattern);
+            args.path = redact_opt(args.path);
+            args.paths = args
+                .paths
+                .map(|paths| paths.into_iter().map(|path| redact(&path)).collect());
+            HostToolCall::AstSearch(args)
+        }
+        HostToolCall::AstReplace(mut args) => {
+            args.pattern = redact(&args.pattern);
+            args.rewrite = redact(&args.rewrite);
+            args.path = redact_opt(args.path);
+            args.paths = args
+                .paths
+                .map(|paths| paths.into_iter().map(|path| redact(&path)).collect());
+            HostToolCall::AstReplace(args)
+        }
         HostToolCall::ContextStats(args) => HostToolCall::ContextStats(args),
         HostToolCall::ContextCompact(args) => HostToolCall::ContextCompact(ContextCompactArgs {
             ranges: args.ranges.map(|ranges| {
@@ -1347,6 +1409,24 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
                 commit.subject = redactor.redact(&commit.subject);
             }
             HostToolOutput::GitLog(out)
+        }
+        HostToolOutput::AstSearch(mut out) => {
+            for m in &mut out.matches {
+                m.path = redactor.redact(&m.path);
+                m.text = redactor.redact(&m.text);
+                for val in m.metavars.values_mut() {
+                    *val = redactor.redact(val);
+                }
+            }
+            HostToolOutput::AstSearch(out)
+        }
+        HostToolOutput::AstReplace(mut out) => {
+            for change in &mut out.changes {
+                change.path = redactor.redact(&change.path);
+                change.before = redactor.redact(&change.before);
+                change.after = redactor.redact(&change.after);
+            }
+            HostToolOutput::AstReplace(out)
         }
         HostToolOutput::GitShow(mut out) => {
             out.author = redactor.redact(&out.author);

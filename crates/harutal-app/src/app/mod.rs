@@ -1012,8 +1012,11 @@ impl HarutalApp {
         let sink = Arc::new(SessionEventSink::new(log));
         let sink_trait: Arc<dyn EventSink> = Arc::clone(&sink) as Arc<dyn EventSink>;
         let reset_sink = Arc::new(SessionResetSink::new(session_id, Arc::clone(&sink_trait)));
-        let tools =
-            harutal_agent::tools::active_descriptors(&workspace, config.agent.subagents_enabled);
+        let tools = harutal_agent::tools::active_descriptors(
+            &workspace,
+            config.agent.subagents_enabled,
+            config.agent.ast_tools_enabled,
+        );
         let worker_binary = self.worker_binary.clone();
         let runtime_handle = self.runtime.clone();
         let reset_sink_for_runtime = Arc::clone(&reset_sink);
@@ -1805,6 +1808,7 @@ impl HarutalApp {
                 let runtime_tools = harutal_agent::tools::active_descriptors(
                     workspace,
                     config.agent.subagents_enabled,
+                    config.agent.ast_tools_enabled,
                 );
                 runtime.set_tools(runtime_tools);
             }

@@ -349,6 +349,53 @@ impl PolicyEngine {
                     grants,
                 ),
             },
+            HostToolCall::AstSearch(args) => match &args.paths {
+                Some(paths) => self.evaluate_grep_paths(call, paths),
+                None => self.evaluate_path(
+                    call,
+                    args.path.as_deref().unwrap_or("."),
+                    PathAccess::Read,
+                    mode,
+                    grants,
+                ),
+            },
+            HostToolCall::AstReplace(args) => {
+                let access = if args.dry_run == Some(true) {
+                    PathAccess::Read
+                } else {
+                    PathAccess::Write
+                };
+                match &args.paths {
+                    Some(paths) => {
+                        let mut first_ask = None;
+                        for path in paths {
+                            match self.evaluate_path(call, path, access, mode, grants)? {
+                                PolicyDecision::Allow => {}
+                                PolicyDecision::Deny { reason } => {
+                                    return Ok(PolicyDecision::Deny { reason });
+                                }
+                                PolicyDecision::Ask { prompt, grant_key } => {
+                                    if first_ask.is_none() {
+                                        first_ask = Some((prompt, grant_key));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((prompt, grant_key)) = first_ask {
+                            Ok(PolicyDecision::Ask { prompt, grant_key })
+                        } else {
+                            Ok(PolicyDecision::Allow)
+                        }
+                    }
+                    None => self.evaluate_path(
+                        call,
+                        args.path.as_deref().unwrap_or("."),
+                        access,
+                        mode,
+                        grants,
+                    ),
+                }
+            }
             HostToolCall::FsWrite(args) => {
                 self.evaluate_path(call, &args.path, PathAccess::Write, mode, grants)
             }

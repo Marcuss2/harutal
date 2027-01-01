@@ -5,6 +5,7 @@ use std::path::Path;
 use harutal_core::tools::ToolDescriptor;
 
 pub mod agents;
+pub mod ast;
 pub(crate) mod child_driver;
 pub mod context_compact;
 pub mod context_read;
@@ -28,14 +29,22 @@ pub fn workspace_has_git(workspace: &Path) -> bool {
 /// Returns the active built-in host tool descriptors for `workspace`.
 ///
 /// This is the single source of truth for the Monty runtime tool set: `git.*` is
-/// advertised only when `workspace` has its own `.git` entry, and `agents.*`/`swarm.*`
-/// only when `subagents_enabled` is true.
+/// advertised only when `workspace` has its own `.git` entry, `ast.*` only when
+/// `ast_tools_enabled` is true and `ast-grep` (or verified `sg`) is on `PATH`, and
+/// `agents.*`/`swarm.*` only when `subagents_enabled` is true.
 #[must_use]
-pub fn active_descriptors(workspace: &Path, subagents_enabled: bool) -> Vec<ToolDescriptor> {
+pub fn active_descriptors(
+    workspace: &Path,
+    subagents_enabled: bool,
+    ast_tools_enabled: bool,
+) -> Vec<ToolDescriptor> {
     let mut descriptors = fs::descriptors();
     descriptors.push(shell::shell_descriptor());
     if workspace_has_git(workspace) {
         descriptors.extend(git::descriptors());
+    }
+    if ast_tools_enabled && ast::ast_grep_available() {
+        descriptors.extend(ast::descriptors());
     }
     descriptors.extend(context_read::descriptors());
     descriptors.extend(skills::descriptors());

@@ -616,6 +616,8 @@ pub(super) fn host_tool_label(call: &HostToolCall) -> &'static str {
         HostToolCall::GitDiff(_) => "Git diff",
         HostToolCall::GitLog(_) => "Git log",
         HostToolCall::GitShow(_) => "Git show",
+        HostToolCall::AstSearch(_) => "AST search",
+        HostToolCall::AstReplace(_) => "AST replace",
         HostToolCall::ContextStats(_) => "Context stats",
         HostToolCall::ContextCompact(_) => "Context compact",
         HostToolCall::ContextRecall(_) => "Context recall",
@@ -656,6 +658,8 @@ pub(super) fn host_tool_preview(call: &HostToolCall) -> String {
             .or_else(|| args.path.clone())
             .unwrap_or_else(|| "HEAD".to_owned()),
         HostToolCall::GitShow(args) => args.rev.clone().unwrap_or_else(|| "HEAD".to_owned()),
+        HostToolCall::AstSearch(args) => args.pattern.clone(),
+        HostToolCall::AstReplace(args) => format!("{} -> {}", args.pattern, args.rewrite),
         HostToolCall::ContextStats(args) => match &args.range {
             Some(range) => format!("block {}..{}", range.from.as_u64(), range.to.as_u64()),
             None => "all".to_owned(),
@@ -861,6 +865,46 @@ pub(super) fn render_host_tool_output(ui: &mut Ui, call: &HostToolCall, output: 
             );
             if let Some(patch) = &output.patch {
                 scroll_code(ui, "git-diff-patch", patch, CODE_BLOCK_MAX_HEIGHT);
+            }
+        }
+        HostToolOutput::AstSearch(output) => {
+            ui.label(
+                RichText::new(format!(
+                    "{} match(es){}",
+                    output.total_matches,
+                    if output.truncated { " (truncated)" } else { "" }
+                ))
+                .small(),
+            );
+            if !output.matches.is_empty() {
+                let lines = output
+                    .matches
+                    .iter()
+                    .map(|m| format!("{}:{}: {}", m.path, m.line, m.text))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                scroll_code(ui, "ast-search-matches", &lines, CODE_BLOCK_MAX_HEIGHT);
+            }
+        }
+        HostToolOutput::AstReplace(output) => {
+            let mode = if output.dry_run { " (dry run)" } else { "" };
+            ui.label(
+                RichText::new(format!(
+                    "{} replacement(s) across {} file(s){mode}{}",
+                    output.replacements,
+                    output.files_changed,
+                    if output.truncated { " (truncated)" } else { "" }
+                ))
+                .small(),
+            );
+            if !output.changes.is_empty() {
+                let lines = output
+                    .changes
+                    .iter()
+                    .map(|c| format!("{}:{}: {} -> {}", c.path, c.line, c.before, c.after))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                scroll_code(ui, "ast-replace-changes", &lines, CODE_BLOCK_MAX_HEIGHT);
             }
         }
         HostToolOutput::GitLog(output) => {

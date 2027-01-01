@@ -1606,28 +1606,36 @@ fn pipeline_descriptors_match_active_descriptors_and_keep_fake_fs() {
 
     for workspace in [&outer, &worktree, &plain, &subdir] {
         for subagents_enabled in [false, true] {
-            let policy =
-                PolicyEngine::with_protected_paths(workspace, Vec::<PathBuf>::new()).unwrap();
-            let fs: Arc<dyn FsToolHandler> = Arc::new(FsExecutor::new(policy.clone()));
-            let pipeline = ToolPipeline::new(ToolPipelineConfig {
-                session_id: session_id(),
-                policy,
-                redactor: SecretRedactor::empty(),
-                sessions_root: sessions_root.path().to_path_buf(),
-                budget: ContextBudget::default(),
-                fs,
-                sink: Arc::new(RecordingSink::default()),
-                approvals: Arc::new(MockApprovals::new(vec![])),
-                permission_mode: PermissionMode::WorkspaceWrite,
-                shell_priority: ShellPriority::Low,
-            })
-            .with_subagents_enabled(subagents_enabled);
-            assert_eq!(
-                pipeline.descriptors(),
-                crate::tools::active_descriptors(workspace, subagents_enabled).as_slice(),
-                "pipeline descriptors must match active_descriptors for {} (subagents={subagents_enabled})",
-                workspace.display()
-            );
+            for ast_tools_enabled in [false, true] {
+                let policy =
+                    PolicyEngine::with_protected_paths(workspace, Vec::<PathBuf>::new()).unwrap();
+                let fs: Arc<dyn FsToolHandler> = Arc::new(FsExecutor::new(policy.clone()));
+                let pipeline = ToolPipeline::new(ToolPipelineConfig {
+                    session_id: session_id(),
+                    policy,
+                    redactor: SecretRedactor::empty(),
+                    sessions_root: sessions_root.path().to_path_buf(),
+                    budget: ContextBudget::default(),
+                    fs,
+                    sink: Arc::new(RecordingSink::default()),
+                    approvals: Arc::new(MockApprovals::new(vec![])),
+                    permission_mode: PermissionMode::WorkspaceWrite,
+                    shell_priority: ShellPriority::Low,
+                })
+                .with_ast_tools_enabled(ast_tools_enabled)
+                .with_subagents_enabled(subagents_enabled);
+                assert_eq!(
+                    pipeline.descriptors(),
+                    crate::tools::active_descriptors(
+                        workspace,
+                        subagents_enabled,
+                        ast_tools_enabled
+                    )
+                    .as_slice(),
+                    "pipeline descriptors must match active_descriptors for {} (subagents={subagents_enabled}, ast={ast_tools_enabled})",
+                    workspace.display()
+                );
+            }
         }
     }
 

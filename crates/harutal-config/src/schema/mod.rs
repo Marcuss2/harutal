@@ -613,6 +613,9 @@ pub struct AgentConfig {
     /// Whether RLM subagents (`tools.agents.*`) are exposed in the SDK and harness prompt (ADR 0049).
     #[serde(default = "default_true")]
     pub subagents_enabled: bool,
+    /// Whether structural AST tools (`tools.ast.*`) are exposed when `ast-grep` is on `PATH` (ADR 0058).
+    #[serde(default = "default_true")]
+    pub ast_tools_enabled: bool,
     /// Optional default provider override for RLM subagents (`None` = inherit main agent).
     #[serde(
         default,
@@ -646,6 +649,7 @@ impl Default for AgentConfig {
             output_limit_tokens: default_output_limit_tokens(),
             max_steps_per_turn: default_max_steps_per_turn(),
             subagents_enabled: true,
+            ast_tools_enabled: true,
             subagent_provider: None,
             subagent_model: None,
             subagent_reasoning: None,

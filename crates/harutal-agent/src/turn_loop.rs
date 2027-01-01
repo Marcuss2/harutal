@@ -2496,6 +2496,8 @@ fn host_tool_summary(call: &HostToolCall) -> String {
             .or_else(|| args.path.clone())
             .unwrap_or_else(|| "HEAD".to_owned()),
         HostToolCall::GitShow(args) => args.rev.clone().unwrap_or_else(|| "HEAD".to_owned()),
+        HostToolCall::AstSearch(args) => args.pattern.clone(),
+        HostToolCall::AstReplace(args) => format!("{} -> {}", args.pattern, args.rewrite),
         HostToolCall::ContextStats(args) => match &args.range {
             Some(range) => format!("{}..{}", range.from, range.to),
             None => "all".to_owned(),
