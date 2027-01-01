@@ -9,7 +9,8 @@ use harutal_core::ids::{
 use harutal_core::policy::ApprovalDecision;
 use harutal_core::skills::{
     AppWarning, GitSkillRepoView, PendingSkillSuggestion, RecalledBlockExcerpt, SkillName,
-    SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView, TrustStatus,
+    SkillPreviewDocument, SkillPreviewTarget, SkillScope, SkillStatus, SkillSummary,
+    SkillTrashEntry, SkillsCatalogView, TrustStatus,
 };
 use harutal_host_proto::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, BoxFuture,
@@ -372,6 +373,18 @@ impl HostClient for InProcessHost {
             })
             .await
             .map_err(|error| HostError::Internal(format!("skills task failed: {error}")))?
+        })
+    }
+
+    fn skills_preview(
+        &self,
+        target: SkillPreviewTarget,
+    ) -> BoxFuture<'_, Result<SkillPreviewDocument, HostError>> {
+        let service = Arc::clone(&self.service);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || service.skills_preview(target))
+                .await
+                .map_err(|error| HostError::Internal(format!("skills task failed: {error}")))?
         })
     }
 

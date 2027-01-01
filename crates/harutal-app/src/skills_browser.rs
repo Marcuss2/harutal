@@ -9,14 +9,16 @@
 //! - **Pending**: all pending skill suggestions reusing [`crate::suggestion_popover`].
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use egui::{CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use egui_phosphor::regular as icon;
 use harutal_core::ids::SkillTrashId;
 use harutal_core::skills::{
     DiscoverSkillStatus, GitSkillRepoView, PendingSkillSuggestion, SkillLintSeverity, SkillName,
-    SkillOrigin, SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView,
-    skill_finding_doc, validate_git_skill_repo_url,
+    SkillOrigin, SkillPreviewDocument, SkillPreviewTarget, SkillScope, SkillStatus, SkillSummary,
+    SkillTrashEntry, SkillsCatalogView, skill_finding_doc, validate_git_skill_repo_url,
 };
 
 use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, phosphor_family};
@@ -85,6 +87,38 @@ pub enum DiscoverStatusFilter {
     UpdateAvailable,
 }
 
+/// Client-local state for the read-only Skill Preview modal.
+#[derive(Debug, Clone)]
+pub struct SkillPreviewModalState {
+    /// Monotonic request id used to ignore stale async responses.
+    pub request_id: u64,
+    /// Skill name shown immediately while loading.
+    pub title: String,
+    /// Whether the preview RPC is currently in flight.
+    pub loading: bool,
+    /// Loaded skill preview document, when available.
+    pub document: Option<SkillPreviewDocument>,
+    /// Error message when loading failed.
+    pub error: Option<String>,
+    /// `false` = raw `SKILL.md` (default), `true` = rendered Markdown body.
+    pub show_rendered: bool,
+}
+
+impl SkillPreviewModalState {
+    /// Creates a loading modal state for `title`.
+    #[must_use]
+    pub fn loading(title: String, request_id: u64) -> Self {
+        Self {
+            request_id,
+            title,
+            loading: true,
+            document: None,
+            error: None,
+            show_rendered: false,
+        }
+    }
+}
+
 /// Client-local state owned by the Skills Browser screen.
 #[derive(Debug, Default, Clone)]
 pub struct SkillsBrowserState {
@@ -132,6 +166,10 @@ pub struct SkillsBrowserState {
     pub busy_label: Option<String>,
     /// Optional `(is_error, message)` banner displayed under the header.
     pub status_banner: Option<(bool, String)>,
+    /// Open read-only Skill Preview modal state.
+    pub preview: Option<SkillPreviewModalState>,
+    /// Monotonic counter assigned to outgoing `skills.preview` requests.
+    pub next_preview_request_id: u64,
 }
 
 /// Actions emitted by the Skills Browser screen to the app shell.
@@ -183,6 +221,8 @@ pub enum SkillsBrowserAction {
         /// Target native store scope.
         scope: SkillScope,
     },
+    /// Request a read-only preview of a skill's `SKILL.md` and bundle files.
+    PreviewSkill(SkillPreviewTarget),
     /// Suggestion editor action emitted from the **Pending** tab.
     Suggestion(SuggestionAction),
 }
@@ -268,6 +308,10 @@ pub fn show_skills_browser(
                     }
                 });
         });
+
+    if state.preview.is_some() {
+        render_skill_preview_modal(ui.ctx(), theme, state);
+    }
 
     actions
 }
@@ -659,8 +703,27 @@ fn render_skill_card(
             );
 
             // Action row.
+            let preview_workspace = state.catalog.as_ref().and_then(|c| c.workspace.clone());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                if ui
+                    .add(
+                        theme
+                            .secondary_button("Preview")
+                            .with_icon(icon::EYE)
+                            .min_size(egui::vec2(0.0, 24.0)),
+                    )
+                    .clicked()
+                {
+                    actions.push(SkillsBrowserAction::PreviewSkill(
+                        SkillPreviewTarget::Catalog {
+                            name: skill.name.clone(),
+                            scope: skill.scope,
+                            origin: skill.origin,
+                            workspace: preview_workspace,
+                        },
+                    ));
+                }
                 if !is_bundled {
                     let toggle_label = if is_disabled { "Enable" } else { "Disable" };
                     let next_status = if is_disabled {
@@ -1388,6 +1451,22 @@ fn render_repo_card(
                                                     },
                                                 );
                                             }
+                                            if ui
+                                                .add(
+                                                    theme
+                                                        .secondary_button("Preview")
+                                                        .with_icon(icon::EYE)
+                                                        .min_size(egui::vec2(0.0, 22.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(SkillsBrowserAction::PreviewSkill(
+                                                    SkillPreviewTarget::Repo {
+                                                        repo_id: repo.id.clone(),
+                                                        name: skill.name.clone(),
+                                                    },
+                                                ));
+                                            }
                                         },
                                     );
                                 });
@@ -1583,6 +1662,261 @@ fn paint_hline(ui: &mut Ui, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter()
         .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, color));
+}
+
+fn preview_markdown_cache(ctx: &egui::Context) -> Arc<Mutex<CommonMarkCache>> {
+    let id = egui::Id::unique("harutal_skill_preview_commonmark_cache");
+    if let Some(cache) = ctx.data(|data| data.get_temp::<Arc<Mutex<CommonMarkCache>>>(id)) {
+        return cache;
+    }
+    let cache = Arc::new(Mutex::new(CommonMarkCache::default()));
+    ctx.data_mut(|data| data.insert_temp(id, Arc::clone(&cache)));
+    cache
+}
+
+fn render_skill_preview_modal(
+    ctx: &egui::Context,
+    theme: &HarutalTheme,
+    state: &mut SkillsBrowserState,
+) {
+    let Some(modal) = state.preview.as_mut() else {
+        return;
+    };
+    let screen = ctx.content_rect();
+    let mut close = false;
+
+    // Dim backdrop scrim; clicking outside the card dismisses the modal.
+    egui::Area::new(egui::Id::unique("harutal_skill_preview_scrim"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                egui::Color32::from_black_alpha(150),
+            );
+            if response.clicked() {
+                close = true;
+            }
+        });
+
+    let card_w = 780.0_f32.min((screen.width() - 48.0).max(320.0));
+    let card_h = (screen.height() * 0.78).clamp(320.0, 660.0);
+
+    egui::Area::new(egui::Id::unique("harutal_skill_preview_modal"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.win_bg)
+                .stroke(Stroke::new(1.0, theme.border))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX + 2))
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_width(card_w);
+                    ui.set_min_width(card_w);
+                    ui.set_max_height(card_h);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                    // Header row: skill name + source pill + × close button.
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let title = modal
+                                .document
+                                .as_ref()
+                                .map_or(modal.title.as_str(), |doc| doc.name.as_ref());
+                            ui.label(
+                                RichText::new(title)
+                                    .monospace()
+                                    .size(15.0)
+                                    .strong()
+                                    .color(theme.fg),
+                            );
+                            if let Some(doc) = &modal.document {
+                                theme.paint_pill(
+                                    ui,
+                                    &doc.source_label,
+                                    theme.accent,
+                                    theme.accent_soft,
+                                    theme.accent,
+                                );
+                            }
+                        },
+                        |ui| {
+                            if ui
+                                .add(
+                                    theme
+                                        .quiet_button("Close skill preview", false)
+                                        .icon_only(icon::X)
+                                        .with_accessible_label("Close skill preview")
+                                        .min_size(egui::vec2(26.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        },
+                    );
+
+                    // Location path + Raw / Rendered toggle.
+                    if let Some(doc) = &modal.document {
+                        egui::Sides::new().shrink_left().show(
+                            ui,
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&doc.location)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(theme.fg_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui
+                                    .add(
+                                        theme
+                                            .quiet_button("Rendered", modal.show_rendered)
+                                            .min_size(egui::vec2(0.0, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    modal.show_rendered = true;
+                                }
+                                if ui
+                                    .add(
+                                        theme
+                                            .quiet_button("Raw SKILL.md", !modal.show_rendered)
+                                            .min_size(egui::vec2(0.0, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    modal.show_rendered = false;
+                                }
+                            },
+                        );
+
+                        if doc.files.len() > 1 {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
+                                ui.label(RichText::new("Files:").small().color(theme.fg_muted));
+                                for file in &doc.files {
+                                    theme.paint_pill(
+                                        ui,
+                                        file,
+                                        theme.fg_sec,
+                                        theme.code_bg,
+                                        theme.hairline,
+                                    );
+                                }
+                            });
+                        }
+                    }
+
+                    // Body region with explicit bounded scroll height.
+                    let reserved_chrome = 152.0_f32;
+                    let scroll_h = (card_h - reserved_chrome).max(160.0);
+                    egui::Frame::new()
+                        .fill(theme.code_bg)
+                        .stroke(Stroke::new(1.0, theme.hairline))
+                        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ScrollArea::vertical()
+                                .id_salt("harutal_skill_preview_scroll")
+                                .max_height(scroll_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    if modal.loading {
+                                        ui.label(
+                                            RichText::new("Loading skill preview…")
+                                                .small()
+                                                .color(theme.fg_muted),
+                                        );
+                                    } else if let Some(error) = &modal.error {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(error).small().color(theme.danger),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else if let Some(doc) = &modal.document {
+                                        if modal.show_rendered {
+                                            ui.label(
+                                                RichText::new(doc.description.as_ref())
+                                                    .small()
+                                                    .italics()
+                                                    .color(theme.fg_sec),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.separator();
+                                            ui.add_space(6.0);
+                                            let cache = preview_markdown_cache(ui.ctx());
+                                            if let Ok(mut guard) = cache.lock() {
+                                                ui.style_mut().wrap_mode = None;
+                                                ui.style_mut().spacing.scroll =
+                                                    egui::style::ScrollStyle::thin();
+                                                CommonMarkViewer::new()
+                                                    .table_column_spacing(14.0)
+                                                    .show(ui, &mut guard, &doc.body);
+                                            }
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&doc.raw_markdown)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(theme.fg),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+
+                    // Footer: Copy + Close.
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add(
+                                    theme
+                                        .secondary_button("Close")
+                                        .min_size(egui::vec2(0.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                            if let Some(doc) = &modal.document
+                                && ui
+                                    .add(
+                                        theme
+                                            .secondary_button("Copy")
+                                            .with_icon(icon::COPY)
+                                            .min_size(egui::vec2(0.0, 26.0)),
+                                    )
+                                    .clicked()
+                            {
+                                ui.ctx().copy_text(doc.raw_markdown.clone());
+                            }
+                        });
+                    });
+                });
+        });
+
+    if close {
+        state.preview = None;
+    }
 }
 
 #[cfg(test)]
@@ -1948,5 +2282,107 @@ mod tests {
             harness.query_by_label_contains("Fix:").is_some(),
             "the tooltip explains how to fix it"
         );
+    }
+
+    #[test]
+    fn preview_buttons_emit_catalog_and_repo_targets_and_modal_toggles() {
+        use harutal_core::skills::{
+            DiscoverSkillStatus, DiscoverableSkill, GitSkillRepoId, GitSkillRepoUrl,
+            GitSkillRepoView,
+        };
+
+        let mut state = test_state(true);
+        state.repos = vec![GitSkillRepoView {
+            id: GitSkillRepoId::try_new("owner/demo".to_owned()).unwrap(),
+            url: GitSkillRepoUrl::try_new("https://github.com/owner/demo.git".to_owned()).unwrap(),
+            label: None,
+            pinned_sha: None,
+            upstream_sha: None,
+            update_available: false,
+            skills: vec![DiscoverableSkill {
+                name: SkillName::try_new("repo-alpha".to_owned()).unwrap(),
+                description: SkillDescription::try_new("Alpha skill.".to_owned()).unwrap(),
+                path: "skills/repo-alpha".to_owned(),
+                status: DiscoverSkillStatus::Available,
+                commit_sha: None,
+            }],
+            last_checked_at: None,
+        }];
+        state.expanded_repos.insert("owner/demo".to_owned());
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1080.0, 760.0))
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
+                    let theme = HarutalTheme::breeze_dark();
+                    theme.apply_to_ctx(ui.ctx());
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true, None);
+                },
+                (state, Vec::new()),
+            );
+        harness.step();
+        harness.get_by_label("Preview").click();
+        harness.step();
+        assert!(matches!(
+            harness.state().1.as_slice(),
+            [SkillsBrowserAction::PreviewSkill(
+                SkillPreviewTarget::Catalog {
+                    name,
+                    origin: SkillOrigin::Bundled,
+                    ..
+                }
+            )] if name.as_ref() == "writing-for-agents"
+        ));
+
+        harness.get_by_label("Discover Skills").click();
+        harness.step();
+        harness.get_by_label("Preview").click();
+        harness.step();
+        assert!(matches!(
+            harness.state().1.as_slice(),
+            [SkillsBrowserAction::PreviewSkill(
+                SkillPreviewTarget::Repo { repo_id, name }
+            )] if repo_id.as_ref() == "owner/demo" && name.as_ref() == "repo-alpha"
+        ));
+
+        // Populate modal with a preview document and toggle Raw <-> Rendered -> Close.
+        harness.state_mut().0.preview = Some(SkillPreviewModalState {
+            request_id: 1,
+            title: "repo-alpha".to_owned(),
+            loading: false,
+            document: Some(SkillPreviewDocument {
+                name: SkillName::try_new("repo-alpha".to_owned()).unwrap(),
+                description: SkillDescription::try_new("Alpha skill.".to_owned()).unwrap(),
+                source_label: "Git repo · owner/demo @ abc1234".to_owned(),
+                location: "skills/repo-alpha/SKILL.md".to_owned(),
+                raw_markdown: "---\nname: repo-alpha\n---\n\n# Alpha heading\n\nBody text.\n"
+                    .to_owned(),
+                body: "# Alpha heading\n\nBody text.\n".to_owned(),
+                files: vec!["SKILL.md".to_owned(), "references/guide.md".to_owned()],
+            }),
+            error: None,
+            show_rendered: false,
+        });
+        harness.step();
+        harness.step();
+        assert!(
+            harness
+                .query_by_label_contains("name: repo-alpha")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label_contains("references/guide.md")
+                .is_some()
+        );
+        harness.get_by_label("Rendered").click();
+        harness.step();
+        assert!(harness.state().0.preview.as_ref().unwrap().show_rendered);
+        assert!(harness.query_by_label_contains("Alpha heading").is_some());
+        harness.get_by_label("Close").click();
+        harness.step();
+        assert!(harness.state().0.preview.is_none());
     }
 }

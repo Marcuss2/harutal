@@ -1557,6 +1557,140 @@ fn registry_blocks_secret_skills_on_install() {
 }
 
 #[test]
+fn registry_deduplicates_mirrors_and_prefers_canonical_paths() {
+    let temp = TempDir::new().unwrap();
+    let xdg = xdg_for(&temp);
+    let provider = GitRepoSkillProvider::new(xdg.clone(), ConfigStore::new(xdg.config_file()));
+    let repo_temp = TempDir::new().unwrap();
+    let repo = repo_temp.path().join("mirror-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let init = Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let write_raw = |root: &Path, skill: &str, desc: &str, body: &str| {
+        let dir = root.join(skill);
+        fs::create_dir_all(&dir).unwrap();
+        let content = format!("---\nname: {skill}\ndescription: {desc}\n---\n{body}");
+        fs::write(dir.join("SKILL.md"), content).unwrap();
+    };
+
+    // alpha: canonical skills/ beats .openclaw/ and .claude/ mirrors
+    write_raw(
+        &repo.join("skills"),
+        "alpha",
+        "Canonical alpha description.",
+        "CANONICAL_ALPHA\n",
+    );
+    write_raw(
+        &repo.join(".openclaw").join("skills"),
+        "alpha",
+        "OpenClaw alpha mirror.",
+        "OPENCLAW_ALPHA\n",
+    );
+    write_raw(
+        &repo.join(".claude").join("skills"),
+        "alpha",
+        "Claude alpha mirror.",
+        "CLAUDE_ALPHA\n",
+    );
+
+    // beta: .agents/ beats .openclaw/ mirror
+    write_raw(
+        &repo.join(".agents").join("skills"),
+        "beta",
+        "Agents beta.",
+        "AGENTS_BETA\n",
+    );
+    write_raw(
+        &repo.join(".openclaw").join("skills"),
+        "beta",
+        "OpenClaw beta mirror.",
+        "OPENCLAW_BETA\n",
+    );
+
+    // gamma: hidden-only repo mirror is still discovered and installable
+    write_raw(
+        &repo.join(".claude").join("skills"),
+        "gamma",
+        "Claude-only gamma.",
+        "CLAUDE_GAMMA\n",
+    );
+
+    git(&repo, &["add", "."]);
+    let commit = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "-c",
+            "user.name=Harutal Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "mirrors",
+        ])
+        .output()
+        .unwrap();
+    assert!(commit.status.success());
+
+    let view = provider.add_repo(&file_url(&repo), None).unwrap();
+    let names_and_paths: Vec<(&str, &str)> = view
+        .skills
+        .iter()
+        .map(|s| (s.name.as_ref(), s.path.as_str()))
+        .collect();
+    assert_eq!(
+        names_and_paths,
+        vec![
+            ("alpha", "skills/alpha"),
+            ("beta", ".agents/skills/beta"),
+            ("gamma", ".claude/skills/gamma"),
+        ]
+    );
+    assert_eq!(
+        view.skills[0].description.as_ref(),
+        "Canonical alpha description."
+    );
+
+    let preview = provider
+        .preview_skill(&view.id, &skill_name("alpha"))
+        .unwrap();
+    assert_eq!(preview.location, "skills/alpha/SKILL.md");
+    assert!(preview.raw_markdown.contains("CANONICAL_ALPHA"));
+    assert!(!preview.raw_markdown.contains("OPENCLAW_ALPHA"));
+
+    provider
+        .install(
+            view.id.as_ref(),
+            &skill_name("alpha"),
+            SkillScope::Global,
+            None,
+        )
+        .unwrap();
+    let installed_alpha =
+        fs::read_to_string(xdg.skills_dir().join("alpha").join("SKILL.md")).unwrap();
+    assert!(installed_alpha.contains("CANONICAL_ALPHA"));
+
+    provider
+        .install(
+            view.id.as_ref(),
+            &skill_name("gamma"),
+            SkillScope::Global,
+            None,
+        )
+        .unwrap();
+    let installed_gamma =
+        fs::read_to_string(xdg.skills_dir().join("gamma").join("SKILL.md")).unwrap();
+    assert!(installed_gamma.contains("CLAUDE_GAMMA"));
+}
+
+#[test]
 fn error_helpers_report_not_found_and_messages() {
     let not_found = SkillError::NotFound {
         name: "demo".to_owned(),

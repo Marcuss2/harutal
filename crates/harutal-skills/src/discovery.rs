@@ -9,12 +9,15 @@ use harutal_config::{ConfigV1, XdgRoots};
 use harutal_core::ids::{Sha256Digest, SkillTrashId};
 use harutal_core::skills::{
     SkillCollision, SkillCollisionEntry, SkillDescription, SkillDetail, SkillName, SkillOrigin,
-    SkillScanFinding, SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView,
-    normalize_skill_collision_key,
+    SkillPreviewDocument, SkillScanFinding, SkillScope, SkillStatus, SkillSummary, SkillTrashEntry,
+    SkillsCatalogView, normalize_skill_collision_key,
 };
 use sha2::{Digest as _, Sha256};
 
-use crate::bundle::{BundleFile, ValidatedBundle, validate_bundle};
+use crate::bundle::{
+    BundleFile, MAX_SKILL_FILE_BYTES, SKILL_FILE_NAME, ValidatedBundle, read_file_no_follow,
+    validate_bundle,
+};
 use crate::bundled;
 use crate::error::SkillError;
 use crate::fsutil;
@@ -96,6 +99,99 @@ impl SkillsEngine {
             workspace_trusted,
             skills,
             collisions,
+        })
+    }
+
+    /// Loads a read-only preview of a catalog or bundled skill's `SKILL.md` and bundle files.
+    ///
+    /// Enforces workspace trust for project-scoped skills and reads files without following
+    /// symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SkillError::TrustRequired`] for untrusted or missing project workspaces,
+    /// [`SkillError::NotFound`] when absent, or validation/IO errors.
+    pub fn preview_catalog_skill(
+        &self,
+        config: &ConfigV1,
+        workspace: Option<&Path>,
+        name: &SkillName,
+        scope: SkillScope,
+        origin: SkillOrigin,
+    ) -> Result<SkillPreviewDocument, SkillError> {
+        if origin == SkillOrigin::Bundled {
+            if name.as_ref() != bundled::BUNDLED_WRITING_FOR_AGENTS_NAME {
+                return Err(SkillError::NotFound {
+                    name: name.to_string(),
+                });
+            }
+            let parsed = bundled::parse_bundled_skill()?;
+            return Ok(SkillPreviewDocument {
+                name: parsed.frontmatter.name,
+                description: parsed.frontmatter.description,
+                source_label: "Bundled".to_owned(),
+                location: bundled::bundled_skill_dir()
+                    .join(SKILL_FILE_NAME)
+                    .display()
+                    .to_string(),
+                raw_markdown: bundled::bundled_writing_for_agents().to_owned(),
+                body: parsed.body,
+                files: vec![SKILL_FILE_NAME.to_owned()],
+            });
+        }
+
+        if scope == SkillScope::Project {
+            let Some(workspace_path) = workspace else {
+                return Err(SkillError::TrustRequired {
+                    workspace: PathBuf::new(),
+                });
+            };
+            let canonical = canonical_workspace_path(workspace_path);
+            if !self.trust.is_trusted(&canonical)? {
+                return Err(SkillError::TrustRequired {
+                    workspace: canonical,
+                });
+            }
+        }
+
+        let loaded = self.discover_loaded(config, workspace)?;
+        let Some(skill) = loaded.into_iter().find(|skill| {
+            skill.detail.summary.name == *name
+                && skill.detail.summary.scope == scope
+                && skill.detail.summary.origin == origin
+        }) else {
+            return Err(SkillError::NotFound {
+                name: name.to_string(),
+            });
+        };
+
+        let skill_md_path = skill.bundle.root.join(SKILL_FILE_NAME);
+        let bytes = read_file_no_follow(&skill_md_path, MAX_SKILL_FILE_BYTES)?;
+        let raw_markdown = String::from_utf8(bytes).map_err(|_utf8| SkillError::InvalidBundle {
+            reason: format!("{SKILL_FILE_NAME} is not valid UTF-8"),
+        })?;
+        let source_label = match origin {
+            SkillOrigin::Project => "Project",
+            SkillOrigin::ExtraPath => "Extra path",
+            SkillOrigin::NativeGlobal => "Global",
+            SkillOrigin::UserAgents => "User (~/.agents)",
+            SkillOrigin::UserSkills => "User (~/.skills)",
+            SkillOrigin::Bundled => "Bundled",
+        };
+        let files = skill
+            .bundle
+            .files
+            .into_iter()
+            .map(|file| file.relative_path)
+            .collect();
+        Ok(SkillPreviewDocument {
+            name: skill.detail.summary.name,
+            description: skill.detail.summary.description,
+            source_label: source_label.to_owned(),
+            location: skill_md_path.display().to_string(),
+            raw_markdown,
+            body: skill.bundle.parsed.body,
+            files,
         })
     }
 

@@ -77,9 +77,19 @@ pub fn status_summary(status: DaemonStatus) -> String {
     if status.active_sessions == 0 && status.pending_approvals == 0 {
         "Idle".to_owned()
     } else {
+        let sessions_word = if status.active_sessions == 1 {
+            "session"
+        } else {
+            "sessions"
+        };
+        let approvals_word = if status.pending_approvals == 1 {
+            "approval"
+        } else {
+            "approvals"
+        };
         format!(
-            "{} active sessions · {} approvals pending",
-            status.active_sessions, status.pending_approvals
+            "{} active {} · {} {} pending",
+            status.active_sessions, sessions_word, status.pending_approvals, approvals_word
         )
     }
 }
@@ -111,6 +121,7 @@ pub struct DaemonTray {
     status: DaemonStatus,
     actions: Arc<dyn TrayActions>,
     icon: Vec<Icon>,
+    attention_icon: Vec<Icon>,
 }
 
 impl DaemonTray {
@@ -128,6 +139,7 @@ impl DaemonTray {
             status,
             actions,
             icon: vec![render_tray_icon(TRAY_ICON_SIZE)],
+            attention_icon: vec![render_attention_tray_icon(TRAY_ICON_SIZE)],
         }
     }
 
@@ -168,6 +180,10 @@ impl Tray for DaemonTray {
 
     fn icon_pixmap(&self) -> Vec<Icon> {
         self.icon.clone()
+    }
+
+    fn attention_icon_pixmap(&self) -> Vec<Icon> {
+        self.attention_icon.clone()
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -260,11 +276,23 @@ pub async fn spawn_daemon_tray(
 /// Renders the procedural Harutal Pinch H icon as an ARGB32 network-byte-order pixmap.
 #[must_use]
 pub fn render_tray_icon(size: u32) -> Icon {
+    render_tray_icon_inner(size, false)
+}
+
+/// Renders the Harutal Pinch H attention icon with an amber indicator badge for pending approvals.
+#[must_use]
+pub fn render_attention_tray_icon(size: u32) -> Icon {
+    render_tray_icon_inner(size, true)
+}
+
+fn render_tray_icon_inner(size: u32, attention_badge: bool) -> Icon {
     let side = size.max(16);
     let mut data = vec![0_u8; (side * side * 4) as usize];
     let background = [255_u8, 17, 24, 39];
     let foreground = [255_u8, 230, 237, 243];
     let accent = [255_u8, 59, 130, 246];
+    let badge_fill = [255_u8, 245, 158, 11];
+    let badge_ring = [255_u8, 17, 24, 39];
     const LEFT_PINCH: [(f32, f32); 4] = [(15.5, 15.5), (24.0, 24.0), (24.0, 40.0), (15.5, 48.5)];
     const RIGHT_PINCH: [(f32, f32); 4] = [(48.5, 15.5), (48.5, 48.5), (40.0, 40.0), (40.0, 24.0)];
     for y in 0..side {
@@ -278,15 +306,37 @@ pub fn render_tray_icon(size: u32) -> Icon {
                 for sx in 0..2 {
                     let fx = (x as f32 + f32::midpoint(sx as f32, 0.5)) / side as f32 * 64.0;
                     let fy = (y as f32 + f32::midpoint(sy as f32, 0.5)) / side as f32 * 64.0;
-                    let Some([alpha, red, green, blue]) = sample_icon_color(
-                        fx,
-                        fy,
-                        background,
-                        foreground,
-                        accent,
-                        &LEFT_PINCH,
-                        &RIGHT_PINCH,
-                    ) else {
+                    let sample = if attention_badge {
+                        let bdx = fx - 49.0;
+                        let bdy = fy - 15.0;
+                        let dist_sq = bdx * bdx + bdy * bdy;
+                        if dist_sq <= 7.5 * 7.5 {
+                            Some(badge_fill)
+                        } else if dist_sq <= 10.5 * 10.5 {
+                            Some(badge_ring)
+                        } else {
+                            sample_icon_color(
+                                fx,
+                                fy,
+                                background,
+                                foreground,
+                                accent,
+                                &LEFT_PINCH,
+                                &RIGHT_PINCH,
+                            )
+                        }
+                    } else {
+                        sample_icon_color(
+                            fx,
+                            fy,
+                            background,
+                            foreground,
+                            accent,
+                            &LEFT_PINCH,
+                            &RIGHT_PINCH,
+                        )
+                    };
+                    let Some([alpha, red, green, blue]) = sample else {
                         continue;
                     };
                     let a = u32::from(alpha);
@@ -508,17 +558,55 @@ mod tests {
         };
         assert_eq!(
             status_summary(busy),
-            "2 active sessions · 1 approvals pending"
+            "2 active sessions · 1 approval pending"
         );
         let tooltip = format_tooltip("0.1.0", busy);
         assert_eq!(tooltip.title, "Harutal daemon v0.1.0");
         assert_eq!(
             tooltip.description,
-            "2 active sessions · 1 approvals pending"
+            "2 active sessions · 1 approval pending"
         );
         let line = format_status_line(busy, Path::new("/run/user/1000/harutal/daemon.sock"));
-        assert!(line.contains("2 active sessions · 1 approvals pending"));
+        assert!(line.contains("2 active sessions · 1 approval pending"));
         assert!(line.contains("/run/user/1000/harutal/daemon.sock"));
+
+        let single = DaemonStatus {
+            active_sessions: 1,
+            pending_approvals: 2,
+        };
+        assert_eq!(
+            status_summary(single),
+            "1 active session · 2 approvals pending"
+        );
+    }
+
+    #[test]
+    fn attention_icon_pixmap_is_distinct_and_used_when_approvals_pending() {
+        let (idle_tray, _) = test_tray(DaemonStatus::default());
+        assert_eq!(idle_tray.status(), Status::Active);
+
+        let (attn_tray, _) = test_tray(DaemonStatus {
+            active_sessions: 1,
+            pending_approvals: 1,
+        });
+        assert_eq!(attn_tray.status(), Status::NeedsAttention);
+
+        let normal = attn_tray.icon_pixmap();
+        let attention = attn_tray.attention_icon_pixmap();
+        assert_eq!(normal.len(), 1);
+        assert_eq!(attention.len(), 1);
+        assert_eq!(attention[0].width, 64);
+        assert_eq!(attention[0].height, 64);
+        assert_eq!(attention[0].data.len(), 64 * 64 * 4);
+        assert_ne!(
+            normal[0].data, attention[0].data,
+            "attention icon must differ from active icon"
+        );
+        let badge_center = ((15 * 64 + 49) * 4) as usize;
+        assert_eq!(attention[0].data[badge_center], 255, "badge center opaque");
+        assert_eq!(attention[0].data[badge_center + 1], 245, "badge red");
+        assert_eq!(attention[0].data[badge_center + 2], 158, "badge green");
+        assert_eq!(attention[0].data[badge_center + 3], 11, "badge blue");
     }
 
     #[test]
@@ -536,7 +624,7 @@ mod tests {
                 _ => None,
             })
             .expect("read-only status line");
-        assert!(status.contains("2 active sessions · 1 approvals pending"));
+        assert!(status.contains("2 active sessions · 1 approval pending"));
         assert!(status.contains("/run/user/1000/harutal/daemon.sock"));
 
         activate_item(&mut tray, "Open Harutal");

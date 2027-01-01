@@ -28,8 +28,8 @@ use harutal_core::llm::{
     ProviderError, StreamEvent,
 };
 use harutal_core::skills::{
-    PendingSkillSuggestion, SkillAuthoringMode, SkillDescription, SkillName, SkillScope,
-    SkillStatus,
+    PendingSkillSuggestion, SkillAuthoringMode, SkillDescription, SkillName, SkillOrigin,
+    SkillPreviewTarget, SkillScope, SkillStatus,
 };
 use harutal_core::traits::{BlobReader, CancelToken, LlmClient};
 use harutal_host::{
@@ -340,6 +340,56 @@ async fn run_skills_suite(client: &dyn HostClient, xdg: &XdgRoots, workspace: &P
     assert_eq!(bundled.rank, 600);
     assert!(bundled.read_only);
 
+    // Skill preview: bundled, global, trusted project, and untrusted project rejection.
+    let bundled_preview = client
+        .skills_preview(SkillPreviewTarget::Catalog {
+            name: SkillName::try_new("writing-for-agents".to_owned()).unwrap(),
+            scope: SkillScope::Global,
+            origin: SkillOrigin::Bundled,
+            workspace: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bundled_preview.source_label, "Bundled");
+    assert!(bundled_preview.raw_markdown.contains("writing-for-agents"));
+    assert!(!bundled_preview.body.is_empty());
+
+    let global_preview = client
+        .skills_preview(SkillPreviewTarget::Catalog {
+            name: SkillName::try_new("global-skill".to_owned()).unwrap(),
+            scope: SkillScope::Global,
+            origin: SkillOrigin::NativeGlobal,
+            workspace: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(global_preview.source_label, "Global");
+    assert!(global_preview.raw_markdown.contains("global-skill"));
+
+    let project_preview = client
+        .skills_preview(SkillPreviewTarget::Catalog {
+            name: SkillName::try_new("project-skill".to_owned()).unwrap(),
+            scope: SkillScope::Project,
+            origin: SkillOrigin::Project,
+            workspace: Some(workspace.to_path_buf()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(project_preview.source_label, "Project");
+    assert!(project_preview.raw_markdown.contains("project-skill"));
+
+    let untrusted_ws = workspace.join("untrusted-preview-ws");
+    std::fs::create_dir_all(&untrusted_ws).unwrap();
+    let untrusted_preview_err = client
+        .skills_preview(SkillPreviewTarget::Catalog {
+            name: SkillName::try_new("project-skill".to_owned()).unwrap(),
+            scope: SkillScope::Project,
+            origin: SkillOrigin::Project,
+            workspace: Some(untrusted_ws),
+        })
+        .await;
+    assert!(untrusted_preview_err.is_err());
+
     // Disable / re-enable via config.
     let name = SkillName::try_new("global-skill".to_owned()).unwrap();
     let disabled = client
@@ -627,8 +677,25 @@ async fn run_repo_suite(client: &dyn HostClient, xdg: &XdgRoots, workspace: &Pat
         Some(sha.clone())
     );
 
-    // Untrusted project install is rejected; trusted succeeds.
+    // Preview repo skill before installing.
     let skill_name = SkillName::try_new("repo-skill".to_owned()).unwrap();
+    let repo_preview = client
+        .skills_preview(SkillPreviewTarget::Repo {
+            repo_id: view.id.clone(),
+            name: skill_name.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(repo_preview.name, skill_name);
+    assert_eq!(repo_preview.location, "repo-skill/SKILL.md");
+    assert!(
+        repo_preview
+            .raw_markdown
+            .contains("Use when installing from a repo.")
+    );
+    assert!(repo_preview.source_label.contains(&repo_id));
+
+    // Untrusted project install is rejected; trusted succeeds.
     let untrusted_workspace = workspace.join("untrusted-install-workspace");
     std::fs::create_dir_all(&untrusted_workspace).unwrap();
     let err = client

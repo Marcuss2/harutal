@@ -1,5 +1,6 @@
 //! Pinned Git repository skill registry provider.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
@@ -14,14 +15,18 @@ use harutal_config::{ConfigError, ConfigStore, ConfigV1, XdgRoots};
 use harutal_core::ids::{MillisTimestamp, Sha256Digest};
 use harutal_core::skills::{
     DiscoverSkillStatus, DiscoverableSkill, GitSkillRepoConfig, GitSkillRepoId, GitSkillRepoUrl,
-    GitSkillRepoView, SkillName, SkillOrigin, SkillScope, SkillStatus, SkillSummary,
+    GitSkillRepoView, SkillName, SkillOrigin, SkillPreviewDocument, SkillScope, SkillStatus,
+    SkillSummary,
 };
 use harutal_core::subagent::GitCommitOid;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
-use crate::bundle::{validate_bundle, validate_bundle_and_scan};
+use crate::bundle::{
+    MAX_SKILL_FILE_BYTES, SKILL_FILE_NAME, read_file_no_follow, validate_bundle,
+    validate_bundle_and_scan,
+};
 use crate::discovery::{NATIVE_GLOBAL_RANK, PROJECT_RANK, SkillsEngine};
 use crate::error::SkillError;
 use crate::fsutil;
@@ -144,6 +149,20 @@ impl GitRepoSkillProvider {
         workspace: Option<&Path>,
     ) -> Result<SkillSummary, SkillError> {
         install_impl(self, repo_id, skill_name, scope, workspace)
+    }
+
+    /// Loads a read-only preview of one skill's `SKILL.md` from a pinned repository checkout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SkillError::RepoNotFound`], [`SkillError::SkillNotFoundInRepo`], path-escape,
+    /// validation, Git, or IO errors.
+    pub fn preview_skill(
+        &self,
+        repo_id: &GitSkillRepoId,
+        skill_name: &SkillName,
+    ) -> Result<SkillPreviewDocument, SkillError> {
+        preview_skill_impl(self, repo_id, skill_name)
     }
 
     pub(crate) fn cache_dir_for(&self, repo_id: &GitSkillRepoId) -> PathBuf {
@@ -346,6 +365,87 @@ fn check_updates_impl(
         ));
     }
     Ok(views)
+}
+
+fn preview_skill_impl(
+    provider: &GitRepoSkillProvider,
+    repo_id: &GitSkillRepoId,
+    skill_name: &SkillName,
+) -> Result<SkillPreviewDocument, SkillError> {
+    let config = provider.config_store.load()?.into_config();
+    let repo = config
+        .skills
+        .repos
+        .iter()
+        .find(|repo| repo.id == *repo_id)
+        .cloned()
+        .ok_or_else(|| SkillError::RepoNotFound {
+            id: repo_id.to_string(),
+        })?;
+    let pinned = repo.pinned_sha.ok_or_else(|| SkillError::InvalidInput {
+        reason: "repo has no pinned commit; add the repository again".to_owned(),
+    })?;
+    let cache = ensure_cache_checkout(provider, &repo, pinned)?;
+    let skills = discover_repo_skills(&cache, Some(pinned), &provider.xdg);
+    let found = skills
+        .into_iter()
+        .find(|skill| skill.name == *skill_name)
+        .ok_or_else(|| SkillError::SkillNotFoundInRepo {
+            name: skill_name.to_string(),
+        })?;
+    let relative = PathBuf::from(&found.path);
+    if found.path != "." {
+        for component in relative.components() {
+            if !matches!(component, Component::Normal(_)) {
+                return Err(SkillError::PathEscape {
+                    path: cache.join(&relative),
+                });
+            }
+        }
+    }
+    let mut staged_root: Option<PathBuf> = None;
+    let source = if found.path == "." {
+        let staging = fsutil::temp_sibling(&cache, "root-skill-preview");
+        if let Err(error) = stage_root_skill_bundle(&cache, &staging) {
+            cleanup_temp(&staging);
+            return Err(error);
+        }
+        staged_root = Some(staging.clone());
+        staging
+    } else {
+        cache.join(&relative)
+    };
+    let result = (|| {
+        let validated = validate_bundle(&source)?;
+        let skill_md_path = source.join(SKILL_FILE_NAME);
+        let bytes = read_file_no_follow(&skill_md_path, MAX_SKILL_FILE_BYTES)?;
+        let raw_markdown = String::from_utf8(bytes).map_err(|_utf8| SkillError::InvalidBundle {
+            reason: format!("{SKILL_FILE_NAME} is not valid UTF-8"),
+        })?;
+        let location = if found.path == "." {
+            SKILL_FILE_NAME.to_owned()
+        } else {
+            format!("{}/{SKILL_FILE_NAME}", found.path)
+        };
+        let files = validated
+            .files
+            .into_iter()
+            .map(|file| file.relative_path)
+            .collect();
+        Ok(SkillPreviewDocument {
+            name: validated.parsed.frontmatter.name,
+            description: validated.parsed.frontmatter.description,
+            source_label: format!("Git repo · {} @ {}", repo.id, pinned.short_hex()),
+            location,
+            raw_markdown,
+            body: validated.parsed.body,
+            files,
+        })
+    })();
+    if let Some(staging) = &staged_root {
+        cleanup_temp(staging);
+    }
+    result
 }
 
 fn install_impl(
@@ -1103,19 +1203,60 @@ fn remove_repo_from_document(document: &mut DocumentMut, repo_id: &str) -> bool 
     true
 }
 
+fn repo_skill_path_rank(relative_path: &str) -> u8 {
+    if relative_path == "." {
+        return 0;
+    }
+    let segments: Vec<&str> = relative_path.split('/').collect();
+    if segments.len() == 1 || (segments.len() == 2 && segments[0] == "skills") {
+        return 0;
+    }
+    if segments[0] == ".agents" {
+        return 1;
+    }
+    if segments.iter().all(|segment| !segment.starts_with('.')) {
+        return 2;
+    }
+    3
+}
+
 fn discover_repo_skills(
     cache: &Path,
     commit_sha: Option<GitCommitOid>,
     xdg: &XdgRoots,
 ) -> Vec<DiscoverableSkill> {
-    let mut skills = Vec::new();
-    if let Err(error) = walk_repo_skills(cache, cache, 0, commit_sha, xdg, &mut skills) {
+    let mut raw_skills = Vec::new();
+    if let Err(error) = walk_repo_skills(cache, cache, 0, commit_sha, xdg, &mut raw_skills) {
         tracing::warn!(path = %cache.display(), error = %error, "failed to walk repository skills");
     }
+    let mut best_by_name: BTreeMap<SkillName, DiscoverableSkill> = BTreeMap::new();
+    for candidate in raw_skills {
+        let candidate_key = (
+            repo_skill_path_rank(&candidate.path),
+            candidate.path.matches('/').count(),
+            candidate.path.clone(),
+        );
+        match best_by_name.get(&candidate.name) {
+            Some(existing) => {
+                let existing_key = (
+                    repo_skill_path_rank(&existing.path),
+                    existing.path.matches('/').count(),
+                    existing.path.clone(),
+                );
+                if candidate_key < existing_key {
+                    best_by_name.insert(candidate.name.clone(), candidate);
+                }
+            }
+            None => {
+                best_by_name.insert(candidate.name.clone(), candidate);
+            }
+        }
+    }
+    let mut skills: Vec<DiscoverableSkill> = best_by_name.into_values().collect();
     skills.sort_by(|left, right| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| left.name.cmp(&right.name))
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.path.cmp(&right.path))
     });
     skills
 }

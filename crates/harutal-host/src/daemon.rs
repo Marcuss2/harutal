@@ -25,7 +25,7 @@ use harutal_core::ids::{
     ApprovalId, BlockId, ProviderId, SessionId, SkillSuggestionId, SkillTrashId,
 };
 use harutal_core::policy::ApprovalDecision;
-use harutal_core::skills::{SkillName, SkillScope, SkillStatus};
+use harutal_core::skills::{SkillName, SkillPreviewTarget, SkillScope, SkillStatus};
 use harutal_host_proto::{
     BlobGetChunkRequest, BlobPutChunkRequest, BoundedNdjsonCodec, ConfigEditRequest,
     ExportSessionRequest, HandshakeRequest, HostCapabilities, HostError, HostEvent,
@@ -892,6 +892,11 @@ async fn dispatch_request(
             )?;
             to_value(summary)
         }
+        "skills.preview" => {
+            let params: SkillsPreviewParams = parse_params(params)?;
+            let preview = service.skills_preview(params.target)?;
+            to_value(preview)
+        }
         "warnings.app_diagnostics" => {
             let params: OptionalWorkspaceParams = parse_params(params)?;
             let warnings = service.warnings_app_diagnostics(params.workspace)?;
@@ -1098,6 +1103,11 @@ struct RepoInstallParams {
     scope: SkillScope,
     #[serde(default)]
     workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SkillsPreviewParams {
+    target: SkillPreviewTarget,
 }
 
 #[derive(Debug, serde::Deserialize)]

@@ -12,8 +12,8 @@ use harutal_core::error::ToolError;
 use harutal_core::ids::{BlockId, MillisTimestamp, SessionId, SkillSuggestionId, SkillTrashId};
 use harutal_core::skills::{
     AppWarning, AppWarningAction, AppWarningKind, GitSkillRepoView, PendingSkillSuggestion,
-    RecalledBlockExcerpt, SkillDescription, SkillName, SkillScope, SkillStatus, SkillSummary,
-    SkillTrashEntry, SkillsCatalogView, TrustStatus,
+    RecalledBlockExcerpt, SkillDescription, SkillName, SkillPreviewDocument, SkillPreviewTarget,
+    SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView, TrustStatus,
 };
 use harutal_host_proto::{FieldError, HostError, HostEvent, SendMessageRequest, SessionListItem};
 use harutal_skills::{
@@ -789,6 +789,35 @@ impl HostService {
             .map_err(|error| map_skill_error(&error))?;
         self.broadcast_host_event(&HostEvent::SkillsCatalogUpdated);
         Ok(summary)
+    }
+
+    /// Reads a read-only preview of a catalog, bundled, or pinned Git-repository skill.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed host error when workspace trust is missing, the skill is absent, or
+    /// bundle validation/read fails.
+    pub fn skills_preview(
+        &self,
+        target: SkillPreviewTarget,
+    ) -> Result<SkillPreviewDocument, HostError> {
+        match target {
+            SkillPreviewTarget::Catalog {
+                name,
+                scope,
+                origin,
+                workspace,
+            } => {
+                let config = self.skills_config_snapshot();
+                self.skills_engine()
+                    .preview_catalog_skill(&config, workspace.as_deref(), &name, scope, origin)
+                    .map_err(|error| map_skill_error(&error))
+            }
+            SkillPreviewTarget::Repo { repo_id, name } => self
+                .repo_provider()
+                .preview_skill(&repo_id, &name)
+                .map_err(|error| map_skill_error(&error)),
+        }
     }
 
     /// Returns read-only app/workspace diagnostics (credential fallback, unknown config keys,

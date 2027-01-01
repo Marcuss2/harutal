@@ -1040,6 +1040,51 @@ pub fn skill_finding_doc(code: &str) -> Option<&'static SkillFindingDoc> {
     SKILL_FINDING_DOCS.iter().find(|doc| doc.code == code)
 }
 
+/// Target identifying which skill's `SKILL.md` text to preview over `HostClient`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SkillPreviewTarget {
+    /// Preview an installed, discovered, or bundled skill from the catalog.
+    Catalog {
+        /// Validated skill name.
+        name: SkillName,
+        /// Catalog scope (`global` or `project`).
+        scope: SkillScope,
+        /// Discovery origin that supplied the skill.
+        origin: SkillOrigin,
+        /// Active workspace path (required for project-scoped skills).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<PathBuf>,
+    },
+    /// Preview a skill discovered inside a subscribed Git repository at its pinned commit.
+    Repo {
+        /// Subscribed repository identifier.
+        repo_id: GitSkillRepoId,
+        /// Validated skill name.
+        name: SkillName,
+    },
+}
+
+/// Read-only preview document returned by `skills.preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillPreviewDocument {
+    /// Validated skill name.
+    pub name: SkillName,
+    /// Validated frontmatter description.
+    pub description: SkillDescription,
+    /// Human-readable origin label (for example `Bundled`, `Global`, or `Git repo · owner/repo @ abc1234`).
+    pub source_label: String,
+    /// Display path of the previewed `SKILL.md`.
+    pub location: String,
+    /// Raw UTF-8 contents of `SKILL.md` (including YAML frontmatter).
+    pub raw_markdown: String,
+    /// Markdown body after stripping YAML frontmatter.
+    pub body: String,
+    /// Sorted bundle-relative file paths.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
 /// Returns every documented skill lint or security finding.
 #[must_use]
 pub fn skill_finding_docs() -> &'static [SkillFindingDoc] {

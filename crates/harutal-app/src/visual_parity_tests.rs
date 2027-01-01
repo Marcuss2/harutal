@@ -3810,6 +3810,35 @@ fn render_warnings_drawer_and_suggestion_popover_and_skills_browser_snapshots() 
     assert_eq!(img_46.dimensions(), (1280, 800));
     save_if_requested("46-skills-browser-discover-repos-1280", &img_46);
 
+    // 50: Skill Preview modal open over Discover Skills.
+    harness.state_mut().skills_browser.preview =
+        Some(crate::skills_browser::SkillPreviewModalState {
+            request_id: 1,
+            title: "humanizer".to_owned(),
+            loading: false,
+            document: Some(harutal_core::skills::SkillPreviewDocument {
+                name: harutal_core::skills::SkillName::try_new("humanizer".to_owned()).unwrap(),
+                description: harutal_core::skills::SkillDescription::try_new(
+                    "Rewrite stiff AI prose into concise, natural writing.".to_owned(),
+                )
+                .unwrap(),
+                source_label: "Git repo · blader/humanizer @ abc1234".to_owned(),
+                location: "skills/humanizer/SKILL.md".to_owned(),
+                raw_markdown: "---\nname: humanizer\ndescription: Rewrite stiff AI prose into concise, natural writing.\n---\n\n# Humanizer\n\nRewrite draft text so it reads directly and naturally:\n\n1. Cut filler phrases and throat-clearing intros.\n2. Prefer concrete nouns and active verbs.\n3. Vary sentence rhythm without changing factual claims.\n\n## Rules\n\n- Keep technical terms, identifiers, and numbers verbatim.\n- Never invent facts or smooth over real uncertainty.\n".to_owned(),
+                body: "# Humanizer\n\nRewrite draft text so it reads directly and naturally:\n\n1. Cut filler phrases and throat-clearing intros.\n2. Prefer concrete nouns and active verbs.\n3. Vary sentence rhythm without changing factual claims.\n\n## Rules\n\n- Keep technical terms, identifiers, and numbers verbatim.\n- Never invent facts or smooth over real uncertainty.\n".to_owned(),
+                files: vec!["SKILL.md".to_owned(), "references/examples.md".to_owned()],
+            }),
+            error: None,
+            show_rendered: false,
+        });
+    pump_host_frames(&mut harness);
+    let img_50 = harness
+        .render()
+        .expect("wgpu render 50 skills preview modal");
+    assert_eq!(img_50.dimensions(), (1280, 800));
+    save_if_requested("50-skills-preview-modal-1280", &img_50);
+    harness.state_mut().skills_browser.preview = None;
+
     // 47: Portrait 480x800 session view with Warnings badge & composer suggestion pill.
     harness.state_mut().skills_open = false;
     harness.set_size(Vec2::new(480.0, 800.0));

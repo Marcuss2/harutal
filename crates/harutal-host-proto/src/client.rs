@@ -21,7 +21,8 @@ use crate::types::{
 };
 use harutal_core::skills::{
     AppWarning, GitSkillRepoView, PendingSkillSuggestion, RecalledBlockExcerpt, SkillName,
-    SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView, TrustStatus,
+    SkillPreviewDocument, SkillPreviewTarget, SkillScope, SkillStatus, SkillSummary,
+    SkillTrashEntry, SkillsCatalogView, TrustStatus,
 };
 
 /// Boxed `Send` future alias keeping [`HostClient`] dyn-compatible (`Arc<dyn HostClient>`).
@@ -272,6 +273,12 @@ pub trait HostClient: Send + Sync {
         scope: SkillScope,
         workspace: Option<PathBuf>,
     ) -> BoxFuture<'_, Result<SkillSummary, HostError>>;
+
+    /// Reads a read-only preview of a catalog, bundled, or pinned Git-repository skill.
+    fn skills_preview(
+        &self,
+        target: SkillPreviewTarget,
+    ) -> BoxFuture<'_, Result<SkillPreviewDocument, HostError>>;
 
     /// Returns read-only app/workspace diagnostics (credential fallback, unknown config keys,
     /// `CLAUDE.md` detected, and skill advisory lint/scan findings).

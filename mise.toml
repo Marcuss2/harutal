@@ -70,3 +70,12 @@ run = "cargo build -p harutal-app -p harutal-runtime --locked"
 description = "Build and launch the Harutal desktop app"
 depends = ["build"]
 run = "cargo run -p harutal-app --locked"
+
+[tasks.build-daemon]
+description = "Build the optional harutald background daemon and Monty worker"
+run = "cargo build -p harutal-host --bin harutald -p harutal-runtime --locked"
+
+[tasks.daemon]
+description = "Build and run the optional harutald background daemon (with system tray)"
+depends = ["build-daemon"]
+run = "cargo run -p harutal-host --bin harutald --locked"

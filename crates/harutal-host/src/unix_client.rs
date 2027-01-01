@@ -17,7 +17,8 @@ use harutal_core::ids::{
 use harutal_core::policy::ApprovalDecision;
 use harutal_core::skills::{
     AppWarning, GitSkillRepoView, PendingSkillSuggestion, RecalledBlockExcerpt, SkillName,
-    SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView, TrustStatus,
+    SkillPreviewDocument, SkillPreviewTarget, SkillScope, SkillStatus, SkillSummary,
+    SkillTrashEntry, SkillsCatalogView, TrustStatus,
 };
 use harutal_host_proto::{
     AboutInfo, BlobChunk, BlobGetChunkRequest, BlobPutAck, BlobPutChunkRequest, BoundedNdjsonCodec,
@@ -684,6 +685,16 @@ impl HostClient for UnixSocketHostClient {
         })
     }
 
+    fn skills_preview(
+        &self,
+        target: SkillPreviewTarget,
+    ) -> BoxFuture<'_, Result<SkillPreviewDocument, HostError>> {
+        Box::pin(async move {
+            let params = params_value(&SkillsPreviewParams { target })?;
+            self.call("skills.preview", Some(params), false).await
+        })
+    }
+
     fn warnings_app_diagnostics(
         &self,
         workspace: Option<PathBuf>,
@@ -1017,6 +1028,11 @@ struct RepoInstallParams {
     skill_name: SkillName,
     scope: SkillScope,
     workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillsPreviewParams {
+    target: SkillPreviewTarget,
 }
 
 #[derive(Debug, serde::Deserialize)]

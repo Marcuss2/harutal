@@ -842,7 +842,11 @@ impl eframe::App for HarutalApp {
             } else if self.sidebar_drawer_open {
                 self.sidebar_drawer_open = false;
             } else if self.skills_open {
-                self.skills_open = false;
+                if self.skills_browser.preview.is_some() {
+                    self.skills_browser.preview = None;
+                } else {
+                    self.skills_open = false;
+                }
             } else if self.settings_open {
                 if matches!(
                     self.settings.model_refresh_status(),

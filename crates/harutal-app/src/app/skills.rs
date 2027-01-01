@@ -11,7 +11,8 @@ use harutal_core::events::SessionEvent;
 use harutal_core::ids::{BlockId, Seq, SessionId, Sha256Digest, SkillSuggestionId, SkillTrashId};
 use harutal_core::skills::{
     AppWarning, GitSkillRepoView, PendingSkillSuggestion, RecalledBlockExcerpt, SkillName,
-    SkillScope, SkillStatus, SkillTrashEntry, SkillsCatalogView,
+    SkillPreviewDocument, SkillPreviewTarget, SkillScope, SkillStatus, SkillTrashEntry,
+    SkillsCatalogView,
 };
 use harutal_host_proto::{
     BlobPutChunkRequest, CompactionState, HostClient, HostError, HostEvent, SendMessageRequest,
@@ -22,7 +23,7 @@ use harutal_host_proto::{
 use tokio::sync::mpsc;
 
 use super::{HarutalApp, Notice};
-use crate::skills_browser::{SkillsBrowserAction, SkillsTab};
+use crate::skills_browser::{SkillPreviewModalState, SkillsBrowserAction, SkillsTab};
 use crate::suggestion_popover::SuggestionAction;
 use crate::timeline::request_turn_warning_jump;
 use crate::view_model::SessionViewModel;
@@ -80,6 +81,10 @@ pub(super) enum SkillsAsyncResult {
     RepoSkillsInstalled {
         installed: usize,
         errors: Vec<String>,
+    },
+    SkillPreview {
+        request_id: u64,
+        result: Result<SkillPreviewDocument, HostError>,
     },
     HostMessageSendFailed {
         session_id: SessionId,
@@ -671,6 +676,24 @@ impl HarutalApp {
                 }
                 self.refresh_skills_browser_all();
             }
+            SkillsAsyncResult::SkillPreview { request_id, result } => {
+                if let Some(modal) = self.skills_browser.preview.as_mut()
+                    && modal.request_id == request_id
+                {
+                    modal.loading = false;
+                    match result {
+                        Ok(document) => {
+                            modal.title = document.name.to_string();
+                            modal.document = Some(document);
+                            modal.error = None;
+                        }
+                        Err(error) => {
+                            modal.document = None;
+                            modal.error = Some(error.to_string());
+                        }
+                    }
+                }
+            }
             SkillsAsyncResult::HostMessageSendFailed {
                 session_id,
                 message,
@@ -1029,6 +1052,29 @@ impl HarutalApp {
                     }
                     let _ignored =
                         tx.send(SkillsAsyncResult::RepoSkillsInstalled { installed, errors });
+                    ctx.request_repaint();
+                });
+            }
+            SkillsBrowserAction::PreviewSkill(target) => {
+                let Some(client) = self.host_client.as_ref().map(Arc::clone) else {
+                    return;
+                };
+                let title = match &target {
+                    SkillPreviewTarget::Catalog { name, .. }
+                    | SkillPreviewTarget::Repo { name, .. } => name.to_string(),
+                };
+                self.skills_browser.next_preview_request_id = self
+                    .skills_browser
+                    .next_preview_request_id
+                    .saturating_add(1);
+                let request_id = self.skills_browser.next_preview_request_id;
+                self.skills_browser.preview =
+                    Some(SkillPreviewModalState::loading(title, request_id));
+                let tx = self.skills_async_tx.clone();
+                let ctx = self.ctx.clone();
+                self.runtime.spawn(async move {
+                    let result = client.skills_preview(target).await;
+                    let _ignored = tx.send(SkillsAsyncResult::SkillPreview { request_id, result });
                     ctx.request_repaint();
                 });
             }

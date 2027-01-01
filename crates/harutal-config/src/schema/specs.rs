@@ -1222,7 +1222,7 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
         label: "System tray icon",
         value_type: SettingType::Boolean,
         default: SettingDefault::Bool(DEFAULT_DAEMON_TRAY_ICON),
-        help: "Show the harutald Linux StatusNotifierItem tray icon with daemon status, Stop all sessions, and Quit daemon. Applied when harutald starts; --no-tray always disables the tray.",
+        help: "Show a Linux system tray icon when the optional harutald background daemon is running (not in default standalone harutal-app mode). Use `mise run daemon` to start harutald; --no-tray always disables the tray.",
         validation: SettingValidation::ANY,
         restart: SettingRestart::RestartRequired,
         user_editable: true,
