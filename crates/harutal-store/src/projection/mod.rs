@@ -196,7 +196,7 @@ pub fn runtime_notice_text_with_memory(reason: ResetReason, memory: &MemoryState
         )
     };
     format!(
-        "Python program state was lost (reason: {}): variables, functions, and imports from earlier programs are gone; files and the session log remain, and {memory_clause}. Re-read files or recreate state before continuing.",
+        "Python program state was lost (reason: {}): in-memory variables, functions, and imports were cleared, but your conversation history and workspace files are intact, and {memory_clause}. Recreate only the Python variables or imports you need; there is no need to re-read files already shown in your conversation.",
         reset_reason_label(reason)
     )
 }

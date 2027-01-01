@@ -54,7 +54,6 @@ fn read_text(dir: &Path, relative: &str) -> String {
 fn read_call(path: &str, offset: Option<u64>, limit: Option<u64>) -> HostToolCall {
     HostToolCall::FsRead(FsReadArgs {
         end_line: None,
-        force: None,
         path: path.to_owned(),
         offset,
         limit,
@@ -277,10 +276,7 @@ fn descriptors_cover_all_six_fs_tools_in_canonical_order() {
         .iter()
         .map(|param| param.name.as_str())
         .collect();
-    assert_eq!(
-        read_params,
-        ["path", "offset", "limit", "end_line", "force"]
-    );
+    assert_eq!(read_params, ["path", "offset", "limit", "end_line"]);
     let grep_params: Vec<&str> = list[3]
         .params
         .iter()
@@ -1529,7 +1525,7 @@ fn descriptors_generate_deterministic_sdk_source() {
     let sdk = harutal_runtime::sdk::generate_sdk(&list);
     for expected in [
         "# tools.fs.read:",
-        "async def read(*, path: str, offset: int | None = None, limit: int | None = None, end_line: int | None = None, force: bool | None = None) -> FsReadResult: ...",
+        "async def read(*, path: str, offset: int | None = None, limit: int | None = None, end_line: int | None = None) -> FsReadResult: ...",
         "# tools.fs.list:",
         "async def list(*, path: str | None = None) -> FsListResult: ...",
         "# tools.fs.glob:",
@@ -1784,7 +1780,6 @@ fn read_args_range(
         offset,
         limit,
         end_line,
-        force: None,
     }
 }
 

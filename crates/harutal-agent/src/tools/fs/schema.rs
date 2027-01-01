@@ -75,7 +75,7 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
     vec![
         descriptor(
             "fs.read",
-            "Read a UTF-8 file (1-based offset; limit<=2000 or inclusive end_line; force=True bypasses live-output dedup).",
+            "Read a UTF-8 file (1-based offset; limit<=2000 or inclusive end_line).",
             vec![
                 param(
                     "path",
@@ -100,12 +100,6 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
                     ValueType::Int,
                     false,
                     "Optional 1-based inclusive ending line. Mutually exclusive with `limit`.",
-                ),
-                param(
-                    "force",
-                    ValueType::Bool,
-                    false,
-                    "Bypass live-context deduplication and print unchanged content verbatim.",
                 ),
             ],
             object(

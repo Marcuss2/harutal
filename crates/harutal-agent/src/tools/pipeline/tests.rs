@@ -945,7 +945,6 @@ async fn one_redaction_pass_scrubs_results_errors_and_logged_events() {
             call_id(),
             HostToolCall::FsRead(FsReadArgs {
                 end_line: None,
-                force: None,
                 path: "x".to_owned(),
                 offset: None,
                 limit: None,
@@ -1132,7 +1131,6 @@ async fn tool_executor_runs_policy_without_event_logging() {
         &ctx,
         HostToolCall::FsRead(FsReadArgs {
             end_line: None,
-            force: None,
             path: "file.txt".to_owned(),
             offset: None,
             limit: None,
@@ -1173,7 +1171,6 @@ async fn binding_host_requires_an_active_step_context() {
             call_id(),
             HostToolCall::FsRead(FsReadArgs {
                 end_line: None,
-                force: None,
                 path: "file.txt".to_owned(),
                 offset: None,
                 limit: None,

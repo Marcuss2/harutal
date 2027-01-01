@@ -22,14 +22,10 @@ Three targeted, zero-cache-penalty improvements apply:
    - `Summarized` and `Archived` sources return `warning: None`.
    - The harness system prompt explicitly encourages chaining `fs.write`/`fs.edit` + `shell.exec` verification + `memory.session` updates inside a single `run_code` program instead of splitting them into separate round-trips.
 
-2. **Outer-output deduplication of unchanged live `fs.read` dumps + `force=True` (#3):**
-   - `FsReadArgs` gains an additive optional field `force: Option<bool>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`, default `false`).
-   - Inside Python, `tools.fs.read` **always** returns full raw UTF-8 `content` so parsing, regexes, and edit-hunk construction never break.
-   - When finalizing an outer `run_code` result (`ToolResultPayload::RunCode { text }`), the host checks whether the program executed any non-forced `fs.read` returning `>= 512` bytes whose exact `(sha256, content)` is already present verbatim in a live (uncompacted, non-dropped) earlier `block N` — either printed verbatim in that block's outer `run_code` result or written verbatim in that block's `fs.write` source.
-   - Matching verbatim substrings in the new outer `text` are replaced with:
-     `[fs.read omitted: <path> lines <start>..=<end> unchanged since <block> (sha256 <short>); already live in context — pass force=True to tools.fs.read or recall <block> if needed]`
-   - If unchanged live files were read non-verbatim (e.g. sliced/reformatted) and the outer `text` is large (`>= 4,096` bytes), the host leaves `text` intact and appends a single `[note: unchanged live file(s) already in context: ...]` line.
-   - Passing `force=True` to `tools.fs.read` bypasses deduplication completely.
+2. **No outer `run_code` stdout censoring; fix the `<harutal-runtime>` reset notice wording (amended after benchmark):**
+   - An initial implementation added `fs.read(force=...)` and replaced verbatim live `fs.read` substrings in outer `run_code` stdout with omission notices. In the first `max` `lsm-wal` run, the model responded in Turns 3–4 by passing `force=True` across its file-reading loops, and inspection of the session log revealed the real root cause: `runtime_notice_text_with_memory` literally instructed the model `"Re-read files or recreate state before continuing."` on every `app_restart` between turns.
+   - Outer stdout deduplication and `FsReadArgs.force` are therefore removed so Harutal never censors or limits model `print()` output.
+   - Instead, `runtime_notice_text_with_memory` (`crates/harutal-store/src/projection/mod.rs`) clarifies that only in-memory Python variables, functions, and imports reset while conversation history and workspace files remain intact, and that there is no need to re-read files already shown in the conversation. `prompt.rs` matches this guidance.
 
 3. **Compact generated Python SDK and static system prompt (#4):**
    - `harutal_runtime::generate_sdk` omits verbose per-field `# ...` comments inside `TypedDict` declarations and replaces multi-line per-parameter `# param: ...` comment lists above each binding with a single `# tools.<name>: <description>` header line (or `# tools.<name>` when description is empty). All Python 3.12+ types, field names, `NotRequired[T | None]` nullability, keyword-only signatures, `TOOL_ERROR` envelope documentation, determinism, and `sha256` computation remain intact.
@@ -38,6 +34,6 @@ Three targeted, zero-cache-penalty improvements apply:
 
 ## Consequences
 
-- **Positive:** Substantially shrinks the static prefix sent on every step, removes redundant verbatim file re-prints without breaking Python code that consumes `r["content"]`, warns models off re-fetching live user messages via `context.source`, and nudges better batching — all without invalidating provider prompt caches.
-- **Negative / trade-off:** `sdk_sha256` and `prompt_sha256` change relative to earlier sessions (expected on harness prompt/SDK updates). If a model genuinely needs an already-live file re-printed verbatim after a long span, it passes `force=True` or calls `tools.context.recall(block_id=...)`.
+- **Positive:** Substantially shrinks the static prefix sent on every step, fixes the misleading worker-reset wording that caused bulk turn-start re-reads without censoring or limiting model output, warns models off re-fetching live user messages via `context.source`, and nudges better batching — all without invalidating provider prompt caches.
+- **Negative / trade-off:** `sdk_sha256` and `prompt_sha256` change relative to earlier sessions (expected on harness prompt/SDK updates).
 - **Deferred:** Lowering/capping the default absolute compaction threshold on 1M-window models and provider-aware cross-turn reasoning replay are evaluated separately.

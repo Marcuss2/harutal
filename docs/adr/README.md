@@ -63,7 +63,7 @@ One decision per record. Status is `Proposed`, `Accepted`, or `Superseded by ADR
 | [0056](0056-skill-finding-lints-and-skills-page-diagnostics.md) | Skill finding lints, Skills-page diagnostics, and Paradox finding tooltips | Accepted (amends ADR 0013 and ADR 0041) | Post-v1 (`harutal-skills` lints/scanner, Skills page, Warnings drawer) |
 | [0057](0057-composer-slash-palette-and-inline-skill-invocation.md) | Composer slash palette and inline skill invocation | Accepted (amends ADR 0013) | Post-v1 (`slash_palette.rs`, composer `/` autocomplete, inline `/skill-name` expansion) |
 | [0058](0058-ast-grep-structural-tools.md) | Thin `tools.ast.{search,replace}` structural tools via `ast-grep` | Accepted (amends ADR 0017 and ADR 0054) | Post-v1 (`tools.ast.search`/`replace`, `agent.ast_tools_enabled`, `--ast`/`--no-ast` A/B flags) |
-| [0059](0059-context-efficiency-prompt-sdk-dedup.md) | Context efficiency: live `context.source` warning, live `fs.read` dedup, compact SDK/prompt | Accepted (amends ADR 0020, ADR 0024, ADR 0046, ADR 0054) | Core (`context.source` `warning`, `fs.read` `force` + outer-output dedup, compact SDK & prompt) |
+| [0059](0059-context-efficiency-prompt-sdk-dedup.md) | Context efficiency: live `context.source` warning, reset-notice wording, compact SDK/prompt | Accepted (amends ADR 0020, ADR 0024, ADR 0046; stdout dedup/`force` removed after bench) | Core (`context.source` `warning`, non-destructive `<harutal-runtime>` reset notice, compact SDK & prompt) |
 
 **Numbering note:** ADR 0010 was intentionally removed to purge third-party SDK references; numbers are never reused. Its superseded decisions are recorded in ADR 0004, ADR 0019, ADR 0025, and ADR 0026.
 

@@ -394,7 +394,6 @@ fn adr0054_kwargs_decode_to_typed_git_and_fs_calls_and_reject_bad_shapes() {
                 offset: Some(2),
                 limit: None,
                 end_line: Some(8),
-                force: None,
             }),
         ),
         (
@@ -870,7 +869,6 @@ g2 = await tools.fs.grep(pattern="match")
             offset: Some(2),
             limit: None,
             end_line: Some(5),
-            force: None,
         })
     );
     assert_eq!(

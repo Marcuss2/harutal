@@ -1182,7 +1182,6 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
             offset: args.offset,
             limit: args.limit,
             end_line: args.end_line,
-            force: args.force,
         }),
         HostToolCall::FsList(args) => HostToolCall::FsList(FsListArgs {
             path: redact_opt(args.path),

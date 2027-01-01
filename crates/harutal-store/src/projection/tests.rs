@@ -2455,3 +2455,17 @@ fn swarm_post_reply_to_projects_into_ui_timeline() {
         .collect();
     assert_eq!(posts, vec![(post_id, None), (reply_id, Some(post_id))]);
 }
+
+#[test]
+fn runtime_reset_notice_does_not_tell_model_to_reread_files() {
+    let notice = runtime_notice_text(ResetReason::AppRestart);
+    assert!(
+        notice.contains("Python program state was lost (reason: app_restart)"),
+        "{notice}"
+    );
+    assert!(notice.contains("no need to re-read files"), "{notice}");
+    assert!(
+        !notice.contains("Re-read files or recreate state"),
+        "{notice}"
+    );
+}

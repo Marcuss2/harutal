@@ -142,7 +142,6 @@ fn provider_item_json() -> Value {
 fn host_tool_call() -> HostToolCall {
     HostToolCall::FsRead(FsReadArgs {
         end_line: None,
-        force: None,
         path: "src/lib.rs".to_owned(),
         offset: None,
         limit: Some(200),
