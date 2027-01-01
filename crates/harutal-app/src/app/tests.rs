@@ -4169,6 +4169,113 @@ fn host_managed_session_sends_images_and_source_reattachments() {
     harness.state_mut().shutdown();
 }
 
+#[test]
+fn slash_palette_inserts_inline_skill_and_expands_on_send_and_runs_builtin_commands() {
+    let env = TestEnv::new();
+    env.server.push(
+        "/v1/responses",
+        MockResponse::sse(&final_text_sse("resp_slash_skill", "skill received", 100)),
+    );
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1280.0, 800.0));
+    pump_host_frames(&mut harness);
+
+    pump_until(&mut harness, Duration::from_secs(5), |app| {
+        app.skills_browser.catalog.is_some()
+    });
+
+    let session_id = harness.state().view.active_session_id.unwrap();
+    if let Some(composer) = harness.state_mut().composers.get_mut(&session_id) {
+        composer.request_focus();
+    }
+    harness.step();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("Please review with /wr".to_owned()));
+    harness.step();
+    harness.step();
+    assert!(
+        has_label_contains(&harness, "/writing-for-agents"),
+        "slash palette must show matching bundled skill (catalog={:?}, draft={:?})",
+        harness
+            .state()
+            .skills_browser
+            .catalog
+            .as_ref()
+            .map(|c| c.skills.len()),
+        harness
+            .state()
+            .composers
+            .get(&session_id)
+            .map(|c| c.draft())
+    );
+
+    // First Enter accepts the palette row without sending the message.
+    harness.key_press(egui::Key::Enter);
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness.state().composers[&session_id].draft(),
+        "Please review with /writing-for-agents "
+    );
+    assert!(
+        env.server.captured_requests().is_empty(),
+        "accepting a slash palette skill must not prematurely send the message"
+    );
+
+    // Second Enter sends the message, and the actor expands <skill name="writing-for-agents">.
+    harness.key_press(egui::Key::Enter);
+    pump_until(&mut harness, Duration::from_secs(10), |app| {
+        let _ = app;
+        env.log_events(session_id)
+            .iter()
+            .any(|ev| matches!(ev.event, SessionEvent::TurnEnd { .. }))
+    });
+    let user_text = env
+        .log_events(session_id)
+        .iter()
+        .find_map(|ev| match &ev.event {
+            SessionEvent::UserMessage { content, .. } => {
+                content.iter().find_map(|part| match part {
+                    UserContentPart::Text { text } => Some(text.clone()),
+                    UserContentPart::Image(_) => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("UserMessage logged");
+    assert!(
+        user_text.contains("<skill name=\"writing-for-agents\">"),
+        "expected inline skill body expansion, got: {user_text}"
+    );
+
+    // Leading `/sk` -> `/skills` command clears the draft and opens the Skills browser.
+    if let Some(composer) = harness.state_mut().composers.get_mut(&session_id) {
+        composer.set_draft("");
+        composer.request_focus();
+    }
+    harness.step();
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("/sk".to_owned()));
+    harness.step();
+    harness.step();
+    harness.key_press(egui::Key::Enter);
+    harness.step();
+    harness.step();
+    assert!(
+        harness.state().skills_open,
+        "accepting /skills must open the Skills browser"
+    );
+    assert!(
+        harness.state().composers[&session_id].draft().is_empty(),
+        "built-in command token must be cleared from draft"
+    );
+    harness.state_mut().shutdown();
+}
+
 mod visual_parity {
     include!("../visual_parity_tests.rs");
 }

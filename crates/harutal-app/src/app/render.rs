@@ -340,6 +340,16 @@ impl eframe::App for HarutalApp {
                                                         skill_suggestions_open: self
                                                             .suggestion_popover
                                                             .open,
+                                                        skills_catalog: self
+                                                            .skills_browser
+                                                            .catalog
+                                                            .as_ref(),
+                                                        can_compact_session: self
+                                                            .view
+                                                            .active_session()
+                                                            .is_some_and(|s| {
+                                                                s.status == SessionUiStatus::Idle
+                                                            }),
                                                     }),
                                                 )
                                             },
@@ -634,6 +644,30 @@ impl eframe::App for HarutalApp {
             self.suggestion_popover.open = !self.suggestion_popover.open;
             if self.suggestion_popover.open {
                 self.refresh_pending_suggestions();
+            }
+        }
+        if let Some(cmd) = composer_output.slash_command {
+            match cmd {
+                crate::slash_palette::SlashBuiltinCommand::Compact => {
+                    self.request_full_compaction(&ctx);
+                }
+                crate::slash_palette::SlashBuiltinCommand::NewSession => {
+                    self.workspace_mode = WorkspaceMode::Session;
+                    self.new_session();
+                }
+                crate::slash_palette::SlashBuiltinCommand::OpenSkills => {
+                    self.settings_open = false;
+                    self.skills_open = true;
+                    self.refresh_skills_browser_all();
+                }
+                crate::slash_palette::SlashBuiltinCommand::OpenSettings => {
+                    self.skills_open = false;
+                    self.settings_open = true;
+                }
+                crate::slash_palette::SlashBuiltinCommand::OpenWarnings => {
+                    self.warnings_drawer.open = true;
+                    self.refresh_app_warnings();
+                }
             }
         }
         for action in skills_browser_actions {

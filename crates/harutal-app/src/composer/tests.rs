@@ -1211,6 +1211,8 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
                     tooltips: Some(&mut state.tips),
                     skill_suggestions_count: 0,
                     skill_suggestions_open: false,
+                    skills_catalog: None,
+                    can_compact_session: false,
                 }),
             );
             let data = TooltipData {
@@ -1341,6 +1343,8 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
                     tooltips: Some(&mut state.tips),
                     skill_suggestions_count: 0,
                     skill_suggestions_open: false,
+                    skills_catalog: None,
+                    can_compact_session: false,
                 }),
             );
             let data = TooltipData {
@@ -1774,6 +1778,8 @@ fn composer_keeps_inline_controls_inside_the_box_without_a_bottom_telemetry_bar(
                         tooltips: None,
                         skill_suggestions_count: 0,
                         skill_suggestions_open: false,
+                        skills_catalog: None,
+                        can_compact_session: false,
                     }),
                 );
                 state.last_output = out;

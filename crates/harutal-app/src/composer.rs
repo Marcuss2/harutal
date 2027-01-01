@@ -893,6 +893,8 @@ pub struct ComposerState {
     attachments: Vec<PendingImage>,
     /// Staged diff-review comments or recall snippets displayed as removable chips above the box.
     pub staged_refs: Vec<StagedRef>,
+    /// Universal composer `/` palette state (skills and draft-start built-in commands).
+    pub(crate) slash_palette: crate::slash_palette::SlashPaletteState,
     inline_error: Option<ComposerError>,
     ime_composing: bool,
     focus_requested: bool,
@@ -1576,6 +1578,10 @@ pub struct ComposerFooterControls<'a> {
     pub skill_suggestions_count: usize,
     /// Whether the anchored Skill Suggestion popover is currently open.
     pub skill_suggestions_open: bool,
+    /// Latest skills catalog snapshot offered by the universal `/` palette.
+    pub skills_catalog: Option<&'a harutal_core::skills::SkillsCatalogView>,
+    /// Whether `/compact` is currently available for this session.
+    pub can_compact_session: bool,
 }
 
 /// Actions the composer requests from the application shell for one frame.
@@ -1603,6 +1609,8 @@ pub struct ComposerOutput {
     pub toggle_skill_suggestions: bool,
     /// Screen rect of the rendered Skill Suggestion pill (used to anchor its popover).
     pub skill_suggestions_pill_rect: Option<egui::Rect>,
+    /// Immediate built-in command triggered via the universal `/` palette.
+    pub slash_command: Option<crate::slash_palette::SlashBuiltinCommand>,
 }
 
 fn is_plain_key_press(event: &Event, key: Key) -> bool {
@@ -1631,6 +1639,41 @@ fn consume_plain_key(ui: &Ui, key: Key) -> bool {
         });
         consumed
     })
+}
+
+fn consume_plain_key_allow_repeat(ui: &Ui, key: Key) -> bool {
+    ui.input_mut(|input| {
+        let mut consumed = false;
+        input.events.retain(|event| {
+            if !consumed
+                && matches!(
+                    event,
+                    Event::Key {
+                        key: event_key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if *event_key == key && *modifiers == Modifiers::NONE
+                )
+            {
+                consumed = true;
+                false
+            } else {
+                true
+            }
+        });
+        consumed
+    })
+}
+
+fn set_text_edit_cursor(ctx: &egui::Context, id: egui::Id, cursor_char: usize) {
+    let mut edit_state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    edit_state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(cursor_char),
+        )));
+    edit_state.store(ctx, id);
 }
 
 /// Renders the composer panel and applies attachment, send, and Stop actions.
@@ -1685,6 +1728,63 @@ pub fn show_with_footer(
     let context = ui.ctx().clone();
     let text_edit_id = ui.make_persistent_id("harutal-composer-text");
     let focused_before = ui.memory(|m| m.has_focus(text_edit_id));
+    let pointer_in_palette = state.slash_palette.last_rect.is_some_and(|rect| {
+        let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+        pos.is_some_and(|p| rect.contains(p))
+            && ui.input(|i| {
+                i.pointer.any_pressed() || i.pointer.any_down() || i.pointer.any_released()
+            })
+    });
+    let slash_catalog = footer.as_ref().and_then(|f| f.skills_catalog);
+    let can_compact_session = footer.as_ref().is_some_and(|f| f.can_compact_session);
+    let mut slash_keyboard_navigated = false;
+    let mut slash_consumed_enter = false;
+    let mut slash_consumed_escape = false;
+    if draft_editable && focused_before && !ime_event_this_frame {
+        let pre_cursor_char = egui::TextEdit::load_state(ui.ctx(), text_edit_id)
+            .and_then(|s| s.cursor.char_range())
+            .map_or_else(|| state.draft().chars().count(), |r| r.primary.index.into());
+        if let Some(trigger) =
+            crate::slash_palette::detect_slash_trigger(state.draft(), pre_cursor_char)
+        {
+            let items = crate::slash_palette::build_slash_items(
+                slash_catalog,
+                can_compact_session,
+                trigger.at_draft_start,
+            );
+            let matches = crate::slash_palette::filter_slash_items(items, &trigger.query);
+            state.slash_palette.sync_trigger(&trigger, matches.len());
+            if !state.slash_palette.is_dismissed(&trigger) && !matches.is_empty() {
+                if consume_plain_key_allow_repeat(ui, Key::ArrowDown) {
+                    state.slash_palette.move_down(matches.len());
+                    slash_keyboard_navigated = true;
+                } else if consume_plain_key_allow_repeat(ui, Key::ArrowUp) {
+                    state.slash_palette.move_up(matches.len());
+                    slash_keyboard_navigated = true;
+                } else if consume_plain_key(ui, Key::Tab) || consume_plain_key(ui, Key::Enter) {
+                    let chosen = matches[state.slash_palette.selected_index]
+                        .item
+                        .action
+                        .clone();
+                    let (new_cursor, cmd) = crate::slash_palette::apply_slash_selection(
+                        state.draft_mut(),
+                        &trigger,
+                        &chosen,
+                    );
+                    set_text_edit_cursor(ui.ctx(), text_edit_id, new_cursor);
+                    state.slash_palette.clear_active();
+                    state.request_focus();
+                    if let Some(builtin) = cmd {
+                        output.slash_command = Some(builtin);
+                    }
+                    slash_consumed_enter = true;
+                } else if consume_plain_key(ui, Key::Escape) {
+                    state.slash_palette.dismissed_slash_char = Some(trigger.slash_char);
+                    slash_consumed_escape = true;
+                }
+            }
+        }
+    }
     let card_stroke = if focused_before {
         Stroke::new(1.0, theme.accent)
     } else {
@@ -1733,7 +1833,9 @@ pub fn show_with_footer(
         ui.add_space(5.0);
     }
 
-    egui::Frame::new()
+    let mut post_has_focus = false;
+    let mut post_cursor_char = state.draft().chars().count();
+    let card_resp = egui::Frame::new()
         .fill(theme.view_bg)
         .stroke(card_stroke)
         .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
@@ -1918,34 +2020,38 @@ pub fn show_with_footer(
                     let draft_max_height = (context.content_rect().height()
                         * DRAFT_MAX_HEIGHT_FRACTION)
                         .clamp(DRAFT_MAX_HEIGHT_FLOOR, DRAFT_MAX_HEIGHT_CEILING);
-                    let response = ui
+                    let text_output = ui
                         .add_enabled_ui(draft_editable, |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt("harutal-composer-draft")
                                 .max_height(draft_max_height)
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(state.draft_mut())
-                                            .id(text_edit_id)
-                                            .frame(egui::Frame::NONE)
-                                            .hint_text(hint)
-                                            .desired_width(f32::INFINITY)
-                                            .desired_rows(2)
-                                            .return_key(egui::KeyboardShortcut::new(
-                                                Modifiers::SHIFT,
-                                                Key::Enter,
-                                            )),
-                                    )
+                                    egui::TextEdit::multiline(state.draft_mut())
+                                        .id(text_edit_id)
+                                        .frame(egui::Frame::NONE)
+                                        .hint_text(hint)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(2)
+                                        .return_key(egui::KeyboardShortcut::new(
+                                            Modifiers::SHIFT,
+                                            Key::Enter,
+                                        ))
+                                        .show(ui)
                                 })
                                 .inner
                         })
                         .inner;
+                    let response = text_output.response;
+                    post_cursor_char = text_output
+                        .cursor_range
+                        .map_or_else(|| state.draft().chars().count(), |r| r.primary.index.into());
                     if send_enabled && state.focus_requested {
                         response.request_focus();
                         state.focus_requested = false;
                     }
                     let has_focus = response.has_focus();
+                    post_has_focus = has_focus;
 
                     if send_enabled && has_focus {
                         for event in &frame_events {
@@ -1971,6 +2077,7 @@ pub fn show_with_footer(
                             let enter_pressed = send_enabled
                                 && has_focus
                                 && !ime_event_this_frame
+                                && !slash_consumed_enter
                                 && state.shortcut_action(ComposerKey::Enter, env)
                                     == ComposerKeyAction::Send
                                 && consume_plain_key(ui, Key::Enter);
@@ -1989,6 +2096,7 @@ pub fn show_with_footer(
                                 let enter_pressed = send_enabled
                                     && has_focus
                                     && !ime_event_this_frame
+                                    && !slash_consumed_enter
                                     && state.shortcut_action(ComposerKey::Enter, env)
                                         == ComposerKeyAction::Send
                                     && consume_plain_key(ui, Key::Enter);
@@ -2001,8 +2109,9 @@ pub fn show_with_footer(
                                     output.send = Some(request);
                                 }
                             }
-                            let escape_pressed = state.shortcut_action(ComposerKey::Escape, env)
-                                == ComposerKeyAction::Stop
+                            let escape_pressed = !slash_consumed_escape
+                                && state.shortcut_action(ComposerKey::Escape, env)
+                                    == ComposerKeyAction::Stop
                                 && consume_plain_key(ui, Key::Escape);
                             if escape_pressed {
                                 output.stop = true;
@@ -2151,6 +2260,55 @@ pub fn show_with_footer(
                     }
                 });
         });
+
+    let keep_palette = draft_editable
+        && !ime_event_this_frame
+        && !slash_consumed_enter
+        && (post_has_focus || pointer_in_palette);
+    if keep_palette {
+        if let Some(trigger) =
+            crate::slash_palette::detect_slash_trigger(state.draft(), post_cursor_char)
+        {
+            let items = crate::slash_palette::build_slash_items(
+                slash_catalog,
+                can_compact_session,
+                trigger.at_draft_start,
+            );
+            let matches = crate::slash_palette::filter_slash_items(items, &trigger.query);
+            state.slash_palette.sync_trigger(&trigger, matches.len());
+            if !state.slash_palette.is_dismissed(&trigger) && !matches.is_empty() {
+                if let Some(action) = crate::slash_palette::show_slash_palette(
+                    ui.ctx(),
+                    &theme,
+                    ui.ctx().content_rect(),
+                    card_resp.response.rect,
+                    &mut state.slash_palette,
+                    &trigger.query,
+                    &matches,
+                    slash_keyboard_navigated,
+                ) {
+                    let (new_cursor, cmd) = crate::slash_palette::apply_slash_selection(
+                        state.draft_mut(),
+                        &trigger,
+                        &action,
+                    );
+                    set_text_edit_cursor(ui.ctx(), text_edit_id, new_cursor);
+                    state.slash_palette.clear_active();
+                    state.request_focus();
+                    if let Some(builtin) = cmd {
+                        output.slash_command = Some(builtin);
+                    }
+                }
+            } else {
+                state.slash_palette.last_rect = None;
+                state.slash_palette.pointer_interacting = false;
+            }
+        } else {
+            state.slash_palette.clear_active();
+        }
+    } else if !post_has_focus {
+        state.slash_palette.clear_active();
+    }
 
     output
 }

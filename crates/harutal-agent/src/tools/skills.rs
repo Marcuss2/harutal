@@ -169,8 +169,9 @@ impl SkillsTools {
                 .iter()
                 .map(|entry| format!("`{}` ({})", entry.name, entry.scope))
                 .collect();
+            let skill_word = if listed.len() == 1 { "skill" } else { "skills" };
             Some(format!(
-                "normalized name collides with existing skill(s) {}; launching would replace or shadow the existing skill",
+                "This name matches existing {skill_word} {}. Launching will replace or override it (with a backup in Trash).",
                 listed.join(", ")
             ))
         };

@@ -354,46 +354,93 @@ impl RuntimeDeps {
     }
 }
 
-/// Expands an explicit `/skill-name` user invocation into a clean skill-body block.
+/// Extracts deduplicated `/skill-name` candidates appearing at byte 0 or after whitespace.
 ///
-/// The skill is resolved through the trust-gated user-invocable loader; unknown, disabled, or
-/// non-user-invocable names leave the original text untouched.
+/// Tokens containing another `/` (filesystem paths and URLs) are ignored, and trailing sentence
+/// punctuation is stripped so `"try /writing-for-agents."` matches `writing-for-agents`.
+fn extract_slash_skill_candidates(text: &str) -> Vec<harutal_core::skills::SkillName> {
+    let mut seen: BTreeSet<harutal_core::skills::SkillName> = BTreeSet::new();
+    let mut candidates = Vec::new();
+    let mut prev_is_boundary = true;
+    for (byte_idx, ch) in text.char_indices() {
+        if ch == '/' && prev_is_boundary {
+            let after = &text[byte_idx + 1..];
+            let token_end = after.find(char::is_whitespace).unwrap_or(after.len());
+            let raw_token = &after[..token_end];
+            if !raw_token.is_empty() && !raw_token.contains('/') {
+                let trimmed = raw_token.trim_end_matches([
+                    '.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '`',
+                ]);
+                if let Ok(name) = harutal_core::skills::SkillName::try_new(trimmed.to_owned())
+                    && seen.insert(name.clone())
+                {
+                    candidates.push(name);
+                }
+            }
+        }
+        prev_is_boundary = ch.is_whitespace();
+    }
+    candidates
+}
+
+/// Expands explicit `/skill-name` user invocations into skill-body blocks.
+///
+/// Leading and inline whitespace-delimited `/skill-name` tokens are resolved through the
+/// trust-gated user-invocable loader (skipping filesystem paths and URLs). Unknown names stay
+/// untouched; disabled or non-user-invocable skills emit a diagnostic note. A single leading
+/// `/skill-name [remainder]` preserves the `User command: ...` format for backward compatibility.
 fn apply_explicit_skill_invocation(
     xdg: &XdgRoots,
     workspace: &Path,
     config: &ConfigV1,
     text: String,
 ) -> String {
-    let Some(rest) = text.strip_prefix('/') else {
+    let candidates = extract_slash_skill_candidates(&text);
+    if candidates.is_empty() {
         return text;
-    };
-    let (name_part, remainder) = match rest.find(char::is_whitespace) {
-        Some(index) => (&rest[..index], rest[index..].trim_start()),
-        None => (rest, ""),
-    };
-    let Ok(name) = harutal_core::skills::SkillName::try_new(name_part.to_owned()) else {
-        return text;
-    };
-    let original = text.clone();
-    let engine = harutal_skills::SkillsEngine::new(xdg.clone());
-    let loaded = match engine.load_user_invocable(config, Some(workspace), &name) {
-        Ok(loaded) => loaded,
-        Err(harutal_skills::SkillError::NotFound { .. }) => return text,
-        Err(error) => {
-            return format!("{original}\n\n[Skill `/{name}` was not invoked: {error}]");
-        }
-    };
-    if remainder.is_empty() {
-        format!(
-            "User command: {original}\n\n<skill name=\"{name}\">\n{}\n</skill>",
-            loaded.detail.body
-        )
-    } else {
-        format!(
-            "User command: {original}\n\n<skill name=\"{name}\">\n{}\n</skill>\n\n{remainder}",
-            loaded.detail.body
-        )
     }
+    let engine = harutal_skills::SkillsEngine::new(xdg.clone());
+    let mut loaded_skills: Vec<(harutal_core::skills::SkillName, String)> = Vec::new();
+    let mut notices: Vec<String> = Vec::new();
+    for name in candidates {
+        match engine.load_user_invocable(config, Some(workspace), &name) {
+            Ok(loaded) => loaded_skills.push((name, loaded.detail.body)),
+            Err(harutal_skills::SkillError::NotFound { .. }) => {}
+            Err(error) => {
+                notices.push(format!("[Skill `/{name}` was not invoked: {error}]"));
+            }
+        }
+    }
+    if loaded_skills.is_empty() && notices.is_empty() {
+        return text;
+    }
+    if let Some(rest) = text.strip_prefix('/')
+        && loaded_skills.len() == 1
+        && notices.is_empty()
+    {
+        let (leading_token, remainder) = match rest.find(char::is_whitespace) {
+            Some(index) => (&rest[..index], rest[index..].trim_start()),
+            None => (rest, ""),
+        };
+        let (name, body) = &loaded_skills[0];
+        if leading_token == name.as_ref() {
+            return if remainder.is_empty() {
+                format!("User command: {text}\n\n<skill name=\"{name}\">\n{body}\n</skill>")
+            } else {
+                format!(
+                    "User command: {text}\n\n<skill name=\"{name}\">\n{body}\n</skill>\n\n{remainder}"
+                )
+            };
+        }
+    }
+    let mut output = text;
+    for (name, body) in loaded_skills {
+        output.push_str(&format!("\n\n<skill name=\"{name}\">\n{body}\n</skill>"));
+    }
+    for notice in notices {
+        output.push_str(&format!("\n\n{notice}"));
+    }
+    output
 }
 
 fn map_compaction_warning(warning: &CompactionWarning) -> DiagnosticWarning {
@@ -2238,5 +2285,61 @@ mod tests {
             "/unknown-skill please run".to_owned(),
         );
         assert_eq!(unknown, "/unknown-skill please run");
+
+        // Inline mid-sentence invocation with trailing punctuation expands after the prompt.
+        let inline = apply_explicit_skill_invocation(
+            &xdg,
+            &workspace,
+            &config,
+            "Please review AGENTS.md using /demo-skill.".to_owned(),
+        );
+        assert!(inline.starts_with("Please review AGENTS.md using /demo-skill."));
+        assert!(inline.contains("<skill name=\"demo-skill\">"));
+        assert!(inline.contains("Use the demo workflow."));
+        assert!(!inline.starts_with("User command:"));
+
+        // Filesystem paths and URLs must never trigger skill invocation.
+        let path_msg = "check /tmp/demo-skill and https://example.com/demo-skill";
+        let unchanged =
+            apply_explicit_skill_invocation(&xdg, &workspace, &config, path_msg.to_owned());
+        assert_eq!(unchanged, path_msg);
+
+        // Multiple distinct inline skills expand once each in appearance order.
+        let skill_b = workspace
+            .join(".agents")
+            .join("skills")
+            .join("second-skill");
+        std::fs::create_dir_all(&skill_b).unwrap();
+        std::fs::write(
+            skill_b.join("SKILL.md"),
+            "---\nname: second-skill\ndescription: Second skill.\n---\n\nSecond body.\n",
+        )
+        .unwrap();
+        let multi = apply_explicit_skill_invocation(
+            &xdg,
+            &workspace,
+            &config,
+            "/demo-skill and /second-skill and /demo-skill".to_owned(),
+        );
+        assert_eq!(multi.matches("<skill name=\"demo-skill\">").count(), 1);
+        assert_eq!(multi.matches("<skill name=\"second-skill\">").count(), 1);
+        assert!(
+            multi.find("<skill name=\"demo-skill\">").unwrap()
+                < multi.find("<skill name=\"second-skill\">").unwrap()
+        );
+
+        // Disabled skill emits a diagnostic note rather than silently expanding.
+        let mut disabled_cfg = config;
+        disabled_cfg.skills.disabled.push("demo-skill".to_owned());
+        let disabled_msg = apply_explicit_skill_invocation(
+            &xdg,
+            &workspace,
+            &disabled_cfg,
+            "try /demo-skill".to_owned(),
+        );
+        assert!(
+            disabled_msg.contains("[Skill `/demo-skill` was not invoked:"),
+            "unexpected disabled message: {disabled_msg}"
+        );
     }
 }

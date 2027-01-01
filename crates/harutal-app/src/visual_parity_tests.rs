@@ -3822,3 +3822,89 @@ fn render_warnings_drawer_and_suggestion_popover_and_skills_browser_snapshots() 
 
     harness.state_mut().shutdown();
 }
+
+#[test]
+fn render_composer_slash_palette_snapshot() {
+    use harutal_core::skills::{
+        SkillDescription, SkillName, SkillOrigin, SkillScope, SkillStatus, SkillSummary,
+        SkillsCatalogView,
+    };
+
+    let (env, session_id, _suggestion_id) = seed_skills_snapshot_env();
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1280.0, 800.0));
+    pump_host_frames(&mut harness);
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    pump_host_frames(&mut harness);
+
+    let make_skill = |name: &str, desc: &str, model_invocable: bool| SkillSummary {
+        name: SkillName::try_new(name.to_owned()).unwrap(),
+        description: SkillDescription::try_new(desc.to_owned()).unwrap(),
+        scope: SkillScope::Global,
+        origin: SkillOrigin::NativeGlobal,
+        status: SkillStatus::Enabled,
+        rank: 300,
+        path: PathBuf::from(format!("/skills/{name}")),
+        read_only: false,
+        model_invocable,
+        user_invocable: true,
+        lint_findings: Vec::new(),
+        scan_findings: Vec::new(),
+    };
+    harness.state_mut().skills_browser.catalog = Some(SkillsCatalogView {
+        workspace: Some(env.workspace.clone()),
+        workspace_trusted: true,
+        skills: vec![
+            make_skill(
+                "writing-for-agents",
+                "Writing documents for agents. Use when creating or editing skills, or modifying AGENTS.md.",
+                true,
+            ),
+            make_skill(
+                "migrate-workflows",
+                "Automatically migrate legacy workflows to modern skills across global and workspace folders.",
+                true,
+            ),
+            make_skill(
+                "wayfinder",
+                "Plan a large chunk of work as a shared map of decision tickets and resolve them one at a time.",
+                false,
+            ),
+            make_skill(
+                "automation",
+                "Design and troubleshoot scheduled automations when a reminder missed a delivery window.",
+                true,
+            ),
+        ],
+        collisions: Vec::new(),
+    });
+
+    // 48: Search `/mi` showing name prefix match + centered description match highlighting.
+    if let Some(composer) = harness.state_mut().composers.get_mut(&session_id) {
+        composer.set_draft("Please check this using /mi");
+        composer.request_focus();
+    }
+    harness.step();
+    harness.step();
+    let img_48 = harness
+        .render()
+        .expect("wgpu render 48 slash palette search");
+    assert_eq!(img_48.dimensions(), (1280, 800));
+    save_if_requested("48-slash-palette-search-1280", &img_48);
+
+    // 49: Empty `/` at draft start showing Skills + Commands sections and `user-only · ` marker.
+    if let Some(composer) = harness.state_mut().composers.get_mut(&session_id) {
+        composer.set_draft("/");
+        composer.request_focus();
+    }
+    harness.step();
+    harness.step();
+    let img_49 = harness
+        .render()
+        .expect("wgpu render 49 slash palette browse");
+    assert_eq!(img_49.dimensions(), (1280, 800));
+    save_if_requested("49-slash-palette-browse-1280", &img_49);
+
+    harness.state_mut().shutdown();
+}
