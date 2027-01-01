@@ -130,24 +130,25 @@ fn prompt_sections_follow_fixed_order() {
         "never JavaScript",
         "ModuleNotFoundError",
         "tools.parse_tool_error",
-        "Importable standard-library modules",
+        "Stdlib imports:",
         "no `open()`",
-        "at most 2048 host tool calls",
+        "at most 2048 host calls/program",
         "## Code mode",
         "[block N]",
         "<compacted-summary>",
-        "[summary block 0–39]",
+        "[summary block A–B]",
         "from == \"block 0\"",
-        "Protected content",
+        "**Protected:**",
         "no JS runtime",
         "waits for user approval",
-        "Batch independent reads and searches",
+        "Batch independent calls AND chain edits + verification",
         "tools.context.stats(range=...)",
         "(C1)",
         "(C2)",
         "(C3)",
         "(N1)",
         "(N2)",
+        "recall map",
     ] {
         assert!(
             prompt.contains(needle),
@@ -170,7 +171,9 @@ fn runtime_notes_name_the_workspace_root() {
         "runtime notes must name the workspace root"
     );
     assert!(
-        prompt.contains("Relative `tools.fs.*` paths resolve against it"),
+        prompt.contains(
+            "relative `tools.fs.*` paths and default `tools.shell.exec` cwd resolve here"
+        ),
         "runtime notes must state how relative paths resolve"
     );
     assert!(
@@ -576,7 +579,7 @@ fn subagent_instructions_cover_phase2b_roles_filters_usage_and_two_mode_rules() 
         "reply_to=None",
         "for_me=False",
         "tree_usage",
-        "name, role, status, model",
+        "heartbeat `steps`/`elapsed_ms`/`last_tool`",
         "`80` by default",
         "limits.subagent_tree_max_tokens",
         "BUDGET_EXCEEDED",
@@ -588,7 +591,7 @@ fn subagent_instructions_cover_phase2b_roles_filters_usage_and_two_mode_rules() 
         "`VALIDATION`",
         "`PERMISSION_DENIED`",
         "immutable across `resume`",
-        "isolated per-worktree Cargo `target/` by default",
+        "isolated per-worktree Cargo target/",
     ] {
         assert!(prompt.contains(needle), "RLM prompt missing `{needle}`");
     }
@@ -614,7 +617,7 @@ fn harness_guidance_prefers_fs_and_git_tools_over_shell_inspection() {
 
     for needle in [
         "`tools.fs.read` (`offset`/`end_line`",
-        "`tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context`)",
+        "`tools.fs.grep` (`paths` up to 64, `before_context`/`after_context`)",
         "`tools.fs.glob`",
         "`fs.edit`",
         "`fs.write`",
@@ -660,7 +663,7 @@ fn harness_guidance_omits_git_tools_when_git_descriptors_absent() {
     }
     for needle in [
         "`tools.fs.read` (`offset`/`end_line`",
-        "`tools.fs.grep` (`paths` for up to 64 workspace paths, `before_context`/`after_context`)",
+        "`tools.fs.grep` (`paths` up to 64, `before_context`/`after_context`)",
         "`tools.fs.glob`",
         "`fs.edit`",
         "`fs.write`",
@@ -686,4 +689,31 @@ fn harness_guidance_omits_git_tools_when_git_descriptors_absent() {
     let ast_prompt = fixture.manager(&test_config(""), &with_ast);
     assert!(ast_prompt.system_prompt().contains("tools.ast.search"));
     assert!(ast_prompt.system_prompt().contains("tools.ast.replace"));
+}
+
+#[test]
+fn compact_no_rlm_full_prompt_stays_under_size_budget() {
+    let fixture = Fixture::new();
+    let mut config = test_config("");
+    config.agent.subagents_enabled = false;
+    let descriptors_fs = crate::tools::fs::FsExecutor::new(
+        crate::policy::PolicyEngine::new(fixture.workspace.clone()).unwrap(),
+    );
+    let mut descriptors = descriptors_fs.descriptors().to_vec();
+    descriptors.push(crate::tools::shell::shell_descriptor());
+    descriptors.extend(crate::tools::git::descriptors());
+    descriptors.extend(crate::tools::context_read::descriptors());
+    descriptors.extend(crate::tools::skills::descriptors());
+    let manager = fixture.manager(&config, &descriptors);
+    let sdk = generate_sdk(&descriptors);
+    let prompt_chars = manager.system_prompt().chars().count();
+    let sdk_chars = sdk.source.chars().count();
+    assert!(
+        sdk_chars < 11_000,
+        "compact SDK ({sdk_chars} chars) exceeded 11,000 char budget"
+    );
+    assert!(
+        prompt_chars < 17_000,
+        "compact no-RLM system prompt ({prompt_chars} chars) exceeded 17,000 char budget"
+    );
 }

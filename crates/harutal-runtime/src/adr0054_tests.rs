@@ -282,13 +282,13 @@ fn adr0054_sdk_renders_git_namespace_and_new_fs_params() {
     assert_eq!(generate_sdk(&all), sdk);
 
     for expected in [
-        "# tools.git.status\n",
+        "# tools.git.status:",
         "async def status(*, include_untracked: bool | None = None, limit: int | None = None) -> GitStatusResult: ...",
-        "# tools.git.diff\n",
+        "# tools.git.diff:",
         "async def diff(*, base: str | None = None, target: str | None = None, staged: bool | None = None, paths: list[str] | None = None, stat_only: bool | None = None, context_lines: int | None = None, max_bytes: int | None = None) -> GitDiffResult: ...",
-        "# tools.git.log\n",
+        "# tools.git.log:",
         "async def log(*, limit: int | None = None, rev: str | None = None, path: str | None = None, stat: bool | None = None) -> GitLogResult: ...",
-        "# tools.git.show\n",
+        "# tools.git.show:",
         "async def show(*, rev: str | None = None, path: str | None = None, stat_only: bool | None = None, max_bytes: int | None = None) -> GitShowResult: ...",
         "async def read(*, path: str, offset: int | None = None, limit: int | None = None, end_line: int | None = None) -> FsReadResult: ...",
         "paths: list[str] | None = None",
@@ -394,6 +394,7 @@ fn adr0054_kwargs_decode_to_typed_git_and_fs_calls_and_reject_bad_shapes() {
                 offset: Some(2),
                 limit: None,
                 end_line: Some(8),
+                force: None,
             }),
         ),
         (
@@ -869,6 +870,7 @@ g2 = await tools.fs.grep(pattern="match")
             offset: Some(2),
             limit: None,
             end_line: Some(5),
+            force: None,
         })
     );
     assert_eq!(

@@ -503,6 +503,7 @@ impl PolicyFixture {
 fn read_call(path: &str) -> HostToolCall {
     HostToolCall::FsRead(FsReadArgs {
         end_line: None,
+        force: None,
         path: path.to_owned(),
         offset: None,
         limit: None,

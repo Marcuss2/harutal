@@ -164,6 +164,9 @@ pub struct FsReadArgs {
     /// Optional 1-based inclusive ending line (mutually exclusive with `limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u64>,
+    /// When true, bypass live-context deduplication and print unchanged file content verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
 }
 
 /// Arguments for `fs.list`.
@@ -526,6 +529,9 @@ pub struct ContextSourceOutput {
     pub truncated: bool,
     /// Whether secret redaction changed the rendered source text.
     pub redacted: bool,
+    /// Optional advisory warning (for example when the requested source is already live in context).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Result of `skills.load`.
@@ -1227,6 +1233,7 @@ mod tests {
             (
                 HostToolCall::FsRead(FsReadArgs {
                     end_line: None,
+                    force: None,
                     path: "src/lib.rs".to_owned(),
                     offset: Some(1),
                     limit: Some(200),
@@ -1470,6 +1477,7 @@ mod tests {
                     total_chars: 6,
                     truncated: false,
                     redacted: false,
+                    warning: None,
                 }),
                 "context.source",
             ),

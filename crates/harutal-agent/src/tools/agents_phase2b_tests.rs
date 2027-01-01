@@ -353,7 +353,6 @@ fn descriptors_generate_phase2b_sdk_declarations() {
         "reply_to: str | None = None",
         "for_me: bool | None = None",
         "tree_usage: Any",
-        "per-child `usage`",
     ] {
         assert!(sdk.source.contains(needle), "SDK missing `{needle}`");
     }

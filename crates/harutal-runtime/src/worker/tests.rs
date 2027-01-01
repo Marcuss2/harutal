@@ -314,6 +314,7 @@ async fn persistent_state_and_tool_binding_protocol() {
         host.calls(),
         vec![HostToolCall::FsRead(FsReadArgs {
             end_line: None,
+            force: None,
             path: "a.txt".to_owned(),
             offset: None,
             limit: None,

@@ -282,6 +282,7 @@ mod tests {
     fn policy_decision_and_prompt_round_trip() {
         let call = HostToolCall::FsRead(FsReadArgs {
             end_line: None,
+            force: None,
             path: "/outside/file".to_owned(),
             offset: None,
             limit: None,

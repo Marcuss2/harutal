@@ -148,7 +148,7 @@ fn descriptors_inner() -> Vec<ToolDescriptor> {
     vec![
         descriptor(
             "git.status",
-            "Read git branch/HEAD state and staged, unstaged, and untracked changes without modifying anything.",
+            "Read git branch/HEAD and staged/unstaged/untracked changes (limit default 200).",
             vec![
                 param(
                     "include_untracked",
@@ -215,7 +215,7 @@ fn descriptors_inner() -> Vec<ToolDescriptor> {
         ),
         descriptor(
             "git.diff",
-            "Read a git diff (working tree, staged index, base vs worktree, or base..target) with per-file stats and bounded patch.",
+            "Read git diff (worktree, staged, base vs worktree, or base..target; context_lines 0..=20; default max_bytes 262144).",
             vec![
                 param(
                     "base",
@@ -292,7 +292,7 @@ fn descriptors_inner() -> Vec<ToolDescriptor> {
         ),
         descriptor(
             "git.log",
-            "Read recent git commits with deterministic NUL/RS parsing, optional path filter, and optional stats.",
+            "Read recent git commits (limit default 20, optional path/rev/stat).",
             vec![
                 param(
                     "limit",
@@ -371,7 +371,7 @@ fn descriptors_inner() -> Vec<ToolDescriptor> {
         ),
         descriptor(
             "git.show",
-            "Read one git commit's metadata, message body, per-file stats, and bounded patch.",
+            "Read one git commit (rev default HEAD, optional path/stat_only/max_bytes).",
             vec![
                 param(
                     "rev",

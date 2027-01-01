@@ -75,7 +75,7 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
     vec![
         descriptor(
             "fs.read",
-            "Read a UTF-8 text file.",
+            "Read a UTF-8 file (1-based offset; limit<=2000 or inclusive end_line; force=True bypasses live-output dedup).",
             vec![
                 param(
                     "path",
@@ -100,6 +100,12 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
                     ValueType::Int,
                     false,
                     "Optional 1-based inclusive ending line. Mutually exclusive with `limit`.",
+                ),
+                param(
+                    "force",
+                    ValueType::Bool,
+                    false,
+                    "Bypass live-context deduplication and print unchanged content verbatim.",
                 ),
             ],
             object(
@@ -226,7 +232,7 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
         ),
         descriptor(
             "fs.grep",
-            "Search workspace files with a Rust regular expression.",
+            "Rust regex search (path or 1-64 paths; before/after_context 0..=100; default limit 200).",
             vec![
                 param(
                     "pattern",
@@ -362,7 +368,7 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
         ),
         descriptor(
             "fs.edit",
-            "Edit a UTF-8 file with exact text replacements.",
+            "Edit UTF-8 file atomically (single old_string/new_string or edits batch; optional expected_sha256).",
             vec![
                 param(
                     "path",

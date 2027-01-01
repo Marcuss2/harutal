@@ -2752,6 +2752,7 @@ fn consecutive_read_only_probe_steps_group_with_pagination_and_hide_null_result(
                     parent_call_id: outer.clone(),
                     call: HostToolCall::FsRead(harutal_core::tools::FsReadArgs {
                         end_line: None,
+                        force: None,
                         path: format!("file_{step}.rs"),
                         offset: None,
                         limit: None,

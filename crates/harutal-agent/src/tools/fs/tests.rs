@@ -54,6 +54,7 @@ fn read_text(dir: &Path, relative: &str) -> String {
 fn read_call(path: &str, offset: Option<u64>, limit: Option<u64>) -> HostToolCall {
     HostToolCall::FsRead(FsReadArgs {
         end_line: None,
+        force: None,
         path: path.to_owned(),
         offset,
         limit,
@@ -276,7 +277,10 @@ fn descriptors_cover_all_six_fs_tools_in_canonical_order() {
         .iter()
         .map(|param| param.name.as_str())
         .collect();
-    assert_eq!(read_params, ["path", "offset", "limit", "end_line"]);
+    assert_eq!(
+        read_params,
+        ["path", "offset", "limit", "end_line", "force"]
+    );
     let grep_params: Vec<&str> = list[3]
         .params
         .iter()
@@ -1524,17 +1528,17 @@ fn descriptors_generate_deterministic_sdk_source() {
     let list = descriptors();
     let sdk = harutal_runtime::sdk::generate_sdk(&list);
     for expected in [
-        "# tools.fs.read\n",
-        "async def read(*, path: str, offset: int | None = None, limit: int | None = None, end_line: int | None = None) -> FsReadResult: ...",
-        "# tools.fs.list\n",
+        "# tools.fs.read:",
+        "async def read(*, path: str, offset: int | None = None, limit: int | None = None, end_line: int | None = None, force: bool | None = None) -> FsReadResult: ...",
+        "# tools.fs.list:",
         "async def list(*, path: str | None = None) -> FsListResult: ...",
-        "# tools.fs.glob\n",
+        "# tools.fs.glob:",
         "async def glob(*, pattern: str, path: str | None = None, include_ignored: bool | None = None) -> FsGlobResult: ...",
-        "# tools.fs.grep\n",
+        "# tools.fs.grep:",
         "async def grep(*, pattern: str, path: str | None = None, paths: list[str] | None = None, glob: str | None = None, limit: int | None = None, include_ignored: bool | None = None, before_context: int | None = None, after_context: int | None = None) -> FsGrepResult: ...",
-        "# tools.fs.write\n",
+        "# tools.fs.write:",
         "async def write(*, path: str, content: str, expected_sha256: str | None = None) -> FsWriteResult: ...",
-        "# tools.fs.edit\n",
+        "# tools.fs.edit:",
         "async def edit(*, path: str, old_string: str | None = None, new_string: str | None = None, replace_all: bool | None = None, edits: list[FsEditHunk] | None = None, expected_sha256: str | None = None) -> FsEditResult: ...",
         "class FsReadResult(TypedDict):",
         "class FsListResult(TypedDict):",
@@ -1780,6 +1784,7 @@ fn read_args_range(
         offset,
         limit,
         end_line,
+        force: None,
     }
 }
 

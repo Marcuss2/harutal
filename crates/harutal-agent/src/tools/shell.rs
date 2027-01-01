@@ -205,7 +205,7 @@ pub fn shell_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: canonical_tool_name("shell.exec"),
         display_name: "shell.exec".to_owned(),
-        description: "Run a shell command with `/bin/bash --noprofile --norc`.".to_owned(),
+        description: "Run bash command via `/bin/bash --noprofile --norc` (default timeout 300000ms, max 600000ms).".to_owned(),
         params: vec![
             param(
                 "command",

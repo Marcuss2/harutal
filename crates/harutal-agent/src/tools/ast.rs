@@ -184,7 +184,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: tool_name("ast.search"),
             display_name: "ast.search".to_owned(),
-            description: "Search source files by Tree-sitter AST pattern via ast-grep (ignores comments/strings unless matched; $VAR matches one node, $$$VAR matches zero or more).".to_owned(),
+            description: "Search source by Tree-sitter AST pattern via ast-grep ($VAR one node, $$$VAR zero+; path or <=64 paths).".to_owned(),
             params: vec![
                 param(
                     "pattern",
@@ -269,7 +269,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: tool_name("ast.replace"),
             display_name: "ast.replace".to_owned(),
-            description: "Syntax-aware structural rewrite across files via ast-grep. Pass dry_run=True to preview exact before/after changes without modifying files.".to_owned(),
+            description: "Structural AST rewrite via ast-grep (`dry_run=True` to preview without modifying files).".to_owned(),
             params: vec![
                 param(
                     "pattern",

@@ -1182,6 +1182,7 @@ fn redact_call(redactor: &SecretRedactor, call: HostToolCall) -> HostToolCall {
             offset: args.offset,
             limit: args.limit,
             end_line: args.end_line,
+            force: args.force,
         }),
         HostToolCall::FsList(args) => HostToolCall::FsList(FsListArgs {
             path: redact_opt(args.path),
@@ -1460,6 +1461,7 @@ fn redact_output(redactor: &SecretRedactor, output: HostToolOutput) -> HostToolO
             total_chars: out.total_chars,
             truncated: out.truncated,
             redacted: out.redacted,
+            warning: out.warning.map(|warning| redactor.redact(&warning)),
         }),
         HostToolOutput::AgentsSpawnRlm(mut out) => {
             out.model = redactor.redact(&out.model);

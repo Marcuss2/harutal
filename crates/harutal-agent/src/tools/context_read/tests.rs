@@ -2040,3 +2040,203 @@ fn bare_stats_lists_live_summarized_and_archived_user_sources_and_degrades_grace
     assert!(err.to_string().contains("context.stats()"), "{err}");
     assert!(err.to_string().contains("user_sources"), "{err}");
 }
+
+#[test]
+fn context_source_warns_with_block_location_only_when_live() {
+    let root = tempfile::tempdir().unwrap();
+    let session_id = session(34);
+    let turn1 = turn_id();
+    let turn2 = turn_id();
+    let turn3 = turn_id();
+    let step0 = step_id();
+    let step1 = step_id();
+    let events = vec![
+        // seq 0: live Turn 1 message immediately before block 0 (seqs 1..=2)
+        SessionEvent::UserMessage {
+            turn_id: turn1,
+            content: vec![UserContentPart::Text {
+                text: "turn 1 prompt".to_owned(),
+            }],
+        },
+        SessionEvent::AssistantMessage {
+            turn_id: turn1,
+            step_id: step0,
+            content: vec![AssistantPart::Text {
+                text: "step 0".to_owned(),
+            }],
+            provider_items: Vec::new(),
+            finish_reason: None,
+        },
+        SessionEvent::BlockCompleted {
+            block_id: BlockId::new(0),
+            first_seq: Seq(1),
+            last_seq: Seq(2),
+            chars: 6,
+            tool_results: 0,
+            tools: std::collections::BTreeMap::new(),
+            preview: "step 0".to_owned(),
+        },
+        // seq 3: live Turn 2 message immediately before block 1 (seqs 4..=5)
+        SessionEvent::UserMessage {
+            turn_id: turn2,
+            content: vec![UserContentPart::Text {
+                text: "turn 2 prompt".to_owned(),
+            }],
+        },
+        SessionEvent::AssistantMessage {
+            turn_id: turn2,
+            step_id: step1,
+            content: vec![AssistantPart::Text {
+                text: "step 1".to_owned(),
+            }],
+            provider_items: Vec::new(),
+            finish_reason: None,
+        },
+        SessionEvent::BlockCompleted {
+            block_id: BlockId::new(1),
+            first_seq: Seq(4),
+            last_seq: Seq(5),
+            chars: 6,
+            tool_results: 0,
+            tools: std::collections::BTreeMap::new(),
+            preview: "step 1".to_owned(),
+        },
+        // seq 6: live Turn 3 message in the current active turn (no block after it)
+        SessionEvent::UserMessage {
+            turn_id: turn3,
+            content: vec![UserContentPart::Text {
+                text: "turn 3 prompt".to_owned(),
+            }],
+        },
+    ];
+    write_session(root.path(), session_id, events);
+    let context = tools(&root, SecretRedactor::empty());
+
+    let out0 = context
+        .source(
+            &tool_context(session_id),
+            &ContextSourceArgs {
+                seq: Seq(0),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(out0.state, SourceState::Live);
+    assert_eq!(out0.text, "turn 1 prompt");
+    let w0 = out0.warning.expect("live turn 1 source should warn");
+    assert!(w0.contains("seq 0"), "{w0}");
+    assert!(w0.contains("immediately before block 0"), "{w0}");
+
+    let out3 = context
+        .source(
+            &tool_context(session_id),
+            &ContextSourceArgs {
+                seq: Seq(3),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(out3.state, SourceState::Live);
+    let w3 = out3.warning.expect("live turn 2 source should warn");
+    assert!(w3.contains("seq 3"), "{w3}");
+    assert!(w3.contains("immediately before block 1"), "{w3}");
+
+    let out6 = context
+        .source(
+            &tool_context(session_id),
+            &ContextSourceArgs {
+                seq: Seq(6),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(out6.state, SourceState::Live);
+    let w6 = out6.warning.expect("live active turn source should warn");
+    assert!(w6.contains("seq 6"), "{w6}");
+    assert!(w6.contains("in the current active turn"), "{w6}");
+
+    // Archived source must NOT carry a live warning.
+    let seg_id = session(35);
+    write_segmented_user_source_session(root.path(), seg_id, "archived prompt");
+    let archived = context
+        .source(
+            &tool_context(seg_id),
+            &ContextSourceArgs {
+                seq: Seq(2),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(archived.state, SourceState::Archived);
+    assert_eq!(archived.warning, None);
+
+    // Summarized source must NOT carry a live warning.
+    let sum_id = session(36);
+    let sum_turn = turn_id();
+    let sum_step = step_id();
+    let compaction_id = CompactionId::from_u128(0x0190_f3a0_7c1e_7b2a_9d55_0000_0000_c036);
+    let sum_events = vec![
+        SessionEvent::UserMessage {
+            turn_id: sum_turn,
+            content: vec![UserContentPart::Text {
+                text: "summarized prompt".to_owned(),
+            }],
+        },
+        SessionEvent::AssistantMessage {
+            turn_id: sum_turn,
+            step_id: sum_step,
+            content: vec![AssistantPart::Text {
+                text: "work".to_owned(),
+            }],
+            provider_items: Vec::new(),
+            finish_reason: None,
+        },
+        SessionEvent::BlockCompleted {
+            block_id: BlockId::new(0),
+            first_seq: Seq(1),
+            last_seq: Seq(2),
+            chars: 4,
+            tool_results: 0,
+            tools: std::collections::BTreeMap::new(),
+            preview: "work".to_owned(),
+        },
+        SessionEvent::CompactionStart {
+            compaction_id,
+            trigger: harutal_core::events::CompactionTrigger::ModelBlocks,
+        },
+        SessionEvent::CompactionSummary {
+            compaction_id,
+            block_range: BlockRange {
+                from: BlockId::new(0),
+                to: BlockId::new(0),
+            },
+            anchor_seq: Seq(0),
+            shadowed_seqs: vec![Seq(0), Seq(1), Seq(2)],
+            text: "summary".to_owned(),
+            chars: 7,
+            chars_freed: None,
+            model: None,
+        },
+        SessionEvent::CompactionEnd {
+            compaction_id,
+            status: harutal_core::events::CompactionStatus::Ok,
+        },
+    ];
+    write_session(root.path(), sum_id, sum_events);
+    let summarized = context
+        .source(
+            &tool_context(sum_id),
+            &ContextSourceArgs {
+                seq: Seq(0),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(summarized.state, SourceState::Summarized { .. }));
+    assert_eq!(summarized.warning, None);
+}

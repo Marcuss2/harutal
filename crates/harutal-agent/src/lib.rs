@@ -4,6 +4,7 @@
 
 pub mod actor;
 pub mod compaction;
+pub(crate) mod fs_read_dedup;
 pub(crate) mod memory;
 pub(crate) mod notices;
 pub mod policy;

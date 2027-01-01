@@ -1805,6 +1805,13 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             let (program_outcome, mut tool_outcome) = map_run_outcome(outcome);
             let redactor = lock(&ctx.redactor).clone();
             let events_after = ctx.events()?;
+            crate::fs_read_dedup::dedup_live_fs_reads(
+                &events_before,
+                &events_after,
+                &origin,
+                call_id,
+                &mut tool_outcome,
+            );
             let next_seq = events_after
                 .last()
                 .map_or(0, |envelope| envelope.seq.0.saturating_add(1));
@@ -2795,6 +2802,7 @@ mod tests {
     fn preview_from_tools_prefers_the_first_nested_host_call_then_the_code_line() {
         let read = HostToolCall::FsRead(harutal_core::tools::FsReadArgs {
             end_line: None,
+            force: None,
             path: "docs/design/gui.md".to_owned(),
             offset: None,
             limit: None,

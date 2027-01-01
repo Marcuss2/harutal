@@ -151,7 +151,7 @@ Ranges are inclusive intervals in block-number order: `from` and `to` are comple
 
 ## Coding SelfCompact rubric
 
-The harness prompt and reminder text include a short advisory rubric:
+The generated Python SDK is rendered compactly (one-line `# tools.<name>: <description>` header per binding and comment-free `TypedDict` fields) and the static harness prompt carries only a concise summary stub for the SelfCompact rubric (`(C1)–(C3)`, `(N1)–(N2)`, and recall map). The full advisory rubric below is delivered inside threshold compaction reminders (`compaction/reminders.rs`, ADR 0059):
 
 - **Compress (green light):** (C1) a subtask, exploration, or bug fix reached a closed unit; (C2) bulky tool outputs or dead ends reduce cleanly to exact facts — paths, symbols, commands, decisions, errors fixed; (C3) the freed content clearly outweighs the retained suffix it invalidates for the remaining work: any committed edit (`remove_block`, `drop_tool_results`, `drop_images_before`) resets the provider prompt cache from the earliest changed content, so the next request re-reads the suffix after that point uncached once. Use `context.stats` (`last_cached_input_tokens`, `chars_freed`, range `chars`) to compare freed content with the retained suffix and remaining steps; when cache hits are high and few steps remain, defer unless forced, and when many steps remain or freed content greatly exceeds the retained suffix, compact. Do not apply a cache penalty when cache telemetry is absent or zero.
 - **Suppress (red light):** (N1) mid-edit or mid-debug when recent exact lines, diffs, or stack traces are actively needed; (N2) stuck or looping — diagnose first and never summarize away an undiagnosed failure.

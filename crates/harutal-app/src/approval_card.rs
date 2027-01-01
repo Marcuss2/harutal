@@ -703,6 +703,7 @@ mod tests {
     fn fs_read_data() -> ApprovalCardData {
         let call = HostToolCall::FsRead(FsReadArgs {
             end_line: None,
+            force: None,
             path: "/outside/file.txt".to_owned(),
             offset: Some(10),
             limit: Some(20),
@@ -813,6 +814,7 @@ mod tests {
     fn ui_card_conversion_uses_typed_tool_and_defaults_missing_reason() {
         let call = HostToolCall::FsRead(FsReadArgs {
             end_line: None,
+            force: None,
             path: "/outside/x".to_owned(),
             offset: None,
             limit: None,
