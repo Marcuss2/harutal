@@ -1209,6 +1209,8 @@ fn danger_mode_tooltip_opens_only_while_picking_a_mode() {
                     active_reasoning: None,
                     reasoning_levels: &[],
                     tooltips: Some(&mut state.tips),
+                    skill_suggestions_count: 0,
+                    skill_suggestions_open: false,
                 }),
             );
             let data = TooltipData {
@@ -1337,6 +1339,8 @@ fn model_picker_has_no_hover_card_and_option_cards_open_beside_the_menu() {
                     active_reasoning: None,
                     reasoning_levels: &[],
                     tooltips: Some(&mut state.tips),
+                    skill_suggestions_count: 0,
+                    skill_suggestions_open: false,
                 }),
             );
             let data = TooltipData {
@@ -1768,6 +1772,8 @@ fn composer_keeps_inline_controls_inside_the_box_without_a_bottom_telemetry_bar(
                         active_reasoning: Some(&state.active_reasoning),
                         reasoning_levels: &state.reasoning_levels,
                         tooltips: None,
+                        skill_suggestions_count: 0,
+                        skill_suggestions_open: false,
                     }),
                 );
                 state.last_output = out;

@@ -1572,6 +1572,10 @@ pub struct ComposerFooterControls<'a> {
     pub reasoning_levels: &'a [ReasoningLevel],
     /// Paradox nested tooltip controller.
     pub tooltips: Option<&'a mut ParadoxTooltipState>,
+    /// Number of pending skill suggestions shown on the compact middle-slot footer pill.
+    pub skill_suggestions_count: usize,
+    /// Whether the anchored Skill Suggestion popover is currently open.
+    pub skill_suggestions_open: bool,
 }
 
 /// Actions the composer requests from the application shell for one frame.
@@ -1595,6 +1599,10 @@ pub struct ComposerOutput {
     pub reasoning_change: Option<Option<ReasoningLevel>>,
     /// The user clicked an attached image thumbnail to inspect it full-size.
     pub preview_attachment: Option<PendingImage>,
+    /// The user clicked the composer bottom-bar Skill Suggestion pill.
+    pub toggle_skill_suggestions: bool,
+    /// Screen rect of the rendered Skill Suggestion pill (used to anchor its popover).
+    pub skill_suggestions_pill_rect: Option<egui::Rect>,
 }
 
 fn is_plain_key_press(event: &Event, key: Key) -> bool {
@@ -2050,9 +2058,14 @@ pub fn show_with_footer(
                     let wide_perm = footer.as_ref().is_some_and(|controls| {
                         controls.permission_mode == PermissionMode::DangerFullAccess
                     });
-                    // Switch cleanly to 2 rows whenever narrow width or `danger-full-access`
-                    // would crowd the right-side model/reasoning/Send controls.
-                    let two_row_footer = footer_w < 560.0 || (wide_perm && footer_w < 640.0);
+                    let has_suggestions = footer
+                        .as_ref()
+                        .is_some_and(|controls| controls.skill_suggestions_count > 0);
+                    // Switch cleanly to 2 rows whenever narrow width, `danger-full-access`, or the
+                    // Skill Suggestion pill would crowd the right-side model/reasoning/Send controls.
+                    let two_row_footer = footer_w < 560.0
+                        || (wide_perm && footer_w < 640.0)
+                        || (has_suggestions && footer_w < 780.0);
 
                     if two_row_footer {
                         ui.spacing_mut().item_spacing.y = 6.0;
@@ -2211,6 +2224,27 @@ fn render_composer_left_controls(
             && combo_resp.clicked()
         {
             tips.close_all();
+        }
+        if controls.skill_suggestions_count > 0 {
+            let count = controls.skill_suggestions_count;
+            let pill_label = if count == 1 {
+                "1 skill suggestion".to_owned()
+            } else {
+                format!("{count} skill suggestions")
+            };
+            let pill_resp = ui
+                .add(
+                    theme
+                        .quiet_button(pill_label, controls.skill_suggestions_open)
+                        .with_icon(icon::SPARKLE)
+                        .with_accessible_label("Skill suggestions")
+                        .min_size(egui::vec2(0.0, 24.0)),
+                )
+                .on_hover_text("Review pending skill suggestion(s)");
+            output.skill_suggestions_pill_rect = Some(pill_resp.rect);
+            if pill_resp.clicked() {
+                output.toggle_skill_suggestions = true;
+            }
         }
     }
 }

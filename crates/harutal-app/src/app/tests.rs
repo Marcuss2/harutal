@@ -168,6 +168,27 @@ impl TestEnv {
                 let open_logs: OpenLogsHandler = Box::new(move |path: &Path| {
                     logs.lock().unwrap().push(path.to_path_buf());
                 });
+                let host_cfg = HostServiceConfig {
+                    worker_binary: Some(worker_binary.clone()),
+                    ..HostServiceConfig::new(xdg.clone())
+                };
+                let host_llm: Arc<dyn LlmClient> = Arc::clone(&llm) as Arc<dyn LlmClient>;
+                let host_client: Option<Arc<dyn HostClient>> = HostService::with_llm(
+                    host_cfg,
+                    host_llm,
+                    CredentialStore::with_env(
+                        xdg.credentials_file(),
+                        Box::new(NoKeychain),
+                        Box::new(NoEnv),
+                    ),
+                    CredentialStore::with_env(
+                        xdg.credentials_file(),
+                        Box::new(NoKeychain),
+                        Box::new(NoEnv),
+                    ),
+                )
+                .ok()
+                .map(|service| Arc::new(InProcessHost::new(service)) as Arc<dyn HostClient>);
                 HarutalApp::from_parts(AppParts {
                     ctx: cc.egui_ctx.clone(),
                     xdg: xdg.clone(),
@@ -178,6 +199,7 @@ impl TestEnv {
                     settings,
                     resolver,
                     llm,
+                    host_client,
                     open_logs,
                     portal_theme_rx: None,
                 })
@@ -3778,6 +3800,246 @@ fn source_badge_hides_live_and_renders_paradox_tooltips_for_shadowed_states() {
     assert!(has_label_contains(&harness, "older sealed log segment"));
     assert!(has_label_contains(&harness, "Stage reattach"));
     harness.state_mut().tooltips.close_all();
+    harness.state_mut().shutdown();
+}
+
+fn write_warning_and_suggestion_session(
+    env: &TestEnv,
+) -> (SessionId, harutal_core::ids::SkillSuggestionId) {
+    let ts = |sec: i64| jiff::Timestamp::from_second(1_700_000_000 + sec).unwrap();
+    let session_id = SessionId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 2_000, 0));
+    let turn_id = TurnId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 2_001, 0));
+    let suggestion_id = harutal_core::ids::SkillSuggestionId::from_u128(0x5555_6666);
+    let dir = SessionDir::for_session(&env.xdg.sessions_dir(), &session_id);
+    dir.ensure_layout().unwrap();
+    let log = JsonlLog::for_session(&dir);
+    let header = SessionHeader::new(session_id, ts(2_000), env.workspace.clone(), "0.0.1");
+    log.create(&header).unwrap();
+
+    let events = vec![
+        EventEnvelope::new(Seq(0), ts(2_001), SessionEvent::TurnStart { turn_id }),
+        EventEnvelope::new(
+            Seq(1),
+            ts(2_002),
+            SessionEvent::UserMessage {
+                turn_id,
+                content: vec![UserContentPart::Text {
+                    text: "Run release check workflow".to_owned(),
+                }],
+            },
+        ),
+        EventEnvelope::new(
+            Seq(2),
+            ts(2_003),
+            SessionEvent::AssistantMessage {
+                turn_id,
+                step_id: StepId::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, 2_003, 0)),
+                content: vec![AssistantPart::Text {
+                    text: "Checked release artifacts and tests.".to_owned(),
+                }],
+                finish_reason: Some(harutal_core::llm::FinishReason::Stop),
+                provider_items: Vec::new(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(3),
+            ts(2_004),
+            SessionEvent::BlockCompleted {
+                block_id: BlockId::new(0),
+                first_seq: Seq(2),
+                last_seq: Seq(2),
+                chars: 36,
+                tool_results: 0,
+                tools: BTreeMap::new(),
+                preview: "release check summary".to_owned(),
+            },
+        ),
+        EventEnvelope::new(
+            Seq(4),
+            ts(2_005),
+            SessionEvent::Diagnostic(harutal_core::error::SessionDiagnostic::Warning(
+                harutal_core::error::DiagnosticWarning::RuntimeNotice {
+                    message: "Turn 1 runtime diagnostic notice".to_owned(),
+                },
+            )),
+        ),
+        EventEnvelope::new(
+            Seq(5),
+            ts(2_006),
+            SessionEvent::TurnEnd {
+                turn_id,
+                reason: TurnEndReason::Complete,
+            },
+        ),
+    ];
+    log.append_batch(&events).unwrap();
+
+    // Persist a pending suggestion in Data `pending/skills/<id>/suggestion.json`.
+    let suggestion_dir = env.xdg.pending_skills_dir().join(suggestion_id.to_string());
+    fs::create_dir_all(&suggestion_dir).unwrap();
+    let suggestion = harutal_core::skills::PendingSkillSuggestion {
+        id: suggestion_id,
+        source_session_id: session_id,
+        snapshot_seq: Seq(5),
+        name: harutal_core::skills::SkillName::try_new("release-check".to_owned()).unwrap(),
+        description: harutal_core::skills::SkillDescription::try_new(
+            "Use when running release checks before tagging.".to_owned(),
+        )
+        .unwrap(),
+        blocks: vec![BlockRange::new(BlockId::new(0), BlockId::new(0)).unwrap()],
+        created_at: harutal_core::ids::MillisTimestamp::new(ts(2_006)),
+        updated_at: harutal_core::ids::MillisTimestamp::new(ts(2_006)),
+        collision_note: None,
+    };
+    fs::write(
+        suggestion_dir.join("suggestion.json"),
+        serde_json::to_string_pretty(&suggestion).unwrap(),
+    )
+    .unwrap();
+
+    // Seed one global native skill colliding with the suggestion + one project skill under .agents/skills.
+    let global_skill = env.xdg.skills_dir().join("release-check");
+    fs::create_dir_all(&global_skill).unwrap();
+    fs::write(
+        global_skill.join("SKILL.md"),
+        "---\nname: release-check\ndescription: Existing global release checklist.\n---\nRun checks.\n",
+    )
+    .unwrap();
+    let project_skill = env
+        .workspace
+        .join(".agents")
+        .join("skills")
+        .join("repo-lint");
+    fs::create_dir_all(&project_skill).unwrap();
+    fs::write(
+        project_skill.join("SKILL.md"),
+        "---\nname: repo-lint\ndescription: Workspace lint rules.\n---\nRun lint.\n",
+    )
+    .unwrap();
+    fs::write(env.workspace.join("CLAUDE.md"), "# legacy\n").unwrap();
+
+    (session_id, suggestion_id)
+}
+
+fn pump_host_frames(harness: &mut Harness<'_, HarutalApp>) {
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(15));
+        harness.step();
+    }
+}
+
+#[test]
+fn warnings_drawer_displays_diagnostics_marks_read_and_jumps_to_turn() {
+    let env = TestEnv::new();
+    let (session_id, _) = write_warning_and_suggestion_session(&env);
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1280.0, 800.0));
+    pump_host_frames(&mut harness);
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    pump_host_frames(&mut harness);
+
+    assert!(harness.query_by_label("Warnings").is_some());
+    harness.get_by_label("Warnings").click();
+    pump_host_frames(&mut harness);
+
+    assert!(has_label_contains(&harness, "App & Workspace"));
+    assert!(has_label_contains(&harness, "CLAUDE.md"));
+    assert!(has_label_contains(
+        &harness,
+        "Turn 1 runtime diagnostic notice"
+    ));
+
+    harness.get_by_label("Jump to Turn 1").click();
+    harness.step();
+    harness.step();
+    assert!(has_label_contains(
+        &harness,
+        "Turn 1 runtime diagnostic notice"
+    ));
+
+    harness.get_by_label("Mark all read").click();
+    harness.step();
+    harness.step();
+    assert_eq!(
+        harness
+            .state()
+            .warnings_drawer
+            .unread_count(harness.state().view.active_session()),
+        0
+    );
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn skills_browser_trust_toggle_and_trash_roundtrip_via_host_client() {
+    let env = TestEnv::new();
+    let (session_id, _) = write_warning_and_suggestion_session(&env);
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1280.0, 800.0));
+    pump_host_frames(&mut harness);
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    pump_host_frames(&mut harness);
+
+    harness.get_by_label("Skills").click();
+    pump_host_frames(&mut harness);
+    assert!(has_label_contains(&harness, "writing-for-agents"));
+    assert!(has_label_contains(&harness, "release-check"));
+
+    // Disable then Trash then Restore the global native skill.
+    harness.get_by_label("Disable").click();
+    pump_host_frames(&mut harness);
+    assert!(has_label_contains(&harness, "Enable"));
+    harness.get_by_label("Move to Trash").click();
+    pump_host_frames(&mut harness);
+    harness.get_by_label_contains("Trash (1)").click();
+    pump_host_frames(&mut harness);
+    harness.get_by_label("Restore").click();
+    pump_host_frames(&mut harness);
+    harness.get_by_label("Global skills").click();
+    pump_host_frames(&mut harness);
+    assert!(has_label_contains(&harness, "release-check"));
+
+    // Project skills starts untrusted; clicking Trust this workspace loads repo-lint.
+    harness.get_by_label("Project skills").click();
+    pump_host_frames(&mut harness);
+    assert!(has_label_contains(&harness, "Untrusted workspace"));
+    harness.get_by_label("Trust this workspace").click();
+    pump_host_frames(&mut harness);
+    assert!(has_label_contains(&harness, "Trusted workspace"));
+    assert!(has_label_contains(&harness, "repo-lint"));
+    harness.state_mut().shutdown();
+}
+
+#[test]
+fn composer_suggestion_pill_previews_block_shows_collision_and_rejects() {
+    let env = TestEnv::new();
+    let (session_id, _) = write_warning_and_suggestion_session(&env);
+    let mut harness = env.harness(true);
+    harness.set_size(egui::Vec2::new(1280.0, 800.0));
+    pump_host_frames(&mut harness);
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    pump_host_frames(&mut harness);
+
+    harness.get_by_label("Skill suggestions").click();
+    pump_host_frames(&mut harness);
+    assert!(has_label_contains(&harness, "Name collision warning"));
+    harness.get_by_label("block 0").click();
+    pump_host_frames(&mut harness);
+    assert!(has_label_contains(&harness, "Checked release artifacts"));
+
+    harness.get_by_label("Reject").click();
+    pump_host_frames(&mut harness);
+    assert!(!harness.state().suggestion_popover.open);
+    assert!(
+        harness
+            .state()
+            .skills_browser
+            .pending_suggestions
+            .is_empty()
+    );
     harness.state_mut().shutdown();
 }
 

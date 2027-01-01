@@ -16,5 +16,8 @@ pub mod review;
 pub mod session_bridge;
 pub mod settings;
 pub mod sidebar;
+pub mod skills_browser;
+pub mod suggestion_popover;
 pub mod timeline;
 pub mod view_model;
+pub mod warnings_drawer;

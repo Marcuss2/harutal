@@ -38,10 +38,11 @@ impl eframe::App for HarutalApp {
         };
 
         // Approval keyboard intercept runs first only while the pinned approval card is visible.
-        let expanded_canvas = self.sidebar_expanded && !self.settings_open;
+        let expanded_canvas = self.sidebar_expanded && !self.settings_open && !self.skills_open;
         let approval_card_visible = !expanded_canvas
             && self.workspace_mode == WorkspaceMode::Session
             && !self.settings_open
+            && !self.skills_open
             && self.view.session_load_error.is_none();
         if approval_card_visible
             && let Some(data) = self.active_approval_data()
@@ -75,6 +76,13 @@ impl eframe::App for HarutalApp {
         let mut tape_actions: Vec<ContextTapeAction> = Vec::new();
         let mut review_actions: Vec<ReviewAction> = Vec::new();
         let mut mission_actions: Vec<MissionAction> = Vec::new();
+        let mut skills_browser_actions = Vec::new();
+        let mut top_bar_bottom = viewport_rect.top() + crate::os_theme::TOP_BAR_HEIGHT;
+        let pending_suggestions_count = self.skills_browser.pending_suggestions.len();
+        let warnings_unread = self
+            .warnings_drawer
+            .unread_count(self.view.active_session());
+        let warnings_total = self.warnings_drawer.total_count(self.view.active_session());
 
         if expanded_canvas {
             let expanded_frame = egui::Frame::new()
@@ -94,6 +102,8 @@ impl eframe::App for HarutalApp {
                             tooltips: Some(&mut self.tooltips),
                             review: Some(&mut self.mission_review),
                             nav: Some(&mut self.sidebar_nav),
+                            skills_open: self.skills_open,
+                            pending_suggestions_count,
                         },
                     )
                 })
@@ -126,6 +136,8 @@ impl eframe::App for HarutalApp {
                                 tooltips: Some(&mut self.tooltips),
                                 review: Some(&mut self.mission_review),
                                 nav: Some(&mut self.sidebar_nav),
+                                skills_open: self.skills_open,
+                                pending_suggestions_count,
                             },
                         )
                     });
@@ -188,6 +200,8 @@ impl eframe::App for HarutalApp {
                     let lineage_trail = self.active_lineage_trail();
                     let utility_title = if self.settings_open {
                         Some("Settings")
+                    } else if self.skills_open {
+                        Some("Skills")
                     } else if self.view.workspace.is_none() {
                         Some("Workspace")
                     } else if let Some(err) = &self.view.session_load_error {
@@ -200,12 +214,12 @@ impl eframe::App for HarutalApp {
                         None
                     };
 
-                    egui::Panel::top("harutal_central_top_bar")
+                    let top_bar_resp = egui::Panel::top("harutal_central_top_bar")
                         .show_separator_line(false)
                         .frame(egui::Frame::NONE)
                         .show(ui, |ui| {
                             if let Some(title) = utility_title {
-                                let back = if self.settings_open
+                                let back = if (self.settings_open || self.skills_open)
                                     && self.view.workspace.is_some()
                                     && self.view.active_session_id.is_some()
                                 {
@@ -227,12 +241,16 @@ impl eframe::App for HarutalApp {
                                         diff_added,
                                         diff_removed,
                                         lineage_trail: &lineage_trail,
+                                        warnings_unread,
+                                        warnings_total,
+                                        warnings_open: self.warnings_drawer.open,
                                     },
                                 );
                             }
                         });
+                    top_bar_bottom = top_bar_resp.response.rect.bottom();
 
-                    if self.view.workspace.is_none() && !self.settings_open {
+                    if self.view.workspace.is_none() && !self.settings_open && !self.skills_open {
                         render_no_workspace_welcome(
                             ui,
                             &self.theme,
@@ -241,6 +259,13 @@ impl eframe::App for HarutalApp {
                         );
                     } else if self.settings_open {
                         self.settings.ui_with_tooltip_mode(ui, self.tooltips.mode);
+                    } else if self.skills_open {
+                        skills_browser_actions = show_skills_browser(
+                            ui,
+                            &self.theme,
+                            &mut self.skills_browser,
+                            self.view.workspace.is_some(),
+                        );
                     } else if self.view.session_load_error.is_some() {
                         let session_dir =
                             active_session_dir(&self.xdg, self.view.active_session_id);
@@ -280,7 +305,7 @@ impl eframe::App for HarutalApp {
                             let max_composer_h = (ui.available_height()
                                 * COMPOSER_MAX_HEIGHT_FRACTION)
                                 .max(COMPOSER_MAX_HEIGHT_FLOOR);
-                            composer_output = egui::Panel::bottom("harutal_composer")
+                            let composer_panel = egui::Panel::bottom("harutal_composer")
                                 .resizable(false)
                                 .size_range(0.0..=max_composer_h)
                                 .show_separator_line(false)
@@ -309,13 +334,26 @@ impl eframe::App for HarutalApp {
                                                         active_reasoning: active_reasoning.as_ref(),
                                                         reasoning_levels: &reasoning_levels,
                                                         tooltips: Some(tooltips),
+                                                        skill_suggestions_count:
+                                                            pending_suggestions_count,
+                                                        skill_suggestions_open: self
+                                                            .suggestion_popover
+                                                            .open,
                                                     }),
                                                 )
                                             },
                                         )
                                     })
-                                })
-                                .inner;
+                                });
+                            composer_output = composer_panel.inner;
+                            if let Some(pill_rect) = composer_output.skill_suggestions_pill_rect {
+                                let panel_top = composer_panel.response.rect.top();
+                                composer_output.skill_suggestions_pill_rect =
+                                    Some(egui::Rect::from_min_max(
+                                        egui::pos2(pill_rect.left(), panel_top),
+                                        egui::pos2(pill_rect.right(), panel_top),
+                                    ));
+                            }
                         }
 
                         match self.workspace_mode {
@@ -436,12 +474,23 @@ impl eframe::App for HarutalApp {
                 }
                 TopBarAction::BackToSession => {
                     self.settings_open = false;
+                    self.skills_open = false;
                     self.workspace_mode = WorkspaceMode::Session;
                 }
-                TopBarAction::OpenSettings => self.settings_open = true,
+                TopBarAction::OpenSettings => {
+                    self.skills_open = false;
+                    self.settings_open = true;
+                }
                 TopBarAction::OpenBudgetSettings => {
+                    self.skills_open = false;
                     self.settings.select_tab(SettingsTab::Compaction);
                     self.settings_open = true;
+                }
+                TopBarAction::ToggleWarningsDrawer => {
+                    self.warnings_drawer.open = !self.warnings_drawer.open;
+                    if self.warnings_drawer.open {
+                        self.refresh_app_warnings();
+                    }
                 }
             }
         }
@@ -477,6 +526,8 @@ impl eframe::App for HarutalApp {
                                     tooltips: Some(&mut self.tooltips),
                                     review: None,
                                     nav: Some(&mut self.sidebar_nav),
+                                    skills_open: self.skills_open,
+                                    pending_suggestions_count,
                                 },
                             )
                         })
@@ -574,6 +625,18 @@ impl eframe::App for HarutalApp {
             self.active_modal = Some(ActiveModal::Lightbox(LightboxPreview::from_attachment(
                 &attachment,
             )));
+        }
+        if let Some(rect) = composer_output.skill_suggestions_pill_rect {
+            self.suggestion_popover.anchor_rect = Some(rect);
+        }
+        if composer_output.toggle_skill_suggestions {
+            self.suggestion_popover.open = !self.suggestion_popover.open;
+            if self.suggestion_popover.open {
+                self.refresh_pending_suggestions();
+            }
+        }
+        for action in skills_browser_actions {
+            self.handle_skills_browser_action(action);
         }
         if let Some(request) = composer_output.send {
             self.workspace_mode = WorkspaceMode::Session;
@@ -681,6 +744,42 @@ impl eframe::App for HarutalApp {
             ctx.request_repaint();
         }
 
+        // Non-modal anchored Skill Suggestion popover above composer footer pill (ADR 0013).
+        if self.suggestion_popover.open
+            && !self.settings_open
+            && !self.skills_open
+            && !expanded_canvas
+        {
+            let suggestion_actions = show_suggestion_popover(
+                &ctx,
+                &self.theme,
+                viewport_rect,
+                &mut self.suggestion_popover,
+                &self.skills_browser.pending_suggestions,
+                self.skills_browser.catalog.as_ref(),
+                self.view.workspace.is_some(),
+            );
+            for action in suggestion_actions {
+                self.handle_suggestion_action(action);
+            }
+        }
+
+        // Non-modal right-anchored Warnings & Diagnostics drawer (ADR 0041 amendment).
+        if self.warnings_drawer.open && !expanded_canvas {
+            let active_session = self.view.active_session();
+            let warning_actions = show_warnings_drawer(
+                &ctx,
+                &self.theme,
+                viewport_rect,
+                top_bar_bottom,
+                &mut self.warnings_drawer,
+                active_session,
+            );
+            for action in &warning_actions {
+                self.handle_warnings_action(action, &ctx);
+            }
+        }
+
         // Global Escape hierarchy.
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.active_modal.is_some() {
@@ -695,6 +794,10 @@ impl eframe::App for HarutalApp {
                 ) {
                     let _ignored = self.settings.cancel_model_refresh();
                 }
+            } else if self.suggestion_popover.open {
+                self.suggestion_popover.open = false;
+            } else if self.warnings_drawer.open {
+                self.warnings_drawer.open = false;
             } else if self.tooltips.pop_layer() {
                 // Popped one tooltip layer.
             } else if self.context_tape.close_prefix() {
@@ -703,6 +806,8 @@ impl eframe::App for HarutalApp {
                 // Cancelled inline diff review comment.
             } else if self.sidebar_drawer_open {
                 self.sidebar_drawer_open = false;
+            } else if self.skills_open {
+                self.skills_open = false;
             } else if self.settings_open {
                 if matches!(
                     self.settings.model_refresh_status(),

@@ -3677,3 +3677,111 @@ fn visual_parity_rlm_subagents_sidebar_timeline_and_mission_control() {
     );
     harness.state_mut().shutdown();
 }
+
+fn seed_skills_snapshot_env() -> (TestEnv, SessionId, harutal_core::ids::SkillSuggestionId) {
+    let env = TestEnv::new();
+    let (session_id, suggestion_id) = write_warning_and_suggestion_session(&env);
+    (env, session_id, suggestion_id)
+}
+
+#[test]
+fn render_warnings_drawer_and_suggestion_popover_and_skills_browser_snapshots() {
+    let (env, session_id, _suggestion_id) = seed_skills_snapshot_env();
+    let mut harness = env.harness(true);
+    harness.set_size(Vec2::new(1280.0, 800.0));
+    pump_host_frames(&mut harness);
+    harness.state_mut().refresh_session_list();
+    harness.state_mut().select_session(session_id);
+    pump_host_frames(&mut harness);
+
+    // 42: Warnings Drawer open over active session.
+    harness.get_by_label("Warnings").click();
+    pump_host_frames(&mut harness);
+    let img_42 = harness.render().expect("wgpu render 42 warnings drawer");
+    assert_eq!(img_42.dimensions(), (1280, 800));
+    save_if_requested("42-warnings-drawer-1280", &img_42);
+    harness.state_mut().warnings_drawer.open = false;
+
+    // 43: Composer Skill Suggestion pill + anchored popover with collision + block preview.
+    harness.get_by_label("Skill suggestions").click();
+    pump_host_frames(&mut harness);
+    harness.get_by_label("block 0").click();
+    pump_host_frames(&mut harness);
+    let img_43 = harness
+        .render()
+        .expect("wgpu render 43 skill suggestion popover");
+    assert_eq!(img_43.dimensions(), (1280, 800));
+    save_if_requested("43-skill-suggestion-popover-1280", &img_43);
+    harness.state_mut().suggestion_popover.open = false;
+
+    // 44: Skills Browser — Global skills tab.
+    harness.get_by_label("Skills").click();
+    pump_host_frames(&mut harness);
+    let img_44 = harness
+        .render()
+        .expect("wgpu render 44 skills browser global");
+    assert_eq!(img_44.dimensions(), (1280, 800));
+    save_if_requested("44-skills-browser-global-1280", &img_44);
+
+    // 45: Skills Browser — Project skills tab (untrusted ADR 0005 banner).
+    harness.get_by_label("Project skills").click();
+    pump_host_frames(&mut harness);
+    let img_45 = harness
+        .render()
+        .expect("wgpu render 45 skills browser project untrusted");
+    assert_eq!(img_45.dimensions(), (1280, 800));
+    save_if_requested("45-skills-browser-project-untrusted-1280", &img_45);
+
+    // 46: Skills Browser — Discover Skills -> Git Repos tab with expanded repo card.
+    harness.state_mut().skills_browser.repos = vec![harutal_core::skills::GitSkillRepoView {
+        id: harutal_core::skills::GitSkillRepoId::try_new("blader/humanizer".to_owned()).unwrap(),
+        url: harutal_core::skills::GitSkillRepoUrl::try_new(
+            "https://github.com/blader/humanizer.git".to_owned(),
+        )
+        .unwrap(),
+        label: None,
+        pinned_sha: Some(
+            harutal_core::subagent::GitCommitOid::from_hex(
+                "2e5809a0123456789abcdef0123456789abcdef0",
+            )
+            .unwrap(),
+        ),
+        upstream_sha: None,
+        update_available: true,
+        skills: vec![harutal_core::skills::DiscoverableSkill {
+            name: harutal_core::skills::SkillName::try_new("humanizer".to_owned()).unwrap(),
+            description: harutal_core::skills::SkillDescription::try_new(
+                "Rewrite stiff AI prose into concise, natural writing.".to_owned(),
+            )
+            .unwrap(),
+            path: "SKILL.md".to_owned(),
+            status: harutal_core::skills::DiscoverSkillStatus::Available,
+            commit_sha: None,
+        }],
+        last_checked_at: None,
+    }];
+    harness
+        .state_mut()
+        .skills_browser
+        .expanded_repos
+        .insert("blader/humanizer".to_owned());
+    harness.get_by_label("Discover Skills").click();
+    pump_host_frames(&mut harness);
+    let img_46 = harness
+        .render()
+        .expect("wgpu render 46 skills browser discover repos");
+    assert_eq!(img_46.dimensions(), (1280, 800));
+    save_if_requested("46-skills-browser-discover-repos-1280", &img_46);
+
+    // 47: Portrait 480x800 session view with Warnings badge & composer suggestion pill.
+    harness.state_mut().skills_open = false;
+    harness.set_size(Vec2::new(480.0, 800.0));
+    pump_host_frames(&mut harness);
+    let img_47 = harness
+        .render()
+        .expect("wgpu render 47 portrait skills warnings");
+    assert_eq!(img_47.dimensions(), (480, 800));
+    save_if_requested("47-portrait-skills-warnings-480", &img_47);
+
+    harness.state_mut().shutdown();
+}

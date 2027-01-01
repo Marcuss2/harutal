@@ -33,6 +33,8 @@ use harutal_core::llm::{
 use harutal_core::policy::{ApprovalDecision, PermissionMode};
 use harutal_core::tools::{ContextSourceArgs, ContextSourceOutput};
 use harutal_core::traits::{CancelToken, CodeRuntime, LlmClient};
+use harutal_host::{HostService, HostServiceConfig, InProcessHost};
+use harutal_host_proto::{HostClient, HostEvent};
 use harutal_llm::{
     ConcurrencyLimitedLlmClient, HttpLlmClient, ModelConcurrencyGate, ModelDiscovery,
     ProviderResolver,
@@ -75,6 +77,8 @@ use crate::sidebar::{
     TopBarAction, WorkspaceMode, pick_workspace_folder, sanitize_untrusted_text,
     show_session_top_bar, show_sidebar_with_options, show_utility_top_bar, workspace_display_name,
 };
+use crate::skills_browser::{SkillsBrowserState, show_skills_browser};
+use crate::suggestion_popover::{SuggestionPopoverState, show_suggestion_popover};
 use crate::timeline::{
     TimelineAction, TimelineOptions, request_block_jump, request_summary_jump,
     show_timeline_with_options,
@@ -83,6 +87,7 @@ use crate::view_model::{
     AppViewModel, Notice, SessionListItem, SessionLoadError, SessionUiStatus, SessionViewModel,
     SourceCandidate, format_reattached_source_block,
 };
+use crate::warnings_drawer::{WarningsDrawerState, show_warnings_drawer};
 
 /// Unicode-character page size for the bounded verbatim user-source viewer.
 const SOURCE_VIEWER_PAGE_CHARS: u64 = 8_000;
@@ -302,6 +307,7 @@ struct AppParts {
     settings: SettingsState,
     resolver: Arc<AppProviderResolver>,
     llm: Arc<HttpLlmClient>,
+    host_client: Option<Arc<dyn HostClient>>,
     open_logs: OpenLogsHandler,
     portal_theme_rx: Option<mpsc::UnboundedReceiver<PortalAppearance>>,
 }
@@ -412,6 +418,14 @@ pub struct HarutalApp {
     view: AppViewModel,
     settings: SettingsState,
     settings_open: bool,
+    skills_open: bool,
+    warnings_drawer: WarningsDrawerState,
+    suggestion_popover: SuggestionPopoverState,
+    skills_browser: SkillsBrowserState,
+    host_client: Option<Arc<dyn HostClient>>,
+    skills_async_tx: mpsc::UnboundedSender<skills::SkillsAsyncResult>,
+    skills_async_rx: mpsc::UnboundedReceiver<skills::SkillsAsyncResult>,
+    host_subscriptions: BTreeMap<SessionId, mpsc::Receiver<HostEvent>>,
     workspace_mode: WorkspaceMode,
     sidebar_open: bool,
     sidebar_expanded: bool,
@@ -498,6 +512,19 @@ impl HarutalApp {
         let resolver_trait: Arc<dyn ProviderResolver> =
             Arc::<AppProviderResolver>::clone(&resolver);
         let llm = Arc::new(HttpLlmClient::new(resolver_trait, xdg.cache_dir()));
+        let host_cfg = HostServiceConfig {
+            worker_binary: Some(worker_binary.clone()),
+            ..HostServiceConfig::new(xdg.clone())
+        };
+        let host_llm: Arc<dyn LlmClient> = Arc::clone(&llm) as Arc<dyn LlmClient>;
+        let host_client: Option<Arc<dyn HostClient>> = HostService::with_llm(
+            host_cfg,
+            host_llm,
+            CredentialStore::with_os_keychain(xdg.credentials_file()),
+            CredentialStore::with_os_keychain(xdg.credentials_file()),
+        )
+        .ok()
+        .map(|service| Arc::new(InProcessHost::new(service)) as Arc<dyn HostClient>);
         let open_logs: OpenLogsHandler = Box::new(|path: &Path| open_logs_with_system(path));
         let portal_theme_rx = Some(spawn_portal_theme_watcher(&handle, cc.egui_ctx.clone()));
         Ok(Self::from_parts(AppParts {
@@ -510,6 +537,7 @@ impl HarutalApp {
             settings,
             resolver,
             llm,
+            host_client,
             open_logs,
             portal_theme_rx,
         }))
@@ -526,9 +554,11 @@ impl HarutalApp {
             settings,
             resolver,
             llm,
+            host_client,
             open_logs,
             portal_theme_rx,
         } = parts;
+        let (skills_async_tx, skills_async_rx) = mpsc::unbounded_channel();
         let config = settings.config().clone();
         resolver.set_config(config.clone());
         let concurrency_gate = Arc::new(ModelConcurrencyGate::new());
@@ -557,6 +587,14 @@ impl HarutalApp {
             view,
             settings,
             settings_open: false,
+            skills_open: false,
+            warnings_drawer: WarningsDrawerState::default(),
+            suggestion_popover: SuggestionPopoverState::default(),
+            skills_browser: SkillsBrowserState::default(),
+            host_client,
+            skills_async_tx,
+            skills_async_rx,
+            host_subscriptions: BTreeMap::new(),
             workspace_mode: WorkspaceMode::Session,
             sidebar_open: true,
             sidebar_expanded: false,
@@ -605,6 +643,8 @@ impl HarutalApp {
         };
         if let Some(workspace) = workspace {
             app.open_workspace(workspace);
+        } else {
+            app.refresh_skills_and_warnings();
         }
         app
     }
@@ -630,6 +670,7 @@ impl HarutalApp {
         self.full_compaction.clear();
         self.view.open_workspace(canonical);
         self.refresh_session_list();
+        self.refresh_skills_and_warnings();
         let first = self.view.sessions.first().map(|item| item.session_id);
         if let Some(session_id) = first {
             self.select_session(session_id);
@@ -1363,6 +1404,46 @@ impl HarutalApp {
         if self.view.session_load_error.is_some() {
             return;
         }
+        if self.host_subscriptions.contains_key(&session_id)
+            && !self.bridges.contains_key(&session_id)
+            && let Some(client) = self.host_client.as_ref().map(Arc::clone)
+        {
+            if !request.images.is_empty() || !request.reattachments.is_empty() {
+                self.push_session_notice(
+                    session_id,
+                    Notice::warning(
+                        "Images and reattachments on host-managed handoff sessions are not yet supported; send text or wait for completion.",
+                    ),
+                );
+                return;
+            }
+            self.reload_session(session_id);
+            self.refresh_session_list();
+            let expected_last_seq = self
+                .view
+                .session(session_id)
+                .and_then(|s| s.raw_events().last().map(|e| e.seq));
+            self.view.apply_ui_event(
+                session_id,
+                &UiEvent::StatusChanged(SessionStatus::RunningTurn),
+            );
+            self.view.set_session_running(session_id, true);
+            let repaint_ctx = ctx.clone();
+            self.runtime.spawn(async move {
+                let _ignored = client
+                    .send_message(harutal_host_proto::SendMessageRequest {
+                        session_id,
+                        expected_last_seq,
+                        text: request.text,
+                        attachments: Vec::new(),
+                        reattachments: Vec::new(),
+                    })
+                    .await;
+                repaint_ctx.request_repaint();
+            });
+            ctx.request_repaint();
+            return;
+        }
         if let Err(error) = self.ensure_bridge(session_id) {
             self.push_session_notice(session_id, Notice::error(error));
             return;
@@ -1434,14 +1515,27 @@ impl HarutalApp {
             session_id,
             &UiEvent::StatusChanged(SessionStatus::RunningTurn),
         );
-        let command = SessionCommand::DecideApproval {
-            approval_id,
-            decision,
+        let failed = if let Some(bridge) = self.bridges.get(&session_id) {
+            bridge
+                .send(SessionCommand::DecideApproval {
+                    approval_id,
+                    decision,
+                })
+                .is_err()
+        } else if self.host_subscriptions.contains_key(&session_id)
+            && let Some(client) = self.host_client.as_ref().map(Arc::clone)
+        {
+            let ctx = ctx.clone();
+            self.runtime.spawn(async move {
+                let _ignored = client
+                    .decide_approval(session_id, approval_id, decision)
+                    .await;
+                ctx.request_repaint();
+            });
+            false
+        } else {
+            true
         };
-        let failed = self
-            .bridges
-            .get(&session_id)
-            .is_none_or(|bridge| bridge.send(command).is_err());
         if failed {
             self.push_session_notice(
                 session_id,
@@ -1472,9 +1566,20 @@ impl HarutalApp {
                     .full_compaction
                     .get(&session_id)
                     .is_some_and(|track| track.state.is_in_progress());
-            if active && let Some(bridge) = self.bridges.get(&session_id) {
-                let _ignored = bridge.stop();
-                stopped_any = true;
+            if active {
+                if let Some(bridge) = self.bridges.get(&session_id) {
+                    let _ignored = bridge.stop();
+                    stopped_any = true;
+                } else if self.host_subscriptions.contains_key(&session_id)
+                    && let Some(client) = self.host_client.as_ref().map(Arc::clone)
+                {
+                    let ctx = ctx.clone();
+                    self.runtime.spawn(async move {
+                        let _ignored = client.stop_session(session_id).await;
+                        ctx.request_repaint();
+                    });
+                    stopped_any = true;
+                }
             }
         }
         if stopped_any {
@@ -1769,6 +1874,7 @@ impl HarutalApp {
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.drain_bridges(ctx);
         self.drain_child_events(ctx);
+        self.poll_skills_and_host(ctx);
         self.poll_model_refresh();
         self.poll_portal_theme(ctx);
         self.process_settings_effects(ctx);
@@ -2021,6 +2127,9 @@ impl HarutalApp {
                 ) {
                     *refresh_list = true;
                 }
+                if matches!(session_event, SessionEvent::SkillSuggested { .. }) {
+                    self.refresh_pending_suggestions();
+                }
                 if let SessionEvent::SubagentSettled {
                     child_session_id, ..
                 } = session_event
@@ -2149,6 +2258,7 @@ impl HarutalApp {
             SidebarAction::NewSession => {
                 self.sidebar_drawer_open = false;
                 self.settings_open = false;
+                self.skills_open = false;
                 self.collapse_sidebar_if_expanded(viewport_width);
                 self.workspace_mode = WorkspaceMode::Session;
                 self.new_session();
@@ -2156,6 +2266,7 @@ impl HarutalApp {
             SidebarAction::SelectSession(session_id) => {
                 self.sidebar_drawer_open = false;
                 self.settings_open = false;
+                self.skills_open = false;
                 self.collapse_sidebar_if_expanded(viewport_width);
                 self.select_session(*session_id);
             }
@@ -2179,7 +2290,18 @@ impl HarutalApp {
             SidebarAction::ToggleSettings => {
                 self.sidebar_drawer_open = false;
                 self.collapse_sidebar_if_expanded(viewport_width);
+                self.skills_open = false;
                 self.settings_open = !self.settings_open;
+            }
+            SidebarAction::ToggleSkills => {
+                self.sidebar_drawer_open = false;
+                self.collapse_sidebar_if_expanded(viewport_width);
+                self.settings_open = false;
+                self.suggestion_popover.open = false;
+                self.skills_open = !self.skills_open;
+                if self.skills_open {
+                    self.refresh_skills_browser_all();
+                }
             }
             SidebarAction::CloseDrawer => {
                 self.sidebar_drawer_open = false;
@@ -2519,6 +2641,7 @@ fn open_logs_with_system(path: &Path) {
 }
 
 mod render;
+mod skills;
 
 #[cfg(test)]
 mod tests;

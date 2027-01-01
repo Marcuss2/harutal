@@ -535,7 +535,7 @@ pub(super) fn diagnostic_error_text(error: &DiagnosticError) -> String {
     }
 }
 
-pub(super) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
+pub(crate) fn diagnostic_warning_text(warning: &DiagnosticWarning) -> String {
     match warning {
         DiagnosticWarning::ContextWindowBelowBaseline {
             context_window,

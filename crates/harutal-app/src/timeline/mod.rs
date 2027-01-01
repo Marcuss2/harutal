@@ -156,6 +156,13 @@ pub fn request_summary_jump(ctx: &egui::Context, session_id: SessionId, summary_
     ctx.data_mut(|data| data.insert_temp(key, summary_seq));
 }
 
+/// Queues a one-shot timeline scroll jump to the turn header matching `turn_key` and expands
+/// that turn's inline ADR 0041 warning disclosure.
+pub fn request_turn_warning_jump(ctx: &egui::Context, session_id: SessionId, turn_key: u64) {
+    let key = egui::Id::unique(("harutal_turn_warning_jump", session_id));
+    ctx.data_mut(|data| data.insert_temp(key, turn_key));
+}
+
 /// One-shot request to expand the compaction card with this id on its next render.
 fn request_compaction_open(ctx: &egui::Context, compaction_id: CompactionId) {
     let key = egui::Id::unique(("harutal_compaction_open", compaction_id.to_string()));
@@ -439,6 +446,28 @@ fn render_session_timeline(
         request_compaction_open(ui.ctx(), compaction_id);
         state.jump = Some(MinimapJump::Row(target_row));
         state.following = false;
+    }
+    let warning_jump_key = egui::Id::unique(("harutal_turn_warning_jump", session.session_id));
+    if let Some(target_turn) = ui.ctx().data_mut(|d| {
+        let val = d.get_temp::<u64>(warning_jump_key);
+        if val.is_some() {
+            d.remove::<u64>(warning_jump_key);
+        }
+        val
+    }) {
+        // Always open the inline ADR 0041 disclosure for the target turn even if already on screen.
+        let warnings_id = turn_warnings_state_id(session, target_turn);
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(warnings_id, true));
+        if let Some(target_row) = rows.iter().position(|row| {
+            matches!(
+                row,
+                RowKind::TurnHeader { turn_key, .. } if *turn_key == target_turn
+            )
+        }) {
+            state.jump = Some(MinimapJump::Row(target_row));
+            state.following = false;
+        }
     }
 
     if let Some(jump) = state.jump.take() {
@@ -2225,7 +2254,7 @@ fn markdown_cache(ctx: &egui::Context) -> Arc<Mutex<CommonMarkCache>> {
     cache
 }
 
-mod cards;
+pub(crate) mod cards;
 pub(crate) mod media;
 mod minimap;
 mod program;

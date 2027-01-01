@@ -1,0 +1,1751 @@
+//! Full-width Skills Browser screen (ADR 0005/0013/0023).
+//!
+//! Tabs:
+//! - **Global skills**: native global, user, extra-path, and bundled read-only skills.
+//! - **Project skills**: workspace `.agents/skills` gated by explicit ADR 0005 workspace trust.
+//! - **Discover Skills**: **Git Repos** (Phase 4a, pinned SHAs, scan-before-install) with
+//!   **`ClawHub`** and **skills.sh** marked as optional Phase 4b providers.
+//! - **Trash**: recoverable deleted/replaced bundles with restore & confirmed permanent delete.
+//! - **Pending**: all pending skill suggestions reusing [`crate::suggestion_popover`].
+
+use std::collections::BTreeSet;
+
+use egui::{CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
+use egui_phosphor::regular as icon;
+use harutal_core::ids::SkillTrashId;
+use harutal_core::skills::{
+    DiscoverSkillStatus, GitSkillRepoView, PendingSkillSuggestion, SkillLintSeverity, SkillName,
+    SkillOrigin, SkillScope, SkillStatus, SkillSummary, SkillTrashEntry, SkillsCatalogView,
+    validate_git_skill_repo_url,
+};
+
+use crate::os_theme::{CORNER_RADIUS_PX, HarutalTheme, phosphor_family};
+use crate::suggestion_popover::{
+    SuggestionAction, SuggestionEditorState, show_suggestion_editor_body,
+};
+
+/// Primary tab inside the Skills Browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillsTab {
+    /// Global, user, extra-path, and bundled skills.
+    #[default]
+    Global,
+    /// Workspace-local `.agents/skills` (trust-gated).
+    Project,
+    /// Subscribed Git repositories and future registry providers.
+    Discover,
+    /// Recoverable Trash entries.
+    Trash,
+    /// Pending skill suggestions queued for review.
+    Pending,
+}
+
+/// Source provider sub-tab under **Discover Skills**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscoverProvider {
+    /// Subscribed Git repositories (implemented in Phase 4a).
+    #[default]
+    GitRepos,
+    /// `ClawHub` community registry (Phase 4b).
+    ClawHub,
+    /// skills.sh community registry (Phase 4b).
+    SkillsSh,
+}
+
+/// Status filter pill for Global/Project skill lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillStatusFilter {
+    /// Show every status.
+    #[default]
+    All,
+    /// Show enabled skills.
+    Enabled,
+    /// Show disabled skills.
+    Disabled,
+    /// Show locked skills.
+    Locked,
+    /// Show stale skills.
+    Stale,
+    /// Show archived skills.
+    Archived,
+}
+
+/// Availability filter for Discover Skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscoverStatusFilter {
+    /// Show every discoverable skill.
+    #[default]
+    All,
+    /// Available to install.
+    Available,
+    /// Already installed at pinned SHA.
+    Installed,
+    /// Upstream commit differs from pinned SHA.
+    UpdateAvailable,
+}
+
+/// Client-local state owned by the Skills Browser screen.
+#[derive(Debug, Default, Clone)]
+pub struct SkillsBrowserState {
+    /// Active primary tab.
+    pub tab: SkillsTab,
+    /// Active Discover provider sub-tab.
+    pub discover_provider: DiscoverProvider,
+    /// Global/Project status filter.
+    pub status_filter: SkillStatusFilter,
+    /// Global/Project search query.
+    pub search_query: String,
+    /// Discover availability filter.
+    pub discover_status_filter: DiscoverStatusFilter,
+    /// Discover repository filter (`None` = all repos).
+    pub repo_filter: Option<String>,
+    /// Discover search query.
+    pub discover_search: String,
+    /// Latest catalog snapshot from `skills.list` / `skills.reload`.
+    pub catalog: Option<SkillsCatalogView>,
+    /// Latest Trash snapshot from `skills.trash_list`.
+    pub trash: Vec<SkillTrashEntry>,
+    /// Latest subscribed Git repositories from `skills.repos_list`.
+    pub repos: Vec<GitSkillRepoView>,
+    /// Latest pending skill suggestions from `skills.suggestions_list`.
+    pub pending_suggestions: Vec<PendingSkillSuggestion>,
+    /// Expanded Git repo card IDs in Discover Skills.
+    pub expanded_repos: BTreeSet<String>,
+    /// Selected `(repo_id, skill_name)` checkboxes for batch install.
+    pub selected_repo_skills: BTreeSet<(String, SkillName)>,
+    /// Whether the inline `+ Add repo` form is open.
+    pub add_repo_open: bool,
+    /// Draft repository URL.
+    pub add_repo_url: String,
+    /// Optional draft repository label.
+    pub add_repo_label: String,
+    /// Trash entry currently awaiting two-step permanent delete confirmation.
+    pub confirm_delete_trash: Option<SkillTrashId>,
+    /// Skill finding keys expanded in place (`"<origin>:<name>"`).
+    pub expanded_findings: BTreeSet<String>,
+    /// Shared suggestion editor state used on the **Pending** tab.
+    pub pending_editor: SuggestionEditorState,
+    /// Whether a Git update check is currently in flight.
+    pub checking_updates: bool,
+    /// Optional short status message for an in-flight async RPC.
+    pub busy_label: Option<String>,
+    /// Optional `(is_error, message)` banner displayed under the header.
+    pub status_banner: Option<(bool, String)>,
+}
+
+/// Actions emitted by the Skills Browser screen to the app shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillsBrowserAction {
+    /// Close the Skills Browser and return to the active session.
+    Close,
+    /// Re-scan all roots from disk via `skills.reload`.
+    Reload,
+    /// Open the native global skills folder in the OS file manager.
+    OpenSkillsFolder,
+    /// Grant or revoke workspace trust via `workspace.set_trust`.
+    SetWorkspaceTrust(bool),
+    /// Change a skill's status via `skills.set_status`.
+    SetSkillStatus {
+        /// Validated skill name.
+        name: SkillName,
+        /// Target scope.
+        scope: SkillScope,
+        /// New status.
+        status: SkillStatus,
+    },
+    /// Move a native-store skill bundle to Trash via `skills.move_to_trash`.
+    MoveToTrash {
+        /// Validated skill name.
+        name: SkillName,
+        /// Native scope.
+        scope: SkillScope,
+    },
+    /// Restore a Trash entry via `skills.trash_restore`.
+    RestoreTrash(SkillTrashId),
+    /// Permanently delete a Trash entry via `skills.trash_delete`.
+    DeleteTrashPermanently(SkillTrashId),
+    /// Explicitly check upstream HEAD SHAs without changing local files.
+    CheckRepoUpdates(Option<String>),
+    /// Add a new Git repository subscription.
+    AddRepo {
+        /// Validated repository URL.
+        url: String,
+        /// Optional label.
+        label: Option<String>,
+    },
+    /// Remove a repository subscription without deleting installed skills.
+    RemoveRepo(String),
+    /// Install one or more pinned skills from subscribed Git repositories.
+    InstallRepoSkills {
+        /// `(repo_id, skill_name)` pairs to install.
+        items: Vec<(String, SkillName)>,
+        /// Target native store scope.
+        scope: SkillScope,
+    },
+    /// Suggestion editor action emitted from the **Pending** tab.
+    Suggestion(SuggestionAction),
+}
+
+/// Renders the full-width Skills Browser stage.
+pub fn show_skills_browser(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    state: &mut SkillsBrowserState,
+    has_workspace: bool,
+) -> Vec<SkillsBrowserAction> {
+    let mut actions = Vec::new();
+    let max_w = 1040.0_f32.min((ui.available_width() - 32.0).max(320.0));
+
+    ScrollArea::vertical()
+        .id_salt("harutal_skills_browser_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let side_pad = ((ui.available_width() - max_w) * 0.5).max(16.0);
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(side_pad as i8, 16))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    ui.set_min_width(max_w.min(ui.available_width()));
+                    ui.spacing_mut().item_spacing.y = 12.0;
+
+                    render_header(ui, theme, state, &mut actions);
+                    if let Some((is_error, msg)) = &state.status_banner {
+                        let (fg, bg, border) = if *is_error {
+                            (theme.danger, theme.danger_soft, theme.danger_border)
+                        } else {
+                            (theme.pos, theme.pos_soft, theme.pos)
+                        };
+                        egui::Frame::new()
+                            .fill(bg)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new(msg).small().color(fg));
+                            });
+                    }
+                    if let Some(busy) = &state.busy_label {
+                        ui.label(RichText::new(busy).small().color(theme.fg_muted));
+                    }
+
+                    render_primary_tabs(ui, theme, state);
+
+                    match state.tab {
+                        SkillsTab::Global => {
+                            render_installed_tab(
+                                ui,
+                                theme,
+                                state,
+                                SkillScope::Global,
+                                has_workspace,
+                                &mut actions,
+                            );
+                        }
+                        SkillsTab::Project => {
+                            render_installed_tab(
+                                ui,
+                                theme,
+                                state,
+                                SkillScope::Project,
+                                has_workspace,
+                                &mut actions,
+                            );
+                        }
+                        SkillsTab::Discover => {
+                            render_discover_tab(ui, theme, state, has_workspace, &mut actions);
+                        }
+                        SkillsTab::Trash => {
+                            render_trash_tab(ui, theme, state, &mut actions);
+                        }
+                        SkillsTab::Pending => {
+                            render_pending_tab(ui, theme, state, has_workspace, &mut actions);
+                        }
+                    }
+                });
+        });
+
+    actions
+}
+
+fn render_header(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    state: &SkillsBrowserState,
+    actions: &mut Vec<SkillsBrowserAction>,
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(icon::SPARKLE)
+                        .family(phosphor_family())
+                        .size(18.0)
+                        .color(theme.accent),
+                );
+                ui.label(
+                    RichText::new("Skills")
+                        .size(20.0)
+                        .strong()
+                        .color(theme.fg),
+                );
+                if state.checking_updates {
+                    ui.label(RichText::new("Checking…").small().color(theme.fg_muted));
+                }
+            },
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui
+                    .add(
+                        theme
+                            .quiet_button("Close skills", false)
+                            .icon_only(icon::X)
+                            .with_accessible_label("Close skills")
+                            .min_size(egui::vec2(26.0, 26.0)),
+                    )
+                    .clicked()
+                {
+                    actions.push(SkillsBrowserAction::Close);
+                }
+                if ui
+                    .add(
+                        theme
+                            .secondary_button("Reload")
+                            .with_icon(icon::ARROWS_CLOCKWISE),
+                    )
+                    .clicked()
+                {
+                    actions.push(SkillsBrowserAction::Reload);
+                }
+                if ui
+                    .add(
+                        theme
+                            .secondary_button("Open skills folder")
+                            .with_icon(icon::FOLDER),
+                    )
+                    .clicked()
+                {
+                    actions.push(SkillsBrowserAction::OpenSkillsFolder);
+                }
+            },
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Load, inspect, trust, and manage Agent Skills across global stores, workspaces, and pinned Git repositories.",
+                )
+                .small()
+                .color(theme.fg_muted),
+            )
+            .wrap(),
+        );
+    });
+}
+
+fn render_primary_tabs(ui: &mut Ui, theme: &HarutalTheme, state: &mut SkillsBrowserState) {
+    let pending_n = state.pending_suggestions.len();
+    let trash_n = state.trash.len();
+    let tabs = [
+        (SkillsTab::Global, "Global skills".to_owned()),
+        (SkillsTab::Project, "Project skills".to_owned()),
+        (SkillsTab::Discover, "Discover Skills".to_owned()),
+        (
+            SkillsTab::Trash,
+            if trash_n > 0 {
+                format!("Trash ({trash_n})")
+            } else {
+                "Trash".to_owned()
+            },
+        ),
+        (
+            SkillsTab::Pending,
+            if pending_n > 0 {
+                format!("Pending ({pending_n})")
+            } else {
+                "Pending".to_owned()
+            },
+        ),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for (tab, label) in tabs {
+            if theme.tab_button(ui, &label, state.tab == tab).clicked() {
+                state.tab = tab;
+            }
+        }
+    });
+    paint_hline(ui, theme.hairline);
+}
+
+fn render_installed_tab(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    state: &mut SkillsBrowserState,
+    scope: SkillScope,
+    has_workspace: bool,
+    actions: &mut Vec<SkillsBrowserAction>,
+) {
+    let Some(catalog) = state.catalog.clone() else {
+        ui.label(
+            RichText::new("Loading skills catalog…")
+                .small()
+                .color(theme.fg_muted),
+        );
+        return;
+    };
+
+    if scope == SkillScope::Project {
+        if !has_workspace {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Open a workspace to inspect project skills (.agents/skills).")
+                    .color(theme.fg_muted),
+            );
+            return;
+        }
+        if !catalog.workspace_trusted {
+            egui::Frame::new()
+                .fill(theme.warn_soft)
+                .stroke(Stroke::new(1.0, theme.warn_border))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(icon::WARNING)
+                                .family(phosphor_family())
+                                .color(theme.warn),
+                        );
+                        ui.label(
+                            RichText::new("Untrusted workspace — project skills are not loaded")
+                                .strong()
+                                .color(theme.warn),
+                        );
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Per ADR 0005, Harutal never loads .agents/skills until you explicitly trust this workspace path.",
+                            )
+                            .small()
+                            .color(theme.fg_sec),
+                        )
+                        .wrap(),
+                    );
+                    if ui
+                        .add(theme.primary_button("Trust this workspace"))
+                        .clicked()
+                    {
+                        actions.push(SkillsBrowserAction::SetWorkspaceTrust(true));
+                    }
+                });
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            theme.paint_pill(
+                ui,
+                "Trusted workspace",
+                theme.pos,
+                theme.pos_soft,
+                theme.pos,
+            );
+            if let Some(ws) = &catalog.workspace {
+                ui.label(
+                    RichText::new(ws.display().to_string())
+                        .monospace()
+                        .small()
+                        .color(theme.fg_muted),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(theme.secondary_button("Revoke trust")).clicked() {
+                    actions.push(SkillsBrowserAction::SetWorkspaceTrust(false));
+                }
+            });
+        });
+    }
+
+    // ADR 0023 collision summary banner.
+    if !catalog.collisions.is_empty() {
+        egui::Frame::new()
+            .fill(theme.warn_soft)
+            .stroke(Stroke::new(1.0, theme.warn_border))
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!(
+                        "{} normalized name collision group(s) detected (ADR 0023).",
+                        catalog.collisions.len()
+                    ))
+                    .small()
+                    .color(theme.warn),
+                );
+            });
+    }
+
+    // Search + status filter bar.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.search_query)
+                .id_salt(("skills_search", scope))
+                .hint_text("Search skills…")
+                .desired_width(240.0)
+                .margin(Margin::symmetric(8, 4)),
+        );
+        for (filter, label) in [
+            (SkillStatusFilter::All, "All"),
+            (SkillStatusFilter::Enabled, "Enabled"),
+            (SkillStatusFilter::Disabled, "Disabled"),
+            (SkillStatusFilter::Locked, "Locked"),
+            (SkillStatusFilter::Stale, "Stale"),
+            (SkillStatusFilter::Archived, "Archived"),
+        ] {
+            if ui
+                .add(
+                    theme
+                        .quiet_button(label, state.status_filter == filter)
+                        .min_size(egui::vec2(0.0, 24.0)),
+                )
+                .clicked()
+            {
+                state.status_filter = filter;
+            }
+        }
+    });
+
+    let q = state.search_query.trim().to_ascii_lowercase();
+    let visible: Vec<&SkillSummary> = catalog
+        .skills
+        .iter()
+        .filter(|skill| skill.scope == scope)
+        .filter(|skill| match state.status_filter {
+            SkillStatusFilter::All => true,
+            SkillStatusFilter::Enabled => skill.status == SkillStatus::Enabled,
+            SkillStatusFilter::Disabled => skill.status == SkillStatus::Disabled,
+            SkillStatusFilter::Locked => skill.status == SkillStatus::Locked,
+            SkillStatusFilter::Stale => skill.status == SkillStatus::Stale,
+            SkillStatusFilter::Archived => skill.status == SkillStatus::Archived,
+        })
+        .filter(|skill| {
+            q.is_empty()
+                || skill.name.as_ref().to_ascii_lowercase().contains(&q)
+                || skill.description.as_ref().to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    if visible.is_empty() {
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(match scope {
+                SkillScope::Global => "No global skills match the current filter.",
+                SkillScope::Project => "No project skills found under .agents/skills.",
+            })
+            .color(theme.fg_muted),
+        );
+        return;
+    }
+
+    for skill in visible {
+        render_skill_card(ui, theme, skill, state, actions);
+    }
+}
+
+fn render_skill_card(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    skill: &SkillSummary,
+    state: &mut SkillsBrowserState,
+    actions: &mut Vec<SkillsBrowserAction>,
+) {
+    let key = format!("{}:{}", skill.origin.as_str(), skill.name);
+    let is_bundled = skill.origin == SkillOrigin::Bundled;
+    let is_locked = skill.status == SkillStatus::Locked;
+    let is_disabled = skill.status == SkillStatus::Disabled;
+
+    egui::Frame::new()
+        .fill(theme.view_bg)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                ui.label(
+                    RichText::new(skill.name.to_string())
+                        .monospace()
+                        .strong()
+                        .color(theme.fg),
+                );
+                let (st_fg, st_bg) = match skill.status {
+                    SkillStatus::Enabled => (theme.pos, theme.pos_soft),
+                    SkillStatus::Disabled | SkillStatus::Archived => {
+                        (theme.fg_muted, theme.code_bg)
+                    }
+                    SkillStatus::Locked => (theme.accent, theme.accent_soft),
+                    SkillStatus::Stale => (theme.warn, theme.warn_soft),
+                };
+                theme.paint_pill(ui, skill.status.as_str(), st_fg, st_bg, st_fg);
+                theme.paint_pill(
+                    ui,
+                    skill.origin.as_str(),
+                    theme.fg_muted,
+                    theme.code_bg,
+                    theme.hairline,
+                );
+                if is_bundled || skill.read_only {
+                    theme.paint_pill(
+                        ui,
+                        if is_bundled {
+                            "bundled · read-only"
+                        } else {
+                            "read-only"
+                        },
+                        theme.fg_muted,
+                        theme.win_alt,
+                        theme.hairline,
+                    );
+                }
+                if !skill.lint_findings.is_empty() || !skill.scan_findings.is_empty() {
+                    let count = skill.lint_findings.len() + skill.scan_findings.len();
+                    theme.paint_pill(
+                        ui,
+                        &format!("{count} finding(s)"),
+                        theme.warn,
+                        theme.warn_soft,
+                        theme.warn_border,
+                    );
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(skill.description.to_string())
+                        .small()
+                        .color(theme.fg_sec),
+                )
+                .wrap(),
+            );
+            ui.label(
+                RichText::new(skill.path.display().to_string())
+                    .monospace()
+                    .size(10.5)
+                    .color(theme.fg_muted),
+            );
+
+            // Action row.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                if !is_bundled {
+                    let toggle_label = if is_disabled { "Enable" } else { "Disable" };
+                    let next_status = if is_disabled {
+                        SkillStatus::Enabled
+                    } else {
+                        SkillStatus::Disabled
+                    };
+                    if ui
+                        .add(
+                            theme
+                                .secondary_button(toggle_label)
+                                .min_size(egui::vec2(0.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(SkillsBrowserAction::SetSkillStatus {
+                            name: skill.name.clone(),
+                            scope: skill.scope,
+                            status: next_status,
+                        });
+                    }
+                    let lock_label = if is_locked { "Unlock" } else { "Lock" };
+                    let lock_next = if is_locked {
+                        SkillStatus::Enabled
+                    } else {
+                        SkillStatus::Locked
+                    };
+                    if ui
+                        .add(
+                            theme
+                                .secondary_button(lock_label)
+                                .min_size(egui::vec2(0.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(SkillsBrowserAction::SetSkillStatus {
+                            name: skill.name.clone(),
+                            scope: skill.scope,
+                            status: lock_next,
+                        });
+                    }
+                }
+                if !skill.read_only && !is_bundled {
+                    let trash_btn = ui.add_enabled(
+                        !is_locked,
+                        theme
+                            .danger_outline_button("Move to Trash")
+                            .with_icon(icon::TRASH)
+                            .min_size(egui::vec2(0.0, 24.0)),
+                    );
+                    if trash_btn.clicked() {
+                        actions.push(SkillsBrowserAction::MoveToTrash {
+                            name: skill.name.clone(),
+                            scope: skill.scope,
+                        });
+                    }
+                    if is_locked {
+                        let _tip = trash_btn
+                            .on_disabled_hover_text("Unlock this skill before moving it to Trash.");
+                    }
+                }
+                if !skill.lint_findings.is_empty() || !skill.scan_findings.is_empty() {
+                    let expanded = state.expanded_findings.contains(&key);
+                    if ui
+                        .add(
+                            theme
+                                .quiet_button(
+                                    if expanded {
+                                        "Hide findings"
+                                    } else {
+                                        "Show findings"
+                                    },
+                                    false,
+                                )
+                                .min_size(egui::vec2(0.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        if expanded {
+                            state.expanded_findings.remove(&key);
+                        } else {
+                            state.expanded_findings.insert(key.clone());
+                        }
+                    }
+                }
+            });
+
+            if state.expanded_findings.contains(&key) {
+                egui::Frame::new()
+                    .fill(theme.code_bg)
+                    .stroke(Stroke::new(1.0, theme.hairline))
+                    .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for finding in &skill.lint_findings {
+                            let color = match finding.severity {
+                                SkillLintSeverity::Warning => theme.warn,
+                                SkillLintSeverity::Info => theme.fg_muted,
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "[lint:{}] {}",
+                                        finding.code, finding.message
+                                    ))
+                                    .small()
+                                    .color(color),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        for finding in &skill.scan_findings {
+                            let color = if finding.blocking {
+                                theme.danger
+                            } else {
+                                theme.warn
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "[scan:{}{}] {}",
+                                        finding.code,
+                                        if finding.blocking { " blocking" } else { "" },
+                                        finding.message
+                                    ))
+                                    .small()
+                                    .color(color),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            }
+        });
+}
+
+fn render_discover_tab(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    state: &mut SkillsBrowserState,
+    has_workspace: bool,
+    actions: &mut Vec<SkillsBrowserAction>,
+) {
+    // Provider sub-tabs: Git Repos first, then optional Phase 4b registries.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        for (provider, label) in [
+            (
+                DiscoverProvider::GitRepos,
+                format!("Git Repos ({})", state.repos.len()),
+            ),
+            (DiscoverProvider::ClawHub, "ClawHub".to_owned()),
+            (DiscoverProvider::SkillsSh, "skills.sh".to_owned()),
+        ] {
+            if ui
+                .add(
+                    theme
+                        .quiet_button(label, state.discover_provider == provider)
+                        .min_size(egui::vec2(0.0, 26.0)),
+                )
+                .clicked()
+            {
+                state.discover_provider = provider;
+            }
+        }
+    });
+
+    match state.discover_provider {
+        DiscoverProvider::ClawHub | DiscoverProvider::SkillsSh => {
+            let name = if state.discover_provider == DiscoverProvider::ClawHub {
+                "ClawHub"
+            } else {
+                "skills.sh"
+            };
+            egui::Frame::new()
+                .fill(theme.view_bg)
+                .stroke(Stroke::new(1.0, theme.border))
+                .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).strong().color(theme.fg));
+                        theme.paint_pill(
+                            ui,
+                            "Phase 4b",
+                            theme.fg_muted,
+                            theme.code_bg,
+                            theme.hairline,
+                        );
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{name} is an optional Phase 4b community registry provider. Use Git Repos today for pinned-SHA discovery and scan-before-install."
+                            ))
+                            .small()
+                            .color(theme.fg_sec),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+        DiscoverProvider::GitRepos => {
+            render_git_repos(ui, theme, state, has_workspace, actions);
+        }
+    }
+}
+
+fn render_git_repos(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    state: &mut SkillsBrowserState,
+    has_workspace: bool,
+    actions: &mut Vec<SkillsBrowserAction>,
+) {
+    let workspace_trusted = state
+        .catalog
+        .as_ref()
+        .is_some_and(|catalog| catalog.workspace_trusted);
+
+    // Toolbar: repo filter, status filter, search, Check updates, + Add repo.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        let selected_repo_label = state
+            .repo_filter
+            .as_deref()
+            .unwrap_or("All repos")
+            .to_owned();
+        let repo_combo = egui::ComboBox::from_id_salt("skills_discover_repo_filter")
+            .selected_text(selected_repo_label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(state.repo_filter.is_none(), "All repos")
+                    .clicked()
+                {
+                    state.repo_filter = None;
+                }
+                for repo in &state.repos {
+                    let id = repo.id.to_string();
+                    if ui
+                        .selectable_label(state.repo_filter.as_deref() == Some(&id), &id)
+                        .clicked()
+                    {
+                        state.repo_filter = Some(id);
+                    }
+                }
+            })
+            .response;
+        repo_combo.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Filter by repository")
+        });
+        let status_label = match state.discover_status_filter {
+            DiscoverStatusFilter::All => "All statuses",
+            DiscoverStatusFilter::Available => "Available",
+            DiscoverStatusFilter::Installed => "Installed",
+            DiscoverStatusFilter::UpdateAvailable => "Update available",
+        };
+        let status_combo = egui::ComboBox::from_id_salt("skills_discover_status_filter")
+            .selected_text(status_label)
+            .show_ui(ui, |ui| {
+                for (filter, label) in [
+                    (DiscoverStatusFilter::All, "All statuses"),
+                    (DiscoverStatusFilter::Available, "Available"),
+                    (DiscoverStatusFilter::Installed, "Installed"),
+                    (DiscoverStatusFilter::UpdateAvailable, "Update available"),
+                ] {
+                    if ui
+                        .selectable_label(state.discover_status_filter == filter, label)
+                        .clicked()
+                    {
+                        state.discover_status_filter = filter;
+                    }
+                }
+            })
+            .response;
+        status_combo.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Filter by status")
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut state.discover_search)
+                .id_salt("skills_discover_search")
+                .hint_text("Search repository skills…")
+                .desired_width(210.0)
+                .margin(Margin::symmetric(8, 4)),
+        );
+        if ui
+            .add_enabled(
+                !state.checking_updates,
+                theme
+                    .secondary_button("Check updates")
+                    .with_icon(icon::ARROWS_CLOCKWISE),
+            )
+            .clicked()
+        {
+            actions.push(SkillsBrowserAction::CheckRepoUpdates(None));
+        }
+        if ui
+            .add(theme.primary_button("Add repo").with_icon(icon::PLUS))
+            .clicked()
+        {
+            state.add_repo_open = !state.add_repo_open;
+        }
+    });
+
+    // Inline Add Repo form with live URL validation.
+    if state.add_repo_open {
+        let url_trimmed = state.add_repo_url.trim().to_owned();
+        let url_check = validate_git_skill_repo_url(&url_trimmed);
+        egui::Frame::new()
+            .fill(theme.view_bg)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    RichText::new("Subscribe to a Git repository")
+                        .small()
+                        .strong()
+                        .color(theme.fg),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.add_repo_url)
+                        .id_salt("skills_add_repo_url")
+                        .hint_text("https://github.com/owner/repo.git")
+                        .desired_width(ui.available_width())
+                        .margin(Margin::symmetric(8, 5)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.add_repo_label)
+                        .id_salt("skills_add_repo_label")
+                        .hint_text("Optional label")
+                        .desired_width(260.0)
+                        .margin(Margin::symmetric(8, 5)),
+                );
+                if !url_trimmed.is_empty()
+                    && let Err(reason) = &url_check
+                {
+                    ui.label(RichText::new(reason).small().color(theme.danger));
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(url_check.is_ok(), theme.primary_button("Subscribe"))
+                        .clicked()
+                    {
+                        let label_trimmed = state.add_repo_label.trim();
+                        let label = (!label_trimmed.is_empty()).then(|| label_trimmed.to_owned());
+                        actions.push(SkillsBrowserAction::AddRepo {
+                            url: url_trimmed,
+                            label,
+                        });
+                        state.add_repo_url.clear();
+                        state.add_repo_label.clear();
+                        state.add_repo_open = false;
+                    }
+                    if ui.add(theme.quiet_button("Cancel", false)).clicked() {
+                        state.add_repo_open = false;
+                    }
+                });
+            });
+    }
+
+    // Batch install bar when skills are selected.
+    if !state.selected_repo_skills.is_empty() {
+        let count = state.selected_repo_skills.len();
+        egui::Frame::new()
+            .fill(theme.accent_soft)
+            .stroke(Stroke::new(1.0, theme.accent))
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{count} skill(s) selected"))
+                            .small()
+                            .strong()
+                            .color(theme.fg),
+                    );
+                    if ui
+                        .add(theme.primary_button("Install selected to Global"))
+                        .clicked()
+                    {
+                        let items: Vec<(String, SkillName)> =
+                            state.selected_repo_skills.iter().cloned().collect();
+                        actions.push(SkillsBrowserAction::InstallRepoSkills {
+                            items,
+                            scope: SkillScope::Global,
+                        });
+                    }
+                    let proj_btn = ui.add_enabled(
+                        has_workspace && workspace_trusted,
+                        theme.secondary_button("Install selected to Project"),
+                    );
+                    if proj_btn.clicked() {
+                        let items: Vec<(String, SkillName)> =
+                            state.selected_repo_skills.iter().cloned().collect();
+                        actions.push(SkillsBrowserAction::InstallRepoSkills {
+                            items,
+                            scope: SkillScope::Project,
+                        });
+                    }
+                    if !(has_workspace && workspace_trusted) {
+                        let _tip = proj_btn.on_disabled_hover_text(
+                            "Open and trust this workspace in Project skills first.",
+                        );
+                    }
+                    if ui.add(theme.quiet_button("Clear", false)).clicked() {
+                        state.selected_repo_skills.clear();
+                    }
+                });
+            });
+    }
+
+    let q = state.discover_search.trim().to_ascii_lowercase();
+    let repos: Vec<GitSkillRepoView> = state.repos.clone();
+    let mut rendered_any = false;
+    for repo in &repos {
+        let repo_id = repo.id.to_string();
+        if let Some(filter_id) = &state.repo_filter
+            && *filter_id != repo_id
+        {
+            continue;
+        }
+        rendered_any = true;
+        render_repo_card(
+            ui,
+            theme,
+            repo,
+            &q,
+            has_workspace && workspace_trusted,
+            state,
+            actions,
+        );
+    }
+    if !rendered_any {
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(
+                "No subscribed Git skill repositories yet. Click + Add repo to discover pinned skills.",
+            )
+            .color(theme.fg_muted),
+        );
+    }
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "Refresh checks repositories and skill updates without replacing local files. Prior native copies are backed up in Trash on install.",
+        )
+        .small()
+        .color(theme.fg_muted),
+    );
+}
+
+fn render_repo_card(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    repo: &GitSkillRepoView,
+    query: &str,
+    can_install_project: bool,
+    state: &mut SkillsBrowserState,
+    actions: &mut Vec<SkillsBrowserAction>,
+) {
+    let repo_id = repo.id.to_string();
+    let expanded = state.expanded_repos.contains(&repo_id);
+    let filtered_skills: Vec<_> = repo
+        .skills
+        .iter()
+        .filter(|skill| match state.discover_status_filter {
+            DiscoverStatusFilter::All => true,
+            DiscoverStatusFilter::Available => skill.status == DiscoverSkillStatus::Available,
+            DiscoverStatusFilter::Installed => skill.status == DiscoverSkillStatus::Installed,
+            DiscoverStatusFilter::UpdateAvailable => {
+                skill.status == DiscoverSkillStatus::UpdateAvailable
+            }
+        })
+        .filter(|skill| {
+            query.is_empty()
+                || skill.name.as_ref().to_ascii_lowercase().contains(query)
+                || skill
+                    .description
+                    .as_ref()
+                    .to_ascii_lowercase()
+                    .contains(query)
+        })
+        .collect();
+    let all_selected = !filtered_skills.is_empty()
+        && filtered_skills.iter().all(|s| {
+            state
+                .selected_repo_skills
+                .contains(&(repo_id.clone(), s.name.clone()))
+        });
+
+    egui::Frame::new()
+        .fill(theme.view_bg)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                if ui
+                    .add(
+                        theme
+                            .quiet_button(
+                                if expanded {
+                                    "Collapse repo"
+                                } else {
+                                    "Expand repo"
+                                },
+                                false,
+                            )
+                            .icon_only(if expanded {
+                                icon::CARET_DOWN
+                            } else {
+                                icon::CARET_RIGHT
+                            })
+                            .with_accessible_label(format!("Toggle {}", repo.id))
+                            .min_size(egui::vec2(22.0, 22.0)),
+                    )
+                    .clicked()
+                {
+                    if expanded {
+                        state.expanded_repos.remove(&repo_id);
+                    } else {
+                        state.expanded_repos.insert(repo_id.clone());
+                    }
+                }
+                let heading = repo.label.as_deref().unwrap_or_else(|| repo.id.as_ref());
+                ui.label(RichText::new(heading).strong().color(theme.fg));
+                ui.label(
+                    RichText::new(format!("{} skill(s)", repo.skills.len()))
+                        .small()
+                        .color(theme.fg_muted),
+                );
+                if let Some(sha) = &repo.pinned_sha {
+                    let short = sha.short_hex();
+                    theme.paint_pill(ui, &short, theme.fg_muted, theme.code_bg, theme.hairline);
+                }
+                if repo.update_available {
+                    theme.paint_pill(
+                        ui,
+                        "Update available",
+                        theme.warn,
+                        theme.warn_soft,
+                        theme.warn_border,
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add(
+                            theme
+                                .danger_outline_button("Remove")
+                                .min_size(egui::vec2(0.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(SkillsBrowserAction::RemoveRepo(repo_id.clone()));
+                    }
+                    let mut checked = all_selected;
+                    if ui.checkbox(&mut checked, "Select all").changed() {
+                        for skill in &filtered_skills {
+                            let pair = (repo_id.clone(), skill.name.clone());
+                            if checked {
+                                state.selected_repo_skills.insert(pair);
+                            } else {
+                                state.selected_repo_skills.remove(&pair);
+                            }
+                        }
+                    }
+                });
+            });
+
+            if expanded {
+                ui.label(
+                    RichText::new(repo.url.to_string())
+                        .monospace()
+                        .size(10.5)
+                        .color(theme.fg_muted),
+                );
+                if filtered_skills.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No skills discovered yet (click Check updates to fetch pinned HEAD).",
+                        )
+                        .small()
+                        .color(theme.fg_muted),
+                    );
+                } else {
+                    for skill in filtered_skills {
+                        let pair = (repo_id.clone(), skill.name.clone());
+                        let mut is_sel = state.selected_repo_skills.contains(&pair);
+                        egui::Frame::new()
+                            .fill(theme.win_alt)
+                            .stroke(Stroke::new(1.0, theme.hairline))
+                            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                                    let cb_resp = ui.checkbox(&mut is_sel, "");
+                                    cb_resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::CheckBox,
+                                            true,
+                                            format!("Select {}", skill.name),
+                                        )
+                                    });
+                                    if cb_resp.changed() {
+                                        if is_sel {
+                                            state.selected_repo_skills.insert(pair.clone());
+                                        } else {
+                                            state.selected_repo_skills.remove(&pair);
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new(skill.name.to_string())
+                                            .monospace()
+                                            .small()
+                                            .strong()
+                                            .color(theme.fg),
+                                    );
+                                    let (label, fg, bg) = match skill.status {
+                                        DiscoverSkillStatus::Available => {
+                                            ("available", theme.accent, theme.accent_soft)
+                                        }
+                                        DiscoverSkillStatus::Installed => {
+                                            ("installed", theme.pos, theme.pos_soft)
+                                        }
+                                        DiscoverSkillStatus::UpdateAvailable => {
+                                            ("update", theme.warn, theme.warn_soft)
+                                        }
+                                    };
+                                    theme.paint_pill(ui, label, fg, bg, fg);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let proj = ui.add_enabled(
+                                                can_install_project,
+                                                theme
+                                                    .secondary_button("Install Project")
+                                                    .min_size(egui::vec2(0.0, 22.0)),
+                                            );
+                                            if proj.clicked() {
+                                                actions.push(
+                                                    SkillsBrowserAction::InstallRepoSkills {
+                                                        items: vec![pair.clone()],
+                                                        scope: SkillScope::Project,
+                                                    },
+                                                );
+                                            }
+                                            if ui
+                                                .add(
+                                                    theme
+                                                        .secondary_button("Install Global")
+                                                        .min_size(egui::vec2(0.0, 22.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(
+                                                    SkillsBrowserAction::InstallRepoSkills {
+                                                        items: vec![pair.clone()],
+                                                        scope: SkillScope::Global,
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(skill.description.to_string())
+                                            .small()
+                                            .color(theme.fg_sec),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                }
+            }
+        });
+}
+
+fn render_trash_tab(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    state: &mut SkillsBrowserState,
+    actions: &mut Vec<SkillsBrowserAction>,
+) {
+    if state.trash.is_empty() {
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(
+                "Trash is empty. Deleted or replaced native skills appear here for recovery.",
+            )
+            .color(theme.fg_muted),
+        );
+        return;
+    }
+    let entries = state.trash.clone();
+    for entry in &entries {
+        egui::Frame::new()
+            .fill(theme.view_bg)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(entry.name.to_string())
+                            .monospace()
+                            .strong()
+                            .color(theme.fg),
+                    );
+                    theme.paint_pill(
+                        ui,
+                        entry.scope.as_str(),
+                        theme.fg_muted,
+                        theme.code_bg,
+                        theme.hairline,
+                    );
+                    if let Some(note) = &entry.note {
+                        ui.label(RichText::new(note).small().color(theme.fg_muted));
+                    }
+                });
+                ui.label(
+                    RichText::new(entry.original_path.display().to_string())
+                        .monospace()
+                        .size(10.5)
+                        .color(theme.fg_muted),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(theme.secondary_button("Restore")).clicked() {
+                        actions.push(SkillsBrowserAction::RestoreTrash(entry.id));
+                    }
+                    if state.confirm_delete_trash == Some(entry.id) {
+                        if ui
+                            .add(theme.danger_button("Confirm permanent delete"))
+                            .clicked()
+                        {
+                            state.confirm_delete_trash = None;
+                            actions.push(SkillsBrowserAction::DeleteTrashPermanently(entry.id));
+                        }
+                        if ui.add(theme.quiet_button("Cancel", false)).clicked() {
+                            state.confirm_delete_trash = None;
+                        }
+                    } else if ui
+                        .add(
+                            theme
+                                .danger_outline_button("Delete permanently")
+                                .with_icon(icon::TRASH),
+                        )
+                        .clicked()
+                    {
+                        state.confirm_delete_trash = Some(entry.id);
+                    }
+                });
+            });
+    }
+}
+
+fn render_pending_tab(
+    ui: &mut Ui,
+    theme: &HarutalTheme,
+    state: &mut SkillsBrowserState,
+    has_workspace: bool,
+    actions: &mut Vec<SkillsBrowserAction>,
+) {
+    if state.pending_suggestions.is_empty() {
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(
+                "No pending skill suggestions. When the agent spots a reusable workflow it calls tools.skills.suggest.",
+            )
+            .color(theme.fg_muted),
+        );
+        return;
+    }
+    let suggestions = state.pending_suggestions.clone();
+    state.pending_editor.sync_selection(&suggestions);
+    let mut suggestion_actions = Vec::new();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        for item in &suggestions {
+            let active = state.pending_editor.selected_id == Some(item.id);
+            if ui
+                .add(
+                    theme
+                        .quiet_button(item.name.to_string(), active)
+                        .min_size(egui::vec2(0.0, 26.0)),
+                )
+                .clicked()
+            {
+                state.pending_editor.select(item);
+                suggestion_actions.push(SuggestionAction::SelectSuggestion(item.id));
+            }
+        }
+    });
+
+    if let Some(active) = state
+        .pending_editor
+        .selected_id
+        .and_then(|id| suggestions.iter().find(|s| s.id == id))
+        .or_else(|| suggestions.first())
+    {
+        egui::Frame::new()
+            .fill(theme.view_bg)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(CORNER_RADIUS_PX))
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                show_suggestion_editor_body(
+                    ui,
+                    theme,
+                    &mut state.pending_editor,
+                    active,
+                    state.catalog.as_ref(),
+                    has_workspace,
+                    &mut suggestion_actions,
+                );
+            });
+    }
+    for act in suggestion_actions {
+        actions.push(SkillsBrowserAction::Suggestion(act));
+    }
+}
+
+fn paint_hline(ui: &mut Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, color));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use harutal_core::skills::{
+        DiscoverableSkill, GitSkillRepoId, GitSkillRepoUrl, SkillDescription,
+    };
+    use harutal_core::subagent::GitCommitOid;
+
+    use super::*;
+
+    fn test_state(trusted: bool) -> SkillsBrowserState {
+        SkillsBrowserState {
+            catalog: Some(SkillsCatalogView {
+                workspace: Some(PathBuf::from("/ws")),
+                workspace_trusted: trusted,
+                skills: vec![SkillSummary {
+                    name: SkillName::try_new("writing-for-agents".to_owned()).unwrap(),
+                    description: SkillDescription::try_new("Bundled authoring guide.".to_owned())
+                        .unwrap(),
+                    scope: SkillScope::Global,
+                    origin: SkillOrigin::Bundled,
+                    status: SkillStatus::Enabled,
+                    rank: 600,
+                    path: PathBuf::from("bundled://writing-for-agents"),
+                    read_only: true,
+                    model_invocable: true,
+                    user_invocable: true,
+                    lint_findings: Vec::new(),
+                    scan_findings: Vec::new(),
+                }],
+                collisions: Vec::new(),
+            }),
+            repos: vec![GitSkillRepoView {
+                id: GitSkillRepoId::try_new("owner/repo".to_owned()).unwrap(),
+                url: GitSkillRepoUrl::try_new("https://github.com/owner/repo.git".to_owned())
+                    .unwrap(),
+                label: None,
+                pinned_sha: Some(
+                    GitCommitOid::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap(),
+                ),
+                upstream_sha: None,
+                update_available: true,
+                skills: vec![DiscoverableSkill {
+                    name: SkillName::try_new("demo-skill".to_owned()).unwrap(),
+                    description: SkillDescription::try_new("Demo skill from git.".to_owned())
+                        .unwrap(),
+                    path: "skills/demo-skill".to_owned(),
+                    status: DiscoverSkillStatus::Available,
+                    commit_sha: None,
+                }],
+                last_checked_at: None,
+            }],
+            expanded_repos: BTreeSet::from(["owner/repo".to_owned()]),
+            ..SkillsBrowserState::default()
+        }
+    }
+
+    #[test]
+    fn project_tab_shows_trust_banner_and_emits_trust_action() {
+        let mut state = test_state(false);
+        state.tab = SkillsTab::Project;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1080.0, 720.0))
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
+                    let theme = HarutalTheme::breeze_dark();
+                    theme.apply_to_ctx(ui.ctx());
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                },
+                (state, Vec::new()),
+            );
+        harness.step();
+        assert!(
+            harness
+                .query_by_label_contains("Untrusted workspace")
+                .is_some()
+        );
+        harness.get_by_label("Trust this workspace").click();
+        harness.step();
+        assert!(
+            harness
+                .state()
+                .1
+                .contains(&SkillsBrowserAction::SetWorkspaceTrust(true))
+        );
+    }
+
+    #[test]
+    fn discover_tab_shows_git_repos_and_phase_4b_providers() {
+        let mut state = test_state(true);
+        state.tab = SkillsTab::Discover;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1080.0, 720.0))
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
+                    let theme = HarutalTheme::breeze_dark();
+                    theme.apply_to_ctx(ui.ctx());
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                },
+                (state, Vec::new()),
+            );
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("demo-skill")
+                .next()
+                .is_some()
+        );
+        assert!(harness.query_by_label_contains("0123456").is_some());
+        harness.get_by_label("ClawHub").click();
+        harness.step();
+        assert!(
+            harness
+                .query_all_by_label_contains("Phase 4b")
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn discover_add_repo_validates_url_before_subscribing() {
+        let mut state = test_state(true);
+        state.tab = SkillsTab::Discover;
+        state.add_repo_open = true;
+        state.add_repo_url = "ftp://example.com/bad.git".to_owned();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1080.0, 720.0))
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
+                    let theme = HarutalTheme::breeze_dark();
+                    theme.apply_to_ctx(ui.ctx());
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                },
+                (state, Vec::new()),
+            );
+        harness.step();
+        assert!(
+            harness
+                .query_by_label_contains("must use https://")
+                .is_some()
+        );
+        harness.state_mut().0.add_repo_url = "https://github.com/owner/new-repo.git".to_owned();
+        harness.state_mut().0.add_repo_label = "Team skills".to_owned();
+        harness.step();
+        harness.get_by_label("Subscribe").click();
+        harness.step();
+        assert!(harness.state().1.contains(&SkillsBrowserAction::AddRepo {
+            url: "https://github.com/owner/new-repo.git".to_owned(),
+            label: Some("Team skills".to_owned()),
+        }));
+    }
+
+    #[test]
+    fn trash_tab_supports_restore_and_two_step_permanent_delete() {
+        let trash_id = SkillTrashId::from_u128(42);
+        let mut state = test_state(true);
+        state.tab = SkillsTab::Trash;
+        state.trash = vec![SkillTrashEntry {
+            id: trash_id,
+            name: SkillName::try_new("old-skill".to_owned()).unwrap(),
+            scope: SkillScope::Global,
+            origin: SkillOrigin::NativeGlobal,
+            original_path: PathBuf::from("/skills/old-skill"),
+            workspace: None,
+            deleted_at: harutal_core::ids::MillisTimestamp::new(
+                jiff::Timestamp::from_second(2_000).unwrap(),
+            ),
+            note: Some("moved to trash".to_owned()),
+        }];
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1080.0, 720.0))
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
+                    let theme = HarutalTheme::breeze_dark();
+                    theme.apply_to_ctx(ui.ctx());
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                },
+                (state, Vec::new()),
+            );
+        harness.step();
+        harness.get_by_label("Restore").click();
+        harness.step();
+        assert!(
+            harness
+                .state()
+                .1
+                .contains(&SkillsBrowserAction::RestoreTrash(trash_id))
+        );
+        harness.get_by_label("Delete permanently").click();
+        harness.step();
+        harness.step();
+        harness.get_by_label("Confirm permanent delete").click();
+        harness.step();
+        assert!(
+            harness
+                .state()
+                .1
+                .contains(&SkillsBrowserAction::DeleteTrashPermanently(trash_id))
+        );
+    }
+
+    #[test]
+    fn pending_tab_reuses_suggestion_editor() {
+        let suggestion = PendingSkillSuggestion {
+            id: harutal_core::ids::SkillSuggestionId::from_u128(77),
+            source_session_id: harutal_core::ids::SessionId::from_u128(78),
+            snapshot_seq: harutal_core::ids::Seq(4),
+            name: SkillName::try_new("triage-pr".to_owned()).unwrap(),
+            description: SkillDescription::try_new("Use when triaging PRs.".to_owned()).unwrap(),
+            blocks: vec![harutal_core::ids::BlockRange {
+                from: harutal_core::ids::BlockId::new(1),
+                to: harutal_core::ids::BlockId::new(1),
+            }],
+            created_at: harutal_core::ids::MillisTimestamp::new(
+                jiff::Timestamp::from_second(1_000).unwrap(),
+            ),
+            updated_at: harutal_core::ids::MillisTimestamp::new(
+                jiff::Timestamp::from_second(1_000).unwrap(),
+            ),
+            collision_note: None,
+        };
+        let mut state = test_state(true);
+        state.tab = SkillsTab::Pending;
+        state.pending_suggestions = vec![suggestion.clone()];
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1080.0, 720.0))
+            .with_context_setup(crate::app::install_system_fonts)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, st: &mut (SkillsBrowserState, Vec<SkillsBrowserAction>)| {
+                    let theme = HarutalTheme::breeze_dark();
+                    theme.apply_to_ctx(ui.ctx());
+                    st.1 = show_skills_browser(ui, &theme, &mut st.0, true);
+                },
+                (state, Vec::new()),
+            );
+        harness.step();
+        assert!(harness.query_by_label_contains("triage-pr").is_some());
+        harness.get_by_label("Reject").click();
+        harness.step();
+        assert!(harness.state().1.contains(&SkillsBrowserAction::Suggestion(
+            SuggestionAction::Reject(suggestion.id)
+        )));
+    }
+}

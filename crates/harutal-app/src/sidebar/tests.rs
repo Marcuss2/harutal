@@ -530,6 +530,9 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
                 diff_added: 12,
                 diff_removed: 4,
                 lineage_trail: &[],
+                warnings_unread: 0,
+                warnings_total: 0,
+                warnings_open: false,
             },
         );
     });
@@ -556,6 +559,9 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
                 diff_added: 0,
                 diff_removed: 0,
                 lineage_trail: &[],
+                warnings_unread: 0,
+                warnings_total: 0,
+                warnings_open: false,
             },
         );
     });
@@ -576,6 +582,9 @@ fn session_top_bar_shows_exception_alerts_only_when_active() {
                 diff_added: 0,
                 diff_removed: 0,
                 lineage_trail: &[],
+                warnings_unread: 0,
+                warnings_total: 0,
+                warnings_open: false,
             },
         );
     });
@@ -613,6 +622,9 @@ fn session_top_bar_renders_clickable_lineage_breadcrumb() {
                         diff_added: 0,
                         diff_removed: 0,
                         lineage_trail: &trail,
+                        warnings_unread: 0,
+                        warnings_total: 0,
+                        warnings_open: false,
                     },
                 ));
             },

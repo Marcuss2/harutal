@@ -2331,6 +2331,8 @@ dependencies = [
  "harutal-agent",
  "harutal-config",
  "harutal-core",
+ "harutal-host",
+ "harutal-host-proto",
  "harutal-llm",
  "harutal-store",
  "image",
