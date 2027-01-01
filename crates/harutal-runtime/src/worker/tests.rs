@@ -391,6 +391,66 @@ async fn dunder_import_raises_module_not_found_without_reaching_the_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_builtin_dir_raises_sync_name_error_without_reaching_the_host() {
+    let runtime = new_runtime(test_tools(), None).await;
+    let session_id = session(71);
+    let host = TestHost::new(session_id);
+    let program = "caught = ''\ntry:\n    dir(memory)\nexcept NameError as err:\n    caught = str(err)\ncaught";
+    let outcome = runtime
+        .run(
+            spec(session_id, program, 5_000, RunLimits::default()),
+            &host,
+            CancelToken::new(),
+        )
+        .await;
+    match outcome {
+        RunOutcome::Success {
+            value: Some(ProgramValue::Str(text)),
+            ..
+        } => {
+            assert!(text.contains("name 'dir' is not defined"), "{text}");
+            assert!(text.contains("does not provide builtin `dir()`"), "{text}");
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    assert!(
+        host.calls().is_empty(),
+        "dir() must not reach the host tool dispatcher"
+    );
+    runtime.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_missing_stdlib_module_appends_allowlist_hint() {
+    let runtime = new_runtime(test_tools(), None).await;
+    let session_id = session(72);
+    let host = TestHost::new(session_id);
+    let outcome = runtime
+        .run(
+            spec(session_id, "import types", 5_000, RunLimits::default()),
+            &host,
+            CancelToken::new(),
+        )
+        .await;
+    match outcome {
+        RunOutcome::Failure {
+            kind: RunFailureKind::Exception,
+            message,
+            ..
+        } => {
+            assert!(message.contains("No module named 'types'"), "{message}");
+            assert!(
+                message.contains("Available Monty stdlib imports:"),
+                "{message}"
+            );
+            assert!(message.contains("collections"), "{message}");
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    runtime.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gather_serializes_calls_in_initiation_order_and_propagates_tool_errors() {
     let runtime = new_runtime(test_tools(), None).await;
     let session_id = session(2);

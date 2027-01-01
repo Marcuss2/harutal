@@ -37,3 +37,20 @@ Three targeted, zero-cache-penalty improvements apply:
 - **Positive:** Substantially shrinks the static prefix sent on every step, fixes the misleading worker-reset wording that caused bulk turn-start re-reads without censoring or limiting model output, warns models off re-fetching live user messages via `context.source`, and nudges better batching — all without invalidating provider prompt caches.
 - **Negative / trade-off:** `sdk_sha256` and `prompt_sha256` change relative to earlier sessions (expected on harness prompt/SDK updates).
 - **Deferred:** Lowering/capping the default absolute compaction threshold on 1M-window models and provider-aware cross-turn reasoning replay are evaluated separately.
+
+## Follow-up refinements (`adr0059_v2` audit)
+
+After reviewing the `adr0059_v2` `lsm-wal` session (`01a2d2e2-6441-7d69-aeba-f48b3bb93dd1`) via Harutal itself (`01a2d2fc-e3fc-7e2a-bce5-41eb68df2175`), the following targeted refinements were added without censoring stdout, altering 1M compaction thresholds, changing `preserve` reasoning replay, or loosening the `memory` module contract:
+
+1. **`memory.session` SDK contract and Monty builtin/import errors (`harutal-runtime`):**
+   - `generate_sdk` now appends a static `MEMORY_BINDING` comment block documenting `memory` as a module with `memory.session: dict[str, Any]` mutated in place (no `memory.session = {...}`, no rebinding `memory`, no `del`).
+   - Unknown top-level functions in `worker.rs` (including unsupported Python builtins such as `dir`, `vars`, and `help`) now raise synchronous `NameError` instead of falling through to `ResumeValue::Future` and returning a coroutine.
+   - `ModuleNotFoundError` from Monty's import path now appends the available Monty stdlib module allowlist.
+2. **Code-mode tool descriptions and prompt rules (`harutal-agent`):**
+   - `context.source` keeps its additive `warning` field for GUI/CLI/JSON callers, while its SDK description and `prompt.rs` explicitly say not to call it for `state.kind == "live"` sources (since outer `run_code` stdout omits host `warning` fields unless printed).
+   - `fs.edit` recommends atomic `edits=[...]` for multiple hunks in one file and `asyncio.gather(..., return_exceptions=True)` for concurrent edits across files.
+   - `fs.read` recommends narrow ranges and printing `r["content"]` directly rather than `json.dumps`.
+   - `shell.exec` recommends chaining related build/format/test/lint steps with `&&` and filtering verbose output (`| tail -N`, `| grep -E ...`).
+   - `HARNESS_INSTRUCTIONS` advises against re-reading/grepping/`sed`-ing unchanged files written or edited in the current session for end-of-turn audits and against `json.dumps(..., indent=...)` output.
+3. **Partial host-call summary on `program failed (...)` (`harutal-agent`):**
+   - When a `run_code` program fails with `ToolError::Io`, `turn_loop.rs` appends a redacted, bounded summary of nested host calls that executed inside that program (counts plus `ok` and `err [CODE]` entries) so the model does not re-apply mutations that already landed before an exception aborted `asyncio.gather`.

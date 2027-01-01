@@ -1137,16 +1137,27 @@ fn pool_error_end(error: &PoolError, logs: String) -> DriveEnd {
             reset_reason: Some(ResetReason::WorkerExit),
             abort_message: None,
         },
-        PoolError::Runtime(_) => DriveEnd {
-            outcome: RunOutcome::Failure {
-                kind: RunFailureKind::Exception,
-                message,
-                logs,
-            },
-            discard: false,
-            reset_reason: None,
-            abort_message: None,
-        },
+        PoolError::Runtime(exception) => {
+            let message = if exception.exc_type() == ExcType::ModuleNotFoundError
+                && !message.contains("Available Monty stdlib imports:")
+            {
+                format!(
+                    "{message}\nAvailable Monty stdlib imports: annotationlib, asyncio, base64, binascii, bisect, collections, copy, csv, dataclasses, datetime, decimal, fnmatch, functools, hashlib, itertools, json, math, os (path only), os.path, pathlib, random, re, statistics, sys, time, tomllib, typing, unicodedata."
+                )
+            } else {
+                message
+            };
+            DriveEnd {
+                outcome: RunOutcome::Failure {
+                    kind: RunFailureKind::Exception,
+                    message,
+                    logs,
+                },
+                discard: false,
+                reset_reason: None,
+                abort_message: None,
+            }
+        }
         PoolError::Typing(_) => DriveEnd {
             outcome: RunOutcome::Failure {
                 kind: RunFailureKind::Protocol,
@@ -1758,6 +1769,29 @@ async fn drive<'a>(checkout: &mut Checkout, params: DriveParams<'a>) -> DriveEnd
                             "No module named '{module}'; use an `import` statement for the modules this runtime provides"
                         )),
                     );
+                    let resume = checkout.resume(ResumeValue::Error(exception), &mut on_print);
+                    match race_turn(resume, cancel, clock, output, memory).await {
+                        Ok(Ok(next_event)) => event = next_event,
+                        Ok(Err(error)) => return pool_error_end(&error, output.logs()),
+                        Err(cause) => return terminal_end(cause, limits, output.logs(), false),
+                    }
+                    continue;
+                }
+                if !tools
+                    .iter()
+                    .any(|descriptor| descriptor.name.as_ref() == function_name)
+                {
+                    // Unknown top-level functions (including unsupported Python builtins such as
+                    // `dir`, `vars`, or `help`) otherwise fall through to `ResumeValue::Future`,
+                    // which hands back a coroutine and produces confusing `TypeError`s.
+                    let detail = if matches!(function_name.as_str(), "dir" | "vars" | "help") {
+                        format!(
+                            "name '{function_name}' is not defined; Monty does not provide builtin `{function_name}()` — consult the generated SDK or inspect keys directly"
+                        )
+                    } else {
+                        format!("name '{function_name}' is not defined")
+                    };
+                    let exception = MontyException::new(ExcType::NameError, Some(detail));
                     let resume = checkout.resume(ResumeValue::Error(exception), &mut on_print);
                     match race_turn(resume, cancel, clock, output, memory).await {
                         Ok(Ok(next_event)) => event = next_event,

@@ -17,7 +17,7 @@ Harutal ships an **official thin local CLI client (`crates/harutal-cli`, binary 
 2. **Backend selection:** Default backend is `InProcessHost` (zero daemon, zero sockets). An opt-in `--daemon` flag connecting via `UnixSocketHostClient` is planned when Wave 3 (`harutald`) lands.
 3. **Non-mutating runtime overrides:** CLI flags (`--permission-mode`, `--provider`, `--model`, `--reasoning`, `--rlm` / `--no-rlm`, `--max-steps`) apply **in-memory to the session/host instance** via `SessionOverrides` and never rewrite `$XDG_CONFIG_HOME/harutal/config.toml`.
 4. **Permissions and non-interactive approvals:** The default permission mode remains `workspace-write`. In non-interactive mode, any `ApprovalRequired` prompt is denied immediately with an actionable notice on stderr pointing to `--permission-mode danger-full-access`. `--permission-mode danger-full-access` requires explicit opt-in.
-5. **Cancellation and bounds:** `SIGINT` (`Ctrl-C`) and `--timeout-secs <N>` call out-of-band `HostClient::stop_session` and wait for durable turn settlement (timeout exits with code `124`).
+5. **Cancellation and bounds:** `SIGINT` (`Ctrl-C`) and `--timeout-secs <N>` call out-of-band `HostClient::stop_session` and wait for durable turn settlement (timeout exits with code `124`; `TurnEndReason::Limit` from `--max-steps` / turn step limit reports `status="limit"` and exits with code `2`).
 6. **Output modes:**
    - Default (human-readable): streams assistant text to stdout; writes concise status lines, tool/subagent notices, `session_id`, and the exact `events.jsonl` path to stderr.
    - `--json`: emits one NDJSON JSON object per `HostEvent` on stdout followed by a final `summary` record (`session_id`, `log_path`, `status`, `turn_end_reason`, `usage`).

@@ -40,7 +40,7 @@ pub struct RunSummary {
     pub session_id: SessionId,
     /// Exact path to the append-only session event log.
     pub log_path: PathBuf,
-    /// Outcome status (`ok`, `timeout`, `interrupted`, or `error`).
+    /// Outcome status (`ok`, `limit`, `timeout`, `interrupted`, or `error`).
     pub status: &'static str,
     /// Terminal turn end reason observed from `turn/end`, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -545,6 +545,8 @@ pub async fn run_with_client(
         || (turn_end_reason.is_none() && !stop_sent)
     {
         ("error", ExitCode::FAILURE)
+    } else if matches!(turn_end_reason, Some(TurnEndReason::Limit)) {
+        ("limit", ExitCode::from(2))
     } else {
         ("ok", ExitCode::SUCCESS)
     };

@@ -25,6 +25,10 @@ const TOOL_ERROR_RECORD_TYPE: &str = r#"ToolErrorRecord = TypedDict("ToolErrorRe
 const PARSE_TOOL_ERROR_BINDING: &str = r#"# tools.parse_tool_error: Sync; parse caught TOOL_ERROR str(err) into ToolErrorRecord | None.
 def parse_tool_error(message: str) -> ToolErrorRecord | None: ..."#;
 
+/// Static `memory` module note appended after the generated bindings.
+const MEMORY_BINDING: &str = r#"# memory: module with `memory.session: dict[str, Any]` (persisted JSON).
+# Mutate in place; do not assign `memory.session={...}`, rebind `memory`, or use `del`."#;
+
 /// Deterministic generated Python SDK source and its SHA-256 digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedSdk {
@@ -64,6 +68,7 @@ pub fn generate_sdk(descriptors: &[ToolDescriptor]) -> GeneratedSdk {
         blocks.push(render_binding(tool, &mut imports));
     }
     blocks.push(PARSE_TOOL_ERROR_BINDING.to_owned());
+    blocks.push(MEMORY_BINDING.to_owned());
 
     let mut parts: Vec<String> = vec![SDK_HEADER.to_owned()];
     if !imports.is_empty() {

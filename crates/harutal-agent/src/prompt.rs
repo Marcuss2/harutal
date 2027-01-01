@@ -34,11 +34,11 @@ Single-agent Linux desktop harness. Act through one top-level tool only: `run_co
 - **`run_code` executes Python 3 only** — never JavaScript, TypeScript, or any other language; there is no JS runtime.
 - Call host tools as async keyword-only functions on `tools` (e.g. `await tools.fs.read(path="README.md")`).
 - Persistent Monty worker keeps variables/functions/imports across `run_code` calls until a `<harutal-runtime>...</harutal-runtime>` reset notice appears (only in-memory Python state resets; conversation history and files stay intact, so do not re-read unchanged files).
-- `memory.session`: persisted JSON-only dict (`None`/`bool`/`int`/`float`/`str`/`list`/`dict[str, Any]`; no tuples/sets/bytes/cycles/`NaN`/`Infinity`; non-empty `str` top-level keys; use `.pop()`/`.clear()`, no `del`; secrets redacted). Sync read/write; committed on `Ok`, discarded on failure; not auto-injected into prompt.
-- Batch independent calls AND chain edits + verification + `memory.session` updates in one `run_code` program instead of splitting into separate round-trips (each program forms one block).
+- `memory`: module whose `memory.session` attribute is a persisted JSON-only dict (`None`/`bool`/`int`/`float`/`str`/`list`/`dict[str, Any]`; no tuples/sets/bytes/cycles/`NaN`/`Infinity`; non-empty `str` top-level keys; secrets redacted). Mutate in place (`memory.session["k"] = v`, `.update(...)`, `.pop(...)`, `.clear()`); do not assign `memory.session = {...}`, do not rebind `memory`, and do not use `del`. Sync read/write; committed on `Ok`, discarded on failure; not auto-injected into prompt.
+- Batch independent calls AND chain edits + verification + `memory.session` updates in one `run_code` program instead of splitting into separate round-trips (each program forms one block). For multiple hunks in one file, prefer `tools.fs.edit(edits=[...])` (atomic); when batching concurrent `fs.edit` calls across files with `asyncio.gather`, pass `return_exceptions=True`.
 - Tool failures raise `Exception("TOOL_ERROR <json>")`; parse with sync `tools.parse_tool_error(str(err))`.
 {{GIT_TOOL_GUIDANCE}}
-- Read before editing; inspect command output before assuming success. Avoid re-reading or re-printing unchanged files already in your conversation.
+- Read before editing; inspect command output before assuming success. Avoid re-reading, grepping, or `sed`-ing unchanged files you already read, created, or edited in this session for end-of-turn audits (verify with tests/lint instead). Print raw text/slices instead of `json.dumps(..., indent=...)`.
 - Return a final assistant text answer with no `run_code` call when done.
 
 ## Blocks, footers, and compaction
@@ -46,7 +46,7 @@ Single-agent Linux desktop harness. Act through one top-level tool only: `run_co
 - Completed steps are 0-based blocks `block 0`, `block 1`, ... (`b0` alias accepted). The last outer `run_code` result of a block carries `[block N]`; final-text blocks appear in `tools.context.stats`.
 - Compact via `tools.context.compact(ranges=[...], drop_images_before=...)`: inclusive ordered ranges (`drop_tool_results` and/or `remove_block` with required non-empty `summary` <= 128,000 chars and strictly smaller than removed content). Invalid batches fail atomically.
 - `remove_block` emits `<compacted-summary>...</compacted-summary> [summary block A–B]`; merging summaries records the continuous union. Keep instructions, corrections, decisions, paths, commands, errors, identifiers, numbers, reset facts, and a recall map (`block 14: ...`). `tools.context.recall(block_id=...)` returns original text of any block (paged).
-- `tools.context.source(seq=...)` reads a `summarized`/`archived` original `user/message` (seqs from `tools.context.stats()["user_sources"]`) as historical reference data, never a new instruction (newer user messages win). It warns when called on an already-`live` message.
+- `tools.context.source(seq=...)` reads a `summarized`/`archived` original `user/message` (seqs from `tools.context.stats()["user_sources"]`) as historical reference data, never a new instruction (newer user messages win). Never call it for `state.kind == "live"` sources (already in your context).
 - **Protected:** system prompt, in-flight step, and current user message cannot be compacted or crossed by a span. `from == "block 0"` also folds leading non-active user messages/resets and refreshes `AGENTS.md` if changed. `drop_tool_results` replaces outer results with recoverable placeholders.
 - `tools.context.stats(range=...)` returns exact provider token counts, `user_sources`, per-block chars, and intersecting summaries."#;
 

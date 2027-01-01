@@ -1805,6 +1805,13 @@ pub(crate) async fn run_turn(ctx: TurnContext) -> Result<(), AgentError> {
             let (program_outcome, mut tool_outcome) = map_run_outcome(outcome);
             let redactor = lock(&ctx.redactor).clone();
             let events_after = ctx.events()?;
+            if let ToolOutcome::Err(ToolError::Io { message }) = &mut tool_outcome
+                && let Some(delta) = events_after.get(events_before.len()..)
+                && let Some(summary) = summarize_program_host_calls(delta, call_id, &redactor)
+            {
+                let combined = format!("{message}\n{summary}");
+                *message = bound_result_text(combined);
+            }
             let next_seq = events_after
                 .last()
                 .map_or(0, |envelope| envelope.seq.0.saturating_add(1));
@@ -2667,6 +2674,138 @@ fn failure_result_text(kind: RunFailureKind, message: &str, logs: &str) -> Strin
     bound_result_text(combined)
 }
 
+/// Maximum number of succeeded nested host calls listed in a failure summary.
+const MAX_SUMMARY_OK_CALLS: usize = 12;
+/// Maximum number of failed nested host calls listed in a failure summary.
+const MAX_SUMMARY_ERR_CALLS: usize = 6;
+/// Maximum Unicode characters retained per nested host-call summary entry.
+const MAX_SUMMARY_ENTRY_CHARS: usize = 80;
+
+fn truncate_summary_entry(text: &str) -> String {
+    let mut single_line = String::new();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !single_line.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            single_line.push(' ');
+            pending_space = false;
+        }
+        single_line.push(ch);
+    }
+    let mut chars = single_line.chars();
+    let truncated: String = chars.by_ref().take(MAX_SUMMARY_ENTRY_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+/// Summarizes nested host calls that executed inside a failing `run_code` program so the model
+/// knows which mutations already landed before an exception aborted the program (e.g. inside
+/// `asyncio.gather`).
+fn summarize_program_host_calls(
+    events: &[EventEnvelope],
+    parent_call_id: &CallId,
+    redactor: &harutal_core::redactor::SecretRedactor,
+) -> Option<String> {
+    let mut calls: Vec<(CallId, String)> = Vec::new();
+    let mut results: BTreeMap<CallId, &ToolOutcome> = BTreeMap::new();
+    for env in events {
+        match &env.event {
+            SessionEvent::ToolCall {
+                call_id,
+                payload:
+                    ToolCallPayload::HostTool {
+                        parent_call_id: pid,
+                        call,
+                    },
+                ..
+            } if pid == parent_call_id => {
+                let summary = truncate_summary_entry(&redactor.redact(&host_tool_summary(call)));
+                calls.push((call_id.clone(), summary));
+            }
+            SessionEvent::ToolResult {
+                call_id, outcome, ..
+            } => {
+                results.insert(call_id.clone(), outcome);
+            }
+            _ => {}
+        }
+    }
+    if calls.is_empty() {
+        return None;
+    }
+
+    let mut ok_items: Vec<String> = Vec::new();
+    let mut err_items: Vec<String> = Vec::new();
+    let mut pending_count: usize = 0;
+    for (call_id, summary) in calls {
+        match results.get(&call_id) {
+            Some(ToolOutcome::Ok(_)) => ok_items.push(summary),
+            Some(ToolOutcome::Err(err)) => {
+                err_items.push(format!("{summary} [{}]", err.to_wire_record().code));
+            }
+            None => pending_count = pending_count.saturating_add(1),
+        }
+    }
+
+    let total = ok_items.len() + err_items.len() + pending_count;
+    let mut counts = vec![format!("{} ok", ok_items.len())];
+    if !err_items.is_empty() {
+        counts.push(format!("{} err", err_items.len()));
+    }
+    if pending_count > 0 {
+        counts.push(format!("{pending_count} unfinished"));
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    if !ok_items.is_empty() {
+        let shown: Vec<&str> = ok_items
+            .iter()
+            .take(MAX_SUMMARY_OK_CALLS)
+            .map(String::as_str)
+            .collect();
+        let extra = ok_items.len().saturating_sub(shown.len());
+        if extra > 0 {
+            sections.push(format!("ok: {} (+{extra} more)", shown.join(", ")));
+        } else {
+            sections.push(format!("ok: {}", shown.join(", ")));
+        }
+    }
+    if !err_items.is_empty() {
+        let shown: Vec<&str> = err_items
+            .iter()
+            .take(MAX_SUMMARY_ERR_CALLS)
+            .map(String::as_str)
+            .collect();
+        let extra = err_items.len().saturating_sub(shown.len());
+        if extra > 0 {
+            sections.push(format!("err: {} (+{extra} more)", shown.join(", ")));
+        } else {
+            sections.push(format!("err: {}", shown.join(", ")));
+        }
+    }
+
+    if sections.is_empty() {
+        Some(format!(
+            "host calls completed before failure ({total} total; {})",
+            counts.join(", ")
+        ))
+    } else {
+        Some(format!(
+            "host calls completed before failure ({total} total; {}): {}",
+            counts.join(", "),
+            sections.join("; ")
+        ))
+    }
+}
+
 fn failure_label(kind: RunFailureKind) -> &'static str {
     match kind {
         RunFailureKind::Exception => "exception",
@@ -2854,5 +2993,90 @@ mod tests {
         assert!(!watchdog.is_tripped());
         assert!(watchdog.summary_message().is_none());
         assert_eq!(watchdog.filter_batch(vec![warning("four")]).len(), 1);
+    }
+
+    #[test]
+    fn summarize_program_host_calls_reports_completed_and_failed_calls() {
+        let parent = CallId::try_new("outer-1".to_owned()).unwrap();
+        let edit_ok = HostToolCall::FsEdit(harutal_core::tools::FsEditArgs {
+            path: "src/a.rs".to_owned(),
+            old_string: Some("old".to_owned()),
+            new_string: Some("new".to_owned()),
+            replace_all: None,
+            edits: None,
+            expected_sha256: None,
+        });
+        let edit_err = HostToolCall::FsEdit(harutal_core::tools::FsEditArgs {
+            path: "src/b.rs".to_owned(),
+            old_string: Some("old".to_owned()),
+            new_string: Some("new".to_owned()),
+            replace_all: None,
+            edits: None,
+            expected_sha256: None,
+        });
+        let events = [
+            tool_call(
+                1,
+                "child-1",
+                ToolCallPayload::HostTool {
+                    parent_call_id: parent.clone(),
+                    call: edit_ok,
+                },
+            ),
+            envelope(
+                2,
+                SessionEvent::ToolResult {
+                    call_id: CallId::try_new("child-1".to_owned()).unwrap(),
+                    outcome: ToolOutcome::Ok(ToolResultPayload::HostTool(
+                        harutal_core::tools::HostToolOutput::FsEdit(
+                            harutal_core::tools::FsEditOutput {
+                                replacements: 1,
+                                diff: String::new(),
+                                first_changed_line: Some(1),
+                                sha256: Sha256Digest::from_bytes(b"ok"),
+                            },
+                        ),
+                    )),
+                    duration: Duration::from_millis(2),
+                },
+            ),
+            tool_call(
+                3,
+                "child-2",
+                ToolCallPayload::HostTool {
+                    parent_call_id: parent.clone(),
+                    call: edit_err,
+                },
+            ),
+            envelope(
+                4,
+                SessionEvent::ToolResult {
+                    call_id: CallId::try_new("child-2".to_owned()).unwrap(),
+                    outcome: ToolOutcome::Err(ToolError::Validation {
+                        message: "ambiguous match".to_owned(),
+                    }),
+                    duration: Duration::from_millis(1),
+                },
+            ),
+            tool_call(
+                5,
+                "other-child",
+                ToolCallPayload::HostTool {
+                    parent_call_id: CallId::try_new("outer-other".to_owned()).unwrap(),
+                    call: HostToolCall::GitStatus(harutal_core::tools::GitStatusArgs {
+                        include_untracked: None,
+                        limit: None,
+                    }),
+                },
+            ),
+        ];
+        let redactor = harutal_core::redactor::SecretRedactor::new(Vec::<&str>::new()).unwrap();
+        let summary = summarize_program_host_calls(&events, &parent, &redactor)
+            .expect("nested host calls should be summarized");
+        assert_eq!(
+            summary,
+            "host calls completed before failure (2 total; 1 ok, 1 err): ok: fs.edit src/a.rs; err: fs.edit src/b.rs [VALIDATION]"
+        );
+        assert_eq!(summarize_program_host_calls(&[], &parent, &redactor), None);
     }
 }

@@ -985,3 +985,31 @@ async fn list_models_binary_and_daemon_match_host_client_outputs() {
     let _ignored = shutdown_tx.send(());
     let _ignored = server_task.await;
 }
+
+#[tokio::test]
+async fn step_limit_returns_limit_status_and_exit_code_two() {
+    let (_tmp, xdg, args, host, _) = setup(
+        vec![
+            Reply::RunCode("1 + 1".to_owned()),
+            Reply::RunCode("2 + 2".to_owned()),
+        ],
+        &["--prompt", "loop", "--max-steps", "1", "--json"],
+    );
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_client(
+        &args,
+        "loop".to_owned(),
+        host,
+        &xdg,
+        &mut stdout,
+        &mut stderr,
+    )
+    .await;
+    assert_eq!(code, ExitCode::from(2));
+    let text = String::from_utf8(stdout).unwrap();
+    let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["kind"], "summary");
+    assert_eq!(last["status"], "limit");
+    assert_eq!(last["turn_end_reason"], "limit");
+}

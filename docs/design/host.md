@@ -231,7 +231,7 @@ No CRDTs and no pessimistic session locks are used. Conflict resolution relies e
 - **Active tool descriptor parity:** `HostService::ensure_actor` builds session Monty runtimes with `harutal_agent::tools::active_descriptors(&workspace, config.agent.subagents_enabled)`, matching `ToolPipeline::new` (which gates `git.*` on workspace-root `workspace_has_git`, i.e. `workspace/.git` existing as a directory or linked-worktree file) so the worker SDK, pipeline, and system prompt never drift.
 - **Non-mutating overrides:** Runtime flags build `SessionOverrides` applied in memory to the host/session instance; `$XDG_CONFIG_HOME/harutal/config.toml` is never modified.
 - **Approvals & cancellation:** Default permission mode is `workspace-write`; non-interactive `ApprovalRequired` events are denied with an error notice pointing to `--permission-mode danger-full-access`. `SIGINT` and `--timeout-secs` invoke out-of-band `HostClient::stop_session`.
-- **Exit codes:** `0` on clean turn completion (or export/model-listing success), `1` on CLI/host/turn/export I/O error, `2` on CLI argument validation error (including `export` usage errors), `124` on timeout, `130` on `SIGINT` interruption.
+- **Exit codes:** `0` on clean turn completion (or export/model-listing success), `1` on CLI/host/turn/export I/O error, `2` on CLI argument validation error (including `export` usage errors) or turn step-limit stop (`TurnEndReason::Limit`, `status="limit"`), `124` on timeout, `130` on `SIGINT` interruption.
 - **Output:** Default mode streams assistant text to stdout and status/`session_id`/`events.jsonl` path to stderr. `--json` streams NDJSON `HostEvent`s plus a final `{ "kind": "summary", ... }` line on stdout.
 
 ## References

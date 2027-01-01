@@ -75,7 +75,7 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
     vec![
         descriptor(
             "fs.read",
-            "Read a UTF-8 file (1-based offset; limit<=2000 or inclusive end_line).",
+            "Read UTF-8 file (1-based offset; limit<=2000 or end_line). Print r[\"content\"] directly; skip unchanged live files.",
             vec![
                 param(
                     "path",
@@ -362,7 +362,7 @@ pub(super) fn build_descriptors() -> Vec<ToolDescriptor> {
         ),
         descriptor(
             "fs.edit",
-            "Edit UTF-8 file atomically (single old_string/new_string or edits batch; optional expected_sha256).",
+            "Edit UTF-8 file atomically. Prefer edits=[...] for multiple hunks in one file; single old_string/new_string for one. Use gather(..., return_exceptions=True) across files.",
             vec![
                 param(
                     "path",
